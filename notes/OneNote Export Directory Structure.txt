@@ -1,0 +1,20 @@
+kb/
+└── onenote/
+    └── md/
+        ├── Cruise Oct 2025 Norfolk-20260831 19-16/
+        │   ├── Cruise Oct 2025 Norfolk/
+        │   │   ├── Cruise/
+        │   │   │   ├── All Aboard! Your Carnival Cruise Booking Confirmat.md
+        │   │   │   ├── Day 1 - At Sea.md
+        │   │   │   └── ...
+        │   │   ├── Expenses/
+        │   │   │   ├── Dining.md
+        │   │   │   └── Shore Excursions.md
+        │   │   └── resources/
+        │   │       ├── 34gkbb2a5f3479207bff57b16e2319e4m.png
+        │   │       ├── jq7c9d0e1f234g578jl98k9l0m1n2og8.png
+        │   │       └── booking.pdf
+        │   └── ...
+        └── ... (other notebooks)
+
+        

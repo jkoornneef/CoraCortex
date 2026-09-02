@@ -1,0 +1,38 @@
+# config/app.yaml
+
+app:
+  name: "Personal Knowledge Assistant"
+  version: "0.1.0"
+
+storage:
+  vector_db_path: "./data/chroma.db"
+  metadata_db_path: "./data/metadata.db"
+  kb_root: "./kb"
+  data_root: "./data"
+
+models:
+  intent_detection:
+    provider: "ollama"
+    model: "mistral-7b"
+    tier: "simple"
+  
+  summarization:
+    provider: "ollama"
+    model: "neural-chat"
+    tier: "standard"
+  
+  ocr:
+    provider: "google"
+    model: "vision-api"
+    tier: "complex"
+
+locale:
+  country: "CA"
+  province: "ON"
+  language: "en"
+  currency: "CAD"
+
+search:
+  top_k: 10
+  min_score: 0.3
+  

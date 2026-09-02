@@ -1,0 +1,17 @@
+personal-ai/
+├── data/                  # SQLite and ChromaDB files
+├── plugins.json           # Your configuration (Sources & Skills)
+├── config.json            # Global settings (Locale, AI Model choice)
+├── src/
+│   ├── main.py            # CLI Entry point (rescan, chat)
+│   ├── core/
+│   │   ├── manager.py     # Orchestrates Sources -> Handlers -> DB
+│   │   ├── database.py    # SQLite tracking (File hashes/metadata)
+│   │   └── rag.py         # ChromaDB / Vector search logic
+│   ├── plugins/
+│   │   ├── sources/       # Category 1: (onenote, folder, google_drive)
+│   │   ├── handlers/      # Category 2: (html_cleaner, pdf_ocr, mp3_meta)
+│   │   └── skills/        # Category 4: (web_search, lights_cli)
+│   └── utils/             # Helpers (AI API wrappers)
+
+

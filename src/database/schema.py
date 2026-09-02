@@ -1,0 +1,167 @@
+# src/database/schema.py (additions)
+
+class DocumentDB:
+    """
+    Lightweight document tracking.
+    Now with plugin-specific metadata support.
+    """
+    
+    def __init__(self, db_path: str):
+        self.conn = sqlite3.connect(db_path)
+        self.cursor = self.conn.cursor()
+        self.init_schema()
+    
+    def init_schema(self):
+        # Documents - store metadata about files
+        self.cursor.execute("""
+        CREATE TABLE IF NOT EXISTS documents (
+            id INTEGER PRIMARY KEY,
+            file_path TEXT UNIQUE,
+            file_name TEXT,
+            source_type TEXT,  -- onenote, pdf, obsidian, etc.
+            plugin_id TEXT,    -- ID of plugin that processed this
+            file_size_bytes INTEGER,
+            detected_language TEXT,
+            file_hash TEXT,
+            processed_at TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """)
+        
+        # Plugin-specific metadata (flexible key-value)
+        self.cursor.execute("""
+        CREATE TABLE IF NOT EXISTS plugin_metadata (
+            id INTEGER PRIMARY KEY,
+            document_id INTEGER,
+            metadata_key TEXT,    -- e.g., "notebook", "section", "page"
+            metadata_value TEXT,  -- e.g., "Cruise Feb 2026"
+            FOREIGN KEY(document_id) REFERENCES documents(id),
+            UNIQUE(document_id, metadata_key)
+        )
+        """)
+        
+        # Document tags (user-provided or plugin-inferred)
+        self.cursor.execute("""
+        CREATE TABLE IF NOT EXISTS document_tags (
+            id INTEGER PRIMARY KEY,
+            document_id INTEGER,
+            tag TEXT,
+            source TEXT,  -- "user" or "plugin_inferred"
+            FOREIGN KEY(document_id) REFERENCES documents(id)
+        )
+        """)
+        
+        # Indexes for performance
+        self.cursor.execute("""
+        CREATE INDEX IF NOT EXISTS idx_file_path ON documents(file_path)
+        """)
+        self.cursor.execute("""
+        CREATE INDEX IF NOT EXISTS idx_plugin_id ON documents(plugin_id)
+        """)
+        self.cursor.execute("""
+        CREATE INDEX IF NOT EXISTS idx_source_type ON documents(source_type)
+        """)
+        
+        self.conn.commit()
+    
+    def insert_document(self, metadata: dict) -> int:
+        self.cursor.execute("""
+        INSERT INTO documents 
+        (file_path, file_name, source_type, plugin_id, file_size_bytes, 
+         detected_language, file_hash, processed_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            metadata["file_path"],
+            metadata["file_name"],
+            metadata["source_type"],
+            metadata.get("plugin_id"),
+            metadata["file_size_bytes"],
+            metadata["detected_language"],
+            metadata["file_hash"],
+            metadata["processed_at"]
+        ))
+        self.conn.commit()
+        return self.cursor.lastrowid
+    
+    def insert_plugin_metadata(self, doc_id: int, plugin_metadata: dict):
+        """
+        Store plugin-specific metadata.
+        
+        Example:
+        {
+            "notebook": "Cruise Feb 2026 CCL Norfolk",
+            "section": "Cruise",
+            "page": "All Aboard! Booking",
+            "resources": {...}
+        }
+        """
+        
+        for key, value in plugin_metadata.items():
+            if key == "resources":
+                # Store resources separately or skip
+                continue
+            
+            if isinstance(value, (dict, list)):
+                value = str(value)  # Flatten complex types
+            
+            self.cursor.execute("""
+            INSERT OR REPLACE INTO plugin_metadata 
+            (document_id, metadata_key, metadata_value)
+            VALUES (?, ?, ?)
+            """, (doc_id, key, value))
+        
+        self.conn.commit()
+    
+    def get_document_by_path(self, file_path: str):
+        self.cursor.execute("SELECT id FROM documents WHERE file_path = ?", (file_path,))
+        return [row[0] for row in self.cursor.fetchall()]
+    
+    def get_documents_by_plugin(self, plugin_id: str) -> list:
+        """Get all documents processed by a plugin"""
+        self.cursor.execute(
+            "SELECT id, file_path, file_name FROM documents WHERE plugin_id = ?",
+            (plugin_id,)
+        )
+        return self.cursor.fetchall()
+    
+    def get_plugin_metadata(self, doc_id: int) -> dict:
+        """Retrieve all plugin metadata for a document"""
+        self.cursor.execute(
+            "SELECT metadata_key, metadata_value FROM plugin_metadata WHERE document_id = ?",
+            (doc_id,)
+        )
+        return {row[0]: row[1] for row in self.cursor.fetchall()}
+    
+    def add_tag(self, doc_id: int, tag: str, source: str = "user"):
+        """Add a tag to a document"""
+        self.cursor.execute("""
+        INSERT OR IGNORE INTO document_tags (document_id, tag, source)
+        VALUES (?, ?, ?)
+        """, (doc_id, tag, source))
+        self.conn.commit()
+    
+    def delete_document(self, doc_id: int):
+        """Delete a document and all associated data"""
+        self.cursor.execute("DELETE FROM plugin_metadata WHERE document_id = ?", (doc_id,))
+        self.cursor.execute("DELETE FROM document_tags WHERE document_id = ?", (doc_id,))
+        self.cursor.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+        self.conn.commit()
+    
+    def count_documents(self) -> int:
+        self.cursor.execute("SELECT COUNT(*) FROM documents")
+        return self.cursor.fetchone()[0]
+    
+    def search_by_metadata(self, key: str, value: str) -> list:
+        """
+        Search documents by plugin metadata.
+        
+        Example: search_by_metadata("notebook", "Cruise Feb 2026")
+        """
+        self.cursor.execute("""
+        SELECT DISTINCT d.id, d.file_path, d.file_name
+        FROM documents d
+        JOIN plugin_metadata pm ON d.id = pm.document_id
+        WHERE pm.metadata_key = ? AND pm.metadata_value LIKE ?
+        """, (key, f"%{value}%"))
+        return self.cursor.fetchall()
+    
