@@ -1,9 +1,17 @@
 # src/config.py (updated)
 
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Dict, Literal
 import yaml
+
+
+class TaskCategory(str, Enum):
+    INTENT_DETECTION = "intent_detection"
+    ENTITY_EXTRACTION = "entity_extraction"
+    SUMMARIZATION = "summarization"
+    OCR = "ocr"
 
 @dataclass
 class LocaleConfig:

@@ -1,8 +1,24 @@
 # src/response/generator.py
 
+from dataclasses import dataclass
+import json
+
 from src.llm.model_router import ModelRouter
 from src.config import TaskCategory
 from src.rag.search import RAGSearch
+
+
+@dataclass(frozen=True)
+class WikiWriteProposal:
+    """Validated, source-backed proposal awaiting an explicit wiki write."""
+
+    page_type: str
+    slug: str
+    title: str
+    content: str
+    sources: tuple[str, ...]
+    confidence: float
+    tags: tuple[str, ...] = ()
 
 class ResponseGenerator:
     """
@@ -51,12 +67,13 @@ class ResponseGenerator:
         Based on the documents above, answer the user's question directly.
         If the answer isn't in the documents, say "I couldn't find this information in your documents."
         If multiple documents are relevant, synthesize the information.
+        Cite supporting evidence inline using its exact marker, such as [7:2].
         
         Answer:
         """
         
         response = llm.generate(prompt)
-        return response
+        return self._ensure_citations(response, search_results)
     
     def _handle_hybrid_search(self, query: str, 
                               doc_results: list, 
@@ -76,10 +93,11 @@ class ResponseGenerator:
         [Web search results would go here]
         
         Please synthesize both sources to answer the question.
+        Cite supporting personal evidence inline using its exact marker.
         """
         
         response = llm.generate(prompt)
-        return response
+        return self._ensure_citations(response, doc_results)
     
     def _handle_web_search(self, query: str) -> str:
         """Route to web search (stub for now)"""
@@ -89,8 +107,82 @@ class ResponseGenerator:
         """Format search results for LLM prompt"""
         formatted = ""
         for i, result in enumerate(search_results, 1):
-            formatted += f"\n--- Document {i}: {result['file_name']} ---\n"
-            formatted += result['content'][:1000] + "...\n"  # Truncate
+            evidence_id = result.get("evidence_id") or f"result-{i}"
+            source = result.get("source_path") or result.get("file_name") or "unknown"
+            formatted += f"\n--- Evidence [{evidence_id}] ({source}) ---\n"
+            formatted += result["content"][:1000] + "\n"
         return formatted
+
+    @staticmethod
+    def _ensure_citations(response: str, search_results: list) -> str:
+        """Add a transparent citation footer when a provider omits citation markers."""
+        evidence_ids = [
+            result.get("evidence_id")
+            for result in search_results
+            if result.get("evidence_id")
+        ]
+        if not evidence_ids or all(f"[{evidence_id}]" in response for evidence_id in evidence_ids):
+            return response
+        citations = " ".join(f"[{evidence_id}]" for evidence_id in evidence_ids)
+        return f"{response.rstrip()}\n\nSources: {citations}"
+
+    def propose_wiki_write(
+        self,
+        query: str,
+        answer: str,
+        evidence: list[dict],
+    ) -> WikiWriteProposal:
+        """Ask the model for a structured wiki proposal and validate its provenance."""
+        llm = self.model_router.get_model(TaskCategory.SUMMARIZATION)
+        allowed_sources = {
+            item.get("evidence_id") for item in evidence if item.get("evidence_id")
+        }
+        prompt = f"""
+        Propose a durable wiki conclusion from this answer and its evidence.
+        Query: {query}
+        Answer: {answer}
+        Evidence IDs: {sorted(allowed_sources)}
+
+        Return JSON only with page_type, slug, title, content, sources, confidence, and tags.
+        sources must contain only evidence IDs listed above. Do not invent facts.
+        """
+        raw = llm.generate(prompt)
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError("LLM returned invalid wiki proposal JSON") from exc
+
+        sources = tuple(payload.get("sources", []))
+        confidence = payload.get("confidence")
+        required = ("page_type", "slug", "title", "content")
+        if any(not isinstance(payload.get(key), str) or not payload[key].strip() for key in required):
+            raise ValueError("Wiki proposal is missing required text fields")
+        if not sources or any(source not in allowed_sources for source in sources):
+            raise ValueError("Wiki proposal must cite known evidence IDs")
+        if not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
+            raise ValueError("Wiki proposal confidence must be between 0 and 1")
+
+        return WikiWriteProposal(
+            page_type=payload["page_type"],
+            slug=payload["slug"],
+            title=payload["title"],
+            content=payload["content"],
+            sources=sources,
+            confidence=float(confidence),
+            tags=tuple(payload.get("tags", [])),
+        )
+
+    @staticmethod
+    def persist_wiki_proposal(wiki_store, proposal: WikiWriteProposal):
+        """Persist a previously validated proposal through the wiki store."""
+        return wiki_store.write_page(
+            page_type=proposal.page_type,
+            slug=proposal.slug,
+            title=proposal.title,
+            content=proposal.content,
+            sources=list(proposal.sources),
+            tags=list(proposal.tags),
+            metadata={"confidence": proposal.confidence},
+        )
 
     

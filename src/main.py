@@ -24,6 +24,7 @@ class PersonalAssistant:
             name="knowledge_base",
             metadata={"hnsw:space": "cosine"}
         )
+        self.doc_processor.vector_db = self.vector_collection
         
         self.rag_search = RAGSearch(self.vector_collection, 
                                     self.doc_processor.doc_db)

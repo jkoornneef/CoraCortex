@@ -1,3 +1,5 @@
+import sqlite3
+
 # src/database/schema.py (additions)
 
 class DocumentDB:
@@ -10,6 +12,16 @@ class DocumentDB:
         self.conn = sqlite3.connect(db_path)
         self.cursor = self.conn.cursor()
         self.init_schema()
+
+    def close(self) -> None:
+        """Close the SQLite connection."""
+        self.conn.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
     
     def init_schema(self):
         # Documents - store metadata about files
@@ -65,6 +77,10 @@ class DocumentDB:
         self.conn.commit()
     
     def insert_document(self, metadata: dict) -> int:
+        existing = self.get_document_by_path(metadata["file_path"])
+        if existing:
+            return existing[0]
+
         self.cursor.execute("""
         INSERT INTO documents 
         (file_path, file_name, source_type, plugin_id, file_size_bytes, 
@@ -115,6 +131,37 @@ class DocumentDB:
     def get_document_by_path(self, file_path: str):
         self.cursor.execute("SELECT id FROM documents WHERE file_path = ?", (file_path,))
         return [row[0] for row in self.cursor.fetchall()]
+
+    def get_document(self, file_path: str):
+        self.cursor.execute(
+            "SELECT id, file_hash, source_type FROM documents WHERE file_path = ?",
+            (file_path,),
+        )
+        row = self.cursor.fetchone()
+        if row is None:
+            return None
+        return {"id": row[0], "file_hash": row[1], "source_type": row[2]}
+
+    def list_documents_under(self, root_path: str, source_type: str) -> list[dict]:
+        self.cursor.execute(
+            """
+            SELECT id, file_path, file_hash
+            FROM documents
+            WHERE source_type = ?
+            """,
+            (source_type,),
+        )
+        root = root_path.rstrip("\\/").casefold()
+        documents = [
+            {"id": row[0], "file_path": row[1], "file_hash": row[2]}
+            for row in self.cursor.fetchall()
+        ]
+        return [
+            document for document in documents
+            if document["file_path"].casefold() == root
+            or document["file_path"].casefold().startswith(root + "\\")
+            or document["file_path"].casefold().startswith(root + "/")
+        ]
     
     def get_documents_by_plugin(self, plugin_id: str) -> list:
         """Get all documents processed by a plugin"""

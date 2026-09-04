@@ -1,0 +1,110 @@
+from __future__ import annotations
+import logging
+from typing import TypedDict
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
+from apscheduler.jobstores.base import JobLookupError
+
+# Assuming TaskStore and Task exist in your module
+from tasks import TaskStore
+
+logger = logging.getLogger(__name__)
+
+class SyncResult(TypedDict):
+    added: list[str]
+    updated: list[str]
+    removed: list[str]
+    errors: list[str]
+
+class TaskScheduler:
+    """Keep APScheduler jobs synchronized with enabled, cron-scheduled tasks."""
+
+    def __init__(self, task_store: TaskStore) -> None:
+        self.task_store = task_store
+        self._scheduler = BackgroundScheduler()
+
+    def sync(self) -> SyncResult:
+        """Add, update, or remove scheduled jobs to match the task store."""
+        result: SyncResult = {"added": [], "updated": [], "removed": [], "errors": []}
+        desired_task_ids: set[str] = set()
+        
+        # Get current state of the scheduler
+        existing_jobs = {job.id: job for job in self._scheduler.get_jobs()}
+
+        for task in self.task_store.list_tasks():
+            if not task.enabled or not task.schedule:
+                continue
+
+            desired_task_ids.add(task.task_id)
+
+            try:
+                trigger = CronTrigger.from_crontab(task.schedule)
+                
+                if task.task_id in existing_jobs:
+                    # Check if the schedule changed before updating
+                    # (APScheduler trigger __str__ contains the cron expression)
+                    if str(existing_jobs[task.task_id].trigger) != str(trigger):
+                        self._scheduler.add_job(
+                            self.task_store.run_task,
+                            trigger=trigger,
+                            args=[task.task_id],
+                            id=task.task_id,
+                            name=task.title,
+                            replace_existing=True,
+                            coalesce=True,
+                            max_instances=1,
+                        )
+                        result["updated"].append(task.task_id)
+                else:
+                    self._scheduler.add_job(
+                        self.task_store.run_task,
+                        trigger=trigger,
+                        args=[task.task_id],
+                        id=task.task_id,
+                        name=task.title,
+                        coalesce=True,
+                        max_instances=1,
+                    )
+                    result["added"].append(task.task_id)
+
+            except ValueError as e:
+                logger.error(f"Invalid schedule for task {task.task_id}: {e}")
+                result["errors"].append(task.task_id)
+
+        # Remove jobs that are no longer in the store or were disabled
+        for job_id in existing_jobs:
+            if job_id not in desired_task_ids:
+                try:
+                    self._scheduler.remove_job(job_id)
+                    result["removed"].append(job_id)
+                except JobLookupError:
+                    pass
+
+        return result
+
+    def start(self) -> None:
+        """Start in-process scheduling after synchronizing task definitions."""
+        self.sync()
+        if not self._scheduler.running:
+            self._scheduler.start()
+            logger.info("Task scheduler started.")
+
+    def shutdown(self, *, wait: bool = True) -> None:
+        """Stop scheduling."""
+        if self._scheduler.running:
+            self._scheduler.shutdown(wait=wait)
+            logger.info("Task scheduler shut down.")
+
+    @property
+    def running(self) -> bool:
+        """Whether the underlying scheduler is currently active."""
+        return self._scheduler.running
+
+    # Context Manager support
+    def __enter__(self) -> TaskScheduler:
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.shutdown()

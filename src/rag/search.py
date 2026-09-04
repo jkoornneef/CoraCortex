@@ -1,7 +1,16 @@
 # src/rag/search.py (updated)
 
+from dataclasses import dataclass
 from typing import Optional, List
 from src.database.schema import DocumentDB
+
+
+@dataclass
+class EvidenceBundle:
+    """Keep raw RAG evidence separate from distilled wiki conclusions."""
+
+    rag: list[dict]
+    wiki: list[dict]
 
 class RAGSearch:
     """
@@ -11,6 +20,23 @@ class RAGSearch:
     def __init__(self, vector_db, metadata_db: DocumentDB):
         self.vector_db = vector_db  # Chroma
         self.metadata_db = metadata_db
+
+    def search_with_wiki(self, query: str, top_k: int = 10, wiki_store=None) -> EvidenceBundle:
+        """Search RAG and wiki independently without collapsing provenance."""
+        rag_results = self.search(query, top_k=top_k)
+        wiki_results = []
+        if wiki_store is not None:
+            wiki_results = [
+                {
+                    "content": page.content,
+                    "title": page.title,
+                    "source_path": page.relative_path,
+                    "page_type": page.page_type,
+                    "evidence_type": "wiki_conclusion",
+                }
+                for page in wiki_store.search(query, limit=top_k)
+            ]
+        return EvidenceBundle(rag=rag_results, wiki=wiki_results)
     
     def search(self, query: str, top_k: int = 10, 
                source_type: Optional[str] = None,
@@ -34,6 +60,11 @@ class RAGSearch:
         
         if plugin_id:
             where_filter["plugin_id"] = plugin_id
+
+        if filters:
+            for key, value in filters.items():
+                if isinstance(value, (str, int, float, bool)) or value is None:
+                    where_filter[key] = value
         
         # Vector search with optional filtering
         if where_filter:
@@ -59,9 +90,12 @@ class RAGSearch:
                     "content": doc,
                     "score": vector_results['distances'][0][i] if vector_results['distances'] else 0,
                     "file_name": metadata.get("file_name"),
+                    "source_path": metadata.get("file_path"),
                     "source_type": metadata.get("source_type"),
                     "plugin_id": metadata.get("plugin_id"),
                     "doc_id": metadata.get("doc_id"),
+                    "chunk_index": metadata.get("chunk_index"),
+                    "evidence_id": self._evidence_id(metadata),
                     "plugin_metadata": {
                         "notebook": metadata.get("notebook"),
                         "section": metadata.get("section"),
@@ -101,6 +135,10 @@ class RAGSearch:
                 results.append({
                     "content": doc,
                     "file_name": metadata.get("file_name"),
+                    "source_path": metadata.get("file_path"),
+                    "doc_id": metadata.get("doc_id"),
+                    "chunk_index": metadata.get("chunk_index"),
+                    "evidence_id": self._evidence_id(metadata),
                     "plugin_metadata": {
                         "notebook": metadata.get("notebook"),
                         "section": metadata.get("section"),
@@ -109,3 +147,11 @@ class RAGSearch:
                 })
         
         return results
+
+    @staticmethod
+    def _evidence_id(metadata: dict) -> str | None:
+        doc_id = metadata.get("doc_id")
+        chunk_index = metadata.get("chunk_index")
+        if doc_id is None:
+            return None
+        return f"{doc_id}:{chunk_index}" if chunk_index is not None else str(doc_id)

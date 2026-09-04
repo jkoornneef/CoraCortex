@@ -4,9 +4,11 @@ from pathlib import Path
 from typing import Optional
 import hashlib
 from datetime import datetime
-from src.config import AppConfig, TaskCategory
+from src.config import AppConfig
 from src.llm.model_router import ModelRouter
 from src.database.schema import DocumentDB
+from src.ingestion.chunking import chunk_text
+from src.plugins.base import PluginDocument
 
 class GenericDocumentProcessor:
     """
@@ -20,26 +22,70 @@ class GenericDocumentProcessor:
     No extraction of specific fields - that's the LLM's job during queries.
     """
     
-    def __init__(self, config: AppConfig):
+    def __init__(self, config: AppConfig, plugin_registry=None):
         self.config = config
         self.model_router = ModelRouter(config)
         self.doc_db = DocumentDB(config.metadata_db_path)
         self.vector_db = None  # Chroma, initialized separately
+        self.plugin_registry = plugin_registry
+
+    def close(self) -> None:
+        """Release resources owned by the processor."""
+        self.doc_db.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
+    def process_plugin(self, plugin_id: str) -> int:
+        """Process all documents discovered by a configured source plugin."""
+        if self.plugin_registry is None:
+            raise RuntimeError("plugin_registry must be assigned before processing plugins")
+
+        plugin = self.plugin_registry.get_plugin(plugin_id)
+        if plugin is None:
+            raise ValueError(f"Plugin not found: {plugin_id}")
+
+        processed = 0
+        for file_path in plugin.discover_documents():
+            plugin_document = plugin.load_document(file_path)
+            self._process_plugin_document(plugin_document, plugin_id)
+            processed += 1
+        return processed
     
     def process_directory(self, source_dir: Path, source_type: str):
+        """Synchronize a directory and return a processing summary."""
+        return self.sync_directory(source_dir, source_type)
+
+    def sync_directory(self, source_dir: Path, source_type: str) -> dict[str, list[str]]:
         """
         Recursively process directory
         
         source_type: "onenote" | "obsidian" | "google_docs" | "pdf" | "mixed"
         (stored as metadata for context)
         """
+        result = {"new": [], "changed": [], "unchanged": [], "deleted": [], "skipped": []}
+        discovered: set[str] = set()
         for file_path in source_dir.rglob("*"):
             if file_path.is_file() and self._should_process(file_path):
-                print(f"Processing: {file_path}")
-                self.process_file(file_path, source_type)
+                discovered.add(str(file_path))
+                status = self.process_file(file_path, source_type)
+                result[status].append(str(file_path))
+
+        for document in self.doc_db.list_documents_under(str(source_dir), source_type):
+            if document["file_path"] not in discovered:
+                self._delete_document(document["id"])
+                result["deleted"].append(document["file_path"])
+
+        return result
     
     def process_file(self, file_path: Path, source_type: str):
         """Process a single file"""
+
+        if self.vector_db is None:
+            raise RuntimeError("vector_db must be assigned before processing documents")
         
         # 1. Extract text based on file type
         raw_text = self._extract_text(file_path)
@@ -64,22 +110,70 @@ class GenericDocumentProcessor:
             "processed_at": datetime.now().isoformat(),
             "relative_path": str(file_path.relative_to(self.config.kb_root))
         }
+
+        existing = self.doc_db.get_document(str(file_path))
+        if existing and existing["file_hash"] == doc_metadata["file_hash"]:
+            return "unchanged"
+
+        self._store_document(
+            content=cleaned_text,
+            doc_metadata=doc_metadata,
+            plugin_metadata={},
+        )
+
+        print(f"✓ Processed {file_path.name}")
+        return "changed" if existing else "new"
+
+    def _process_plugin_document(self, plugin_document: PluginDocument, plugin_id: str):
+        doc_metadata = {
+            "file_path": str(plugin_document.file_path),
+            "file_name": plugin_document.file_name,
+            "source_type": plugin_document.source_type,
+            "plugin_id": plugin_id,
+            "file_size_bytes": plugin_document.file_size_bytes,
+            "detected_language": plugin_document.detected_language,
+            "file_hash": hashlib.md5(plugin_document.content.encode()).hexdigest(),
+            "processed_at": plugin_document.processed_at.isoformat(),
+        }
+        self._store_document(
+            content=plugin_document.content,
+            doc_metadata=doc_metadata,
+            plugin_metadata=plugin_document.plugin_metadata,
+        )
+
+    def _store_document(self, content: str, doc_metadata: dict, plugin_metadata: dict):
+        """Replace a document's prior index entries and write its current chunks."""
+        old_docs = self.doc_db.get_document_by_path(doc_metadata["file_path"])
+        for old_doc_id in old_docs:
+            self._delete_document(old_doc_id)
         
-        # 5. Store document record
         doc_id = self.doc_db.insert_document(doc_metadata)
-        
-        # 6. Chunk content for embeddings
-        chunks = self._chunk_content(cleaned_text, doc_id, doc_metadata)
-        
-        # 7. Store vectors in Chroma
+        if plugin_metadata:
+            self.doc_db.insert_plugin_metadata(doc_id, plugin_metadata)
+
+        chunks = self._chunk_content(content, doc_id, doc_metadata)
         for chunk in chunks:
+            chunk["metadata"].update(self._vector_metadata(plugin_metadata))
             self.vector_db.add_documents(
                 ids=[chunk["id"]],
                 documents=[chunk["content"]],
                 metadatas=[chunk["metadata"]]
             )
         
-        print(f"✓ Processed {file_path.name} into {len(chunks)} chunks")
+        print(f"✓ Processed {doc_metadata['file_name']} into {len(chunks)} chunks")
+
+    def _delete_document(self, doc_id: int) -> None:
+        self.vector_db.delete(where={"doc_id": {"$eq": doc_id}})
+        self.doc_db.delete_document(doc_id)
+
+    @staticmethod
+    def _vector_metadata(plugin_metadata: dict) -> dict:
+        """Keep Chroma metadata scalar while richer values remain in SQLite."""
+        return {
+            key: value
+            for key, value in plugin_metadata.items()
+            if isinstance(value, (str, int, float, bool)) or value is None
+        }
     
     def _extract_text(self, file_path: Path) -> str:
         """Extract text from various file types"""
@@ -149,44 +243,21 @@ class GenericDocumentProcessor:
         - Generate chunk IDs
         """
         chunks = []
-        sentences = text.split('\n\n')  # Split by paragraphs first
-        
-        current_chunk = ""
+        blocks = chunk_text(text, chunk_size=chunk_size)
         chunk_index = 0
         
-        for sentence in sentences:
-            if len(current_chunk) + len(sentence) < chunk_size:
-                current_chunk += "\n\n" + sentence
-            else:
-                # Save current chunk
-                if current_chunk.strip():
-                    chunk_id = f"{doc_id}_{chunk_index}"
-                    chunks.append({
-                        "id": chunk_id,
-                        "content": current_chunk.strip(),
-                        "metadata": {
-                            **doc_metadata,
-                            "chunk_index": chunk_index,
-                            "doc_id": doc_id
-                        }
-                    })
-                
-                # Start new chunk with overlap
-                current_chunk = sentence
-                chunk_index += 1
-        
-        # Don't forget last chunk
-        if current_chunk.strip():
+        for block in blocks:
             chunk_id = f"{doc_id}_{chunk_index}"
             chunks.append({
                 "id": chunk_id,
-                "content": current_chunk.strip(),
+                "content": block,
                 "metadata": {
                     **doc_metadata,
                     "chunk_index": chunk_index,
                     "doc_id": doc_id
                 }
             })
+            chunk_index += 1
         
         return chunks
     

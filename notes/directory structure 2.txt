@@ -1,17 +1,51 @@
-personal-ai/
-├── data/                  # SQLite and ChromaDB files
-├── plugins.json           # Your configuration (Sources & Skills)
-├── config.json            # Global settings (Locale, AI Model choice)
-├── src/
-│   ├── main.py            # CLI Entry point (rescan, chat)
-│   ├── core/
-│   │   ├── manager.py     # Orchestrates Sources -> Handlers -> DB
-│   │   ├── database.py    # SQLite tracking (File hashes/metadata)
-│   │   └── rag.py         # ChromaDB / Vector search logic
-│   ├── plugins/
-│   │   ├── sources/       # Category 1: (onenote, folder, google_drive)
-│   │   ├── handlers/      # Category 2: (html_cleaner, pdf_ocr, mp3_meta)
-│   │   └── skills/        # Category 4: (web_search, lights_cli)
-│   └── utils/             # Helpers (AI API wrappers)
+# ==============================================================
+# CORACORTEX ARCHITECTURE MAP - V2.1 (2026-09-02)
+# Description: Canonical guide to the system's components, data flow, and module responsibilities.
+# ==============================================================
+
+## 📂 Project Structure Overview
+The repository is structured into distinct functional domains:
+- `src/`: Core Python logic and business processes.
+- `config/`: Global application configurations (YAML, JSON).
+- `notes/`: System documentation and architectural maps.
+- `src/ingestion/`: Handles all raw data input and initial cleanup.
+- `src/core/`: Contains orchestrators, managers, and core business rules.
+- `src/database/`: Defines persistence schemas and ORM models.
+- `src/llm/`: Handles interactions and routing to external LLM APIs.
+- `src/plugins/`: Extensible handler layer for different data sources (e.g., HTML, OneNote).
+- `src/query/`: Logic for analyzing and structuring retrieval queries.
+- `src/rag/`: Manages the search and retrieval components.
+- `src/response/`: Generates the final structured answers.
+
+## 🌊 Data Flow Pipeline (The RAG Workflow)
+The system follows a strict, multi-stage pipeline:
+
+1.  **Source (Input)**: Raw documents are ingested (e.g., HTML, PDF, OneNote exports).
+2.  **Ingestion (Cleaning & Structuring)**:
+    *   **`src/ingestion/pipeline.py`**: Orchestrates the process.
+    *   **`src/ingestion/html_processor.py`**: Primary stage for cleaning structured data (especially tables) and extracting key metadata fields (e.g., booking details).
+    *   *Core Task*: Processes the raw chunk into enriched chunks containing structured metadata.
+3.  **Core Logic (Enrichment & Abstraction)**:
+    *   **`src/core/manager.py` / `src/core/orchestrator.py`**: Applies business logic, resolves ambiguities, and merges structured metadata across different chunks.
+    *   **`src/plugins/base.py`**: Defines the plugin interface for modular processing.
+4.  **Database & Persistence**:
+    *   **`src/database/schema.py`**: Defines the canonical data schema that accepts the merged, enriched chunks.
+    *   The `registry.py` in `core/` manages module lookups.
+5.  **Query & Retrieval (RAG)**:
+    *   **`src/query/analyzer.py`**: Converts user input into structured, database-queryable components.
+    *   **`src/rag/search.py`**: Executes the retrieval logic against the stored/indexed data.
+6.  **Generation (Output)**:
+    *   **`src/response/generator.py`**: Takes the context retrieved from RAG and the original query to generate the final, coherent response using the LLM layer.
+
+## ⚙️ Key Component Dependencies & Responsibilities
+*   **`src/ingestion/pipeline.py`** $\rightarrow$ **`src/ingestion/html_processor.py`**: The pipeline calls the processor to get structured content; the results are passed into `_chunk_content` for metadata embedding.
+*   **`src/plugins/handlers/*`**: Specific handlers (`exif_handler.py`, `html_handler.py`, etc.) provide modular extraction logic, feeding into the `pipeline.py`.
+*   **`config/app.yaml`**: Acts as the single source of truth for environment-specific settings (e.g., LLM API endpoints, cache paths).
+*   **`src/core/registry.py`**: Manages the dynamic discovery and loading of plugins/handlers based on the source type.
+*   **`src/database/schema.py`**: Defines the target structure, which guides the output requirements of all preceding stages.
+
+## 💡 Core Principle: Context Integrity
+Every stage (Handler $\rightarrow$ Pipeline $\rightarrow$ Core) MUST explicitly pass and merge structured metadata (e.g., tables, booking dates, key-value pairs) alongside the raw text to prevent context loss during chunking. This structured metadata is the primary anchor for accurate RAG.
+# ==============================================================
 
 

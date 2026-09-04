@@ -1,0 +1,34 @@
+This is an excellent foundation. The Plan Mode agent gave us the right strategic direction: we must stabilize the Document Ingestion Pipeline first. The chat interface is dependent on a reliable knowledge base, and building the UI without a stable backend will only lead to constant rework.
+
+I have reviewed the core architectural components:
+
+🗺️ Architectural Summary (Confirmed)
+The system follows a clear, multi-stage pipeline, which is sound:
+
+File Scanning (manager.py): Scans source directories (e.g., OneNote exports) and hashes files to detect changes.
+Data Extraction (html_processor.py): Cleans raw content, specifically converting complex HTML tables into structured data (pd.read_html is key here).
+Metadata & LLM Inference (pipeline.py): Uses MetadataExtractor (and implicitly the LLM Router) to run sophisticated metadata extraction (intent, classification) on the cleaned text.
+Storage (pipeline.py): Chunks the content, generates embeddings, and stores them in both a Vector Database (for semantic search) and a Metadata Database (for structured lookups).
+Configuration (config/app.yaml): This file is our central source of truth, defining which models are used for which tasks (e.g., ollama for simple intent detection, google for complex OCR).
+📌 Immediate Focus: Stabilizing Ingestion (Phase 1)
+The most complex and failure-prone part of this entire workflow is the intersection of HTML/Structure Processing and LLM Metadata Extraction.
+
+Based on the current code structure, I recommend focusing on the following immediate goals, in order:
+
+1. Solidify Structured Data Handling (html_processor.py & database/schema.py)
+The extraction of booking information using regex and pandas within html_processor.py is highly specialized.
+
+Action: We need to ensure this is robust. If the read_file tool failed to find database/schema.py, this suggests the database schema definition might be missing or in a different module. We need to confirm how the structured data (extracted_data) from the HTML tables is intended to be stored and queried in the metadata_db.
+2. Improve Chunking Strategy (pipeline.py)
+Currently, the chunking is basic (splitting by \n\n). Given that the content contains structured elements (like tables converted to Markdown), we risk splitting critical context.
+
+Action: We should refactor _chunk_content to treat structured blocks (e.g., the markdown representation of a table, or a section marked by a header) as atomic units that should ideally not be broken across chunks.
+3. Integrate the LLM Context Flow (manager.py 
+→
+→ pipeline.py)
+The manager.py calls self.vector_store.upsert(processed_data.text, final_metadata) but the final_metadata needs to be complete.
+
+Action: We must ensure that the metadata passed to the Vector Store fully incorporates all structured data extracted from tables before the embedding process.
+What should we tackle next?
+
+Given the above, I suggest we start by tackling Goal 1: Solidifying Structured Data Handling. Do you agree with this plan, or would you prefer to first look at the implementation details of the MetadataExtractor class?

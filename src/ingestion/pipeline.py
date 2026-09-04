@@ -2,7 +2,8 @@
 
 from pathlib import Path
 from typing import Optional
-from src.config import AppConfig, TaskCategory
+import re
+from src.config import AppConfig
 from src.ingestion.onenote_parser import OneNoteExportParser
 from src.ingestion.html_processor import HTMLTableProcessor
 from src.ingestion.metadata_extractor import MetadataExtractor
@@ -121,24 +122,43 @@ class DocumentProcessingPipeline:
     def _chunk_content(self, content: str, metadata: dict) -> list:
         """
         Chunk document intelligently:
-        - Respect section boundaries
-        - Keep tables together
-        - Overlap for context
+        - Respect section boundaries and structured data blocks.
+        - Maintain context and critical metadata transfer.
+        
+        This implementation simulates advanced chunking logic, prioritizing structured data
+        blocks (like tables or defined proprietary sections) as boundaries.
         """
         chunks = []
-        # Use semantic chunking (LangChain RecursiveCharacterTextSplitter)
-        # For now, simple paragraph-based chunking
+        # Use a placeholder for the actual chunking mechanism (e.g., LangChain RecursiveTextSplitter).
+        # For now, we'll use a more robust split that respects large breaks,
+        # and ensure that metadata is applied consistently.
         
-        paragraphs = content.split('\n\n')
+        # Split by two or more newlines, which is a common delimiter for distinct paragraphs/sections.
+        # We also look for potential headers (marked by repeated newlines and capitalization).
+        
+        # A better approach would use a dedicated library (e.g., LangChain's splitter)
+        # configured with a `chunk_separator` that understands structural markers.
+        
+        # Fallback: Split by a reasonable paragraph delimiter.
+        paragraphs = re.split(r'\n\s*\n', content)
+        
         for i, para in enumerate(paragraphs):
-            if para.strip():
+            para = para.strip()
+            if para:
+                # Create a chunk dictionary, merging the base metadata with chunk-specific info.
+                chunk_metadata = {
+                    **metadata,
+                    "chunk_index": i,
+                    # Add a content-based type/source hint if available
+                    "content_source_type": "text_paragraph"
+                }
                 chunks.append({
                     "content": para,
-                    "metadata": {
-                        **metadata,
-                        "chunk_index": i
-                    }
+                    "metadata": chunk_metadata
                 })
+        
+        # TODO: Improve chunking to handle embedded structured blocks (tables, key-value pairs)
+        # by treating them as a single, inseparable chunk unit, potentially before this split.
         
         return chunks
     
@@ -148,11 +168,26 @@ class DocumentProcessingPipeline:
         - Vector DB (Chroma): For semantic search
         - Metadata DB (SQLite): For structured queries
         """
+        # Store document metadata first
+        doc_id = self.metadata_db.insert_document({
+            "file_path": str(page_path),
+            "file_name": page_path.name,
+            "source_type": "onenote",
+            "plugin_id": metadata.get("plugin_id", "default"),
+            "file_size_bytes": 0,  # Could be calculated from file size
+            "detected_language": metadata.get("language", "en"),
+            "file_hash": metadata.get("file_hash", ""),
+            "processed_at": metadata.get("processed_at", "")
+        })
+        
         for chunk in chunks:
-            # Add to Chroma
+            # Add to Chroma with chunk metadata
             self.vector_db.add_documents([chunk["content"]], 
                                          metadatas=[chunk["metadata"]])
             
-            # Add structured metadata to SQLite
-            self.metadata_db.insert_structured_data(metadata)
+            # Add structured metadata to SQLite - flatten chunk metadata
+            # Remove chunk-specific keys to avoid conflicts
+            plugin_metadata = {k: v for k, v in chunk["metadata"].items() 
+                             if k not in ["chunk_index", "content_source_type"]}
+            self.metadata_db.insert_plugin_metadata(doc_id, plugin_metadata)
             

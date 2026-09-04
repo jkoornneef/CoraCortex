@@ -1,31 +1,42 @@
 # src/llm/model_router.py
 
-from src.config import AppConfig, TaskCategory, ModelConfig
-from src.llm.ollama_client import OllamaClient
-from src.llm.openai_client import OpenAIClient  # Your existing wrapper
-from src.llm.google_client import GoogleVisionClient
+from dataclasses import dataclass
+import os
+
+from src.config import AppConfig, TaskCategory
+
+
+@dataclass(frozen=True)
+class RoutedModel:
+    """Lazy adapter around the repository's existing ChatAgent."""
+
+    provider: str
+    model: str
+
+    def generate(self, prompt: str) -> str:
+        from src.llm.llmrequest import ChatAgent
+
+        agent = ChatAgent(provider=self.provider, model=self.model)
+        response, _ = agent.run(prompt)
+        return response
 
 class ModelRouter:
     """Route tasks to appropriate model/provider"""
     
     def __init__(self, config: AppConfig):
         self.config = config
-        self.ollama = OllamaClient()
-        self.openai = OpenAIClient()  # Your wrapper
-        self.google_vision = GoogleVisionClient()
     
     def get_model(self, task: TaskCategory):
         """Get model for task"""
-        model_config = self.config.get_model(task)
-        
-        if model_config.provider == "ollama":
-            return self.ollama.get_model(model_config.model_name)
-        elif model_config.provider == "openai":
-            return self.openai.get_model(model_config.model_name)
-        elif model_config.provider == "google":
-            return self.google_vision
-        else:
-            raise ValueError(f"Unknown provider: {model_config.provider}")
+        task_name = task.value if isinstance(task, TaskCategory) else str(task)
+        provider = os.getenv("CORA_MODEL_PROVIDER", "ollama")
+        model = os.getenv("CORA_MODEL", os.getenv("OLLAMA_MODEL", "llama3.1"))
+
+        if task_name == TaskCategory.OCR.value:
+            provider = os.getenv("CORA_OCR_PROVIDER", provider)
+            model = os.getenv("CORA_OCR_MODEL", model)
+
+        return RoutedModel(provider=provider, model=model)
     
     def route_query(self, query: str, task: TaskCategory):
         """Execute task with appropriate model"""
