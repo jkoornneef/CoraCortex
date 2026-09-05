@@ -61,6 +61,15 @@ normally `http://127.0.0.1:7860`.
 	- `diagram-mode-routing.md`
 	- `diagram-system-architecture.md`
 
+8. Add `notes/potential agentic tool call.md` to the `/kb` folder, import it into
+	the knowledge base, and ask the prompt shown in the test capture below. This
+	demonstrates automated document ingestion and querying agent-generated notes.
+
+	![First knowledge-base test](notes/FirstTest.png)
+
+	*FirstTest.png: adding only `notes/potential agentic tool call.md` to `/kb`,
+	importing it into the knowledge base, and asking that prompt.*
+
 The current demo proves ingestion, RAG retrieval, mode-aware analysis, cited
 synthesis, durable conversation state, and scheduled rescan foundations. Web
 search, real vision/audio/video handlers, email chat, and automatic wiki
