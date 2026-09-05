@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from enum import Enum
+import os
 from pathlib import Path
 from typing import Dict, Literal
 import yaml
@@ -27,11 +28,13 @@ class LocaleConfig:
 @dataclass
 class AppConfig:
     kb_root: Path = Path("./kb")
+    wiki_root: Path = Path("./wiki")
     data_root: Path = Path("./data")
     vector_db_path: Path = Path("./data/chroma.db")
     metadata_db_path: Path = Path("./data/metadata.db")
     conversation_db_path: Path = Path("./data/conversations.db")
     task_root: Path = Path("./tasks")
+    auto_wiki_write: bool = False
     
     locale: LocaleConfig = None
     model_routes: dict[str, ModelRoute] = None
@@ -83,11 +86,16 @@ class AppConfig:
         
         return cls(
             kb_root=Path(storage.get("kb_root", "./kb")),
+            wiki_root=Path(storage.get("wiki_root", "./wiki")),
             data_root=Path(storage.get("data_root", "./data")),
             vector_db_path=Path(storage.get("vector_db_path", "./data/chroma.db")),
             metadata_db_path=Path(storage.get("metadata_db_path", "./data/metadata.db")),
             conversation_db_path=Path(storage.get("conversation_db_path", "./data/conversations.db")),
             task_root=Path(storage.get("task_root", "./tasks")),
+            auto_wiki_write=_env_bool(
+                "CORA_AUTO_WIKI_WRITE",
+                bool(storage.get("auto_wiki_write", False)),
+            ),
             locale=LocaleConfig(
                 country=locale_data.get("country", "CA"),
                 province=locale_data.get("province", "ON"),
@@ -107,7 +115,15 @@ class AppConfig:
         """Create necessary directories"""
         self.data_root.mkdir(parents=True, exist_ok=True)
         self.kb_root.mkdir(parents=True, exist_ok=True)
+        self.wiki_root.mkdir(parents=True, exist_ok=True)
         self.task_root.mkdir(parents=True, exist_ok=True)
         Path("./config").mkdir(parents=True, exist_ok=True)
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
 
         

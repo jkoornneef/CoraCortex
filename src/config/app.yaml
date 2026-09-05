@@ -10,7 +10,9 @@ storage:
   conversation_db_path: "./data/conversations.db"
   task_root: "./tasks"
   kb_root: "./kb"
+  wiki_root: "./wiki"
   data_root: "./data"
+  auto_wiki_write: false
 
 models:
   analysis:

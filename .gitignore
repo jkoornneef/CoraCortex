@@ -220,4 +220,5 @@ __marimo__/
 # CoraCortex runtime state
 /data/
 /kb/
+/wiki/
 /tasks/

@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Generator
-from .helper.atomic_write import atomic_write_text
+from src.helper.atomic_write import atomic_write_text
 
 _PAGE_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 _LINK = re.compile(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]")

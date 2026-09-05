@@ -36,4 +36,5 @@ def test_wiki_and_rag_evidence_remain_separate():
         "source_path": "travel/aruba.md",
         "page_type": "travel",
         "evidence_type": "wiki_conclusion",
+        "evidence_id": "wiki:travel:aruba",
     }]

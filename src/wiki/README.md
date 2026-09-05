@@ -35,6 +35,11 @@ related = store.search("caribbean")
 workflow. It intentionally distinguishes sourced facts from context-specific
 interpretations, such as interpreting a Zoom "fish" theme as marine life.
 
+The main assistant initializes the configured wiki directory on startup and
+includes wiki pages in document retrieval. Wiki writes remain explicit through
+the Gradio save action unless `auto_wiki_write` is enabled in the application
+configuration.
+
 ## Future Integration
 
 The calling application should expose narrow tools instead of giving the model

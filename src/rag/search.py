@@ -33,6 +33,10 @@ class RAGSearch:
                     "source_path": page.relative_path,
                     "page_type": page.page_type,
                     "evidence_type": "wiki_conclusion",
+                    "evidence_id": (
+                        f"wiki:{page.page_type}:"
+                        f"{getattr(page, 'slug', page.relative_path.rsplit('/', 1)[-1].rsplit('.', 1)[0])}"
+                    ),
                 }
                 for page in wiki_store.search(query, limit=top_k)
             ]

@@ -1,6 +1,7 @@
 # src/main.py
 
 from pathlib import Path
+import json
 import gradio as gr
 from src.config import AppConfig, LocaleConfig
 from src.ingestion.generic_processor import GenericDocumentProcessor
@@ -12,11 +13,14 @@ from src.channels.web import WebChatAdapter
 from src.conversation import ConversationService, ConversationStore
 from src.scheduler import TaskScheduler
 from src.tasks import TaskStore
+from src.wiki import WikiStore
 import chromadb
 
 class PersonalAssistant:
     def __init__(self, config: AppConfig):
         self.config = config
+        self.wiki_store = WikiStore(config.wiki_root)
+        self.wiki_store.initialize()
         self.model_router = ModelRouter(config)
         self.doc_processor = GenericDocumentProcessor(config)
         
@@ -41,6 +45,7 @@ class PersonalAssistant:
         self.task_store.register_handler("rescan-directory", self._run_rescan_task)
         self.task_scheduler = TaskScheduler(self.task_store)
         self.chat_history = []
+        self.last_grounded_interaction = None
     
     def chat(self, query: str, history: list) -> str:
         """Main chat entry point"""
@@ -59,11 +64,13 @@ class PersonalAssistant:
         
         # 2. Search documents
         if analysis["search_type"] in ["document_search", "hybrid"]:
-            search_results = self.rag_search.search(
+            evidence = self.rag_search.search_with_wiki(
                 query=query,
-                top_k=10
+                top_k=10,
+                wiki_store=self.wiki_store,
             )
-            print(f"Found {len(search_results)} documents")
+            search_results = evidence.rag + evidence.wiki
+            print(f"Found {len(evidence.rag)} documents and {len(evidence.wiki)} wiki pages")
         else:
             search_results = []
         
@@ -75,8 +82,37 @@ class PersonalAssistant:
             history=history or [],
             execution_plan=analysis,
         )
+
+        self.last_grounded_interaction = {
+            "query": query,
+            "answer": response,
+            "evidence": search_results,
+        }
+        if self.config.auto_wiki_write and search_results:
+            try:
+                proposal = self.response_generator.propose_wiki_write(
+                    query, response, search_results
+                )
+                self.response_generator.persist_wiki_proposal(self.wiki_store, proposal)
+            except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                print(f"Automatic wiki write skipped: {exc}")
         
         return response
+
+    def promote_last_to_wiki(self) -> str:
+        """Save the latest grounded answer as a validated wiki page."""
+        if not self.last_grounded_interaction:
+            return "No grounded answer is available to save."
+
+        interaction = self.last_grounded_interaction
+        try:
+            proposal = self.response_generator.propose_wiki_write(
+                interaction["query"], interaction["answer"], interaction["evidence"]
+            )
+            page = self.response_generator.persist_wiki_proposal(self.wiki_store, proposal)
+            return f"Saved wiki page: {page.relative_path}"
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            return f"Wiki save failed: {exc}"
 
     def close(self) -> None:
         self.task_scheduler.shutdown()
@@ -129,6 +165,12 @@ with gr.Blocks() as demo:
                     "What's the weather in Toronto right now?"
                 ],
                 title="Ask me anything about your personal knowledge or the web"
+            )
+            save_wiki_btn = gr.Button("Save Last Answer to Wiki")
+            wiki_status = gr.Textbox(label="Wiki status", interactive=False)
+            save_wiki_btn.click(
+                assistant.promote_last_to_wiki,
+                outputs=wiki_status,
             )
         
         # Knowledge base management

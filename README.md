@@ -36,10 +36,16 @@ use. Keep credentials out of `app.yaml` and out of source control.
 ### Runtime directories
 
 The application creates `data/`, `kb/`, and `tasks/` automatically on first
-run. These directories contain local databases, vector indexes, imported
-knowledge-base files, task definitions, and logs, so they are intentionally
-excluded from Git. The configuration files under `src/config/` are the
-versioned project defaults.
+run. It also creates `wiki/` with `index.md` and `log.md` when the assistant
+starts. These directories contain local databases, vector indexes, imported
+knowledge-base files, task definitions, wiki pages, and logs, so they are
+intentionally excluded from Git. The configuration files under `src/config/`
+are the versioned project defaults.
+
+Wiki retrieval is enabled by default. Saving the latest grounded answer through
+the **Save Last Answer to Wiki** button is explicit; automatic wiki writes are
+disabled by default and can be enabled with `auto_wiki_write: true` in
+`src/config/app.yaml` or `CORA_AUTO_WIKI_WRITE=true`.
 
 ### Launch
 
