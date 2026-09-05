@@ -112,7 +112,11 @@ class GenericDocumentProcessor:
         }
 
         existing = self.doc_db.get_document(str(file_path))
-        if existing and existing["file_hash"] == doc_metadata["file_hash"]:
+        if (
+            existing
+            and existing["file_hash"] == doc_metadata["file_hash"]
+            and self._has_vector_document(existing["id"])
+        ):
             return "unchanged"
 
         self._store_document(
@@ -154,17 +158,40 @@ class GenericDocumentProcessor:
         chunks = self._chunk_content(content, doc_id, doc_metadata)
         for chunk in chunks:
             chunk["metadata"].update(self._vector_metadata(plugin_metadata))
-            self.vector_db.add_documents(
-                ids=[chunk["id"]],
-                documents=[chunk["content"]],
-                metadatas=[chunk["metadata"]]
-            )
+            self._add_vector_document(chunk)
         
         print(f"✓ Processed {doc_metadata['file_name']} into {len(chunks)} chunks")
 
     def _delete_document(self, doc_id: int) -> None:
         self.vector_db.delete(where={"doc_id": {"$eq": doc_id}})
         self.doc_db.delete_document(doc_id)
+
+    def _has_vector_document(self, doc_id: int) -> bool:
+        """Detect partially indexed documents so a failed write can self-heal."""
+        if hasattr(self.vector_db, "get"):
+            result = self.vector_db.get(where={"doc_id": doc_id}, limit=1)
+            return bool(result.get("ids"))
+        if hasattr(self.vector_db, "items"):
+            return any(
+                metadata.get("doc_id") == doc_id
+                for _, (_, metadata) in self.vector_db.items.items()
+            )
+        return True
+
+    def _add_vector_document(self, chunk: dict) -> None:
+        """Use the native Chroma API while retaining compatibility with test fakes."""
+        if hasattr(self.vector_db, "add"):
+            self.vector_db.add(
+                ids=[chunk["id"]],
+                documents=[chunk["content"]],
+                metadatas=[chunk["metadata"]],
+            )
+            return
+        self.vector_db.add_documents(
+            ids=[chunk["id"]],
+            documents=[chunk["content"]],
+            metadatas=[chunk["metadata"]],
+        )
 
     @staticmethod
     def _vector_metadata(plugin_metadata: dict) -> dict:

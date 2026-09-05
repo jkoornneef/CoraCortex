@@ -21,9 +21,11 @@ The default configuration uses Ollama for the analysis and synthesis routes.
 Install Ollama separately, then install the configured models, for example:
 
 ```bat
-ollama pull mistral-7b
+ollama pull mistral
 ollama pull neural-chat
 ```
+ * Note: Ollama fetch seems to be named `mistral` not `mistral-7b` in the current release. The configuration uses `mistral` for the analysis route and `neural-chat` for the synthesis route. 
+
 
 The application does not currently load a `.env` file automatically. Model
 overrides can be supplied as process environment variables such as

@@ -158,6 +158,11 @@ with gr.Blocks() as demo:
                             outputs=output)
 
 if __name__ == "__main__":
-    demo.launch(share=False)
+    try:
+        demo.launch(share=False)
+    except KeyboardInterrupt:
+        print("\nCoraCortex shutdown requested.")
+    finally:
+        assistant.close()
 
     

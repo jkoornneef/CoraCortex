@@ -15,7 +15,7 @@ storage:
 models:
   analysis:
     provider: "ollama"
-    model: "mistral-7b"
+    model: "mistral"
     tier: "fast"
 
   synthesis:
@@ -40,7 +40,7 @@ models:
 
   intent_detection:
     provider: "ollama"
-    model: "mistral-7b"
+    model: "mistral"
     tier: "simple"
   
   summarization:

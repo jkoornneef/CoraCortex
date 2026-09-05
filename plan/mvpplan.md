@@ -37,6 +37,7 @@ conclusions, and run scheduled rescans from a clean public checkout.
 - [x] Wire the Chroma collection into the application document processor.
 - [x] Make the plugin-aware processor the canonical ingestion path.
 - [x] Add repeatable ingestion tests for new, changed, unchanged, and deleted files.
+- [x] Repair same-hash documents whose vector chunks are missing after a partial ingestion failure.
 
 ### Phase 2: Retrieval and Evidence
 
@@ -72,6 +73,7 @@ conclusions, and run scheduled rescans from a clean public checkout.
 - [x] Fix duplicate pending APScheduler jobs during pre-start updates.
 - [x] Wire assistant rescan tasks to the task store.
 - [x] Add explicit scheduler start, sync, and shutdown lifecycle methods.
+- [x] Allow document ingestion from Gradio worker threads and cover it with a regression test.
 
 ## Active Phase
 
