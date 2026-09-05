@@ -7,7 +7,7 @@ from apscheduler.triggers.cron import CronTrigger
 from apscheduler.jobstores.base import JobLookupError
 
 # Assuming TaskStore and Task exist in your module
-from tasks import TaskStore
+from src.tasks import TaskStore
 
 logger = logging.getLogger(__name__)
 
@@ -45,13 +45,13 @@ class TaskScheduler:
                     # Check if the schedule changed before updating
                     # (APScheduler trigger __str__ contains the cron expression)
                     if str(existing_jobs[task.task_id].trigger) != str(trigger):
+                        self._remove_jobs(task.task_id)
                         self._scheduler.add_job(
                             self.task_store.run_task,
                             trigger=trigger,
                             args=[task.task_id],
                             id=task.task_id,
                             name=task.title,
-                            replace_existing=True,
                             coalesce=True,
                             max_instances=1,
                         )
@@ -76,12 +76,17 @@ class TaskScheduler:
         for job_id in existing_jobs:
             if job_id not in desired_task_ids:
                 try:
-                    self._scheduler.remove_job(job_id)
+                    self._remove_jobs(job_id)
                     result["removed"].append(job_id)
                 except JobLookupError:
                     pass
 
         return result
+
+    def _remove_jobs(self, task_id: str) -> None:
+        """Remove all jobs with an ID, including pending pre-start duplicates."""
+        while self._scheduler.get_job(task_id) is not None:
+            self._scheduler.remove_job(task_id)
 
     def start(self) -> None:
         """Start in-process scheduling after synchronizing task definitions."""

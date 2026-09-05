@@ -6,6 +6,7 @@ import json
 from src.llm.model_router import ModelRouter
 from src.config import TaskCategory
 from src.rag.search import RAGSearch
+from src.llm.modality import ExecutionPlan, ProcessingTier
 
 
 @dataclass(frozen=True)
@@ -30,8 +31,9 @@ class ResponseGenerator:
         self.model_router = model_router
         self.rag_search = rag_search
     
-    def generate(self, query: str, search_results: list, 
-                 search_type: str) -> str:
+    def generate(self, query: str, search_results: list,
+                 search_type: str, history: list[dict[str, str]] | None = None,
+                 execution_plan: ExecutionPlan | None = None) -> str:
         """
         Route query based on search_type.
         Use STANDARD or SIMPLE model to reason over results.
@@ -41,24 +43,30 @@ class ResponseGenerator:
             return self._handle_web_search(query)
         
         elif search_type == "document_search":
-            return self._handle_document_search(query, search_results)
+            return self._handle_document_search(query, search_results, history, execution_plan)
         
         elif search_type == "hybrid":
-            return self._handle_hybrid_search(query, search_results)
+            return self._handle_hybrid_search(query, search_results, history=history, execution_plan=execution_plan)
     
-    def _handle_document_search(self, query: str, search_results: list) -> str:
+    def _handle_document_search(self, query: str, search_results: list,
+                                history: list[dict[str, str]] | None = None,
+                                execution_plan: ExecutionPlan | None = None) -> str:
         """
         Given search results from personal docs,
         use LLM to extract the answer.
         """
         
-        llm = self.model_router.get_model(TaskCategory.SUMMARIZATION)
+        llm = self._synthesis_model(execution_plan)
         
         # Format search results for LLM
         context = self._format_context(search_results)
+        conversation = self._format_history(history)
         
         prompt = f"""
         User Query: "{query}"
+
+        Recent conversation:
+        {conversation}
         
         I searched your personal documents and found these relevant sections:
         
@@ -77,15 +85,21 @@ class ResponseGenerator:
     
     def _handle_hybrid_search(self, query: str, 
                               doc_results: list, 
-                              web_results: list = None) -> str:
+                              web_results: list = None,
+                              history: list[dict[str, str]] | None = None,
+                              execution_plan: ExecutionPlan | None = None) -> str:
         """Handle queries needing both personal + web data"""
         
-        llm = self.model_router.get_model(TaskCategory.SUMMARIZATION)
+        llm = self._synthesis_model(execution_plan)
         
         doc_context = self._format_context(doc_results)
+        conversation = self._format_history(history)
         
         prompt = f"""
         User Query: "{query}"
+
+        Recent conversation:
+        {conversation}
         
         From your personal documents, I found:
         {doc_context}
@@ -98,6 +112,18 @@ class ResponseGenerator:
         
         response = llm.generate(prompt)
         return self._ensure_citations(response, doc_results)
+
+    def _synthesis_model(self, execution_plan: ExecutionPlan | None):
+        if execution_plan is not None and hasattr(self.model_router, "get_model_for_plan"):
+            synthesis_plan = ExecutionPlan(
+                interaction_mode=execution_plan.interaction_mode,
+                input_modality=execution_plan.input_modality,
+                processing_tier=ProcessingTier.STANDARD,
+                model_route=self.model_router.get_synthesis_route(),
+                search_type=execution_plan.search_type,
+            )
+            return self.model_router.get_model_for_plan(synthesis_plan)
+        return self.model_router.get_model(TaskCategory.SUMMARIZATION)
     
     def _handle_web_search(self, query: str) -> str:
         """Route to web search (stub for now)"""
@@ -112,6 +138,15 @@ class ResponseGenerator:
             formatted += f"\n--- Evidence [{evidence_id}] ({source}) ---\n"
             formatted += result["content"][:1000] + "\n"
         return formatted
+
+    @staticmethod
+    def _format_history(history: list[dict[str, str]] | None) -> str:
+        if not history:
+            return "(none)"
+        return "\n".join(
+            f"{item.get('role', 'user')}: {item.get('content', '')[:500]}"
+            for item in history[-6:]
+        )
 
     @staticmethod
     def _ensure_citations(response: str, search_results: list) -> str:

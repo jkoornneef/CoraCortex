@@ -1,0 +1,11 @@
+APScheduler>=3.10,<4
+PyYAML>=6.0
+beautifulsoup4>=4.12
+chromadb>=0.5
+click>=8.1
+gradio>=4.0
+langdetect>=1.0.9
+openai>=1.0
+pandas>=2.0
+PyPDF2>=3.0
+tabulate>=0.9

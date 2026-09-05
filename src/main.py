@@ -8,6 +8,10 @@ from src.rag.search import RAGSearch
 from src.query.analyzer import QueryAnalyzer
 from src.response.generator import ResponseGenerator
 from src.llm.model_router import ModelRouter
+from src.channels.web import WebChatAdapter
+from src.conversation import ConversationService, ConversationStore
+from src.scheduler import TaskScheduler
+from src.tasks import TaskStore
 import chromadb
 
 class PersonalAssistant:
@@ -30,12 +34,25 @@ class PersonalAssistant:
                                     self.doc_processor.doc_db)
         self.query_analyzer = QueryAnalyzer(self.model_router)
         self.response_generator = ResponseGenerator(self.model_router, self.rag_search)
-        
+        self.conversation_store = ConversationStore(config.conversation_db_path)
+        self.conversation_service = ConversationService(self.conversation_store, self._answer)
+        self.web_chat = WebChatAdapter(self.conversation_service, profile_id="owner")
+        self.task_store = TaskStore(config.task_root)
+        self.task_store.register_handler("rescan-directory", self._run_rescan_task)
+        self.task_scheduler = TaskScheduler(self.task_store)
         self.chat_history = []
     
     def chat(self, query: str, history: list) -> str:
         """Main chat entry point"""
-        
+        response = self._answer(query, history or [])
+        self.chat_history.append({"query": query, "response": response})
+        return response
+
+    def handle_web_message(self, payload: dict) -> dict:
+        """Handle a normalized web request through durable conversation state."""
+        return self.web_chat.handle(payload)
+
+    def _answer(self, query: str, history: list[dict[str, str]] | None = None) -> str:
         # 1. Analyze query intent
         analysis = self.query_analyzer.analyze(query)
         print(f"Query analysis: {analysis}")
@@ -54,17 +71,30 @@ class PersonalAssistant:
         response = self.response_generator.generate(
             query=query,
             search_results=search_results,
-            search_type=analysis["search_type"]
+            search_type=analysis["search_type"],
+            history=history or [],
+            execution_plan=analysis,
         )
         
-        # 4. Store context
-        self.chat_history.append({
-            "query": query,
-            "response": response,
-            "analysis": analysis
-        })
-        
         return response
+
+    def close(self) -> None:
+        self.task_scheduler.shutdown()
+        self.conversation_store.close()
+        self.doc_processor.close()
+
+    def start_scheduler(self) -> None:
+        """Start scheduled tasks after application setup is complete."""
+        self.task_scheduler.start()
+
+    def sync_scheduler(self):
+        """Synchronize task files with APScheduler without starting it."""
+        return self.task_scheduler.sync()
+
+    def _run_rescan_task(self, parameters: dict):
+        directory = Path(parameters["directory"])
+        source_type = parameters.get("source_type", "local")
+        return self.doc_processor.sync_directory(directory, source_type)
     
     def process_kb_directory(self, directory: str, source_type: str):
         """Process a directory of documents"""
@@ -75,9 +105,8 @@ class PersonalAssistant:
         self.doc_processor.reprocess_document(Path(file_path), source_type)
 
 # Initialize
-config = AppConfig()
-config.kb_root = Path("./kb")
-config.data_root = Path("./data")
+config = AppConfig.from_file("src/config/app.yaml")
+config.ensure_directories()
 
 assistant = PersonalAssistant(config)
 

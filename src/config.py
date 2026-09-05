@@ -5,6 +5,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Dict, Literal
 import yaml
+from src.llm.modality import ModelRoute, ProcessingTier
 
 
 class TaskCategory(str, Enum):
@@ -29,12 +30,23 @@ class AppConfig:
     data_root: Path = Path("./data")
     vector_db_path: Path = Path("./data/chroma.db")
     metadata_db_path: Path = Path("./data/metadata.db")
+    conversation_db_path: Path = Path("./data/conversations.db")
+    task_root: Path = Path("./tasks")
     
     locale: LocaleConfig = None
+    model_routes: dict[str, ModelRoute] = None
     
     def __post_init__(self):
         if self.locale is None:
             self.locale = LocaleConfig()
+        if self.model_routes is None:
+            self.model_routes = {
+                "analysis": ModelRoute("ollama", "llama3.1", ProcessingTier.FAST),
+                "synthesis": ModelRoute("ollama", "llama3.1", ProcessingTier.STANDARD),
+                "vision": ModelRoute("ollama", "llama3.1", ProcessingTier.COMPLEX),
+                "speech": ModelRoute("ollama", "llama3.1", ProcessingTier.COMPLEX),
+                "video": ModelRoute("ollama", "llama3.1", ProcessingTier.COMPLEX),
+            }
     
     @classmethod
     def from_file(cls, config_path: str = "./config/app.yaml") -> "AppConfig":
@@ -50,18 +62,45 @@ class AppConfig:
         
         storage = data.get("storage", {})
         locale_data = data.get("locale", {})
+        models = data.get("models", {})
+
+        def route(name: str, *legacy_names: str) -> ModelRoute:
+            values = models.get(name)
+            if values is None:
+                for legacy_name in legacy_names:
+                    values = models.get(legacy_name)
+                    if values is not None:
+                        break
+            values = values or {}
+            tier = values.get("tier", "standard")
+            if tier == "simple":
+                tier = ProcessingTier.FAST.value
+            return ModelRoute(
+                provider=values.get("provider", "ollama"),
+                model=values.get("model", "llama3.1"),
+                tier=ProcessingTier(tier),
+            )
         
         return cls(
             kb_root=Path(storage.get("kb_root", "./kb")),
             data_root=Path(storage.get("data_root", "./data")),
             vector_db_path=Path(storage.get("vector_db_path", "./data/chroma.db")),
             metadata_db_path=Path(storage.get("metadata_db_path", "./data/metadata.db")),
+            conversation_db_path=Path(storage.get("conversation_db_path", "./data/conversations.db")),
+            task_root=Path(storage.get("task_root", "./tasks")),
             locale=LocaleConfig(
                 country=locale_data.get("country", "CA"),
                 province=locale_data.get("province", "ON"),
                 language=locale_data.get("language", "en"),
                 currency=locale_data.get("currency", "CAD")
-            )
+            ),
+            model_routes={
+                "analysis": route("analysis", "intent_detection"),
+                "synthesis": route("synthesis", "summarization", "entity_extraction"),
+                "vision": route("vision", "ocr"),
+                "speech": route("speech"),
+                "video": route("video"),
+            },
         )
     
     def ensure_directories(self):

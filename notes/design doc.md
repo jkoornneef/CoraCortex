@@ -19,6 +19,41 @@ Tasks are routed to different AI models based on complexity to balance cost, spe
 * **Standard:** Complex RAG synthesis, entity extraction (Local/Cloud).
 * **Complex:** OCR, Vision-to-Text, Deep Reasoning (Cloud: GPT-4o, Google Vision).
 
+### B1. Interaction Contracts and Two-Stage Routing
+The query contract keeps four decisions separate:
+
+| Contract | Meaning | Examples |
+| :--- | :--- | :--- |
+| **Interaction mode** | What the user is asking the assistant to do. | chat, process, vision, speech, video, unknown |
+| **Input modality** | The form of the input that must be understood. | text, document, image, audio, video |
+| **Processing tier** | The latency and reasoning budget for the operation. | fast, standard, complex |
+| **Model route** | The configured provider and model selected for that operation. | `ollama/mistral-7b`, `google/vision-api` |
+
+Normal chat follows two explicit stages. A fast analysis route produces a validated
+`ExecutionPlan` containing mode, modality, tier, search choice, and keywords.
+Retrieval then supplies evidence to a stronger synthesis route. The plan is
+mapping-compatible for existing callers, while its enum fields and route are
+validated at construction. Vision, speech, and video routes remain distinct for
+media-aware operations and can be selected without constructing a provider client.
+
+| Input/request | Mode | Modality | Initial route | Typical follow-up route |
+| :--- | :--- | :--- | :--- | :--- |
+| Ordinary question | chat | text | analysis | synthesis |
+| Index or transform a file | process | document | analysis | synthesis |
+| Photo or image question | vision | image | analysis | vision or synthesis |
+| Recording/transcription | speech | audio | analysis | speech |
+| Clip/footage question | video | video | analysis | video |
+| Empty or unrecognized request | unknown | unknown | analysis | synthesis |
+
+### B2. Architecture Diagrams
+
+The architecture is also available as focused Mermaid documents:
+
+- [Two-Stage LLM Request Flow](diagram-llm-two-stage.md)
+- [RAG and Wiki Relationship](diagram-rag-wiki.md)
+- [Mode-Aware Model Selection](diagram-mode-routing.md)
+- [CoraCortex System Architecture](diagram-system-architecture.md)
+
 ### C. The 4-Category Plugin Model
 To maintain modularity, the system separates logic into four distinct plugin types:
 

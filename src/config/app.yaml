@@ -7,10 +7,37 @@ app:
 storage:
   vector_db_path: "./data/chroma.db"
   metadata_db_path: "./data/metadata.db"
+  conversation_db_path: "./data/conversations.db"
+  task_root: "./tasks"
   kb_root: "./kb"
   data_root: "./data"
 
 models:
+  analysis:
+    provider: "ollama"
+    model: "mistral-7b"
+    tier: "fast"
+
+  synthesis:
+    provider: "ollama"
+    model: "neural-chat"
+    tier: "standard"
+
+  vision:
+    provider: "google"
+    model: "vision-api"
+    tier: "complex"
+
+  speech:
+    provider: "ollama"
+    model: "neural-chat"
+    tier: "complex"
+
+  video:
+    provider: "google"
+    model: "video-api"
+    tier: "complex"
+
   intent_detection:
     provider: "ollama"
     model: "mistral-7b"

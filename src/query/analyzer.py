@@ -2,6 +2,7 @@
 
 from src.llm.model_router import ModelRouter
 from src.config import TaskCategory
+from src.llm.modality import ExecutionPlan, InputModality, InteractionMode, ProcessingTier
 import json
 
 class QueryAnalyzer:
@@ -13,7 +14,7 @@ class QueryAnalyzer:
     def __init__(self, model_router: ModelRouter):
         self.model_router = model_router
     
-    def analyze(self, query: str) -> dict:
+    def analyze(self, query: str) -> ExecutionPlan:
         """
         Returns:
         {
@@ -23,7 +24,12 @@ class QueryAnalyzer:
         }
         """
         
-        llm = self.model_router.get_model(TaskCategory.INTENT_DETECTION)
+        mode, modality = self._classify_mode(query)
+        route = self.model_router.get_analysis_route()
+        llm = self.model_router.get_model_for_plan(ExecutionPlan(
+            interaction_mode=mode, input_modality=modality,
+            processing_tier=ProcessingTier.FAST, model_route=route,
+        ))
         
         prompt = f"""
         Analyze this query. Should the user search their personal documents,
@@ -48,11 +54,29 @@ class QueryAnalyzer:
         
         try:
             analysis = json.loads(response)
-        except:
+        except (TypeError, ValueError, json.JSONDecodeError):
             analysis = {
                 "search_type": "document_search",
                 "reasoning": "default",
                 "keywords_to_search": [query]
             }
         
-        return analysis
+        analysis.setdefault("interaction_mode", mode.value)
+        analysis.setdefault("input_modality", modality.value)
+        analysis.setdefault("processing_tier", ProcessingTier.FAST.value)
+        return ExecutionPlan.from_mapping(analysis, model_route=route)
+
+    @staticmethod
+    def _classify_mode(query: str) -> tuple[InteractionMode, InputModality]:
+        text = query.lower()
+        if any(word in text for word in ("video", "footage", "clip")):
+            return InteractionMode.VIDEO, InputModality.VIDEO
+        if any(word in text for word in ("audio", "voice", "speech", "transcribe")):
+            return InteractionMode.SPEECH, InputModality.AUDIO
+        if any(word in text for word in ("image", "photo", "picture", "visual")):
+            return InteractionMode.VISION, InputModality.IMAGE
+        if any(word in text for word in ("process", "ingest", "index", "document")):
+            return InteractionMode.PROCESS, InputModality.DOCUMENT
+        if text.strip():
+            return InteractionMode.CHAT, InputModality.TEXT
+        return InteractionMode.UNKNOWN, InputModality.UNKNOWN
