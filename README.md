@@ -33,6 +33,14 @@ overrides can be supplied as process environment variables such as
 their provider-specific credentials to be configured in the environment before
 use. Keep credentials out of `app.yaml` and out of source control.
 
+### Runtime directories
+
+The application creates `data/`, `kb/`, and `tasks/` automatically on first
+run. These directories contain local databases, vector indexes, imported
+knowledge-base files, task definitions, and logs, so they are intentionally
+excluded from Git. The configuration files under `src/config/` are the
+versioned project defaults.
+
 ### Launch
 
 After the one-time setup, run:
