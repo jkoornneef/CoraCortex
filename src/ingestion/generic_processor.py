@@ -3,12 +3,15 @@
 from pathlib import Path
 from typing import Optional
 import hashlib
+import logging
 from datetime import datetime
 from src.config import AppConfig
 from src.llm.model_router import ModelRouter
 from src.database.schema import DocumentDB
 from src.ingestion.chunking import chunk_text
 from src.plugins.base import PluginDocument
+
+logger = logging.getLogger(__name__)
 
 class GenericDocumentProcessor:
     """
@@ -54,6 +57,19 @@ class GenericDocumentProcessor:
             self._process_plugin_document(plugin_document, plugin_id)
             processed += 1
         return processed
+
+    def reprocess_plugin_document(self, plugin_id: str, file_path: Path) -> None:
+        """Reprocess a single document from a plugin, replacing old index entries."""
+        if self.plugin_registry is None:
+            raise RuntimeError("plugin_registry must be assigned before processing plugins")
+
+        plugin = self.plugin_registry.get_plugin(plugin_id)
+        if plugin is None:
+            raise ValueError(f"Plugin not found: {plugin_id}")
+
+        plugin_document = plugin.load_document(file_path)
+        self._process_plugin_document(plugin_document, plugin_id)
+        logger.info("Reprocessed %s from plugin %s", file_path.name, plugin_id)
     
     def process_directory(
         self,

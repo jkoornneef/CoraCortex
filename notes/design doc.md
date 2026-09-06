@@ -152,3 +152,99 @@ When a user asks a question, the system follows a three-step process:
 ## 8. Specific OneNote Logic Note
 OneNote exports often embed raw HTML within Markdown. The system MUST prioritize the OneNote-specific Handler to strip
 ```<span>``` , ```<style>``` , and layout garbage while preserving the semantic data within ```<table>``` structures. Path hierarchy (Notebook -> Section -> Page) must be treated as primary metadata.
+
+---
+
+## 9. Stable Contracts (Phase 7)
+
+All cross-module data shapes are defined in `src/core/contracts.py`.  Every
+module imports its data types from there rather than defining ad-hoc dicts or
+private dataclasses.  This keeps the public API surface consistent and makes
+refactoring safe.
+
+### Key contracts
+
+| Contract | Module | Purpose |
+| :--- | :--- | :--- |
+| `DocumentMeta` | `core.contracts` | Metadata describing a source document before chunking. |
+| `DocumentChunk` | `core.contracts` | A single embeddable chunk derived from a source document. |
+| `Evidence` | `core.contracts` | A single piece of evidence (RAG, wiki, web, or skill) with a stable citation id. |
+| `ToolCall` / `ToolResult` | `core.contracts` | Structured request and response for skill/tool invocation. |
+| `WikiFact` | `core.contracts` | A sourced conclusion stored in the wiki. |
+| `TaskResult` | `core.contracts` | Outcome of a single task execution with status, timing, and error info. |
+| `ChatMessage` | `core.contracts` | A single message in a conversation with role, content, and channel provenance. |
+| `ChannelRequest` | `core.contracts` | Normalised inbound request from any channel adapter. |
+
+### Unified registry
+
+`src/core/registry.py` exposes `AppRegistry`, the single object the
+application uses to look up any extension point:
+
+```python
+registry = AppRegistry()
+registry.register_channel("web", web_adapter)
+registry.register_skill("web_search", web_search_skill)
+registry.get_handler(".pdf")  # → PDFHandler class
+```
+
+### Channel adapter contract
+
+All channel adapters (web, email, Slack, …) inherit from
+`src.channels.base.ChannelAdapter` and implement a single `handle(payload)`
+method that normalises transport-specific fields into the
+`ConversationService` contract.
+
+---
+
+## 10. Current Directory Structure
+
+```text
+/
+├── data/                  # SQLite (hashes) & ChromaDB (vectors)
+├── config/
+│   ├── plugins.json       # Source/Skill definitions
+│   └── app.yaml           # Locale, AI models, web server, retention
+├── src/
+│   ├── main.py            # Entry point — PersonalAssistant class
+│   ├── config.py          # AppConfig, WebSearchConfig, WebServerConfig
+│   ├── core/
+│   │   ├── contracts.py   # Stable data contracts for all subsystems
+│   │   ├── registry.py    # AppRegistry — unified extension lookup
+│   │   ├── orchestrator.py
+│   │   └── manager.py     # Rescan engine
+│   ├── channels/
+│   │   ├── base.py        # ChannelAdapter ABC
+│   │   └── web.py         # WebChatAdapter
+│   ├── conversation/
+│   │   ├── service.py     # ConversationService (central chat router)
+│   │   └── store.py       # SQLite conversation persistence
+│   ├── ingestion/
+│   │   ├── generic_processor.py  # Canonical ingestion path
+│   │   ├── chunking.py
+│   │   └── …
+│   ├── llm/
+│   │   ├── modality.py    # InteractionMode, ExecutionPlan, ModelRoute
+│   │   ├── model_router.py
+│   │   └── llmrequest.py  # ChatAgent with retries
+│   ├── plugins/
+│   │   ├── base.py        # DocumentPlugin ABC
+│   │   ├── registry.py    # PluginRegistry (document sources)
+│   │   ├── skills/        # WebSearchSkill, HomeAutomationSkill
+│   │   └── onenote/       # OneNote plugin
+│   ├── rag/
+│   │   └── search.py      # RAGSearch with EvidenceBundle
+│   ├── response/
+│   │   └── generator.py   # ResponseGenerator (cited synthesis)
+│   ├── wiki/
+│   │   └── store.py       # WikiStore (Markdown wiki)
+│   ├── tasks/
+│   │   └── store.py       # TaskStore with file locking
+│   ├── scheduler/
+│   │   └── service.py     # TaskScheduler (APScheduler)
+│   ├── api/
+│   │   └── web.py         # HTTP server with auth + rate limits
+│   └── health.py          # Health/status subsystem checks
+├── tests/                 # 90+ tests
+└── plan/
+    └── mvpplan.md         # Living implementation roadmap
+```

@@ -5,8 +5,8 @@ current position whenever the architecture or implementation changes.
 
 ## Current Position
 
-**Status:** Phase 6 (Operational Hardening) complete.  All 8 hardening items
-implemented and tested.
+**Status:** Phase 7 (Architecture Contract Cleanup) complete.
+All 6 contract/registry items implemented and tested.
 
 **Completed path:**
 
@@ -16,7 +16,9 @@ implemented and tested.
 
 `operational hardening: logging, health, auth, rate limits, retries, locking, retention`
 
-**Next phase:** Architecture contract cleanup (Phase 7).
+`architecture contracts: stable data shapes, unified registry, channel adapter base`
+
+**Next phase:** Additional Sources and Skills (Phase 8).
 
 **MVP target:** A local-first personal assistant that can ingest OneNote and
 local files, answer through web chat with citations, maintain sourced wiki
@@ -102,11 +104,11 @@ provider or scheduled-task failure without corrupting stored state.
 ### Phase 7: Architecture Contract Cleanup
 
 - [x] Define interaction mode, input modality, processing tier, model route, and execution plan contracts with separate analysis and synthesis routes.
-- [ ] Consolidate the remaining duplicate ingestion/orchestration paths.
-- [ ] Define stable contracts for documents, chunks, evidence, conversations, messages, tools, wiki facts, and task results.
-- [ ] Keep source connectors, document handlers, skills, and communication channels as distinct plugin roles.
-- [ ] Route all channels through one central conversation service.
-- [ ] Update `notes/design doc.md` with the central chat model and separate datasource/chat email roles.
+- [x] Consolidate the remaining duplicate ingestion/orchestration paths.
+- [x] Define stable contracts for documents, chunks, evidence, conversations, messages, tools, wiki facts, and task results.
+- [x] Keep source connectors, document handlers, skills, and communication channels as distinct plugin roles.
+- [x] Route all channels through one central conversation service.
+- [x] Update `notes/design doc.md` with the central chat model and separate datasource/chat email roles.
 
 **Exit criteria:** A new source, skill, or channel can be added without copying
 retrieval, LLM, conversation, or wiki logic.
@@ -169,17 +171,15 @@ duplicating the assistant, RAG, wiki, or task logic.
 
 ## Key Implementation Areas
 
-- [ ] `src/core/manager.py`: consolidate duplicate rescan implementations.
-- [ ] `src/core/orchestrator.py`: replace the stale tool-calling stub with the active orchestration path.
-- [ ] `src/plugins/base.py` and `src/plugins/registry.py`: formalize plugin contracts and registration.
-- [x] `src/ingestion/`, `src/database/`, and `src/rag/`: ingestion, tracking, and evidence foundations.
-- [x] `src/response/generator.py` and `src/wiki/store.py`: cited synthesis and controlled wiki persistence.
-- [x] `src/conversation/`, `src/channels/`, and `src/api/`: durable conversation and web transport foundations.
-- [x] `src/tasks/` and `src/scheduler/`: task execution and cron synchronization foundations.
-- [ ] `README.md`, `CONTRIBUTING.md`, and `notes/design doc.md`: public architecture and extension documentation.
+- [x] `src/core/contracts.py`: stable data contracts for all subsystems.
+- [x] `src/core/registry.py`: unified AppRegistry for handlers, skills, and channels.
+- [x] `src/channels/base.py`: ChannelAdapter ABC for all transport adapters.
+- [x] `src/ingestion/generic_processor.py`: single canonical ingestion path (removed duplicates).
+- [x] `notes/design doc.md`: updated with contracts, registry, and current directory structure.
+- [ ] `README.md` and `CONTRIBUTING.md`: public architecture and extension documentation.
 
 ## Verification Record
 
-- Current test suite: `90 passed` at the Phase 6 completion milestone.
+- Current test suite: `113 passed` at the Phase 7 completion milestone.
 - Focused coverage includes ingestion synchronization, RAG provenance, wiki/RAG separation, response citations, wiki proposal validation, conversation idempotency, HTTP chat, and scheduler lifecycle.
 - Every new phase must add focused tests before its checkbox is marked complete.

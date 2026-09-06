@@ -6,6 +6,7 @@ import logging
 import gradio as gr
 from src.config import AppConfig, LocaleConfig
 from src.logging_config import setup_logging
+from src.core.registry import AppRegistry
 from src.ingestion.generic_processor import GenericDocumentProcessor
 from src.rag.search import RAGSearch
 from src.query.analyzer import QueryAnalyzer
@@ -25,6 +26,10 @@ logger = logging.getLogger(__name__)
 class PersonalAssistant:
     def __init__(self, config: AppConfig):
         self.config = config
+        
+        # Central registry for all extension points
+        self.registry = AppRegistry()
+        
         self.wiki_store = WikiStore(config.wiki_root)
         self.wiki_store.initialize()
         self.model_router = ModelRouter(config)
@@ -50,6 +55,7 @@ class PersonalAssistant:
         self.conversation_store = ConversationStore(config.conversation_db_path)
         self.conversation_service = ConversationService(self.conversation_store, self._answer)
         self.web_chat = WebChatAdapter(self.conversation_service, profile_id="owner")
+        self.registry.register_channel("web", self.web_chat)
         self.task_store = TaskStore(config.task_root)
         self.task_store.register_handler("rescan-directory", self._run_rescan_task)
         self.task_scheduler = TaskScheduler(self.task_store)
@@ -70,6 +76,7 @@ class PersonalAssistant:
                 "country": config.locale.country,
             },
         )
+        self.registry.register_skill("web_search", self.web_search)
         
         self.chat_history = []
         self.last_grounded_interaction = None

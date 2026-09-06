@@ -1,21 +1,78 @@
 # src/core/registry.py
 
-class PluginRegistry:
-    def __init__(self):
-        # Category 1: Source Connectors
-        self.sources = {}       # { "onenote": OneNoteSource, "folder": LocalFolder }
-        
-        # Category 2: Document Handlers
-        self.handlers = {}      # { ".pdf": PDFHandler, ".html": HTMLHandler, ".xlsx": ExcelHandler }
-        
-        # Category 3: Active Integrations
-        self.integrations = {}  # { "imap": EmailIntegration, "gspace": GoogleIntegration }
-        
-        # Category 4: Skills (Tool Calling)
-        self.skills = {}        # { "search_web": WebSearchSkill, "turn_light_on": IoT_Skill }
+"""
+Unified registry for all extension points in CoraCortex.
 
-    def register_handler(self, extensions: list[str], handler_class):
+Categories
+----------
+1. **Source connectors** — discover and load documents from external systems
+   (OneNote, Obsidian, Google Drive, …).  Managed by
+   :class:`src.plugins.registry.PluginRegistry`.
+2. **Document handlers** — format-specific processors (.pdf, .html, .xlsx).
+3. **Skills** — tool-calling capabilities the LLM can invoke (web search,
+   home automation, …).
+4. **Channel adapters** — transport layers that carry conversations (web,
+   email, Slack, …).
+
+The :class:`AppRegistry` is the single object that the rest of the
+application uses to look up any extension.  It is intentionally thin —
+it holds references and provides lookup, not lifecycle management.
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+
+class AppRegistry:
+    """Central lookup for every extension point in the application."""
+
+    def __init__(self) -> None:
+        # Category 1 — source connectors (delegated to PluginRegistry)
+        self.plugins: Any = None  # src.plugins.registry.PluginRegistry
+
+        # Category 2 — document handlers keyed by file extension
+        self.handlers: dict[str, Any] = {}
+
+        # Category 3 — skills (tool-calling) keyed by skill name
+        self.skills: dict[str, Any] = {}
+
+        # Category 4 — channel adapters keyed by channel name
+        self.channels: dict[str, Any] = {}
+
+    # -- handlers ----------------------------------------------------------
+
+    def register_handler(self, extensions: list[str], handler_class: Any) -> None:
+        """Register a document handler for one or more file extensions."""
         for ext in extensions:
-            self.handlers[ext.lower()] = handler_class
+            key = ext.lower() if ext.startswith(".") else f".{ext.lower()}"
+            self.handlers[key] = handler_class
+            logger.debug("Registered handler for %s", key)
 
-            
+    def get_handler(self, extension: str) -> Any | None:
+        key = extension.lower() if extension.startswith(".") else f".{extension.lower()}"
+        return self.handlers.get(key)
+
+    # -- skills ------------------------------------------------------------
+
+    def register_skill(self, name: str, skill: Any) -> None:
+        """Register a skill (tool-calling capability)."""
+        self.skills[name] = skill
+        logger.debug("Registered skill: %s", name)
+
+    def get_skill(self, name: str) -> Any | None:
+        return self.skills.get(name)
+
+    # -- channels ----------------------------------------------------------
+
+    def register_channel(self, name: str, adapter: Any) -> None:
+        """Register a channel adapter (web, email, slack, …)."""
+        self.channels[name] = adapter
+        logger.debug("Registered channel: %s", name)
+
+    def get_channel(self, name: str) -> Any | None:
+        return self.channels.get(name)

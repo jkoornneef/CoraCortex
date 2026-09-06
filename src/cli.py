@@ -4,7 +4,7 @@ import click
 from pathlib import Path
 from src.config import AppConfig
 from src.plugins.registry import PluginRegistry
-from src.ingestion.processor import GenericDocumentProcessor
+from src.ingestion.generic_processor import GenericDocumentProcessor
 import chromadb
 
 @click.group()
