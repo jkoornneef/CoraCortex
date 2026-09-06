@@ -2,6 +2,10 @@
 
 CoraCortex is a modular, local-first AI framework (Cora) for personal knowledge and automation. Using a privacy-centric RAG architecture, Cora indexes sources like Obsidian|OneNote while executing skills via a 4-category plugin system. From smart document parsing to home automation, Cora transforms fragmented data into an actionable digital brain.
 
+## What makes this framework unique
+
+Most AI assistants are LLM-first: the model orchestrates, calls tools, and hopes it picked the right ones. This flips it. Your query hits a plugin-first architecture: LLM parses intent → plugin executes deterministically → LLM synthesizes results → plugin acts and formats response. No hallucinated function calls. No tool ambiguity. Just: understand → execute → interpret → respond. Everything runs locally. Swap your LLM backend (OpenAI, Ollama, whatever) without touching your plugin logic.
+
 ## Windows Demo Setup
 
 Run these commands from the repository root in PowerShell or Command Prompt:
