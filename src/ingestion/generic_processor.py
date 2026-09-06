@@ -253,6 +253,11 @@ class GenericDocumentProcessor:
             with open(file_path, 'r', encoding='utf-8') as f:
                 return f.read()
         
+        elif suffix in (".html", ".htm"):
+            from src.ingestion.html_to_md import html_to_markdown
+            with open(file_path, 'r', encoding='utf-8') as f:
+                return html_to_markdown(f.read())
+        
         elif suffix == ".pdf":
             try:
                 import PyPDF2

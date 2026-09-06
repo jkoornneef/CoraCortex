@@ -5,8 +5,7 @@ current position whenever the architecture or implementation changes.
 
 ## Current Position
 
-**Status:** Phase 7 (Architecture Contract Cleanup) complete.
-All 6 contract/registry items implemented and tested.
+**Status:** Phase 8 complete — generic HTML converter, web search wiring, file-type handler pattern established.
 
 **Completed path:**
 
@@ -18,7 +17,9 @@ All 6 contract/registry items implemented and tested.
 
 `architecture contracts: stable data shapes, unified registry, channel adapter base`
 
-**Next phase:** Additional Sources and Skills (Phase 8).
+`file-type handlers: generic HTML→MD converter, OneNote delegation, web search skill wired`
+
+**Next phase:** Email and Other Communication Channels (Phase 9).
 
 **MVP target:** A local-first personal assistant that can ingest OneNote and
 local files, answer through web chat with citations, maintain sourced wiki
@@ -115,15 +116,24 @@ retrieval, LLM, conversation, or wiki logic.
 
 ### Phase 8: Additional Sources and Skills
 
-- [ ] Add generic local HTML processing while preserving tables and headings.
-- [ ] Improve OneNote hierarchy and resource provenance.
-- [x] Add locale-aware web search as the first external skill.
-- [ ] Add structured metadata queries for dates, locations, costs, and entities.
-- [ ] Add PDF/OCR and photo metadata only after the text ingestion path is stable.
-- [ ] Keep email datasource ingestion separate from email chat credentials and state.
+**File-type handler pattern:** Every ingestible format gets a *content
+converter* (format → Markdown) and optionally a *metadata extractor*
+(format-specific library → structured dict).  The generic processor calls
+these uniformly; the OneNote plugin is a special case whose converter
+internally delegates HTML chunks to the generic HTML converter.
 
-**Exit criteria:** At least two source types and one external skill work through
-the same evidence and response contracts.
+- [x] Add locale-aware web search as the first external skill.
+- [x] Build a generic HTML→Markdown converter that preserves headings, tables, bold, italic, and links.
+- [x] Register the HTML converter as a file-type handler and wire it into the ingestion pipeline.
+- [x] Refactor OneNote's `html_cleaner.py` to delegate HTML chunks to the generic converter.
+- [x] Wire the web search skill into the orchestrator tool-calling path.
+- [ ] Defer: metadata extraction per file type (MP3 tags, JPG EXIF, etc.) to a future phase.
+- [ ] Defer: PDF/OCR beyond basic PyPDF2 text extraction.
+- [ ] Defer: email datasource ingestion (Phase 9 scope).
+
+**Exit criteria:** At least two source types (OneNote + standalone HTML files)
+and one external skill (web search) work through the same evidence and
+response contracts.
 
 ### Phase 9: Email and Other Communication Channels
 
@@ -167,7 +177,7 @@ duplicating the assistant, RAG, wiki, or task logic.
 - Email chat is separate from email datasource ingestion, even if both use email infrastructure.
 - Channels are transport adapters around one central conversation service.
 - Scheduler startup is explicit rather than automatic during module import.
-- Slack, Discord, SMS, PDF/OCR, photo understanding, IMAP ingestion, and home automation are later extensions.
+- **File-type handler pattern:** Every ingestible format gets a content converter (format → Markdown) and optionally a metadata extractor (format-specific library → structured dict).  The generic processor dispatches to these by extension.  OneNote is a special case: its converter reads `.md` and delegates embedded HTML chunks to the generic HTML converter.
 
 ## Key Implementation Areas
 
@@ -176,10 +186,13 @@ duplicating the assistant, RAG, wiki, or task logic.
 - [x] `src/channels/base.py`: ChannelAdapter ABC for all transport adapters.
 - [x] `src/ingestion/generic_processor.py`: single canonical ingestion path (removed duplicates).
 - [x] `notes/design doc.md`: updated with contracts, registry, and current directory structure.
+- [x] `src/ingestion/html_to_md.py`: generic HTML→Markdown converter (headings, tables, bold, italic, links, images, lists).
+- [x] `src/ingestion/generic_processor.py`: registered `.html`/`.htm` file-type handling.
+- [x] `src/plugins/onenote/html_cleaner.py`: refactored to delegate HTML chunks to generic converter.
 - [ ] `README.md` and `CONTRIBUTING.md`: public architecture and extension documentation.
 
 ## Verification Record
 
-- Current test suite: `113 passed` at the Phase 7 completion milestone.
-- Focused coverage includes ingestion synchronization, RAG provenance, wiki/RAG separation, response citations, wiki proposal validation, conversation idempotency, HTTP chat, and scheduler lifecycle.
+- Current test suite: `149 passed` at the Phase 8 completion milestone.
+- Focused coverage includes HTML→Markdown conversion (headings, tables, lists, inline formatting), OneNote HTML cleanup, ingestion synchronization, RAG provenance, wiki/RAG separation, response citations, wiki proposal validation, conversation idempotency, HTTP chat, and scheduler lifecycle.
 - Every new phase must add focused tests before its checkbox is marked complete.
