@@ -5,6 +5,7 @@ import json
 import logging
 import gradio as gr
 from src.config import AppConfig, LocaleConfig
+from src.logging_config import setup_logging
 from src.ingestion.generic_processor import GenericDocumentProcessor
 from src.rag.search import RAGSearch
 from src.query.analyzer import QueryAnalyzer
@@ -238,6 +239,8 @@ class PersonalAssistant:
 config = AppConfig.from_file("src/config/app.yaml")
 config.ensure_directories()
 
+setup_logging(level="INFO")
+
 assistant = PersonalAssistant(config)
 
 # Process OneNote exports (one-time or batch)
@@ -401,10 +404,22 @@ with gr.Blocks() as demo:
             )
 
 if __name__ == "__main__":
+    import signal
+    import sys
+
+    def _shutdown_handler(signum, frame):
+        signame = signal.Signals(signum).name
+        logger.info("Received %s — initiating graceful shutdown", signame)
+        assistant.close()
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, _shutdown_handler)
+    signal.signal(signal.SIGINT, _shutdown_handler)
+
     try:
         demo.launch(share=False)
     except KeyboardInterrupt:
-        print("\nCoraCortex shutdown requested.")
+        logger.info("KeyboardInterrupt — shutting down")
     finally:
         assistant.close()
 

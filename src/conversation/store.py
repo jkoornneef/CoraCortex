@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 
@@ -157,6 +157,36 @@ class ConversationStore:
             external_id=row["external_id"],
             created_at=row["created_at"],
         )
+
+    def purge_old(self, days: int) -> int:
+        """Delete messages older than *days* days.  Returns the count removed.
+
+        A value of ``days=0`` disables purging and returns 0 immediately.
+        Conversations that become empty after purging are also removed.
+        """
+        if days <= 0:
+            return 0
+
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+
+        # Count messages to be deleted
+        count = self.conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE created_at < ?", (cutoff,)
+        ).fetchone()[0]
+
+        if count == 0:
+            return 0
+
+        self.conn.execute("DELETE FROM messages WHERE created_at < ?", (cutoff,))
+
+        # Remove conversations that have no messages left
+        self.conn.execute("""
+            DELETE FROM conversations WHERE conversation_id NOT IN
+            (SELECT DISTINCT conversation_id FROM messages)
+        """)
+
+        self.conn.commit()
+        return count
 
     @staticmethod
     def _now() -> str:

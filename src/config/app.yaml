@@ -80,4 +80,18 @@ skills:
     locale_aware: true            # append city/province/country to queries
     max_results: 5
     timeout: 10
+
+# ── Web Server ──────────────────────────────────────────────────────────────
+web_server:
+  host: "127.0.0.1"
+  port: 8765
+  api_key: ""                    # set via env CORA_API_KEY or paste here; empty = no auth
+  max_body_bytes: 4194304        # 4 MB
+  rate_limit: 30                 # requests per window
+  rate_window: 60                # seconds
+
+# ── Data Retention ──────────────────────────────────────────────────────────
+data_retention:
+  conversation_days: 0           # 0 = keep forever
+  task_log_days: 90
   

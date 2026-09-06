@@ -5,8 +5,8 @@ current position whenever the architecture or implementation changes.
 
 ## Current Position
 
-**Status:** Core MVP path implemented through scheduled operations, with the
-first model-routing contract milestone complete.
+**Status:** Phase 6 (Operational Hardening) complete.  All 8 hardening items
+implemented and tested.
 
 **Completed path:**
 
@@ -14,7 +14,9 @@ first model-routing contract milestone complete.
 
 `fast analysis plan -> evidence retrieval -> stronger synthesis`
 
-**Next phase:** Operational hardening and public-repository packaging.
+`operational hardening: logging, health, auth, rate limits, retries, locking, retention`
+
+**Next phase:** Architecture contract cleanup (Phase 7).
 
 **MVP target:** A local-first personal assistant that can ingest OneNote and
 local files, answer through web chat with citations, maintain sourced wiki
@@ -82,14 +84,14 @@ conclusions, and run scheduled rescans from a clean public checkout.
 The objective is to make the current implementation reliable and safe to run
 outside the development test harness.
 
-- [ ] Add structured application logging and redact credentials/provider data.
-- [ ] Add health/status reporting for SQLite, Chroma, task scheduler, and LLM provider configuration.
-- [ ] Add graceful shutdown for the HTTP server, scheduler, conversation store, and document store.
-- [ ] Add authorization for the web endpoint before exposing it beyond localhost.
-- [ ] Add request size limits, rate limits, and consistent JSON error responses.
-- [ ] Add task locking, duplicate-run protection, timezone configuration, and failure reporting.
-- [ ] Add provider timeouts, retries, and a deterministic fake provider for tests.
-- [ ] Add configurable data retention for conversations and operational logs.
+- [x] Add structured application logging and redact credentials/provider data.
+- [x] Add health/status reporting for SQLite, Chroma, task scheduler, and LLM provider configuration.
+- [x] Add graceful shutdown for the HTTP server, scheduler, conversation store, and document store.
+- [x] Add authorization for the web endpoint before exposing it beyond localhost.
+- [x] Add request size limits, rate limits, and consistent JSON error responses.
+- [x] Add task locking, duplicate-run protection, timezone configuration, and failure reporting.
+- [x] Add provider timeouts, retries, and a deterministic fake provider for tests.
+- [x] Add configurable data retention for conversations and operational logs.
 
 **Exit criteria:** The application can start, report dependency health, process
 one web request safely, shut down without leaked resources, and recover from a
@@ -178,6 +180,6 @@ duplicating the assistant, RAG, wiki, or task logic.
 
 ## Verification Record
 
-- Current test suite: `46 passed` at the web-search skill milestone.
+- Current test suite: `90 passed` at the Phase 6 completion milestone.
 - Focused coverage includes ingestion synchronization, RAG provenance, wiki/RAG separation, response citations, wiki proposal validation, conversation idempotency, HTTP chat, and scheduler lifecycle.
 - Every new phase must add focused tests before its checkbox is marked complete.

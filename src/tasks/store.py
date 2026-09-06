@@ -7,7 +7,7 @@ import os
 import tempfile
 import time
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 from src.helper.atomic_write import atomic_write_text
@@ -17,6 +17,43 @@ TaskHandler = Callable[[dict[str, Any]], Any]
 T = TypeVar("T", bound=TaskHandler)
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Task-level file lock (prevents duplicate concurrent runs)
+# ---------------------------------------------------------------------------
+
+class _TaskLock:
+    """Atomic file-based lock for a single task."""
+
+    def __init__(self, lock_dir: Path):
+        self.lock_dir = lock_dir
+        self.lock_dir.mkdir(parents=True, exist_ok=True)
+
+    def _lock_path(self, task_id: str) -> Path:
+        return self.lock_dir / f"{task_id}.lock"
+
+    def acquire(self, task_id: str) -> bool:
+        """Try to acquire the lock. Returns True on success."""
+        path = self._lock_path(task_id)
+        try:
+            fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            os.write(fd, str(os.getpid()).encode())
+            os.close(fd)
+            return True
+        except FileExistsError:
+            return False
+
+    def release(self, task_id: str) -> None:
+        """Release the lock."""
+        path = self._lock_path(task_id)
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def is_locked(self, task_id: str) -> bool:
+        return self._lock_path(task_id).exists()
 
 @dataclass(frozen=True)
 class TaskDefinition:
@@ -35,6 +72,7 @@ class TaskStore:
         self.root = Path(root).resolve()
         self.handlers: dict[str, TaskHandler] = {}
         self._initialized = False
+        self._lock = _TaskLock(self.root / ".locks")
 
     def initialize(self) -> None:
         """Create the task directory and the log file."""
@@ -101,14 +139,20 @@ class TaskStore:
         task = self.read_task(task_id)
         if not task.enabled:
             raise RuntimeError(f"Task '{task_id}' is disabled.")
-            
+
         handler = self.handlers.get(task.handler)
         if not handler:
             raise KeyError(f"No handler registered for '{task.handler}'.")
 
+        # --- Duplicate-run protection ---
+        if not self._lock.acquire(task_id):
+            logger.warning("Task '%s' is already running — skipping", task_id)
+            self._append_log(task, "skipped", reason="already running")
+            return None
+
         start_time = time.perf_counter()
         self._append_log(task, "started")
-        
+
         try:
             result = handler(task.parameters)
             duration = time.perf_counter() - start_time
@@ -116,18 +160,29 @@ class TaskStore:
             return result
         except Exception as exc:
             duration = time.perf_counter() - start_time
-            self._append_log(task, "failed", error=str(exc), duration=duration)
+            self._append_log(
+                task, "failed",
+                error=str(exc),
+                error_type=type(exc).__name__,
+                duration=duration,
+            )
             raise
+        finally:
+            self._lock.release(task_id)
 
-    def _append_log(self, task: TaskDefinition, status: str, *, 
-                    error: str | None = None, duration: float | None = None) -> None:
+    def _append_log(self, task: TaskDefinition, status: str, *,
+                    error: str | None = None, error_type: str | None = None,
+                    reason: str | None = None,
+                    duration: float | None = None) -> None:
         event = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "task_id": task.task_id,
             "status": status,
         }
         if error: event["error"] = error
-        if duration: event["duration_seconds"] = round(duration, 4)
+        if error_type: event["error_type"] = error_type
+        if reason: event["reason"] = reason
+        if duration is not None: event["duration_seconds"] = round(duration, 4)
 
         try:
             with (self.root / "log.jsonl").open("a", encoding="utf-8") as log:
@@ -148,4 +203,40 @@ class TaskStore:
         cls._validate_task_id(task.task_id)
         if not task.title.strip() or not task.handler.strip():
             raise ValueError("Tasks require non-empty title and handler.")
+
+    def purge_log(self, days: int) -> int:
+        """Remove log entries older than *days* days.  Returns the count removed.
+
+        A value of ``days=0`` disables purging and returns 0 immediately.
+        """
+        if days <= 0:
+            return 0
+
+        log_path = self.root / "log.jsonl"
+        if not log_path.exists():
+            return 0
+
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        kept: list[str] = []
+        removed = 0
+
+        with log_path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                    ts = entry.get("timestamp", "")
+                    if ts < cutoff:
+                        removed += 1
+                    else:
+                        kept.append(line)
+                except (json.JSONDecodeError, TypeError):
+                    kept.append(line)  # keep unparseable lines
+
+        if removed > 0:
+            atomic_write_text(log_path, "\n".join(kept) + "\n" if kept else "")
+
+        return removed
 

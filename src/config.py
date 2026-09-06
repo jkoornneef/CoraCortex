@@ -40,6 +40,22 @@ class WebSearchConfig:
             self.engines = {"duckduckgo": {}}
 
 @dataclass
+class WebServerConfig:
+    """Configuration for the HTTP web server."""
+    host: str = "127.0.0.1"
+    port: int = 8765
+    api_key: str = ""                          # empty = no auth required
+    max_body_bytes: int = 4 * 1024 * 1024      # 4 MB
+    rate_limit: int = 30                       # requests per window
+    rate_window: int = 60                      # seconds
+
+@dataclass
+class DataRetentionConfig:
+    """Configuration for data retention policies."""
+    conversation_days: int = 0                 # 0 = keep forever
+    task_log_days: int = 90
+
+@dataclass
 class AppConfig:
     kb_root: Path = Path("./kb")
     wiki_root: Path = Path("./wiki")
@@ -53,6 +69,8 @@ class AppConfig:
     locale: LocaleConfig = None
     model_routes: dict[str, ModelRoute] = None
     web_search: WebSearchConfig = None
+    web_server: WebServerConfig = None
+    data_retention: DataRetentionConfig = None
     
     def __post_init__(self):
         if self.locale is None:
@@ -67,6 +85,10 @@ class AppConfig:
             }
         if self.web_search is None:
             self.web_search = WebSearchConfig()
+        if self.web_server is None:
+            self.web_server = WebServerConfig()
+        if self.data_retention is None:
+            self.data_retention = DataRetentionConfig()
     
     @classmethod
     def from_file(cls, config_path: str = "./config/app.yaml") -> "AppConfig":
@@ -85,6 +107,8 @@ class AppConfig:
         models = data.get("models", {})
         skills_data = data.get("skills", {})
         web_search_data = skills_data.get("web_search", {})
+        web_server_data = data.get("web_server", {})
+        retention_data = data.get("data_retention", {})
 
         def route(name: str, *legacy_names: str) -> ModelRoute:
             values = models.get(name)
@@ -136,6 +160,18 @@ class AppConfig:
                 max_results=web_search_data.get("max_results", 5),
                 timeout=web_search_data.get("timeout", 10),
             ),
+            web_server=WebServerConfig(
+                host=web_server_data.get("host", "127.0.0.1"),
+                port=web_server_data.get("port", 8765),
+                api_key=_env_or(web_server_data, "api_key", "CORA_API_KEY", ""),
+                max_body_bytes=web_server_data.get("max_body_bytes", 4 * 1024 * 1024),
+                rate_limit=web_server_data.get("rate_limit", 30),
+                rate_window=web_server_data.get("rate_window", 60),
+            ),
+            data_retention=DataRetentionConfig(
+                conversation_days=retention_data.get("conversation_days", 0),
+                task_log_days=retention_data.get("task_log_days", 90),
+            ),
         )
     
     def ensure_directories(self):
@@ -152,5 +188,14 @@ def _env_bool(name: str, default: bool) -> bool:
     if value is None:
         return default
     return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_or(data: dict, key: str, env_name: str, default: str) -> str:
+    """Return ``data[key]`` if present, else ``os.getenv(env_name)``, else *default*."""
+    value = data.get(key)
+    if value:
+        return str(value)
+    env_val = os.getenv(env_name)
+    return env_val if env_val is not None else default
 
         

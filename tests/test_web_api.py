@@ -17,7 +17,10 @@ def test_web_http_endpoint_handles_chat_and_health(tmp_path: Path):
         base_url = f"http://127.0.0.1:{server.server_address[1]}"
         try:
             with urlopen(f"{base_url}/health") as response:
-                assert json.loads(response.read()) == {"status": "ok"}
+                health = json.loads(response.read())
+                assert health["status"] == "ok"
+                assert "uptime_seconds" in health
+                assert "subsystems" in health
 
             request = Request(
                 f"{base_url}/chat",

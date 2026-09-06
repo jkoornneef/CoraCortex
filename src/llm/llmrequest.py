@@ -2,15 +2,26 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import mimetypes
 import os
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 from openai import OpenAI
 from openai.types.chat import ChatCompletionMessageParam
+
+logger = logging.getLogger(__name__)
+
+# Default timeout for LLM API calls (seconds)
+_DEFAULT_TIMEOUT = 60
+# Default retry attempts
+_DEFAULT_MAX_RETRIES = 3
+# Base delay for exponential backoff (seconds)
+_DEFAULT_RETRY_DELAY = 1.0
 
 # --- Configuration & Models ---
 
@@ -86,16 +97,28 @@ def load_attachments(paths: list[str | Path], ignore_missing: bool = True) -> li
 # --- Core Agent Class ---
 
 class ChatAgent:
-    def __init__(self, provider: str = "ollama", model: str | None = None):
+    def __init__(
+        self,
+        provider: str = "ollama",
+        model: str | None = None,
+        timeout: int = _DEFAULT_TIMEOUT,
+        max_retries: int = _DEFAULT_MAX_RETRIES,
+    ):
         conf = PROVIDERS.get(provider)
         if not conf:
             raise ValueError(f"Unknown provider: {provider}")
         if provider == "openai" and not conf.api_key:
             raise ValueError("OPENAI_API_KEY not set.")
 
-        self.client = OpenAI(base_url=conf.base_url, api_key=conf.api_key)
+        self.client = OpenAI(
+            base_url=conf.base_url,
+            api_key=conf.api_key,
+            timeout=float(timeout),
+            max_retries=0,  # we handle retries ourselves for finer control
+        )
         self.model = model or conf.default_model
         self.max_iterations = int(os.getenv("MAX_TOOL_ITERATIONS", "10"))
+        self.max_retries = max_retries
 
     def _build_payload(self, prompt: str, system: str | None, history: list, attachments: list) -> list:
         messages = [{"role": "system", "content": system}] if system else []
@@ -122,14 +145,35 @@ class ChatAgent:
         
         messages = self._build_payload(prompt, system, history, attachments)
         
-        for _ in range(self.max_iterations):
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                tools=tools,
-                tool_choice="auto" if tools else None,
-                temperature=temperature
-            )
+        for iteration in range(self.max_iterations):
+            # Retry loop for API call resilience
+            last_exc: Exception | None = None
+            for attempt in range(self.max_retries):
+                try:
+                    response = self.client.chat.completions.create(
+                        model=self.model,
+                        messages=messages,
+                        tools=tools,
+                        tool_choice="auto" if tools else None,
+                        temperature=temperature
+                    )
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt < self.max_retries - 1:
+                        delay = _DEFAULT_RETRY_DELAY * (2 ** attempt)
+                        logger.warning(
+                            "LLM call failed (attempt %d/%d), retrying in %.1fs: %s",
+                            attempt + 1, self.max_retries, delay, exc,
+                        )
+                        time.sleep(delay)
+                    else:
+                        logger.error(
+                            "LLM call failed after %d attempts: %s",
+                            self.max_retries, exc,
+                        )
+            else:
+                raise last_exc  # type: ignore[misc]
             
             msg = response.choices[0].message
             messages.append(msg.model_dump(exclude_unset=True))
@@ -162,12 +206,22 @@ class ChatAgent:
 # --- Simple Entry Points ---
 
 def run_prompt(user_message: str, **kwargs) -> str:
-    agent = ChatAgent(provider=kwargs.pop("provider", "ollama"), model=kwargs.pop("model", None))
+    agent = ChatAgent(
+        provider=kwargs.pop("provider", "ollama"),
+        model=kwargs.pop("model", None),
+        timeout=kwargs.pop("timeout", _DEFAULT_TIMEOUT),
+        max_retries=kwargs.pop("max_retries", _DEFAULT_MAX_RETRIES),
+    )
     answer, _ = agent.run(user_message, **kwargs)
     return answer
 
 def run_turn(user_message: str, **kwargs) -> tuple[str, list]:
-    agent = ChatAgent(provider=kwargs.pop("provider", "ollama"), model=kwargs.pop("model", None))
+    agent = ChatAgent(
+        provider=kwargs.pop("provider", "ollama"),
+        model=kwargs.pop("model", None),
+        timeout=kwargs.pop("timeout", _DEFAULT_TIMEOUT),
+        max_retries=kwargs.pop("max_retries", _DEFAULT_MAX_RETRIES),
+    )
     return agent.run(user_message, **kwargs)
 
 # ---------------------------------------------------------------------------
