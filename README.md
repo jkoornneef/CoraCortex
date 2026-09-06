@@ -84,10 +84,10 @@ text files. The configured `kb\_root` is `./kb` unless changed in
 the knowledge base, and ask the prompt shown in the test capture below. This
 demonstrates automated document ingestion and querying agent-generated notes.
 
-   !\[First knowledge-base test](notes/FirstTest.png)
-
    *FirstTest.png: adding only `notes/potential agentic tool call.md` to `/kb`,
 importing it into the knowledge base, and asking that prompt.*
+
+![First knowledge-base test](notes/FirstTest.png)
 
 The current demo proves ingestion, RAG retrieval, mode-aware analysis, cited
 synthesis, durable conversation state, and scheduled rescan foundations. Web
