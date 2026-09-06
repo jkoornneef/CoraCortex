@@ -64,4 +64,20 @@ locale:
 search:
   top_k: 10
   min_score: 0.3
+
+# ── Skills ──────────────────────────────────────────────────────────────────
+skills:
+  web_search:
+    enabled: true
+    engine: "duckduckgo"          # duckduckgo | google | bing
+    engines:
+      duckduckgo: {}              # no config needed
+      google:
+        api_key: ""               # set via env or paste here
+        cx: ""                    # Custom Search Engine ID
+      bing:
+        api_key: ""               # Azure Bing Search v7 key
+    locale_aware: true            # append city/province/country to queries
+    max_results: 5
+    timeout: 10
   

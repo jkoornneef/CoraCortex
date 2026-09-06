@@ -142,15 +142,13 @@ class DocumentDB:
             return None
         return {"id": row[0], "file_hash": row[1], "source_type": row[2]}
 
-    def list_documents_under(self, root_path: str, source_type: str) -> list[dict]:
-        self.cursor.execute(
-            """
-            SELECT id, file_path, file_hash
-            FROM documents
-            WHERE source_type = ?
-            """,
-            (source_type,),
-        )
+    def list_documents_under(self, root_path: str, source_type: str | None = None) -> list[dict]:
+        query = "SELECT id, file_path, file_hash FROM documents"
+        parameters = ()
+        if source_type is not None:
+            query += " WHERE source_type = ?"
+            parameters = (source_type,)
+        self.cursor.execute(query, parameters)
         root = root_path.rstrip("\\/").casefold()
         documents = [
             {"id": row[0], "file_path": row[1], "file_hash": row[2]}

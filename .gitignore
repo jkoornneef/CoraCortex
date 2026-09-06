@@ -222,3 +222,6 @@ __marimo__/
 /kb/
 /wiki/
 /tasks/
+
+# Personal Ideas and dev notes that may contain sensitive information
+/personal_notes/

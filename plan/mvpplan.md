@@ -113,7 +113,7 @@ retrieval, LLM, conversation, or wiki logic.
 
 - [ ] Add generic local HTML processing while preserving tables and headings.
 - [ ] Improve OneNote hierarchy and resource provenance.
-- [ ] Add locale-aware web search as the first external skill.
+- [x] Add locale-aware web search as the first external skill.
 - [ ] Add structured metadata queries for dates, locations, costs, and entities.
 - [ ] Add PDF/OCR and photo metadata only after the text ingestion path is stable.
 - [ ] Keep email datasource ingestion separate from email chat credentials and state.
@@ -178,6 +178,6 @@ duplicating the assistant, RAG, wiki, or task logic.
 
 ## Verification Record
 
-- Current test suite: `12 passed` at the last scheduler milestone.
+- Current test suite: `46 passed` at the web-search skill milestone.
 - Focused coverage includes ingestion synchronization, RAG provenance, wiki/RAG separation, response citations, wiki proposal validation, conversation idempotency, HTTP chat, and scheduler lifecycle.
 - Every new phase must add focused tests before its checkbox is marked complete.

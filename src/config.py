@@ -26,6 +26,20 @@ class LocaleConfig:
         return f"{self.language}-{self.country}"
 
 @dataclass
+class WebSearchConfig:
+    """Configuration for the web search skill."""
+    enabled: bool = True
+    engine: str = "duckduckgo"
+    engines: dict = None
+    locale_aware: bool = True
+    max_results: int = 5
+    timeout: int = 10
+
+    def __post_init__(self):
+        if self.engines is None:
+            self.engines = {"duckduckgo": {}}
+
+@dataclass
 class AppConfig:
     kb_root: Path = Path("./kb")
     wiki_root: Path = Path("./wiki")
@@ -38,6 +52,7 @@ class AppConfig:
     
     locale: LocaleConfig = None
     model_routes: dict[str, ModelRoute] = None
+    web_search: WebSearchConfig = None
     
     def __post_init__(self):
         if self.locale is None:
@@ -50,6 +65,8 @@ class AppConfig:
                 "speech": ModelRoute("ollama", "llama3.1", ProcessingTier.COMPLEX),
                 "video": ModelRoute("ollama", "llama3.1", ProcessingTier.COMPLEX),
             }
+        if self.web_search is None:
+            self.web_search = WebSearchConfig()
     
     @classmethod
     def from_file(cls, config_path: str = "./config/app.yaml") -> "AppConfig":
@@ -66,6 +83,8 @@ class AppConfig:
         storage = data.get("storage", {})
         locale_data = data.get("locale", {})
         models = data.get("models", {})
+        skills_data = data.get("skills", {})
+        web_search_data = skills_data.get("web_search", {})
 
         def route(name: str, *legacy_names: str) -> ModelRoute:
             values = models.get(name)
@@ -109,6 +128,14 @@ class AppConfig:
                 "speech": route("speech"),
                 "video": route("video"),
             },
+            web_search=WebSearchConfig(
+                enabled=web_search_data.get("enabled", True),
+                engine=web_search_data.get("engine", "duckduckgo"),
+                engines=web_search_data.get("engines", {"duckduckgo": {}}),
+                locale_aware=web_search_data.get("locale_aware", True),
+                max_results=web_search_data.get("max_results", 5),
+                timeout=web_search_data.get("timeout", 10),
+            ),
         )
     
     def ensure_directories(self):

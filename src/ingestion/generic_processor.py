@@ -55,11 +55,21 @@ class GenericDocumentProcessor:
             processed += 1
         return processed
     
-    def process_directory(self, source_dir: Path, source_type: str):
+    def process_directory(
+        self,
+        source_dir: Path,
+        source_type: str,
+        force_refresh: bool = False,
+    ):
         """Synchronize a directory and return a processing summary."""
-        return self.sync_directory(source_dir, source_type)
+        return self.sync_directory(source_dir, source_type, force_refresh)
 
-    def sync_directory(self, source_dir: Path, source_type: str) -> dict[str, list[str]]:
+    def sync_directory(
+        self,
+        source_dir: Path,
+        source_type: str,
+        force_refresh: bool = False,
+    ) -> dict[str, list[str]]:
         """
         Recursively process directory
         
@@ -71,17 +81,28 @@ class GenericDocumentProcessor:
         for file_path in source_dir.rglob("*"):
             if file_path.is_file() and self._should_process(file_path):
                 discovered.add(str(file_path))
-                status = self.process_file(file_path, source_type)
-                result[status].append(str(file_path))
+                status = self.process_file(file_path, source_type, force_refresh)
+                if status in result:
+                    result[status].append(str(file_path))
+                else:
+                    result["skipped"].append(str(file_path))
 
-        for document in self.doc_db.list_documents_under(str(source_dir), source_type):
+        for document in self.doc_db.list_documents_under(str(source_dir)):
             if document["file_path"] not in discovered:
                 self._delete_document(document["id"])
                 result["deleted"].append(document["file_path"])
 
         return result
+
+    def remove_directory(self, source_dir: Path) -> dict[str, list[str]]:
+        """Remove indexed documents under a directory without deleting files."""
+        result = {"deleted": []}
+        for document in self.doc_db.list_documents_under(str(source_dir.resolve())):
+            self._delete_document(document["id"])
+            result["deleted"].append(document["file_path"])
+        return result
     
-    def process_file(self, file_path: Path, source_type: str):
+    def process_file(self, file_path: Path, source_type: str, force_refresh: bool = False):
         """Process a single file"""
 
         if self.vector_db is None:
@@ -113,8 +134,10 @@ class GenericDocumentProcessor:
 
         existing = self.doc_db.get_document(str(file_path))
         if (
-            existing
+            not force_refresh
+            and existing
             and existing["file_hash"] == doc_metadata["file_hash"]
+            and existing["source_type"] == source_type
             and self._has_vector_document(existing["id"])
         ):
             return "unchanged"

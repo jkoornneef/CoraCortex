@@ -2,11 +2,15 @@
 
 from dataclasses import dataclass
 import json
+import logging
+from typing import List, Optional
 
 from src.llm.model_router import ModelRouter
 from src.config import TaskCategory
 from src.rag.search import RAGSearch
 from src.llm.modality import ExecutionPlan, ProcessingTier
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -33,20 +37,21 @@ class ResponseGenerator:
     
     def generate(self, query: str, search_results: list,
                  search_type: str, history: list[dict[str, str]] | None = None,
-                 execution_plan: ExecutionPlan | None = None) -> str:
+                 execution_plan: ExecutionPlan | None = None,
+                 web_results: Optional[List] = None) -> str:
         """
         Route query based on search_type.
         Use STANDARD or SIMPLE model to reason over results.
         """
         
         if search_type == "web_search":
-            return self._handle_web_search(query)
+            return self._handle_web_search(query, web_results, history, execution_plan)
         
         elif search_type == "document_search":
             return self._handle_document_search(query, search_results, history, execution_plan)
         
         elif search_type == "hybrid":
-            return self._handle_hybrid_search(query, search_results, history=history, execution_plan=execution_plan)
+            return self._handle_hybrid_search(query, search_results, web_results=web_results, history=history, execution_plan=execution_plan)
     
     def _handle_document_search(self, query: str, search_results: list,
                                 history: list[dict[str, str]] | None = None,
@@ -85,7 +90,7 @@ class ResponseGenerator:
     
     def _handle_hybrid_search(self, query: str, 
                               doc_results: list, 
-                              web_results: list = None,
+                              web_results: Optional[List] = None,
                               history: list[dict[str, str]] | None = None,
                               execution_plan: ExecutionPlan | None = None) -> str:
         """Handle queries needing both personal + web data"""
@@ -93,6 +98,7 @@ class ResponseGenerator:
         llm = self._synthesis_model(execution_plan)
         
         doc_context = self._format_context(doc_results)
+        web_context = self._format_web_context(web_results) if web_results else "(no web results)"
         conversation = self._format_history(history)
         
         prompt = f"""
@@ -104,10 +110,12 @@ class ResponseGenerator:
         From your personal documents, I found:
         {doc_context}
         
-        [Web search results would go here]
+        From web search:
+        {web_context}
         
         Please synthesize both sources to answer the question.
         Cite supporting personal evidence inline using its exact marker.
+        When referencing web results, mention the source.
         """
         
         response = llm.generate(prompt)
@@ -125,9 +133,36 @@ class ResponseGenerator:
             return self.model_router.get_model_for_plan(synthesis_plan)
         return self.model_router.get_model(TaskCategory.SUMMARIZATION)
     
-    def _handle_web_search(self, query: str) -> str:
-        """Route to web search (stub for now)"""
-        return f"[Web search for: {query}]"
+    def _handle_web_search(self, query: str,
+                           web_results: Optional[List] = None,
+                           history: list[dict[str, str]] | None = None,
+                           execution_plan: ExecutionPlan | None = None) -> str:
+        """Handle queries that need web search results."""
+        
+        if not web_results:
+            return "I couldn't find any web results for your query. Web search may be disabled or the search engine returned no results."
+        
+        llm = self._synthesis_model(execution_plan)
+        web_context = self._format_web_context(web_results)
+        conversation = self._format_history(history)
+        
+        prompt = f"""
+        User Query: "{query}"
+
+        Recent conversation:
+        {conversation}
+        
+        Web search results:
+        {web_context}
+        
+        Based on the web search results above, answer the user's question directly.
+        Cite the sources when providing information.
+        If the results don't contain a clear answer, say so.
+        
+        Answer:
+        """
+        
+        return llm.generate(prompt)
     
     def _format_context(self, search_results: list) -> str:
         """Format search results for LLM prompt"""
@@ -137,6 +172,26 @@ class ResponseGenerator:
             source = result.get("source_path") or result.get("file_name") or "unknown"
             formatted += f"\n--- Evidence [{evidence_id}] ({source}) ---\n"
             formatted += result["content"][:1000] + "\n"
+        return formatted
+
+    def _format_web_context(self, web_results: list) -> str:
+        """Format web search results for LLM prompt."""
+        if not web_results:
+            return "(no web results)"
+        
+        formatted = ""
+        for i, result in enumerate(web_results, 1):
+            # Handle both SearchResult objects and dicts
+            if hasattr(result, 'to_dict'):
+                result = result.to_dict()
+            title = result.get("title", "Untitled")
+            url = result.get("url", "")
+            snippet = result.get("snippet", "")
+            engine = result.get("engine", "web")
+            formatted += f"\n--- Web Result [{i}] ({engine}) ---\n"
+            formatted += f"Title: {title}\n"
+            formatted += f"URL: {url}\n"
+            formatted += f"Snippet: {snippet[:500]}\n"
         return formatted
 
     @staticmethod

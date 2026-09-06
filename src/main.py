@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import json
+import logging
 import gradio as gr
 from src.config import AppConfig, LocaleConfig
 from src.ingestion.generic_processor import GenericDocumentProcessor
@@ -14,7 +15,11 @@ from src.conversation import ConversationService, ConversationStore
 from src.scheduler import TaskScheduler
 from src.tasks import TaskStore
 from src.wiki import WikiStore
+from src.knowledge_sources import KnowledgeSourceStore
+from src.plugins.skills.web_search import WebSearchSkill
 import chromadb
+
+logger = logging.getLogger(__name__)
 
 class PersonalAssistant:
     def __init__(self, config: AppConfig):
@@ -23,6 +28,9 @@ class PersonalAssistant:
         self.wiki_store.initialize()
         self.model_router = ModelRouter(config)
         self.doc_processor = GenericDocumentProcessor(config)
+        self.knowledge_sources = KnowledgeSourceStore(
+            config.data_root / "knowledge_sources.json"
+        )
         
         # Initialize vector DB
         self.chroma_client = chromadb.PersistentClient(
@@ -44,6 +52,24 @@ class PersonalAssistant:
         self.task_store = TaskStore(config.task_root)
         self.task_store.register_handler("rescan-directory", self._run_rescan_task)
         self.task_scheduler = TaskScheduler(self.task_store)
+        
+        # Web search skill
+        self.web_search = WebSearchSkill(
+            config={
+                "enabled": config.web_search.enabled,
+                "engine": config.web_search.engine,
+                "engines": config.web_search.engines,
+                "locale_aware": config.web_search.locale_aware,
+                "max_results": config.web_search.max_results,
+                "timeout": config.web_search.timeout,
+            },
+            locale={
+                "city": "",  # city not in LocaleConfig yet; use province/country
+                "province": config.locale.province,
+                "country": config.locale.country,
+            },
+        )
+        
         self.chat_history = []
         self.last_grounded_interaction = None
     
@@ -63,6 +89,7 @@ class PersonalAssistant:
         print(f"Query analysis: {analysis}")
         
         # 2. Search documents
+        search_results = []
         if analysis["search_type"] in ["document_search", "hybrid"]:
             evidence = self.rag_search.search_with_wiki(
                 query=query,
@@ -71,16 +98,26 @@ class PersonalAssistant:
             )
             search_results = evidence.rag + evidence.wiki
             print(f"Found {len(evidence.rag)} documents and {len(evidence.wiki)} wiki pages")
-        else:
-            search_results = []
         
-        # 3. Generate response
+        # 3. Web search if needed
+        web_results = None
+        if analysis["search_type"] in ["web_search", "hybrid"]:
+            if self.web_search.enabled:
+                web_response = self.web_search.execute(query)
+                web_results = web_response.results
+                logger.info("Web search returned %d results", len(web_results))
+                print(f"Web search returned {len(web_results)} results")
+            else:
+                logger.info("Web search requested but disabled in config")
+        
+        # 4. Generate response
         response = self.response_generator.generate(
             query=query,
             search_results=search_results,
             search_type=analysis["search_type"],
             history=history or [],
             execution_plan=analysis,
+            web_results=web_results,
         )
 
         self.last_grounded_interaction = {
@@ -140,6 +177,63 @@ class PersonalAssistant:
         """Reprocess a single file"""
         self.doc_processor.reprocess_document(Path(file_path), source_type)
 
+    def list_knowledge_sources(self):
+        rows = []
+        for source in self.knowledge_sources.list_sources():
+            indexed = len(
+                self.doc_processor.doc_db.list_documents_under(
+                    source.directory,
+                    source.source_type,
+                )
+            )
+            rows.append([source.directory, source.source_type, indexed])
+        return rows
+
+    def knowledge_source_choices(self):
+        return [source.directory for source in self.knowledge_sources.list_sources()]
+
+    def add_knowledge_source(
+        self,
+        directory: str,
+        source_type: str,
+        force_refresh: bool = False,
+    ):
+        source_dir = Path(directory).expanduser().resolve()
+        if not source_dir.is_dir():
+            raise ValueError(f"Directory not found: {directory}")
+
+        self.knowledge_sources.add(source_dir, source_type)
+        result = self.doc_processor.process_directory(
+            source_dir,
+            source_type,
+            force_refresh=force_refresh,
+        )
+        return result
+
+    def refresh_knowledge_source(self, directory: str, force_refresh: bool = False):
+        source = next(
+            (
+                item
+                for item in self.knowledge_sources.list_sources()
+                if item.directory == str(Path(directory).resolve())
+            ),
+            None,
+        )
+        if source is None:
+            raise ValueError("Select a managed source first.")
+
+        return self.doc_processor.process_directory(
+            Path(source.directory),
+            source.source_type,
+            force_refresh=force_refresh,
+        )
+
+    def remove_knowledge_source(self, directory: str):
+        source_dir = Path(directory).resolve()
+        if not self.knowledge_sources.remove(source_dir):
+            raise ValueError("Select a managed source first.")
+        return self.doc_processor.remove_directory(source_dir)
+
 # Initialize
 config = AppConfig.from_file("src/config/app.yaml")
 config.ensure_directories()
@@ -148,6 +242,35 @@ assistant = PersonalAssistant(config)
 
 # Process OneNote exports (one-time or batch)
 # assistant.process_kb_directory("./kb/onenote", "onenote")
+
+SOURCE_TYPES = ["onenote", "obsidian", "google_docs", "pdf", "mixed"]
+
+# Source type explanations shown in the Knowledge Base tab.
+SOURCE_TYPE_HELP = {
+    "onenote": (
+        "**OneNote:** Use Markdown exported from OneNote with the "
+        "[OneNote Markdown Exporter](https://github.com/alxnbl/onenote-md-exporter). "
+        "CoraCortex consumes the export's `md/` directory and its notebook, "
+        "section, page, and resource structure; it does not consume `.one` files "
+        "directly."
+    ),
+    "obsidian": (
+        "**Obsidian:** Select a directory containing the Markdown files from an "
+        "Obsidian vault."
+    ),
+    "google_docs": (
+        "**Google Docs:** Select a directory containing documents exported from "
+        "Google Docs as supported text or Markdown files."
+    ),
+    "pdf": (
+        "**PDF:** Select a directory containing PDF files. Text is extracted "
+        "from each document during processing."
+    ),
+    "mixed": (
+        "**Mixed:** Select a directory containing a combination of supported "
+        "document types."
+    ),
+}
 
 # Gradio UI
 with gr.Blocks() as demo:
@@ -175,29 +298,107 @@ with gr.Blocks() as demo:
         
         # Knowledge base management
         with gr.Tab("Knowledge Base"):
-            gr.Markdown("## Process Documents")
-            
+            gr.Markdown("## Managed Sources")
+            gr.Markdown(
+                "Add a folder to index it into your knowledge base. "
+                "Registered sources support incremental refresh and removal."
+            )
+
             with gr.Row():
-                kb_dir = gr.Textbox(label="Directory path", value="./kb/onenote")
-                source_type = gr.Dropdown(
-                    choices=["onenote", "obsidian", "google_docs", "pdf", "mixed"],
-                    value="onenote",
-                    label="Source Type"
+                managed_directory = gr.Textbox(
+                    label="Folder",
+                    placeholder="./kb/onenote",
                 )
-                process_btn = gr.Button("Process Directory")
-            
-            output = gr.Textbox(label="Status")
-            
-            def process_docs(directory, source_type):
-                try:
-                    assistant.process_kb_directory(directory, source_type)
-                    return f"✓ Processed {directory}"
-                except Exception as e:
-                    return f"✗ Error: {str(e)}"
-            
-            process_btn.click(process_docs, 
-                            inputs=[kb_dir, source_type],
-                            outputs=output)
+                managed_type = gr.Dropdown(
+                    choices=SOURCE_TYPES,
+                    value="onenote",
+                    label="Source Type",
+                )
+                add_source_btn = gr.Button("Add and Index")
+
+            source_type_help = gr.Markdown(SOURCE_TYPE_HELP["onenote"])
+
+            def update_source_type_help(selected_type):
+                return SOURCE_TYPE_HELP.get(selected_type, "Select a source type to see help.")
+
+            managed_type.change(
+                update_source_type_help,
+                inputs=managed_type,
+                outputs=source_type_help,
+            )
+
+            managed_sources = gr.Dataframe(
+                headers=["Folder", "Source Type", "Indexed Files"],
+                value=assistant.list_knowledge_sources(),
+                interactive=False,
+                label="Registered folders",
+            )
+
+            source_status = gr.Textbox(label="Status", interactive=False)
+
+            with gr.Row():
+                managed_source = gr.Dropdown(
+                    choices=assistant.knowledge_source_choices(),
+                    label="Managed folder",
+                )
+                refresh_source_btn = gr.Button("Refresh")
+                force_refresh_btn = gr.Button("Force Refresh")
+                remove_source_btn = gr.Button("Remove")
+
+            def source_dropdown_update(selected=None):
+                choices = assistant.knowledge_source_choices()
+                return gr.Dropdown(choices=choices, value=selected if selected in choices else None)
+
+            def format_source_result(action, result):
+                counts = ", ".join(
+                    f"{key}: {len(value)}"
+                    for key, value in result.items()
+                    if value
+                )
+                return f"{action}. {counts or 'No files changed.'}"
+
+            def add_source(directory, selected_type):
+                result = assistant.add_knowledge_source(directory, selected_type)
+                normalized = str(Path(directory).expanduser().resolve())
+                return (
+                    assistant.list_knowledge_sources(),
+                    source_dropdown_update(normalized),
+                    format_source_result("Source added", result),
+                )
+
+            def refresh_source(directory, force_refresh=False):
+                result = assistant.refresh_knowledge_source(directory, force_refresh)
+                action = "Force refresh complete" if force_refresh else "Refresh complete"
+                return assistant.list_knowledge_sources(), format_source_result(action, result)
+
+            def remove_source(directory):
+                result = assistant.remove_knowledge_source(directory)
+                return (
+                    assistant.list_knowledge_sources(),
+                    source_dropdown_update(),
+                    format_source_result("Source removed", result),
+                )
+
+            add_source_btn.click(
+                add_source,
+                inputs=[managed_directory, managed_type],
+                outputs=[managed_sources, managed_source, source_status],
+            )
+            refresh_source_btn.click(
+                refresh_source,
+                inputs=managed_source,
+                outputs=[managed_sources, source_status],
+            )
+            force_refresh_btn.click(
+                lambda directory: refresh_source(directory, True),
+                inputs=managed_source,
+                outputs=[managed_sources, source_status],
+            )
+            remove_source_btn.click(
+                remove_source,
+                inputs=managed_source,
+                outputs=[managed_sources, managed_source, source_status],
+            )
 
 if __name__ == "__main__":
     try:
