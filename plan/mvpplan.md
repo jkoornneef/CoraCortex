@@ -150,6 +150,8 @@ duplicating the assistant, RAG, wiki, or task logic.
 
 ### Phase 10: Public Repository Release
 
+- [x] Startup banner on launch, ASCII art.
+- [ ] Add version to startup banner
 - [ ] Add clean setup instructions and supported Python versions.
 - [ ] Add example configuration with no personal paths or credentials.
 - [ ] Add dependency metadata and a documented test command.

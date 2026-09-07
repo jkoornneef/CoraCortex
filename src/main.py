@@ -4,6 +4,7 @@ from pathlib import Path
 import json
 import logging
 import gradio as gr
+from src.banner import print_startup_banner
 from src.config import AppConfig, LocaleConfig
 from src.logging_config import setup_logging
 from src.core.registry import AppRegistry
@@ -27,7 +28,7 @@ logger = logging.getLogger(__name__)
 class PersonalAssistant:
     def __init__(self, config: AppConfig):
         self.config = config
-        
+        print_startup_banner()
         # Central registry for all extension points
         self.registry = AppRegistry()
         
@@ -433,5 +434,4 @@ if __name__ == "__main__":
         logger.info("KeyboardInterrupt — shutting down")
     finally:
         assistant.close()
-
     
