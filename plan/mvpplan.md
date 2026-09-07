@@ -137,6 +137,9 @@ response contracts.
 
 ### Phase 9: Email and Other Communication Channels
 
+- [x] Move config from /src/config to a runtime location.
+- [x] Config seems haphazard and may need consolidation or restructuring.
+- [x] Config should have conversion multiplexing and allow for configuration of ALL plugins and adapters. 
 - [ ] Add email as a communication adapter after the web path is stable.
 - [ ] Map email threads and configured sender identity to the personal conversation.
 - [ ] Handle reply quoting, message IDs, deduplication, retries, and loop prevention.

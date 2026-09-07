@@ -254,9 +254,9 @@ class GenericDocumentProcessor:
                 return f.read()
         
         elif suffix in (".html", ".htm"):
-            from src.ingestion.html_to_md import html_to_markdown
+            from src.ingestion.conversion import convert, ContentType
             with open(file_path, 'r', encoding='utf-8') as f:
-                return html_to_markdown(f.read())
+                return convert(ContentType.HTML, ContentType.MARKDOWN, f.read())
         
         elif suffix == ".pdf":
             try:
@@ -334,7 +334,7 @@ class GenericDocumentProcessor:
     
     def _should_process(self, file_path: Path) -> bool:
         """Decide if file should be processed"""
-        supported = {'.md', '.txt', '.pdf', '.png', '.jpg', '.jpeg'}
+        supported = {'.md', '.txt', '.html', '.htm', '.pdf', '.png', '.jpg', '.jpeg'}
         return file_path.suffix.lower() in supported
     
     def reprocess_document(self, file_path: Path, source_type: str):

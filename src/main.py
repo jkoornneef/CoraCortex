@@ -19,6 +19,7 @@ from src.tasks import TaskStore
 from src.wiki import WikiStore
 from src.knowledge_sources import KnowledgeSourceStore
 from src.plugins.skills.web_search import WebSearchSkill
+from src.ingestion.conversion import register_defaults as register_conversions
 import chromadb
 
 logger = logging.getLogger(__name__)
@@ -29,6 +30,9 @@ class PersonalAssistant:
         
         # Central registry for all extension points
         self.registry = AppRegistry()
+        
+        # Register built-in conversion handlers (HTML→MD, etc.)
+        register_conversions()
         
         self.wiki_store = WikiStore(config.wiki_root)
         self.wiki_store.initialize()
@@ -243,7 +247,7 @@ class PersonalAssistant:
         return self.doc_processor.remove_directory(source_dir)
 
 # Initialize
-config = AppConfig.from_file("src/config/app.yaml")
+config = AppConfig.from_file()
 config.ensure_directories()
 
 setup_logging(level="INFO")

@@ -1,0 +1,127 @@
+# config/app.yaml
+
+app:
+  name: "Personal Knowledge Assistant"
+  version: "0.1.0"
+
+storage:
+  vector_db_path: "./data/chroma.db"
+  metadata_db_path: "./data/metadata.db"
+  conversation_db_path: "./data/conversations.db"
+  task_root: "./tasks"
+  kb_root: "./kb"
+  wiki_root: "./wiki"
+  data_root: "./data"
+  auto_wiki_write: false
+
+models:
+  analysis:
+    provider: "ollama"
+    model: "mistral"
+    tier: "fast"
+
+  synthesis:
+    provider: "ollama"
+    model: "neural-chat"
+    tier: "standard"
+
+  vision:
+    provider: "google"
+    model: "vision-api"
+    tier: "complex"
+
+  speech:
+    provider: "ollama"
+    model: "neural-chat"
+    tier: "complex"
+
+  video:
+    provider: "google"
+    model: "video-api"
+    tier: "complex"
+
+  intent_detection:
+    provider: "ollama"
+    model: "mistral"
+    tier: "simple"
+  
+  summarization:
+    provider: "ollama"
+    model: "neural-chat"
+    tier: "standard"
+  
+  ocr:
+    provider: "google"
+    model: "vision-api"
+    tier: "complex"
+
+locale:
+  country: "CA"
+  province: "ON"
+  language: "en"
+  currency: "CAD"
+
+search:
+  top_k: 10
+  min_score: 0.3
+
+# ── Skills ──────────────────────────────────────────────────────────────────
+skills:
+  web_search:
+    enabled: true
+    engine: "duckduckgo"          # duckduckgo | google | bing
+    engines:
+      duckduckgo: {}              # no config needed
+      google:
+        api_key: ""               # set via env or paste here
+        cx: ""                    # Custom Search Engine ID
+      bing:
+        api_key: ""               # Azure Bing Search v7 key
+    locale_aware: true            # append city/province/country to queries
+    max_results: 5
+    timeout: 10
+
+# ── Web Server ──────────────────────────────────────────────────────────────
+web_server:
+  host: "127.0.0.1"
+  port: 8765
+  api_key: ""                    # set via env CORA_API_KEY or paste here; empty = no auth
+  max_body_bytes: 4194304        # 4 MB
+  rate_limit: 30                 # requests per window
+  rate_window: 60                # seconds
+
+# ── Data Retention ──────────────────────────────────────────────────────────
+data_retention:
+  conversation_days: 0           # 0 = keep forever
+  task_log_days: 90
+
+# ── Conversion Handlers ─────────────────────────────────────────────────────
+# Each entry maps an (input_type → output_type) pair to a handler.
+# Set `enabled: false` to disable a built-in handler without removing it.
+conversions:
+  html_to_md:
+    input: "html"
+    output: "markdown"
+    enabled: true
+  # Future examples:
+  # pdf_to_md:
+  #   input: "pdf"
+  #   output: "markdown"
+  #   enabled: true
+  # mp3_tags:
+  #   input: "audio"
+  #   output: "mp3_tags"
+  #   enabled: false
+
+# ── Plugins (source connectors & file-type handlers) ────────────────────────
+# Global plugin configuration.  Per-instance overrides live in plugins.json.
+plugins:
+  onenote:
+    clean_html: true
+    extract_path_metadata: true
+  # Future:
+  # obsidian:
+  #   vault_path: ""
+  # pdf:
+  #   ocr_enabled: false
+  

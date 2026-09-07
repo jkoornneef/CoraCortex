@@ -12,7 +12,7 @@ normalization).
 
 import re
 from bs4 import BeautifulSoup, Tag, NavigableString
-from src.ingestion.html_to_md import html_to_markdown
+from src.ingestion.conversion import convert, ContentType
 
 
 class OneNoteHTMLCleaner:
@@ -62,7 +62,7 @@ class OneNoteHTMLCleaner:
                 # block tag we'll process (avoid double-conversion)
                 if not any(parent.name in self._BLOCK_TAGS for parent in tag.parents):
                     raw_html = str(tag)
-                    converted = html_to_markdown(raw_html).strip()
+                    converted = convert(ContentType.HTML, ContentType.MARKDOWN, raw_html).strip()
                     tag.replace_with(f"\n\n{converted}\n\n")
 
         return str(soup)
@@ -72,7 +72,7 @@ class OneNoteHTMLCleaner:
         soup = BeautifulSoup(text, "html.parser")
         for tag in soup.find_all(self._INLINE_TAGS):
             raw_html = str(tag)
-            converted = html_to_markdown(raw_html).strip()
+            converted = convert(ContentType.HTML, ContentType.MARKDOWN, raw_html).strip()
             tag.replace_with(converted)
         return str(soup)
 

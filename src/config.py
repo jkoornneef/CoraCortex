@@ -55,6 +55,23 @@ class DataRetentionConfig:
     conversation_days: int = 0                 # 0 = keep forever
     task_log_days: int = 90
 
+
+@dataclass
+class ConversionHandlerConfig:
+    """Configuration for a single conversion handler."""
+    input_type: str = ""
+    output_type: str = ""
+    enabled: bool = True
+
+
+@dataclass
+class PluginGlobalConfig:
+    """Global default settings for a plugin type (e.g. onenote, pdf)."""
+    clean_html: bool = True
+    extract_path_metadata: bool = True
+    ocr_enabled: bool = False
+    # Extensible — add fields as new plugin types need global config.
+
 @dataclass
 class AppConfig:
     kb_root: Path = Path("./kb")
@@ -71,6 +88,8 @@ class AppConfig:
     web_search: WebSearchConfig = None
     web_server: WebServerConfig = None
     data_retention: DataRetentionConfig = None
+    conversions: dict[str, ConversionHandlerConfig] = None
+    plugin_defaults: dict[str, PluginGlobalConfig] = None
     
     def __post_init__(self):
         if self.locale is None:
@@ -89,17 +108,30 @@ class AppConfig:
             self.web_server = WebServerConfig()
         if self.data_retention is None:
             self.data_retention = DataRetentionConfig()
+        if self.conversions is None:
+            self.conversions = {}
+        if self.plugin_defaults is None:
+            self.plugin_defaults = {}
     
     @classmethod
-    def from_file(cls, config_path: str = "./config/app.yaml") -> "AppConfig":
-        """Load config from YAML file"""
+    def from_file(cls, config_path: str = None) -> "AppConfig":
+        """Load config from YAML file.
+
+        Searches for the config file in this order:
+        1. Explicit ``config_path`` argument
+        2. ``CORA_CONFIG`` environment variable
+        3. ``./config/app.yaml`` (project root)
+        4. ``~/.coracortex/app.yaml`` (user home)
+        5. Fall back to defaults
+        """
         
-        config_path = Path(config_path)
-        if not config_path.exists():
-            print(f"Config not found, using defaults: {config_path}")
+        resolved = _resolve_config_path(config_path)
+        if resolved is None:
+            print("No config file found; using defaults.")
             return cls()
         
-        with open(config_path, 'r') as f:
+        print(f"Loading config from: {resolved}")
+        with open(resolved, 'r') as f:
             data = yaml.safe_load(f)
         
         storage = data.get("storage", {})
@@ -109,6 +141,8 @@ class AppConfig:
         web_search_data = skills_data.get("web_search", {})
         web_server_data = data.get("web_server", {})
         retention_data = data.get("data_retention", {})
+        conversions_data = data.get("conversions", {})
+        plugins_data = data.get("plugins", {})
 
         def route(name: str, *legacy_names: str) -> ModelRoute:
             values = models.get(name)
@@ -172,6 +206,22 @@ class AppConfig:
                 conversation_days=retention_data.get("conversation_days", 0),
                 task_log_days=retention_data.get("task_log_days", 90),
             ),
+            conversions={
+                name: ConversionHandlerConfig(
+                    input_type=cfg.get("input", ""),
+                    output_type=cfg.get("output", ""),
+                    enabled=cfg.get("enabled", True),
+                )
+                for name, cfg in conversions_data.items()
+            },
+            plugin_defaults={
+                name: PluginGlobalConfig(
+                    clean_html=cfg.get("clean_html", True),
+                    extract_path_metadata=cfg.get("extract_path_metadata", True),
+                    ocr_enabled=cfg.get("ocr_enabled", False),
+                )
+                for name, cfg in plugins_data.items()
+            },
         )
     
     def ensure_directories(self):
@@ -188,6 +238,35 @@ def _env_bool(name: str, default: bool) -> bool:
     if value is None:
         return default
     return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _resolve_config_path(explicit: str = None) -> Path | None:
+    """Find the config file by searching multiple locations.
+
+    Order:
+    1. Explicit path (from argument or ``CORA_CONFIG`` env var)
+    2. ``./config/app.yaml`` (project root)
+    3. ``~/.coracortex/app.yaml`` (user home)
+    """
+    # 1. Explicit / env var
+    candidate = explicit or os.getenv("CORA_CONFIG")
+    if candidate:
+        p = Path(candidate)
+        if p.exists():
+            return p
+        return None  # explicit path specified but not found
+
+    # 2. Project root
+    project_root = Path("./config/app.yaml")
+    if project_root.exists():
+        return project_root
+
+    # 3. User home
+    home_config = Path.home() / ".coracortex" / "app.yaml"
+    if home_config.exists():
+        return home_config
+
+    return None
 
 
 def _env_or(data: dict, key: str, env_name: str, default: str) -> str:
