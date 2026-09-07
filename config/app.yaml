@@ -3,6 +3,7 @@
 app:
   name: "Personal Knowledge Assistant"
   version: "0.1.0"
+  logging_level: "INFO"  # DEBUG | INFO | WARNING | ERROR | CRITICAL
 
 storage:
   vector_db_path: "./data/chroma.db"

@@ -82,6 +82,7 @@ class AppConfig:
     conversation_db_path: Path = Path("./data/conversations.db")
     task_root: Path = Path("./tasks")
     auto_wiki_write: bool = False
+    logging_level: str = "INFO"
     
     locale: LocaleConfig = None
     model_routes: dict[str, ModelRoute] = None
@@ -134,6 +135,7 @@ class AppConfig:
         with open(resolved, 'r') as f:
             data = yaml.safe_load(f)
         
+        app_data = data.get("app", {})
         storage = data.get("storage", {})
         locale_data = data.get("locale", {})
         models = data.get("models", {})
@@ -173,6 +175,7 @@ class AppConfig:
                 "CORA_AUTO_WIKI_WRITE",
                 bool(storage.get("auto_wiki_write", False)),
             ),
+            logging_level=app_data.get("logging_level", "INFO"),
             locale=LocaleConfig(
                 country=locale_data.get("country", "CA"),
                 province=locale_data.get("province", "ON"),

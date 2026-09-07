@@ -4,7 +4,7 @@ from pathlib import Path
 import json
 import logging
 import gradio as gr
-from src.banner import print_startup_banner
+from src.banner import print_startup_banner, print_shutdown_banner
 from src.config import AppConfig, LocaleConfig
 from src.logging_config import setup_logging
 from src.core.registry import AppRegistry
@@ -251,7 +251,7 @@ class PersonalAssistant:
 config = AppConfig.from_file()
 config.ensure_directories()
 
-setup_logging(level="INFO")
+setup_logging(level=config.logging_level)
 
 assistant = PersonalAssistant(config)
 
@@ -422,6 +422,7 @@ if __name__ == "__main__":
     def _shutdown_handler(signum, frame):
         signame = signal.Signals(signum).name
         logger.info("Received %s — initiating graceful shutdown", signame)
+        print_shutdown_banner()
         assistant.close()
         sys.exit(0)
 
