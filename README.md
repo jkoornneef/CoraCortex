@@ -119,20 +119,20 @@ The system uses a **dual-instance architecture** that supports two modes:
   whitelisted senders directly to the conversation (no subject trigger needed).
 
 ```
-                          ┌──────────────────────────┐
-                          │   app.yaml config        │
-                          │   email.account: (shared) │
-                          │   email.ingest: (override) │
-                          │   email.chat: (override)  │
-                          └─────────┬────────────────┘
+                        ┌──────────────────────────┐
+                        │ app.yaml config          │
+                        │ email.account: (shared)  │
+                        │ email.ingest: (override) │
+                        │ email.chat: (override)   │
+                        └───────────┬──────────────┘
                                     │
                ┌────────────────────┴────────────────────┐
                │                                         │
-        ┌──────▼──────┐                          ┌───────▼──────┐
-        │ Ingest IMAP  │                          │ Chat IMAP    │
-        │ IDLE Service │                          │ IDLE Service │
-        │ (always)     │                          │ (dual mode)  │
-        └──────┬───────┘                          └───────┬──────┘
+        ┌──────▼───────┐                         ┌───────▼──────┐
+        │ Ingest IMAP  │                         │ Chat IMAP    │
+        │ IDLE Service │                         │ IDLE Service │
+        │ (always)     │                         │ (dual mode)  │
+        └──────┬───────┘                         └───────┬──────┘
                │                                         │
                ├─► Save to cache (.eml)                  ├─► Whitelist check
                │                                         │
