@@ -109,7 +109,7 @@ promotion still require additional implementation.
 * \[x] Durable web chat conversation state.
 * \[x] Scheduled rescans.
 * \[x] Operational hardening: logging, health checks, authorization, rate limits, retries, task locking, and data retention.
-* \[ ] Web search integration.
+* \[x] Web search integration.
 * \[ ] Real vision/audio/video handlers.
 * \[ ] Email chat integration.
 * \[ ] Automatic wiki promotion.

@@ -6,9 +6,9 @@ def print_startup_banner():
     RESET = "\033[0m"
 
     banner = rf"""{GREEN}{BOLD}
-  ___  ___   ___  ___     ___  ___   ___ ___  ___      
- |    |   | |__/ |___|   |    |   | |__/  |  |___ \ /  
- |___ |___| |  \ |   |   |___ |___| |  \  |  |___ / \  {RESET}
+  ___   ___   ___  ___        ___  ___   ___  ___   ___
+ |     |   | |__/ |___|      |    |   | |__/   |   |___  \ /  
+ |___  |___| |  \ |   |      |___ |___| |  \   |   |___  / \  {RESET}
     """
     print(banner)
     print(rf"""{GREEN}{DIM} > CORA_CORTEX_SYS_INIT: OK""")
@@ -23,10 +23,10 @@ def print_shutdown_banner():
     BOLD = "\033[1m"
     RESET = "\033[0m"
 
-    banner = rf"""{AMBER}{BOLD}
-  ___  ___   ___  ___     ___  ___   ___ ___  ___      
- |    |   | |__/ |___|   |    |   | |__/  |  |___ \ /  
- |___ |___| |  \ |   |   |___ |___| |  \  |  |___ / \  {RESET}
+    banner = rf"""{AMBER}
+  ___   ___   ___  ___        ___  ___   ___  ___   ___
+ |     |   | |__/ |___|      |    |   | |__/   |   |___  \ /  
+ |___  |___| |  \ |   |      |___ |___| |  \   |   |___  / \  {RESET}
     """
     print(banner)
     print(rf"""{AMBER}{DIM} > CORA_CORTEX_SYS_SHUTDOWN: OK{RESET}""")
