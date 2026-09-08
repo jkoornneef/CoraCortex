@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Dict, Optional
 from src.plugins.base import DocumentPlugin
 from src.plugins.onenote.plugin import OneNotePlugin
+from src.plugins.email.plugin import EmailPlugin
 import json
 
 class PluginRegistry:
@@ -13,6 +14,7 @@ class PluginRegistry:
     
     BUILT_IN_PLUGINS = {
         "onenote": OneNotePlugin,
+        "email": EmailPlugin,
         # "obsidian": ObsidianPlugin,  # Later
         # "google_workspace": GoogleWorkspacePlugin,  # Later
     }

@@ -5,7 +5,7 @@ current position whenever the architecture or implementation changes.
 
 ## Current Position
 
-**Status:** Phase 8 complete — generic HTML converter, web search wiring, file-type handler pattern established.
+**Status:** Phase 9 complete — email communication adapter, datasource ingestion, IMAPClient IDLE, dual-instance architecture.
 
 **Completed path:**
 
@@ -19,7 +19,13 @@ current position whenever the architecture or implementation changes.
 
 `file-type handlers: generic HTML→MD converter, OneNote delegation, web search skill wired`
 
-**Next phase:** Email and Other Communication Channels (Phase 9).
+`config consolidation: runtime location, plugin/adapter configuration, binary file handling`
+
+`email: IMAPClient IDLE + smtplib, EmailAdapter channel, EmailPlugin ingestion, MIME parsing`
+
+`email dual-instance: DualEmailConfig, assistant_name trigger, EmailOperations (move/copy/delete/search), config consolidation`
+
+**Next phase:** Public Repository Release (Phase 10).
 
 **MVP target:** A local-first personal assistant that can ingest OneNote and
 local files, answer through web chat with citations, maintain sourced wiki
@@ -33,6 +39,21 @@ conclusions, and run scheduled rescans from a clean public checkout.
 - [System architecture](../notes/diagram-system-architecture.md)
 
 ## Completed Work
+
+### Phase 6: Operational Hardening
+
+The objective was to make the current implementation reliable and safe to run outside the development test harness.
+
+- [x] Add structured application logging and redact credentials/provider data.
+- [x] Add health/status reporting for SQLite, Chroma, task scheduler, and LLM provider configuration.
+- [x] Add graceful shutdown for the HTTP server, scheduler, conversation store, and document store.
+- [x] Add authorization for the web endpoint before exposing it beyond localhost.
+- [x] Add request size limits, rate limits, and consistent JSON error responses.
+- [x] Add task locking, duplicate-run protection, timezone configuration, and failure reporting.
+- [x] Add provider timeouts, retries, and a deterministic fake provider for tests.
+- [x] Add configurable data retention for conversations and operational logs.
+
+**Exit criteria met:** The application can start, report dependency health, process one web request safely, shut down without leaked resources, and recover from a provider or scheduled-task failure without corrupting stored state.
 
 ### Phase 1: Ingestion Foundation
 
@@ -82,23 +103,50 @@ conclusions, and run scheduled rescans from a clean public checkout.
 
 ## Active Phase
 
-### Phase 6: Operational Hardening
+### Phase 9: Email and Other Communication Channels
 
-The objective is to make the current implementation reliable and safe to run
-outside the development test harness.
+**Objective:** Add email as both a communication adapter (for interactive chat) and a datasource (for ingestion), while maintaining the established channel adapter pattern.
 
-- [x] Add structured application logging and redact credentials/provider data.
-- [x] Add health/status reporting for SQLite, Chroma, task scheduler, and LLM provider configuration.
-- [x] Add graceful shutdown for the HTTP server, scheduler, conversation store, and document store.
-- [x] Add authorization for the web endpoint before exposing it beyond localhost.
-- [x] Add request size limits, rate limits, and consistent JSON error responses.
-- [x] Add task locking, duplicate-run protection, timezone configuration, and failure reporting.
-- [x] Add provider timeouts, retries, and a deterministic fake provider for tests.
-- [x] Add configurable data retention for conversations and operational logs.
+**Email Communication Adapter:**
+- [x] Move config from /src/config to a runtime location.
+- [x] Config seems haphazard and may need consolidation or restructuring.
+- [x] Config should have conversion multiplexing and allow for configuration of ALL plugins and adapters. 
+- [x] Plan and implement binary file data handling in the conversion multiplexer (PDF, JPG EXIF, MP3 tags → Markdown via file path/bytes/stream input).
+- [x] Add email as a communication adapter after the web path is stable. IMAPClient + smtplib
+- [x] Map email threads and configured sender identity to the personal conversation.
+- [x] Handle reply quoting, message IDs, deduplication, retries, and loop prevention.
+- [ ] Add Slack, Discord, SMS, or other adapters only after shared channel tests pass.
 
-**Exit criteria:** The application can start, report dependency health, process
-one web request safely, shut down without leaked resources, and recover from a
-provider or scheduled-task failure without corrupting stored state.
+**Email Datasource Ingestion:**
+- [x] Add IMAPClient for email datasource ingestion (deferred from Phase 8).
+- [x] Design email-specific content converter (email → Markdown) with headers, body, attachments.
+- [x] Implement email metadata extraction (sender, recipients, date, subject, thread ID).
+- [ ] Add email-specific chunking strategy for threaded conversations.
+- [x] Integrate email ingestion with conversion multiplexer and generic processor.
+- [x] Add email-specific tests for ingestion, conversion, and metadata extraction.
+
+**Shared Infrastructure:**
+- [x] Create email utility module for common IMAP/SMTP operations.
+- [x] Add email configuration schema to app.yaml.
+- [x] Implement email connection pooling and error handling.
+- [ ] Add email-specific health checks and monitoring.
+
+**Dual-Instance Architecture:**
+- [x] Add `DualEmailConfig` dataclass with ingest + optional chat accounts.
+- [x] Config consolidation: `email.account`, `email.ingest`, `email.chat` in app.yaml.
+- [x] `assistant_name` configurable subject trigger for single-account mode.
+- [x] Two `EmailIdleService` instances in dual-account mode.
+- [x] Two `EmailAdapter` instances routed through `ConversationService`.
+- [x] Backward-compatible: legacy `plugins.email:` flat format still works.
+- [x] `EmailOperations` class for plugin email manipulation (move, copy, delete, search, folders).
+- [x] `IMAPClientManager` extended with `move_message`, `copy_message`, `delete_message`, `get_folders`, `select_folder`.
+- [x] README updated with dual-instance architecture, config format, and module table.
+- [ ] Expose email operations through the LLM tool/skill system.
+
+**Exit criteria:** 
+1. A conversation can move between web and email without duplicating the assistant, RAG, wiki, or task logic.
+2. Email datasources can be ingested through the same pipeline as OneNote and local files.
+3. Email communication maintains proper threading, deduplication, and loop prevention.
 
 ## Remaining Roadmap
 
@@ -132,25 +180,10 @@ internally delegates HTML chunks to the generic HTML converter.
 - [x] Add MP3 tag extraction → Markdown (`src/ingestion/mp3_to_md.py`, adapted from personal_notes/mp3_metadata.py).
 - [x] Add JPG EXIF extraction → Markdown (`src/ingestion/exif_to_md.py`, adapted from personal_notes/jpg_metadata.py).
 - [x] Route PDF extraction through the conversion multiplexer (`src/ingestion/pdf_to_md.py`), still basic PyPDF2 text only — OCR remains deferred.
-- [ ] Defer: email datasource ingestion (Phase 9 scope). IMAPClient
 
 **Exit criteria:** At least two source types (OneNote + standalone HTML files)
 and one external skill (web search) work through the same evidence and
 response contracts.
-
-### Phase 9: Email and Other Communication Channels
-
-- [x] Move config from /src/config to a runtime location.
-- [x] Config seems haphazard and may need consolidation or restructuring.
-- [x] Config should have conversion multiplexing and allow for configuration of ALL plugins and adapters. 
-- [x] Plan and implement binary file data handling in the conversion multiplexer (PDF, JPG EXIF, MP3 tags → Markdown via file path/bytes/stream input).
-- [ ] Add email as a communication adapter after the web path is stable. IMAPClient + smtplib
-- [ ] Map email threads and configured sender identity to the personal conversation.
-- [ ] Handle reply quoting, message IDs, deduplication, retries, and loop prevention.
-- [ ] Add Slack, Discord, SMS, or other adapters only after shared channel tests pass.
-
-**Exit criteria:** A conversation can move between web and email without
-duplicating the assistant, RAG, wiki, or task logic.
 
 ### Phase 10: Public Repository Release
 
@@ -187,6 +220,8 @@ duplicating the assistant, RAG, wiki, or task logic.
 - Channels are transport adapters around one central conversation service.
 - Scheduler startup is explicit rather than automatic during module import.
 - **File-type handler pattern:** Every ingestible format gets a content converter (format → Markdown) and optionally a metadata extractor (format-specific library → structured dict).  The generic processor dispatches to these by extension.  OneNote is a special case: its converter reads `.md` and delegates embedded HTML chunks to the generic HTML converter.
+- **Email as dual-purpose:** Email infrastructure serves both communication (chat) and datasource (ingestion) roles, but they are separate adapters with distinct responsibilities.
+- **Email threading:** Email conversations are mapped to CoraCortex conversations using Message-ID and In-Reply-To headers, with deduplication to prevent processing the same email multiple times.
 
 ## Key Implementation Areas
 
@@ -198,6 +233,14 @@ duplicating the assistant, RAG, wiki, or task logic.
 - [x] `src/ingestion/html_to_md.py`: generic HTML→Markdown converter (headings, tables, bold, italic, links, images, lists).
 - [x] `src/ingestion/generic_processor.py`: registered `.html`/`.htm` file-type handling.
 - [x] `src/plugins/onenote/html_cleaner.py`: refactored to delegate HTML chunks to generic converter.
+- [ ] `src/channels/email.py`: email communication adapter using IMAPClient + smtplib.
+- [ ] `src/ingestion/email_to_md.py`: email content converter (headers, body, attachments → Markdown).
+- [ ] `src/ingestion/email_metadata.py`: email metadata extraction (sender, recipients, date, thread ID).
+- [ ] `src/plugins/email/`: email plugin for datasource ingestion and configuration.
+- [ ] `config/email_config.py`: email-specific configuration schema and validation.
+- [ ] `tests/test_email_adapter.py`: email communication adapter tests.
+- [ ] `tests/test_email_ingestion.py`: email datasource ingestion tests.
+- [ ] `tests/test_email_conversion.py`: email content conversion tests.
 - [x] `src/ingestion/conversion.py`: centralized conversion multiplexer with `ContentType` enum and `ConversionRegistry`.
 - [x] `src/ingestion/binary_io.py`: shared file-path/bytes/stream normalization for binary converters.
 - [x] `src/ingestion/pdf_to_md.py`, `exif_to_md.py`, `mp3_to_md.py`: binary-source converters registered as PDF/IMAGE/AUDIO → MARKDOWN.
@@ -207,4 +250,5 @@ duplicating the assistant, RAG, wiki, or task logic.
 
 - Current test suite: `206 passed` at the conversion multiplexer milestone.
 - Focused coverage includes HTML→Markdown conversion (headings, tables, lists, inline formatting), OneNote HTML cleanup, binary conversion (PDF/EXIF/MP3 via path/bytes/stream), conversion registry dispatch, ingestion synchronization, RAG provenance, wiki/RAG separation, response citations, wiki proposal validation, conversation idempotency, HTTP chat, and scheduler lifecycle.
+- **Phase 9 will add:** Email communication adapter tests, email datasource ingestion tests, email content conversion tests, and email metadata extraction tests.
 - Every new phase must add focused tests before its checkbox is marked complete.

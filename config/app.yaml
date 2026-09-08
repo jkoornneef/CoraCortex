@@ -120,6 +120,49 @@ plugins:
   onenote:
     clean_html: true
     extract_path_metadata: true
+
+# ── Email Accounts ─────────────────────────────────────────────────────────
+# Two-instance architecture: separate ingest and chat accounts,
+# or single-account mode (omit chat to use ingest for both).
+email:
+  assistant_name: "Cora"            # subject trigger when single-account
+  account:
+    cache_path: "./data/email_cache"
+    mailbox: "INBOX"
+    source_type: "email"
+    # IMAP (receiving) — credentials via env vars or set here
+    imap_host: ""
+    imap_port: 993
+    imap_username: ""
+    imap_password: ""              # prefer env CORA_IMAP_PASSWORD
+    imap_use_ssl: true
+    imap_idle_timeout: 1740
+    # SMTP (sending) — used by chat adapter for replies
+    smtp_host: ""
+    smtp_port: 587
+    smtp_username: ""
+    smtp_password: ""              # prefer env CORA_SMTP_PASSWORD
+    smtp_use_tls: true
+
+  # Ingestion account — reads emails for RAG corpus.
+  # Inherits from account.; override fields here as needed.
+  ingest:
+    # All account fields inherit from account. above
+    # Override specific fields if ingest uses a different account:
+    # imap_host: "imap.gmail.com"
+    # imap_username: "you@example.com"
+
+  # Chat account (optional) — omit entirely to use ingest account for both.
+  # When present, ALL whitelisted senders route to chat (no subject trigger needed).
+  chat:
+    whitelist:
+      - "you@example.com"     # home
+      - "you@example.com"             # work
+      - "you@example.com"            # personal gmail
+    # Uncomment to override account settings for a separate chat mailbox:
+    # imap_host: "imap.gmail.com"
+    # imap_username: "you@example.com"
+    # smtp_host: "smtp.gmail.com"
   # Future:
   # obsidian:
   #   vault_path: ""

@@ -56,6 +56,7 @@ class ContentType(str, Enum):
     VIDEO = "video"
     EXIF = "exif"          # structured metadata extracted from images
     MP3_TAGS = "mp3_tags"  # structured metadata extracted from audio
+    EMAIL = "email"        # RFC 5322 email messages
     # Extensible — add new types as file-type handlers are added.
 
 
@@ -217,6 +218,14 @@ def register_defaults() -> None:
             output_type=ContentType.MARKDOWN,
             handler=mp3_tags_to_markdown,
             name="mp3_tags_to_md",
+        )
+    if not registry.has(ContentType.EMAIL, ContentType.MARKDOWN):
+        from src.ingestion.email_to_md import email_to_markdown
+        registry.register(
+            input_type=ContentType.EMAIL,
+            output_type=ContentType.MARKDOWN,
+            handler=email_to_markdown,
+            name="email_to_md",
         )
 
 

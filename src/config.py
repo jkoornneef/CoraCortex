@@ -1,6 +1,6 @@
 # src/config.py (updated)
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 import os
 from pathlib import Path
@@ -57,6 +57,58 @@ class DataRetentionConfig:
 
 
 @dataclass
+class EmailConfig:
+    """Configuration for a single email account.
+
+    Same-account mode: set both ingestion and chat on the same IMAP account.
+    Chat messages are identified by sender whitelist + subject trigger pattern.
+    Messages not matching chat criteria are treated as ingestion data.
+    """
+    cache_path: str = "./data/email_cache"     # path to cached .eml files
+    mailbox: str = "INBOX"                     # mailbox to monitor
+    source_type: str = "email"                 # source type label
+    imap_host: str = ""                        # IMAP server host
+    imap_port: int = 993                       # IMAP server port
+    imap_username: str = ""                    # IMAP username
+    imap_password: str = ""                    # IMAP password (use env CORA_IMAP_PASSWORD)
+    imap_use_ssl: bool = True                  # use SSL for IMAP
+    imap_idle_timeout: int = 1740              # IDLE timeout in seconds (29 min, IMAP max is 30)
+    smtp_host: str = ""                        # SMTP server host
+    smtp_port: int = 587                       # SMTP server port
+    smtp_username: str = ""                    # SMTP username
+    smtp_password: str = ""                    # SMTP password (use env CORA_SMTP_PASSWORD)
+    smtp_use_tls: bool = True                  # use TLS for SMTP
+    sync_interval: int = 300                   # seconds between email syncs
+    max_message_size: int = 5242880            # 5 MB max message size
+    auto_sync: bool = False                    # enable automatic email sync
+    # Chat routing
+    whitelist: list[str] = field(default_factory=list)  # allowed chat senders
+    trigger_pattern: str = ""                  # subject must contain this (case-insensitive) to route to chat
+
+
+@dataclass
+class DualEmailConfig:
+    """Configuration for the dual-instance email architecture.
+
+    Two-instance mode: separate ingest and chat accounts on different
+    IMAP servers. When chat is None, ingest handles both ingestion and
+    chat. When chat is present, ingest handles only ingestion and chat
+    handles chat messages from whitelisted senders.
+
+    Same-account mode: only ingest is populated, with whitelist for
+    chat routing (triggered by assistant_name in subject).
+    """
+    assistant_name: str = "Cora"
+    ingest: EmailConfig = field(default_factory=EmailConfig)
+    chat: EmailConfig | None = None
+
+    @property
+    def is_dual_account(self) -> bool:
+        """True when chat runs on a separate IMAP account."""
+        return self.chat is not None and self.chat.imap_host != self.ingest.imap_host
+
+
+@dataclass
 class ConversionHandlerConfig:
     """Configuration for a single conversion handler."""
     input_type: str = ""
@@ -89,6 +141,8 @@ class AppConfig:
     web_search: WebSearchConfig = None
     web_server: WebServerConfig = None
     data_retention: DataRetentionConfig = None
+    email: EmailConfig = None
+    dual_email: DualEmailConfig | None = None
     conversions: dict[str, ConversionHandlerConfig] = None
     plugin_defaults: dict[str, PluginGlobalConfig] = None
     
@@ -109,10 +163,24 @@ class AppConfig:
             self.web_server = WebServerConfig()
         if self.data_retention is None:
             self.data_retention = DataRetentionConfig()
+        if self.email is None:
+            self.email = EmailConfig()
+        if self.dual_email is None:
+            self.dual_email = DualEmailConfig(ingest=self.email)
         if self.conversions is None:
             self.conversions = {}
         if self.plugin_defaults is None:
             self.plugin_defaults = {}
+
+    @property
+    def ingest_email(self) -> EmailConfig:
+        """Email config for the ingestion account."""
+        return self.dual_email.ingest
+
+    @property
+    def chat_email(self) -> EmailConfig:
+        """Email config for the chat account (falls back to ingest)."""
+        return self.dual_email.chat or self.dual_email.ingest
     
     @classmethod
     def from_file(cls, config_path: str = None) -> "AppConfig":
@@ -145,6 +213,8 @@ class AppConfig:
         retention_data = data.get("data_retention", {})
         conversions_data = data.get("conversions", {})
         plugins_data = data.get("plugins", {})
+        email_data = data.get("email", {}) or plugins_data.get("email", {})
+        dual_email = _resolve_dual_email(email_data)
 
         def route(name: str, *legacy_names: str) -> ModelRoute:
             values = models.get(name)
@@ -209,6 +279,8 @@ class AppConfig:
                 conversation_days=retention_data.get("conversation_days", 0),
                 task_log_days=retention_data.get("task_log_days", 90),
             ),
+            email=dual_email.ingest,
+            dual_email=dual_email,
             conversions={
                 name: ConversionHandlerConfig(
                     input_type=cfg.get("input", ""),
@@ -234,6 +306,11 @@ class AppConfig:
         self.wiki_root.mkdir(parents=True, exist_ok=True)
         self.task_root.mkdir(parents=True, exist_ok=True)
         Path("./config").mkdir(parents=True, exist_ok=True)
+        # Ensure email cache directories
+        if self.dual_email:
+            Path(self.dual_email.ingest.cache_path).mkdir(parents=True, exist_ok=True)
+            if self.dual_email.chat:
+                Path(self.dual_email.chat.cache_path).mkdir(parents=True, exist_ok=True)
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -279,5 +356,61 @@ def _env_or(data: dict, key: str, env_name: str, default: str) -> str:
         return str(value)
     env_val = os.getenv(env_name)
     return env_val if env_val is not None else default
+
+
+def _get_account_config(data: dict) -> EmailConfig:
+    """Build an EmailConfig from a YAML sub-section.
+
+    Handles both nested (``account:``, ``ingest:``, ``chat:``) and flat
+    (``plugins.email:``) config formats.
+    """
+    return EmailConfig(
+        cache_path=data.get("cache_path", "./data/email_cache"),
+        mailbox=data.get("mailbox", "INBOX"),
+        source_type=data.get("source_type", "email"),
+        imap_host=data.get("imap_host", ""),
+        imap_port=int(data.get("imap_port", 993)),
+        imap_username=data.get("imap_username", ""),
+        imap_password=_env_or(data, "imap_password", "CORA_IMAP_PASSWORD", ""),
+        imap_use_ssl=bool(data.get("imap_use_ssl", True)),
+        imap_idle_timeout=int(data.get("imap_idle_timeout", 1740)),
+        smtp_host=data.get("smtp_host", ""),
+        smtp_port=int(data.get("smtp_port", 587)),
+        smtp_username=data.get("smtp_username", ""),
+        smtp_password=_env_or(data, "smtp_password", "CORA_SMTP_PASSWORD", ""),
+        smtp_use_tls=bool(data.get("smtp_use_tls", True)),
+        whitelist=data.get("whitelist", []),
+        trigger_pattern=data.get("trigger_pattern", ""),
+    )
+
+
+def _resolve_dual_email(data: dict) -> DualEmailConfig:
+    """Resolve email config from YAML data.
+
+    Supports two formats:
+    1. Top-level ``email:`` with ``account:``, ``ingest:``, ``chat:``
+    2. Legacy ``plugins.email:`` (flat format)
+    """
+    assistant_name = data.get("assistant_name", "Cora")
+
+    # Nested format: email.account / email.ingest / email.chat
+    base_data = data.get("account", data)  # fallback: treat flat as shared account
+    ingest_data = data.get("ingest") or {}
+    chat_data = data.get("chat") or None
+
+    # Merge account + section overrides
+    merged_ingest = {**base_data, **ingest_data}
+    ingest_config = _get_account_config(merged_ingest)
+
+    chat_config = None
+    if chat_data is not None and isinstance(chat_data, dict):
+        merged_chat = {**base_data, **chat_data}
+        chat_config = _get_account_config(merged_chat)
+
+    return DualEmailConfig(
+        assistant_name=assistant_name,
+        ingest=ingest_config,
+        chat=chat_config,
+    )
 
         

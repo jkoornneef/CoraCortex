@@ -1,5 +1,8 @@
 # Idea Dump: Potential Implementations
 
+* Much of this ties into a calendar and todo system. See: notes\calendar-todo-system.md
+
+
 ## Travel Planning
 
 * Automate the process of gathering necessary information for a trip/meeting/event
@@ -141,3 +144,10 @@
 * What can I cook today is an example of a query that would not require the high trust model.
 * How are my investments performing is an example of a query that would require the medium-high trust model.
 * Processing your new passport number is an example of a query that would require the high trust model.
+
+## Coupons / Sales
+
+* Keep a record of available coupons and their expiration dates for easy reference.
+* Provide notifications and reminders for upcoming coupon expirations, both online and offline.
+* Most likely email link.  
+* "I got an email from Store X, remind me to pick up the eggs before they go off sale."

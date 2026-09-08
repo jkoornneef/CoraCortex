@@ -100,9 +100,96 @@ importing it into the knowledge base, and asking that prompt.*
 ![First knowledge-base test](notes/FirstTest.png)
 
 The current demo proves ingestion, RAG retrieval, mode-aware analysis, cited
-synthesis, durable conversation state, and scheduled rescan foundations. Web
-search, real vision/audio/video handlers, email chat, and automatic wiki
+synthesis, durable conversation state, scheduled rescans, and email
+communication. Web search, real vision/audio/video handlers, and automatic wiki
 promotion still require additional implementation.
+
+### Email Architecture
+
+CoraCortex supports email as both a **communication channel** (interactive chat)
+and a **datasource** (document ingestion), with shared MIME parsing utilities.
+
+The system uses a **dual-instance architecture** that supports two modes:
+
+- **Single-account mode:** One IMAP connection handles both ingestion and chat.
+  Chat messages are identified by sender whitelist + assistant name in the subject.
+  Everything else is ingested into the RAG corpus.
+- **Dual-account mode:** Separate ingest and chat IMAP connections. The ingest
+  account processes all incoming email for RAG. The chat account routes
+  whitelisted senders directly to the conversation (no subject trigger needed).
+
+```
+                          ┌──────────────────────────┐
+                          │   app.yaml config        │
+                          │   email.account: (shared) │
+                          │   email.ingest: (override) │
+                          │   email.chat: (override)  │
+                          └─────────┬────────────────┘
+                                    │
+               ┌────────────────────┴────────────────────┐
+               │                                         │
+        ┌──────▼──────┐                          ┌───────▼──────┐
+        │ Ingest IMAP  │                          │ Chat IMAP    │
+        │ IDLE Service │                          │ IDLE Service │
+        │ (always)     │                          │ (dual mode)  │
+        └──────┬───────┘                          └───────┬──────┘
+               │                                         │
+               ├─► Save to cache (.eml)                  ├─► Whitelist check
+               │                                         │
+               └─► EmailPlugin → RAG corpus              ├─► EmailAdapter → ConversationService
+                                                         │     → LLM response → smtplib reply
+                                                         │
+                                            (single mode: same IMAP, subject trigger)
+```
+
+**Key modules:**
+
+| Module | Purpose |
+|--------|---------|
+| `src/channels/email.py` | `EmailAdapter(ChannelAdapter)` — maps email to conversation service |
+| `src/channels/email_transport.py` | `IMAPClientManager` (persistent + IDLE + move/copy/delete) + smtplib sender |
+| `src/channels/email_idle.py` | `EmailIdleService` — push-based monitoring, routing, startup catch-up |
+| `src/mail/operations.py` | `EmailOperations` — high-level IMAP ops: search, move, copy, delete, folders |
+| `src/ingestion/email_utils.py` | Shared MIME parsing, header extraction, thread mapping |
+| `src/ingestion/email_to_md.py` | Email → Markdown converter |
+| `src/plugins/email/plugin.py` | `EmailPlugin(DocumentPlugin)` — ingest emails as RAG documents |
+
+**Email configuration** in `config/app.yaml`:
+
+```yaml
+email:
+  assistant_name: "Cora"            # subject trigger for single-account mode
+  account:                          # shared IMAP/SMTP defaults
+    cache_path: "./data/email_cache"
+    mailbox: "INBOX"
+    imap_host: ""                   # e.g. imap.gmail.com
+    imap_port: 993
+    imap_username: ""
+    imap_password: ""               # prefer env CORA_IMAP_PASSWORD
+    imap_use_ssl: true
+    smtp_host: ""                   # e.g. smtp.gmail.com
+    smtp_port: 587
+    smtp_username: ""
+    smtp_password: ""               # prefer env CORA_SMTP_PASSWORD
+    smtp_use_tls: true
+
+  ingest:                           # override fields for ingest account
+    # inherits from account.; set different imap_host for dual mode
+
+  chat:                             # omit = single-account mode
+    whitelist:                      # only these senders reach chat
+      - "you@example.com"
+    # set different imap_host for dual mode
+```
+
+**Design decisions:**
+- IMAPClient IDLE mode: server pushes notifications, no polling/scheduler
+- smtplib: stdlib for outbound email, no new dependency
+- Shared MIME parsing between ingestion and communication paths
+- Thread mapping via Message-ID / In-Reply-To / References headers
+- Dual-instance: separate IMAP connections when ingest and chat differ
+- Single-account: `assistant_name` in subject triggers chat routing
+- Plugin email manipulation: `EmailOperations` provides move/copy/delete/search
 
 ### MVP Progress
 
@@ -116,7 +203,10 @@ promotion still require additional implementation.
 * \[x] Scheduled rescans.
 * \[x] Operational hardening: logging, health checks, authorization, rate limits, retries, task locking, and data retention.
 * \[x] Web search integration.
+* \[x] Email communication adapter (IMAPClient IDLE + smtplib).
+* \[x] Email datasource ingestion (MIME parsing, EmailPlugin).
+* \[x] Dual-instance email architecture (separate ingest + chat accounts).
+* \[x] Email operations API (move, copy, delete, search, folders).
 * \[ ] Real vision/audio/video handlers.
-* \[ ] Email chat integration.
 * \[ ] Automatic wiki promotion.
 

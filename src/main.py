@@ -14,6 +14,9 @@ from src.query.analyzer import QueryAnalyzer
 from src.response.generator import ResponseGenerator
 from src.llm.model_router import ModelRouter
 from src.channels.web import WebChatAdapter
+from src.channels.email import EmailAdapter
+from src.channels.email_idle import EmailIdleService
+from src.mail.operations import EmailOperations
 from src.conversation import ConversationService, ConversationStore
 from src.scheduler import TaskScheduler
 from src.tasks import TaskStore
@@ -61,6 +64,43 @@ class PersonalAssistant:
         self.conversation_service = ConversationService(self.conversation_store, self._answer)
         self.web_chat = WebChatAdapter(self.conversation_service, profile_id="owner")
         self.registry.register_channel("web", self.web_chat)
+        
+        # Email channel adapter — ingest account (always present)
+        self.email_adapter = EmailAdapter(
+            self.conversation_service,
+            profile_id="owner",
+            config=config.ingest_email,
+        )
+        self.registry.register_channel("email", self.email_adapter)
+
+        # Email chat adapter — separate account when dual-account mode
+        if config.dual_email.is_dual_account:
+            self.email_chat_adapter = EmailAdapter(
+                self.conversation_service,
+                profile_id="owner",
+                config=config.chat_email,
+            )
+            self.registry.register_channel("email_chat", self.email_chat_adapter)
+        else:
+            self.email_chat_adapter = self.email_adapter  # same account
+
+        # Email IDLE service — ingest account (real-time push with startup catch-up)
+        self.email_idle = EmailIdleService(
+            config=config.ingest_email,
+            on_chat=lambda parsed, raw: self.email_chat_adapter.handle_inbound(parsed),
+            cache_path=config.ingest_email.cache_path,
+        )
+
+        # Email chat IDLE service — separate account only
+        if config.dual_email.is_dual_account:
+            self.email_chat_idle = EmailIdleService(
+                config=config.chat_email,
+                on_chat=lambda parsed, raw: self.email_chat_adapter.handle_inbound(parsed),
+                cache_path=config.chat_email.cache_path,
+            )
+        else:
+            self.email_chat_idle = None  # same account — chat is handled by ingest_idle
+        
         self.task_store = TaskStore(config.task_root)
         self.task_store.register_handler("rescan-directory", self._run_rescan_task)
         self.task_scheduler = TaskScheduler(self.task_store)
@@ -91,6 +131,16 @@ class PersonalAssistant:
         response = self._answer(query, history or [])
         self.chat_history.append({"query": query, "response": response})
         return response
+
+    @property
+    def email_operations(self) -> EmailOperations:
+        """Email operations API using the chat account config."""
+        return EmailOperations(self.config.chat_email)
+
+    @property
+    def ingest_email_operations(self) -> EmailOperations:
+        """Email operations API using the ingest account config."""
+        return EmailOperations(self.config.ingest_email)
 
     def handle_web_message(self, payload: dict) -> dict:
         """Handle a normalized web request through durable conversation state."""
@@ -165,6 +215,9 @@ class PersonalAssistant:
             return f"Wiki save failed: {exc}"
 
     def close(self) -> None:
+        self.email_idle.stop()
+        if self.email_chat_idle:
+            self.email_chat_idle.stop()
         self.task_scheduler.shutdown()
         self.conversation_store.close()
         self.doc_processor.close()
@@ -172,6 +225,28 @@ class PersonalAssistant:
     def start_scheduler(self) -> None:
         """Start scheduled tasks after application setup is complete."""
         self.task_scheduler.start()
+    
+    def start_email_idle(self) -> None:
+        """Start email IDLE services with startup catch-up.
+        
+        Starts the ingest account IDLE service (always) and the chat
+        account IDLE service (only in dual-account mode).
+        """
+        # Start ingest IDLE
+        if self.config.ingest_email and self.config.ingest_email.imap_host:
+            try:
+                self.email_idle.start()
+                logger.info("Email ingest IDLE service started")
+            except Exception as e:
+                logger.warning("Email ingest IDLE failed to start: %s", e)
+
+        # Start chat IDLE (dual-account mode only)
+        if self.email_chat_idle and self.config.chat_email and self.config.chat_email.imap_host:
+            try:
+                self.email_chat_idle.start()
+                logger.info("Email chat IDLE service started")
+            except Exception as e:
+                logger.warning("Email chat IDLE failed to start: %s", e)
 
     def sync_scheduler(self):
         """Synchronize task files with APScheduler without starting it."""
@@ -430,6 +505,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGINT, _shutdown_handler)
 
     try:
+        assistant.start_email_idle()
         demo.launch(share=False)
     except KeyboardInterrupt:
         logger.info("KeyboardInterrupt — shutting down")

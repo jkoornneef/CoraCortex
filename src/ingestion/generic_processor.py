@@ -280,6 +280,13 @@ class GenericDocumentProcessor:
             except Exception:
                 return f"[Audio: {file_path.name}]"
         
+        elif suffix in (".eml", ".msg"):
+            from src.ingestion.conversion import convert, ContentType
+            try:
+                return convert(ContentType.EMAIL, ContentType.MARKDOWN, file_path)
+            except Exception:
+                return f"[Email: {file_path.name}]"
+        
         else:
             # Try generic read
             try:
