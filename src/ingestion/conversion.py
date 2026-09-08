@@ -28,9 +28,16 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Callable, Protocol
+from typing import Protocol
+
+from src.ingestion.binary_io import FileInput
 
 logger = logging.getLogger(__name__)
+
+# A converter may receive decoded text (HTML, Markdown) or a binary source
+# (a file path, raw bytes, or an open binary stream) for formats like PDF,
+# images, and audio.
+ConversionInput = str | FileInput
 
 
 # ---------------------------------------------------------------------------
@@ -57,9 +64,15 @@ class ContentType(str, Enum):
 # ---------------------------------------------------------------------------
 
 class ConversionFn(Protocol):
-    """Any callable that converts raw data of one type to another."""
+    """Any callable that converts raw data of one type to another.
 
-    def __call__(self, data: str) -> str: ...
+    Text-based handlers (HTML→MD) accept ``str``. Binary-sourced handlers
+    (PDF, image EXIF, MP3 tags) accept ``ConversionInput`` — a path, raw
+    bytes, or an open binary stream — and normalize it internally via
+    :func:`src.ingestion.binary_io.to_stream`.
+    """
+
+    def __call__(self, data: ConversionInput) -> str: ...
 
 
 # ---------------------------------------------------------------------------
@@ -173,14 +186,37 @@ def register_defaults() -> None:
     multiple times — duplicate registrations are silently skipped.
     """
     from src.ingestion.html_to_md import html_to_markdown
+    from src.ingestion.pdf_to_md import pdf_to_markdown
+    from src.ingestion.exif_to_md import exif_to_markdown
+    from src.ingestion.mp3_to_md import mp3_tags_to_markdown
 
-    # Ensure we don't double-register
     if not registry.has(ContentType.HTML, ContentType.MARKDOWN):
         registry.register(
             input_type=ContentType.HTML,
             output_type=ContentType.MARKDOWN,
             handler=html_to_markdown,
             name="html_to_md",
+        )
+    if not registry.has(ContentType.PDF, ContentType.MARKDOWN):
+        registry.register(
+            input_type=ContentType.PDF,
+            output_type=ContentType.MARKDOWN,
+            handler=pdf_to_markdown,
+            name="pdf_to_md",
+        )
+    if not registry.has(ContentType.IMAGE, ContentType.MARKDOWN):
+        registry.register(
+            input_type=ContentType.IMAGE,
+            output_type=ContentType.MARKDOWN,
+            handler=exif_to_markdown,
+            name="exif_to_md",
+        )
+    if not registry.has(ContentType.AUDIO, ContentType.MARKDOWN):
+        registry.register(
+            input_type=ContentType.AUDIO,
+            output_type=ContentType.MARKDOWN,
+            handler=mp3_tags_to_markdown,
+            name="mp3_tags_to_md",
         )
 
 
@@ -191,7 +227,7 @@ def register_defaults() -> None:
 def convert(
     input_type: ContentType,
     output_type: ContentType,
-    data: str,
+    data: ConversionInput,
 ) -> str:
     """Convert *data* from *input_type* to *output_type*.
 
@@ -205,14 +241,16 @@ def convert(
     output_type:
         Target content type.
     data:
-        The raw content to convert.
+        The raw content to convert — decoded text for text-based
+        conversions (HTML→MD), or a file path / bytes / binary stream for
+        binary-sourced conversions (PDF, image, audio).
 
     Returns
     -------
     str
         The converted content.
     """
-    if input_type == output_type:
+    if input_type == output_type and isinstance(data, str):
         return data  # identity conversion — no work needed
 
     handler = registry.get(input_type, output_type)

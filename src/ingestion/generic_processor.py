@@ -259,21 +259,26 @@ class GenericDocumentProcessor:
                 return convert(ContentType.HTML, ContentType.MARKDOWN, f.read())
         
         elif suffix == ".pdf":
+            from src.ingestion.conversion import convert, ContentType
             try:
-                import PyPDF2
-                text = ""
-                with open(file_path, 'rb') as f:
-                    pdf_reader = PyPDF2.PdfReader(f)
-                    for page in pdf_reader.pages:
-                        text += page.extract_text() + "\n"
-                return text
-            except:
+                return convert(ContentType.PDF, ContentType.MARKDOWN, file_path)
+            except Exception:
                 return ""
         
-        elif suffix in [".png", ".jpg", ".jpeg"]:
-            # Defer to task router for OCR
-            # For now, just store as linked resource
-            return f"[Image: {file_path.name}]"
+        elif suffix in (".png", ".jpg", ".jpeg"):
+            from src.ingestion.conversion import convert, ContentType
+            try:
+                return convert(ContentType.IMAGE, ContentType.MARKDOWN, file_path)
+            except Exception:
+                # No EXIF data, corrupt image, etc. — keep a linked-resource placeholder
+                return f"[Image: {file_path.name}]"
+        
+        elif suffix == ".mp3":
+            from src.ingestion.conversion import convert, ContentType
+            try:
+                return convert(ContentType.AUDIO, ContentType.MARKDOWN, file_path)
+            except Exception:
+                return f"[Audio: {file_path.name}]"
         
         else:
             # Try generic read
@@ -334,7 +339,7 @@ class GenericDocumentProcessor:
     
     def _should_process(self, file_path: Path) -> bool:
         """Decide if file should be processed"""
-        supported = {'.md', '.txt', '.html', '.htm', '.pdf', '.png', '.jpg', '.jpeg'}
+        supported = {'.md', '.txt', '.html', '.htm', '.pdf', '.png', '.jpg', '.jpeg', '.mp3'}
         return file_path.suffix.lower() in supported
     
     def reprocess_document(self, file_path: Path, source_type: str):

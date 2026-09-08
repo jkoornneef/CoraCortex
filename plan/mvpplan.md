@@ -127,9 +127,12 @@ internally delegates HTML chunks to the generic HTML converter.
 - [x] Register the HTML converter as a file-type handler and wire it into the ingestion pipeline.
 - [x] Refactor OneNote's `html_cleaner.py` to delegate HTML chunks to the generic converter.
 - [x] Wire the web search skill into the orchestrator tool-calling path.
-- [ ] Defer: metadata extraction per file type (MP3 tags, JPG EXIF, etc.) to a future phase.
-- [ ] Defer: PDF/OCR beyond basic PyPDF2 text extraction.
-- [ ] Defer: email datasource ingestion (Phase 9 scope).
+- [x] Build a centralized conversion multiplexer (`convert(input_type, output_type, data)`) with a registry of `(input_type, output_type, enabled)` handlers.
+- [x] Widen the converter contract to accept file paths, bytes, and binary streams — not just decoded text — via `src/ingestion/binary_io.py`.
+- [x] Add MP3 tag extraction → Markdown (`src/ingestion/mp3_to_md.py`, adapted from personal_notes/mp3_metadata.py).
+- [x] Add JPG EXIF extraction → Markdown (`src/ingestion/exif_to_md.py`, adapted from personal_notes/jpg_metadata.py).
+- [x] Route PDF extraction through the conversion multiplexer (`src/ingestion/pdf_to_md.py`), still basic PyPDF2 text only — OCR remains deferred.
+- [ ] Defer: email datasource ingestion (Phase 9 scope). IMAPClient
 
 **Exit criteria:** At least two source types (OneNote + standalone HTML files)
 and one external skill (web search) work through the same evidence and
@@ -140,7 +143,8 @@ response contracts.
 - [x] Move config from /src/config to a runtime location.
 - [x] Config seems haphazard and may need consolidation or restructuring.
 - [x] Config should have conversion multiplexing and allow for configuration of ALL plugins and adapters. 
-- [ ] Add email as a communication adapter after the web path is stable.
+- [x] Plan and implement binary file data handling in the conversion multiplexer (PDF, JPG EXIF, MP3 tags → Markdown via file path/bytes/stream input).
+- [ ] Add email as a communication adapter after the web path is stable. IMAPClient + smtplib
 - [ ] Map email threads and configured sender identity to the personal conversation.
 - [ ] Handle reply quoting, message IDs, deduplication, retries, and loop prevention.
 - [ ] Add Slack, Discord, SMS, or other adapters only after shared channel tests pass.
@@ -194,10 +198,13 @@ duplicating the assistant, RAG, wiki, or task logic.
 - [x] `src/ingestion/html_to_md.py`: generic HTML→Markdown converter (headings, tables, bold, italic, links, images, lists).
 - [x] `src/ingestion/generic_processor.py`: registered `.html`/`.htm` file-type handling.
 - [x] `src/plugins/onenote/html_cleaner.py`: refactored to delegate HTML chunks to generic converter.
+- [x] `src/ingestion/conversion.py`: centralized conversion multiplexer with `ContentType` enum and `ConversionRegistry`.
+- [x] `src/ingestion/binary_io.py`: shared file-path/bytes/stream normalization for binary converters.
+- [x] `src/ingestion/pdf_to_md.py`, `exif_to_md.py`, `mp3_to_md.py`: binary-source converters registered as PDF/IMAGE/AUDIO → MARKDOWN.
 - [ ] `README.md` and `CONTRIBUTING.md`: public architecture and extension documentation.
 
 ## Verification Record
 
-- Current test suite: `149 passed` at the Phase 8 completion milestone.
-- Focused coverage includes HTML→Markdown conversion (headings, tables, lists, inline formatting), OneNote HTML cleanup, ingestion synchronization, RAG provenance, wiki/RAG separation, response citations, wiki proposal validation, conversation idempotency, HTTP chat, and scheduler lifecycle.
+- Current test suite: `206 passed` at the conversion multiplexer milestone.
+- Focused coverage includes HTML→Markdown conversion (headings, tables, lists, inline formatting), OneNote HTML cleanup, binary conversion (PDF/EXIF/MP3 via path/bytes/stream), conversion registry dispatch, ingestion synchronization, RAG provenance, wiki/RAG separation, response citations, wiki proposal validation, conversation idempotency, HTTP chat, and scheduler lifecycle.
 - Every new phase must add focused tests before its checkbox is marked complete.

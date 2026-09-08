@@ -137,11 +137,11 @@ class TestGlobalRegistry:
 class TestConvert:
     def test_raises_when_no_handler(self):
         with pytest.raises(ConversionError, match="No registered conversion"):
-            convert(ContentType.PDF, ContentType.MARKDOWN, "data")
+            convert(ContentType.VIDEO, ContentType.MARKDOWN, "data")
 
     def test_error_message_lists_available(self):
         with pytest.raises(ConversionError, match="html→markdown"):
-            convert(ContentType.PDF, ContentType.MARKDOWN, "data")
+            convert(ContentType.VIDEO, ContentType.MARKDOWN, "data")
 
     def test_dispatches_to_handler(self):
         reg = ConversionRegistry()
@@ -154,9 +154,9 @@ class TestConvert:
     def test_registered_handler_isolation(self):
         """Custom registrations on a fresh registry don't leak."""
         reg = ConversionRegistry()
-        reg.register(ContentType.PDF, ContentType.TEXT, lambda d: f"pdf:{d}")
-        # The global registry should not have PDF→TEXT
-        assert not registry.has(ContentType.PDF, ContentType.TEXT)
+        reg.register(ContentType.VIDEO, ContentType.TEXT, lambda d: f"video:{d}")
+        # The global registry should not have VIDEO→TEXT
+        assert not registry.has(ContentType.VIDEO, ContentType.TEXT)
 
 
 # ---------------------------------------------------------------------------
