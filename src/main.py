@@ -193,15 +193,37 @@ class PersonalAssistant:
             "answer": response,
             "evidence": search_results,
         }
-        if self.config.auto_wiki_write and search_results:
+
+        # --- Automatic wiki promotion ---
+        # Uses WikiAutoPromoteConfig for confidence gating and filtering.
+        # The legacy auto_wiki_write flag is preserved for backward compatibility.
+        should_auto_promote = (
+            self.config.auto_wiki_write
+            or self.config.wiki_auto_promote.enabled
+        )
+        if should_auto_promote and search_results:
             try:
                 proposal = self.response_generator.propose_wiki_write(
                     query, response, search_results
                 )
-                self.response_generator.persist_wiki_proposal(self.wiki_store, proposal)
+                if self._should_auto_promote(proposal):
+                    self.response_generator.persist_wiki_proposal(
+                        self.wiki_store, proposal
+                    )
+                    print(
+                        f"Wiki auto-promoted: {proposal.page_type}/{proposal.slug} "
+                        f"(confidence={proposal.confidence:.2f})"
+                    )
+                else:
+                    logger.debug(
+                        "Wiki proposal skipped: %s/%s (confidence=%.2f)",
+                        proposal.page_type,
+                        proposal.slug,
+                        proposal.confidence,
+                    )
             except (ValueError, TypeError, json.JSONDecodeError) as exc:
-                print(f"Automatic wiki write skipped: {exc}")
-        
+                logger.info("Automatic wiki write skipped: %s", exc)
+
         return response
 
     def promote_last_to_wiki(self) -> str:
@@ -218,6 +240,39 @@ class PersonalAssistant:
             return f"Saved wiki page: {page.relative_path}"
         except (ValueError, TypeError, json.JSONDecodeError) as exc:
             return f"Wiki save failed: {exc}"
+
+    def _should_auto_promote(self, proposal) -> bool:
+        """Decide whether a wiki proposal should be auto-promoted.
+
+        Checks the ``WikiAutoPromoteConfig`` for:
+        1. Confidence threshold — proposal must meet ``min_confidence``.
+        2. Page-type filter — if configured, proposal page_type must be in the list.
+        3. Tag filter — if configured, proposal must have at least one matching tag.
+
+        The legacy ``auto_wiki_write`` flag (backward compat) skips these
+        filters and promotes unconditionally (any confidence).
+        """
+        # Legacy flag: unconditional promotion (backward compat)
+        if self.config.auto_wiki_write and not self.config.wiki_auto_promote.enabled:
+            return True
+
+        cfg = self.config.wiki_auto_promote
+        if not cfg.enabled:
+            return False
+
+        # Confidence gate
+        if proposal.confidence < cfg.min_confidence:
+            return False
+
+        # Page-type filter (empty list = allow all)
+        if cfg.page_types and proposal.page_type not in cfg.page_types:
+            return False
+
+        # Tag filter (empty list = allow all)
+        if cfg.tags and not set(proposal.tags) & set(cfg.tags):
+            return False
+
+        return True
 
     def close(self) -> None:
         self.email_idle.stop()

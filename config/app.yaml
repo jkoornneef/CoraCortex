@@ -202,4 +202,14 @@ email:
   #   vault_path: ""
   # pdf:
   #   ocr_enabled: false
-  
+
+# ── Wiki ──────────────────────────────────────────────────────────────────
+wiki:
+  # Automatic wiki promotion: when enabled, high-confidence conclusions
+  # from grounded answers are automatically promoted to the wiki.
+  # Users can also always promote manually via the "Save to Wiki" button.
+  auto_promote:
+    enabled: false                 # master switch (also via CORA_WIKI_AUTO_PROMOTE=true)
+    min_confidence: 0.7            # minimum proposal confidence (0.0–1.0)
+    page_types: []                 # empty = all types; e.g. ["travel", "reference"]
+    tags: []                       # empty = all tags; e.g. ["important", "verified"]

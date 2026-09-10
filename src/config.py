@@ -50,6 +50,34 @@ class LLMProviderConfig:
             "api_key_env": self.api_key_env or "(none)",
         }
 
+
+@dataclass
+class WikiAutoPromoteConfig:
+    """Configuration for automatic wiki promotion.
+
+    When enabled, high-confidence conclusions from grounded answers are
+    automatically promoted to the wiki without requiring the user to
+    click "Save Last Answer to Wiki".
+
+    Parameters
+    ----------
+    enabled:
+        Master switch.  When False, auto-promotion is completely off.
+    min_confidence:
+        Minimum confidence a proposal must have to be auto-promoted.
+        Valid range: 0.0–1.0.  Higher values = more selective.
+    page_types:
+        If non-empty, only promote proposals whose ``page_type`` is in
+        this list.  Empty list = allow all page types.
+    tags:
+        If non-empty, only promote proposals whose tags overlap with
+        this list.  Empty list = allow all tags.
+    """
+    enabled: bool = False
+    min_confidence: float = 0.7
+    page_types: list[str] = field(default_factory=list)
+    tags: list[str] = field(default_factory=list)
+
 @dataclass
 class LocaleConfig:
     country: str = "CA"
@@ -181,6 +209,7 @@ class AppConfig:
     conversions: dict[str, ConversionHandlerConfig] = None
     plugin_defaults: dict[str, PluginGlobalConfig] = None
     providers: dict[str, LLMProviderConfig] = None
+    wiki_auto_promote: WikiAutoPromoteConfig = None
     
     def __post_init__(self):
         if self.locale is None:
@@ -209,6 +238,8 @@ class AppConfig:
             self.plugin_defaults = {}
         if self.providers is None:
             self.providers = _default_providers()
+        if self.wiki_auto_promote is None:
+            self.wiki_auto_promote = WikiAutoPromoteConfig()
 
     @property
     def ingest_email(self) -> EmailConfig:
@@ -254,6 +285,8 @@ class AppConfig:
         email_data = data.get("email", {}) or plugins_data.get("email", {})
         dual_email = _resolve_dual_email(email_data)
         providers_data = data.get("providers", {})
+        wiki_data = data.get("wiki", {})
+        wiki_promote_data = wiki_data.get("auto_promote", {}) if wiki_data else {}
 
         def route(name: str, *legacy_names: str) -> ModelRoute:
             values = models.get(name)
@@ -337,6 +370,15 @@ class AppConfig:
                 for name, cfg in plugins_data.items()
             },
             providers=_parse_providers(providers_data),
+            wiki_auto_promote=WikiAutoPromoteConfig(
+                enabled=_env_bool(
+                    "CORA_WIKI_AUTO_PROMOTE",
+                    bool(wiki_promote_data.get("enabled", False)),
+                ),
+                min_confidence=float(wiki_promote_data.get("min_confidence", 0.7)),
+                page_types=wiki_promote_data.get("page_types", []),
+                tags=wiki_promote_data.get("tags", []),
+            ),
         )
     
     def ensure_directories(self):

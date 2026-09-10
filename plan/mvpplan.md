@@ -29,6 +29,8 @@ current position whenever the architecture or implementation changes.
 
 `provider config: LLMProviderConfig, dynamic provider registry, app.yaml providers section, 390 tests`
 
+`wiki auto-promote: WikiAutoPromoteConfig, confidence gating, page-type/tag filters, 408 tests`
+
 **Next phase:** Public Repository Release (Phase 10).
 
 **MVP target:** A local-first personal assistant that can ingest OneNote and
@@ -134,7 +136,7 @@ The objective was to make the current implementation reliable and safe to run ou
 - [x] Add email configuration schema to app.yaml.
 - [x] Implement email connection pooling and error handling.
 - [x] Add email-specific health checks and monitoring.
-- [ ] Automatic wiki promotion.
+- [x] Automatic wiki promotion.
 - [ ] Image description and tagging on ingestion. Photo album imports should tag, other images should be tagged as appropriate or on request.
 
 **Dual-Instance Architecture:**
@@ -230,6 +232,7 @@ response contracts.
 - **File-type handler pattern:** Every ingestible format gets a content converter (format → Markdown) and optionally a metadata extractor (format-specific library → structured dict).  The generic processor dispatches to these by extension.  OneNote is a special case: its converter reads `.md` and delegates embedded HTML chunks to the generic HTML converter.
 - **Email as dual-purpose:** Email infrastructure serves both communication (chat) and datasource (ingestion) roles, but they are separate adapters with distinct responsibilities.
 - **Email threading:** Email conversations are mapped to CoraCortex conversations using Message-ID and In-Reply-To headers, with deduplication to prevent processing the same email multiple times.
+- **Wiki auto-promotion:** High-confidence conclusions can be automatically promoted to the wiki via `WikiAutoPromoteConfig` (confidence threshold, page-type filter, tag filter).  The legacy `auto_wiki_write` flag is preserved for backward compatibility — when set, it promotes unconditionally without confidence gating.
 
 ## Key Implementation Areas
 
@@ -256,8 +259,9 @@ response contracts.
 
 ## Verification Record
 
-- Current test suite: `390 passed` at provider configuration milestone.
+- Current test suite: `408 passed` at wiki auto-promotion milestone.
 - Focused coverage includes HTML→Markdown conversion (headings, tables, lists, inline formatting), OneNote HTML cleanup, binary conversion (PDF/EXIF/MP3 via path/bytes/stream), conversion registry dispatch, ingestion synchronization, RAG provenance, wiki/RAG separation, response citations, wiki proposal validation, conversation idempotency, HTTP chat, and scheduler lifecycle.
 - **Phase 9 added:** Email communication adapter tests, email datasource ingestion tests (38 new), email content conversion tests, email metadata extraction tests, and email LLM tool/skill tests.
 - **Phase 10 added:** LLM provider configuration tests (26 new): provider parsing, dynamic registry, env var overrides, custom providers.
+- **Phase 10 added:** Wiki auto-promotion tests (18 new): confidence gating, page-type filters, tag filters, env overrides, legacy compat.
 - Every new phase must add focused tests before its checkbox is marked complete.

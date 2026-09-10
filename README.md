@@ -60,6 +60,22 @@ the **Save Last Answer to Wiki** button is explicit; automatic wiki writes are
 disabled by default and can be enabled with `auto\_wiki\_write: true` in
 `src/config/app.yaml` or `CORA\_AUTO\_WIKI\_WRITE=true`.
 
+**Automatic wiki promotion** can be configured with finer control under the
+`wiki.auto\_promote` section in `app.yaml`:
+
+```yaml
+wiki:
+  auto_promote:
+    enabled: false              # or CORA_WIKI_AUTO_PROMOTE=true
+    min_confidence: 0.7         # only promote proposals with confidence >= this
+    page_types: []              # empty = all types; e.g. ["travel", "reference"]
+    tags: []                    # empty = all tags; e.g. ["important", "verified"]
+```
+
+When `auto\_wiki\_write: true` is set, proposals are promoted unconditionally
+(legacy behavior).  When `wiki.auto\_promote.enabled: true`, the confidence
+threshold, page-type filter, and tag filter all apply.
+
 ### Launch
 
 After the one-time setup, run:
@@ -217,6 +233,7 @@ email:
 * \[x] Email-specific thread chunking (`chunk_email_thread`).
 * \[x] Email LLM tool/skill (`EmailOpsSkill` — read/send/reply/delete/move).
 * \[x] LLM provider configuration — dynamic registry in app.yaml, env var overrides, custom providers.
+* \[x] Automatic wiki promotion — confidence gating, page-type/tag filters, env overrides.
 * \[ ] Real vision/audio/video handlers.
-* \[ ] Automatic wiki promotion.
+* \[x] Automatic wiki promotion (confidence gating, page-type/tag filters).
 
