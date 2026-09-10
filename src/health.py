@@ -154,16 +154,26 @@ def check_llm_providers(config: Any) -> SubsystemStatus:
             message="No model routes configured",
         )
 
-    providers = {}
+    providers_summary = {}
     for route_name, route in routes.items():
         provider = getattr(route, "provider", "unknown")
         model = getattr(route, "model", "unknown")
-        providers[route_name] = f"{provider}/{model}"
+        providers_summary[route_name] = f"{provider}/{model}"
+
+    # Report available provider configs (redacted — no API keys)
+    provider_configs = getattr(config, "providers", {}) or {}
+    available_providers = {}
+    for name, cfg in provider_configs.items():
+        info = cfg.to_dict() if hasattr(cfg, "to_dict") else {"default_model": getattr(cfg, "default_model", "")}
+        available_providers[name] = info
 
     return SubsystemStatus(
         name="llm",
         state=HealthState.OK,
-        details={"routes": providers},
+        details={
+            "routes": providers_summary,
+            "available_providers": available_providers,
+        },
     )
 
 

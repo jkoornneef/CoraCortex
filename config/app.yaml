@@ -15,12 +15,39 @@ storage:
   data_root: "./data"
   auto_wiki_write: false
 
-llm_api:
-  ollama_base_url: ""  # set via env or paste here
-  ollama_model: ""     # set via env or paste here
-  openai_base_url: ""  # set via env or paste here
-  openai_api_key: ""   # set via env or paste here
-  openai_model: ""     # set via env or paste here
+# ── LLM Providers ─────────────────────────────────────────────────────────
+# Built-in providers (ollama, openai, google) are pre-configured.
+# Override any field here, or add custom providers (openrouter, mimo, etc.).
+# API keys can be set here or via environment variables (api_key_env).
+# Set enabled: false to remove a built-in provider.
+providers:
+  ollama:
+    base_url: "http://localhost:11434/v1"
+    default_model: "llama3.1"
+    api_key_env: "OLLAMA_API_KEY"
+
+  openai:
+    base_url: ""                          # uses OpenAI default
+    default_model: "gpt-4o"
+    api_key_env: "OPENAI_API_KEY"
+
+  google:
+    base_url: ""                          # uses Google default
+    default_model: "gemini-2.0-flash"
+    api_key_env: "GOOGLE_API_KEY"
+
+  # ── Custom provider examples (uncomment and configure) ──
+  # openrouter:
+  #   base_url: "https://openrouter.ai/api/v1"
+  #   api_key: ""
+  #   api_key_env: "OPENROUTER_API_KEY"
+  #   default_model: "mistralai/mixtral-8x7b-instruct"
+  #
+  # mimo:
+  #   base_url: "https://api.mimo.xiaomi.com/v1"
+  #   api_key: ""
+  #   api_key_env: "MIMO_API_KEY"
+  #   default_model: "mimo-7b"
 
 models:
   analysis:

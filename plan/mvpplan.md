@@ -27,6 +27,8 @@ current position whenever the architecture or implementation changes.
 
 `email integration: email_metadata.py, chunk_email_thread, EmailOpsSkill (LLM tool), 364 tests`
 
+`provider config: LLMProviderConfig, dynamic provider registry, app.yaml providers section, 390 tests`
+
 **Next phase:** Public Repository Release (Phase 10).
 
 **MVP target:** A local-first personal assistant that can ingest OneNote and
@@ -193,8 +195,8 @@ response contracts.
 
 - [x] Startup banner on launch, ASCII art.
 - [ ] Add version to startup banner
-- [ ] Refactor LLM provider configuration to centralize in app.yaml and ensure proper overriding of environment variables.
-- [ ] LLM providers should not be hard-coded. Provide base local Ollama, OpenAI, and Google configurations that can be overridden via app.yaml and environment variables. But users should be able to add new providers and configure as needed. Or remove existing ones. Example: OpenRouter, Xaiomi Mimo, etc.
+- [x] Refactor LLM provider configuration to centralize in app.yaml and ensure proper overriding of environment variables.
+- [x] LLM providers should not be hard-coded. Provide base local Ollama, OpenAI, and Google configurations that can be overridden via app.yaml and environment variables. But users should be able to add new providers and configure as needed. Or remove existing ones. Example: OpenRouter, Xaiomi Mimo, etc.
 - [ ] Add clean setup instructions and supported Python versions.
 - [ ] Add example configuration with no personal paths or credentials.
 - [ ] Add dependency metadata and a documented test command.
@@ -254,7 +256,8 @@ response contracts.
 
 ## Verification Record
 
-- Current test suite: `364 passed` at email integration milestone.
+- Current test suite: `390 passed` at provider configuration milestone.
 - Focused coverage includes HTML→Markdown conversion (headings, tables, lists, inline formatting), OneNote HTML cleanup, binary conversion (PDF/EXIF/MP3 via path/bytes/stream), conversion registry dispatch, ingestion synchronization, RAG provenance, wiki/RAG separation, response citations, wiki proposal validation, conversation idempotency, HTTP chat, and scheduler lifecycle.
 - **Phase 9 added:** Email communication adapter tests, email datasource ingestion tests (38 new), email content conversion tests, email metadata extraction tests, and email LLM tool/skill tests.
+- **Phase 10 added:** LLM provider configuration tests (26 new): provider parsing, dynamic registry, env var overrides, custom providers.
 - Every new phase must add focused tests before its checkbox is marked complete.

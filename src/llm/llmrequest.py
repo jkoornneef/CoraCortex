@@ -31,18 +31,47 @@ class ProviderConfig:
     api_key: str
     default_model: str
 
-PROVIDERS = {
-    "ollama": ProviderConfig(
-        os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1"),
-        "ollama",
-        os.getenv("OLLAMA_MODEL", "llama3.1")
-    ),
-    "openai": ProviderConfig(
-        None, 
-        os.getenv("OPENAI_API_KEY", ""),
-        os.getenv("OPENAI_MODEL", "gpt-4o")
-    ),
-}
+
+def _built_in_providers() -> dict[str, ProviderConfig]:
+    """Hardcoded fallback providers used when no AppConfig is available."""
+    return {
+        "ollama": ProviderConfig(
+            os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1"),
+            "ollama",
+            os.getenv("OLLAMA_MODEL", "llama3.1"),
+        ),
+        "openai": ProviderConfig(
+            None,
+            os.getenv("OPENAI_API_KEY", ""),
+            os.getenv("OPENAI_MODEL", "gpt-4o"),
+        ),
+    }
+
+
+def _resolve_providers(
+    provider_configs: dict[str, Any] | None = None,
+) -> dict[str, ProviderConfig]:
+    """Build the provider lookup from AppConfig providers or built-in defaults.
+
+    Parameters
+    ----------
+    provider_configs:
+        ``AppConfig.providers`` dict (name → ``LLMProviderConfig``).
+        When *None*, falls back to the hardcoded built-in providers.
+    """
+    if provider_configs is None:
+        return _built_in_providers()
+
+    result: dict[str, ProviderConfig] = {}
+    for name, cfg in provider_configs.items():
+        # cfg is an LLMProviderConfig dataclass from src.config
+        api_key = cfg.resolve_api_key() if hasattr(cfg, "resolve_api_key") else getattr(cfg, "api_key", "")
+        result[name] = ProviderConfig(
+            base_url=getattr(cfg, "base_url", "") or None,
+            api_key=api_key,
+            default_model=getattr(cfg, "default_model", ""),
+        )
+    return result
 
 # --- Utilities ---
 
@@ -103,10 +132,17 @@ class ChatAgent:
         model: str | None = None,
         timeout: int = _DEFAULT_TIMEOUT,
         max_retries: int = _DEFAULT_MAX_RETRIES,
+        provider_configs: dict[str, Any] | None = None,
     ):
-        conf = PROVIDERS.get(provider)
+        providers = _resolve_providers(provider_configs)
+        conf = providers.get(provider)
         if not conf:
-            raise ValueError(f"Unknown provider: {provider}")
+            available = ", ".join(sorted(providers)) or "(none)"
+            raise ValueError(
+                f"Unknown provider: {provider!r}. "
+                f"Available: {available}. "
+                f"Add it in app.yaml under providers:."
+            )
         if provider == "openai" and not conf.api_key:
             raise ValueError("OPENAI_API_KEY not set.")
 

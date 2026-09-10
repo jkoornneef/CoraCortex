@@ -15,6 +15,41 @@ class TaskCategory(str, Enum):
     SUMMARIZATION = "summarization"
     OCR = "ocr"
 
+
+@dataclass
+class LLMProviderConfig:
+    """Configuration for a single LLM provider.
+
+    Each provider has a name, optional base URL, API key, default model,
+    and an optional environment variable name whose value overrides the
+    configured ``api_key`` at runtime.
+
+    Built-in providers (Ollama, OpenAI, Google) ship with sensible defaults
+    that only need an API key (or nothing at all for local Ollama).  Custom
+    providers (OpenRouter, Xiaomi Mimo, etc.) can be added freely via
+    ``app.yaml``.
+    """
+    base_url: str = ""
+    api_key: str = ""
+    default_model: str = ""
+    api_key_env: str = ""  # env var name that overrides api_key at runtime
+
+    def resolve_api_key(self) -> str:
+        """Return the API key, preferring the environment variable if set."""
+        if self.api_key_env:
+            env_val = os.getenv(self.api_key_env)
+            if env_val:
+                return env_val
+        return self.api_key
+
+    def to_dict(self) -> dict[str, str]:
+        """Serialise for health reporting (redacts API key)."""
+        return {
+            "base_url": self.base_url or "(default)",
+            "default_model": self.default_model,
+            "api_key_env": self.api_key_env or "(none)",
+        }
+
 @dataclass
 class LocaleConfig:
     country: str = "CA"
@@ -145,6 +180,7 @@ class AppConfig:
     dual_email: DualEmailConfig | None = None
     conversions: dict[str, ConversionHandlerConfig] = None
     plugin_defaults: dict[str, PluginGlobalConfig] = None
+    providers: dict[str, LLMProviderConfig] = None
     
     def __post_init__(self):
         if self.locale is None:
@@ -171,6 +207,8 @@ class AppConfig:
             self.conversions = {}
         if self.plugin_defaults is None:
             self.plugin_defaults = {}
+        if self.providers is None:
+            self.providers = _default_providers()
 
     @property
     def ingest_email(self) -> EmailConfig:
@@ -215,6 +253,7 @@ class AppConfig:
         plugins_data = data.get("plugins", {})
         email_data = data.get("email", {}) or plugins_data.get("email", {})
         dual_email = _resolve_dual_email(email_data)
+        providers_data = data.get("providers", {})
 
         def route(name: str, *legacy_names: str) -> ModelRoute:
             values = models.get(name)
@@ -297,6 +336,7 @@ class AppConfig:
                 )
                 for name, cfg in plugins_data.items()
             },
+            providers=_parse_providers(providers_data),
         )
     
     def ensure_directories(self):
@@ -412,5 +452,93 @@ def _resolve_dual_email(data: dict) -> DualEmailConfig:
         ingest=ingest_config,
         chat=chat_config,
     )
+
+
+# ---------------------------------------------------------------------------
+# LLM provider helpers
+# ---------------------------------------------------------------------------
+
+def _default_providers() -> dict[str, LLMProviderConfig]:
+    """Built-in provider defaults.
+
+    These ship with the project so that a clean checkout works out of the
+    box with a local Ollama server.  Users can override any field in
+    ``app.yaml`` under the ``providers:`` section, or add entirely new
+    providers (OpenRouter, Xiaomi Mimo, etc.).
+    """
+    return {
+        "ollama": LLMProviderConfig(
+            base_url="http://localhost:11434/v1",
+            api_key="ollama",
+            default_model="llama3.1",
+            api_key_env="OLLAMA_API_KEY",
+        ),
+        "openai": LLMProviderConfig(
+            base_url="",
+            api_key="",
+            default_model="gpt-4o",
+            api_key_env="OPENAI_API_KEY",
+        ),
+        "google": LLMProviderConfig(
+            base_url="",
+            api_key="",
+            default_model="gemini-2.0-flash",
+            api_key_env="GOOGLE_API_KEY",
+        ),
+    }
+
+
+def _parse_providers(data: dict) -> dict[str, LLMProviderConfig]:
+    """Parse the ``providers:`` section of ``app.yaml``.
+
+    Starts from built-in defaults and merges/overrides with user-supplied
+    values.  Users can:
+
+    - Override any field of a built-in provider.
+    - Add a new provider by adding a new key.
+    - Remove a built-in provider by setting ``enabled: false``.
+
+    Example YAML::
+
+        providers:
+          ollama:
+            base_url: "http://my-server:11434/v1"
+            default_model: "mixtral"
+          openrouter:
+            base_url: "https://openrouter.ai/api/v1"
+            api_key: ""
+            api_key_env: "OPENROUTER_API_KEY"
+            default_model: "mistralai/mixtral-8x7b-instruct"
+    """
+    providers = _default_providers()
+
+    for name, cfg in data.items():
+        if not isinstance(cfg, dict):
+            continue
+
+        # Allow disabling a built-in provider
+        if cfg.get("enabled") is False:
+            providers.pop(name, None)
+            continue
+
+        if name in providers:
+            # Merge: only override fields that are explicitly set
+            existing = providers[name]
+            providers[name] = LLMProviderConfig(
+                base_url=cfg.get("base_url", existing.base_url),
+                api_key=cfg.get("api_key", existing.api_key),
+                default_model=cfg.get("default_model", existing.default_model),
+                api_key_env=cfg.get("api_key_env", existing.api_key_env),
+            )
+        else:
+            # New custom provider
+            providers[name] = LLMProviderConfig(
+                base_url=cfg.get("base_url", ""),
+                api_key=cfg.get("api_key", ""),
+                default_model=cfg.get("default_model", ""),
+                api_key_env=cfg.get("api_key_env", ""),
+            )
+
+    return providers
 
         

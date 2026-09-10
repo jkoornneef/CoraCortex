@@ -13,11 +13,17 @@ class RoutedModel:
 
     provider: str
     model: str
+    provider_configs: tuple = ()  # serialized dict of provider configs
 
     def generate(self, prompt: str) -> str:
         from src.llm.llmrequest import ChatAgent
 
-        agent = ChatAgent(provider=self.provider, model=self.model)
+        configs = self.provider_configs[0] if self.provider_configs else None
+        agent = ChatAgent(
+            provider=self.provider,
+            model=self.model,
+            provider_configs=configs,
+        )
         response, _ = agent.run(prompt)
         return response
 
@@ -28,6 +34,8 @@ class ModelRouter:
         self.config = config
         self.model_factory = model_factory
         self.fake_models = fake_models or {}
+        # Store provider configs for passing through to ChatAgent
+        self._provider_configs = config.providers if config.providers else None
     
     def get_model(self, task: TaskCategory):
         """Get model for task"""
@@ -51,7 +59,15 @@ class ModelRouter:
         fake = self.fake_models.get((route.provider, route.model))
         if factory is None and fake is not None:
             factory = lambda _provider, _model: fake
-        return RoutedModel(provider=route.provider, model=route.model) if factory is None else _FactoryRoutedModel(route, factory)
+        if factory is not None:
+            return _FactoryRoutedModel(route, factory)
+        # Wrap provider_configs in a tuple so it's hashable for frozen dataclass
+        configs = (self._provider_configs,) if self._provider_configs else ()
+        return RoutedModel(
+            provider=route.provider,
+            model=route.model,
+            provider_configs=configs,
+        )
 
     def get_route(self, interaction_mode: InteractionMode, input_modality: InputModality = InputModality.TEXT,
                   processing_tier: ProcessingTier = ProcessingTier.FAST) -> ModelRoute:

@@ -216,6 +216,7 @@ email:
 * \[x] Email metadata extraction (`email_metadata.py`).
 * \[x] Email-specific thread chunking (`chunk_email_thread`).
 * \[x] Email LLM tool/skill (`EmailOpsSkill` — read/send/reply/delete/move).
+* \[x] LLM provider configuration — dynamic registry in app.yaml, env var overrides, custom providers.
 * \[ ] Real vision/audio/video handlers.
 * \[ ] Automatic wiki promotion.
 
