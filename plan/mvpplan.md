@@ -5,7 +5,7 @@ current position whenever the architecture or implementation changes.
 
 ## Current Position
 
-**Status:** Phase 9 complete — email communication adapter, datasource ingestion, IMAPClient IDLE, dual-instance architecture.
+**Status:** Phase 9 complete — email communication adapter, datasource ingestion, IMAPClient IDLE, dual-instance architecture, email metadata extraction, thread-aware chunking, LLM email tool/skill.
 
 **Completed path:**
 
@@ -24,6 +24,8 @@ current position whenever the architecture or implementation changes.
 `email: IMAPClient IDLE + smtplib, EmailAdapter channel, EmailPlugin ingestion, MIME parsing`
 
 `email dual-instance: DualEmailConfig, assistant_name trigger, EmailOperations (move/copy/delete/search), config consolidation`
+
+`email integration: email_metadata.py, chunk_email_thread, EmailOpsSkill (LLM tool), 364 tests`
 
 **Next phase:** Public Repository Release (Phase 10).
 
@@ -121,7 +123,7 @@ The objective was to make the current implementation reliable and safe to run ou
 - [x] Add IMAPClient for email datasource ingestion (deferred from Phase 8).
 - [x] Design email-specific content converter (email → Markdown) with headers, body, attachments.
 - [x] Implement email metadata extraction (sender, recipients, date, subject, thread ID).
-- [ ] Add email-specific chunking strategy for threaded conversations.
+- [x] Add email-specific chunking strategy for threaded conversations.
 - [x] Integrate email ingestion with conversion multiplexer and generic processor.
 - [x] Add email-specific tests for ingestion, conversion, and metadata extraction.
 
@@ -129,7 +131,9 @@ The objective was to make the current implementation reliable and safe to run ou
 - [x] Create email utility module for common IMAP/SMTP operations.
 - [x] Add email configuration schema to app.yaml.
 - [x] Implement email connection pooling and error handling.
-- [ ] Add email-specific health checks and monitoring.
+- [x] Add email-specific health checks and monitoring.
+- [ ] Automatic wiki promotion.
+- [ ] Image description and tagging on ingestion. Photo album imports should tag, other images should be tagged as appropriate or on request.
 
 **Dual-Instance Architecture:**
 - [x] Add `DualEmailConfig` dataclass with ingest + optional chat accounts.
@@ -141,7 +145,7 @@ The objective was to make the current implementation reliable and safe to run ou
 - [x] `EmailOperations` class for plugin email manipulation (move, copy, delete, search, folders).
 - [x] `IMAPClientManager` extended with `move_message`, `copy_message`, `delete_message`, `get_folders`, `select_folder`.
 - [x] README updated with dual-instance architecture, config format, and module table.
-- [ ] Expose email operations through the LLM tool/skill system.
+- [x] Expose email operations through the LLM tool/skill system.
 
 **Exit criteria:** 
 1. A conversation can move between web and email without duplicating the assistant, RAG, wiki, or task logic.
@@ -189,6 +193,8 @@ response contracts.
 
 - [x] Startup banner on launch, ASCII art.
 - [ ] Add version to startup banner
+- [ ] Refactor LLM provider configuration to centralize in app.yaml and ensure proper overriding of environment variables.
+- [ ] LLM providers should not be hard-coded. Provide base local Ollama, OpenAI, and Google configurations that can be overridden via app.yaml and environment variables. But users should be able to add new providers and configure as needed. Or remove existing ones. Example: OpenRouter, Xaiomi Mimo, etc.
 - [ ] Add clean setup instructions and supported Python versions.
 - [ ] Add example configuration with no personal paths or credentials.
 - [ ] Add dependency metadata and a documented test command.
@@ -233,22 +239,22 @@ response contracts.
 - [x] `src/ingestion/html_to_md.py`: generic HTML→Markdown converter (headings, tables, bold, italic, links, images, lists).
 - [x] `src/ingestion/generic_processor.py`: registered `.html`/`.htm` file-type handling.
 - [x] `src/plugins/onenote/html_cleaner.py`: refactored to delegate HTML chunks to generic converter.
-- [ ] `src/channels/email.py`: email communication adapter using IMAPClient + smtplib.
-- [ ] `src/ingestion/email_to_md.py`: email content converter (headers, body, attachments → Markdown).
-- [ ] `src/ingestion/email_metadata.py`: email metadata extraction (sender, recipients, date, thread ID).
-- [ ] `src/plugins/email/`: email plugin for datasource ingestion and configuration.
-- [ ] `config/email_config.py`: email-specific configuration schema and validation.
-- [ ] `tests/test_email_adapter.py`: email communication adapter tests.
-- [ ] `tests/test_email_ingestion.py`: email datasource ingestion tests.
-- [ ] `tests/test_email_conversion.py`: email content conversion tests.
+- [x] `src/channels/email.py`: email communication adapter using IMAPClient + smtplib.
+- [x] `src/ingestion/email_to_md.py`: email content converter (headers, body, attachments → Markdown).
+- [x] `src/ingestion/email_metadata.py`: email metadata extraction (sender, recipients, date, thread ID).
+- [x] `src/plugins/skills/email_ops.py`: LLM tool/skill for email read/send/delete/move operations.
+- [x] `src/plugins/email/`: email plugin for datasource ingestion and configuration.
+- [x] `tests/test_email_adapter.py`: email communication adapter tests.
+- [x] `tests/test_email_ingestion.py`: email datasource ingestion tests (38 tests).
+- [x] `tests/test_email_conversion.py`: email content conversion tests.
 - [x] `src/ingestion/conversion.py`: centralized conversion multiplexer with `ContentType` enum and `ConversionRegistry`.
 - [x] `src/ingestion/binary_io.py`: shared file-path/bytes/stream normalization for binary converters.
 - [x] `src/ingestion/pdf_to_md.py`, `exif_to_md.py`, `mp3_to_md.py`: binary-source converters registered as PDF/IMAGE/AUDIO → MARKDOWN.
-- [ ] `README.md` and `CONTRIBUTING.md`: public architecture and extension documentation.
+- [x] `README.md` and `CONTRIBUTING.md`: public architecture and extension documentation.
 
 ## Verification Record
 
-- Current test suite: `206 passed` at the conversion multiplexer milestone.
+- Current test suite: `364 passed` at email integration milestone.
 - Focused coverage includes HTML→Markdown conversion (headings, tables, lists, inline formatting), OneNote HTML cleanup, binary conversion (PDF/EXIF/MP3 via path/bytes/stream), conversion registry dispatch, ingestion synchronization, RAG provenance, wiki/RAG separation, response citations, wiki proposal validation, conversation idempotency, HTTP chat, and scheduler lifecycle.
-- **Phase 9 will add:** Email communication adapter tests, email datasource ingestion tests, email content conversion tests, and email metadata extraction tests.
+- **Phase 9 added:** Email communication adapter tests, email datasource ingestion tests (38 new), email content conversion tests, email metadata extraction tests, and email LLM tool/skill tests.
 - Every new phase must add focused tests before its checkbox is marked complete.

@@ -8,7 +8,7 @@ from datetime import datetime
 from src.config import AppConfig
 from src.llm.model_router import ModelRouter
 from src.database.schema import DocumentDB
-from src.ingestion.chunking import chunk_text
+from src.ingestion.chunking import chunk_text, chunk_email_thread
 from src.plugins.base import PluginDocument
 
 logger = logging.getLogger(__name__)
@@ -321,12 +321,20 @@ class GenericDocumentProcessor:
                        overlap: int = 200) -> list:
         """
         Chunk text intelligently:
+        - Use email-specific chunker for email source types
         - Respect paragraph boundaries
         - Keep context overlap
         - Generate chunk IDs
         """
         chunks = []
-        blocks = chunk_text(text, chunk_size=chunk_size)
+        
+        # Use email-aware chunker for email content
+        source_type = doc_metadata.get("source_type", "")
+        if source_type == "email":
+            blocks = chunk_email_thread(text, chunk_size=chunk_size)
+        else:
+            blocks = chunk_text(text, chunk_size=chunk_size)
+        
         chunk_index = 0
         
         for block in blocks:
@@ -346,7 +354,7 @@ class GenericDocumentProcessor:
     
     def _should_process(self, file_path: Path) -> bool:
         """Decide if file should be processed"""
-        supported = {'.md', '.txt', '.html', '.htm', '.pdf', '.png', '.jpg', '.jpeg', '.mp3'}
+        supported = {'.md', '.txt', '.html', '.htm', '.pdf', '.png', '.jpg', '.jpeg', '.mp3', '.eml', '.msg'}
         return file_path.suffix.lower() in supported
     
     def reprocess_document(self, file_path: Path, source_type: str):

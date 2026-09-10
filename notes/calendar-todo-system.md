@@ -78,3 +78,12 @@ Focus on building the following modules in this sequence, as they build upon eac
 ### TODO TIE IN
 
 Task and Event Management Flow. A critical area requiring further specification is the underlying logic that distinguishes between fixed Scheduled Events (Calendar Entries) and flexible Actionable Tasks (To-Do Lists). To ensure a cohesive user experience, the system must prevent the mixing of data types (e.g., a shopping list must not reside in the calendar module). The architecture should support external task ingestion via integration with supported third-party services (e.g., Google Tasks, Microsoft To-Do). Furthermore, the delivery mechanism must utilize a multi-channel push notification gateway, while the user interface needs to present segmented views: an immediate "Today" list, a "Short-Term Goal" tracker, and dedicated project/goal boards.
+
+### INTEGRATION WITH EXTERNAL SERVICES
+
+* Google Tasks - google workspaces
+* Microsoft To-Do - 
+    * https://www.tutorialpedia.org/blog/access-microsoft-todo-list-via-rest-api/
+* Apple Reminders
+* Todoist
+* Any other third-party task management service that provides an API for integration.

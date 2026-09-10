@@ -23,6 +23,7 @@ from src.tasks import TaskStore
 from src.wiki import WikiStore
 from src.knowledge_sources import KnowledgeSourceStore
 from src.plugins.skills.web_search import WebSearchSkill
+from src.plugins.skills.email_ops import EmailOpsSkill
 from src.ingestion.conversion import register_defaults as register_conversions
 import chromadb
 
@@ -122,6 +123,10 @@ class PersonalAssistant:
             },
         )
         self.registry.register_skill("web_search", self.web_search)
+        
+        # Email operations skill — LLM tool for read/send/delete/move
+        self.email_ops_skill = EmailOpsSkill(config=config.chat_email)
+        self.registry.register_skill("email_ops", self.email_ops_skill)
         
         self.chat_history = []
         self.last_grounded_interaction = None

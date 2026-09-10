@@ -1,5 +1,5 @@
 """
-Mail operations: read-only queries, move, copy, and delete.
+Mail operations: read, search, move, copy, delete, and send.
 
 Provides a high-level API on top of IMAPClient for the plugin tool system.
 Each operation selects the appropriate IMAP folder, performs the action,
@@ -16,6 +16,9 @@ Folder names use standard IMAP names:
 from __future__ import annotations
 
 import logging
+import smtplib
+import ssl as _ssl
+from email.message import EmailMessage
 from typing import Optional
 
 from imapclient import IMAPClient
@@ -313,6 +316,237 @@ class EmailOperations:
             return True
         except Exception as e:
             logger.error("Failed to add flag to message %d: %s", uid, e)
+            return False
+
+    # -- Read operations (full message) --------------------------------------
+
+    def read(self, uid: int) -> dict:
+        """Read the full content of a message by UID.
+
+        Parameters
+        ----------
+        uid : int
+            Message UID.
+
+        Returns
+        -------
+        dict
+            Keys: ``uid``, ``message_id``, ``subject``, ``sender``,
+            ``recipients_to``, ``recipients_cc``, ``date``, ``body``,
+            ``flags``, ``has_attachments``.
+            Returns empty dict on failure.
+        """
+        self._ensure_connected()
+        try:
+            fetched = self._client.fetch(
+                uid, ["RFC822", "ENVELOPE", "FLAGS"]
+            )
+            data = fetched.get(uid, {})
+            if not data:
+                logger.warning("No data returned for UID %d", uid)
+                return {}
+
+            # Parse the raw RFC822 message
+            raw = data.get(b"RFC822")
+            if not raw:
+                return {}
+
+            import email as _email
+            from email import policy as _policy
+            msg = _email.message_from_bytes(raw, policy=_policy.default)
+
+            envelope = data.get(b"ENVELOPE")
+            flags = [
+                f.decode() if isinstance(f, bytes) else f
+                for f in data.get(b"FLAGS", [])
+            ]
+
+            # Extract body
+            body = ""
+            if msg.is_multipart():
+                for part in msg.walk():
+                    ct = part.get_content_type()
+                    disp = str(part.get("Content-Disposition", ""))
+                    if "attachment" in disp:
+                        continue
+                    if ct == "text/plain":
+                        body = part.get_content() if hasattr(part, "get_content") else str(part.get_payload(decode=True))
+                        break
+            else:
+                body = msg.get_content() if hasattr(msg, "get_content") else str(msg.get_payload(decode=True))
+
+            # Extract recipients
+            to_list = []
+            cc_list = []
+            if envelope:
+                if envelope.to:
+                    to_list = [str(addr) for addr in envelope.to]
+                if envelope.cc:
+                    cc_list = [str(addr) for addr in envelope.cc]
+
+            return {
+                "uid": uid,
+                "message_id": (
+                    envelope.message_id.decode()
+                    if envelope and envelope.message_id
+                    else ""
+                ),
+                "subject": (
+                    envelope.subject.decode()
+                    if envelope and envelope.subject
+                    else ""
+                ),
+                "sender": (
+                    str(envelope.from_[0])
+                    if envelope and envelope.from_
+                    else ""
+                ),
+                "recipients_to": to_list,
+                "recipients_cc": cc_list,
+                "date": (
+                    envelope.date.decode()
+                    if envelope and envelope.date
+                    else ""
+                ),
+                "body": body,
+                "flags": flags,
+                "has_attachments": any(
+                    "attachment" in str(part.get("Content-Disposition", ""))
+                    for part in msg.walk()
+                ) if msg.is_multipart() else False,
+            }
+        except Exception as e:
+            logger.error("Failed to read message %d: %s", uid, e)
+            return {}
+
+    def search_read(
+        self,
+        criteria: str,
+        *args: str,
+        max_messages: int = 10,
+    ) -> list[dict]:
+        """Search and read the full content of matching messages.
+
+        Convenience method that combines ``search()`` and ``read()``,
+        returning full message bodies for the most recent matches.
+
+        Parameters
+        ----------
+        criteria : str
+            IMAP search key (e.g. ``"FROM"``).
+        *args : str
+            Search arguments (e.g. ``"alice@example.com"``).
+        max_messages : int
+            Maximum number of messages to read.
+
+        Returns
+        -------
+        list[dict]
+            Full message dicts (see :meth:`read`).
+        """
+        summaries = self.search(criteria, *args)
+        # Read most recent first, limited by max_messages
+        results = []
+        for entry in summaries[:max_messages]:
+            full = self.read(entry["uid"])
+            if full:
+                results.append(full)
+        return results
+
+    # -- Send ----------------------------------------------------------------
+
+    def send(
+        self,
+        to: str | list[str],
+        subject: str,
+        body: str,
+        *,
+        cc: str | list[str] | None = None,
+        bcc: str | list[str] | None = None,
+        in_reply_to: str | None = None,
+        references: str | None = None,
+    ) -> bool:
+        """Send an email via SMTP.
+
+        Parameters
+        ----------
+        to : str or list[str]
+            Recipient address(es).
+        subject : str
+            Email subject line.
+        body : str
+            Plain-text body.
+        cc : str or list[str], optional
+            Cc recipients.
+        bcc : str or list[str], optional
+            Bcc recipients.
+        in_reply_to : str, optional
+            Message-ID of the message being replied to.
+        references : str, optional
+            Space-separated list of Message-IDs for the thread.
+
+        Returns
+        -------
+        bool
+            True on success.
+        """
+        if not self.config.smtp_host:
+            logger.error("SMTP host not configured; cannot send email")
+            return False
+
+        msg = EmailMessage()
+        msg["From"] = self.config.smtp_username or self.config.imap_username
+        msg["Subject"] = subject
+        msg.set_content(body)
+
+        # To
+        if isinstance(to, str):
+            to = [to]
+        msg["To"] = ", ".join(to)
+
+        # Cc
+        if cc:
+            if isinstance(cc, str):
+                cc = [cc]
+            msg["Cc"] = ", ".join(cc)
+
+        # Bcc
+        if bcc:
+            if isinstance(bcc, str):
+                bcc = [bcc]
+            msg["Bcc"] = ", ".join(bcc)
+
+        # Reply threading
+        if in_reply_to:
+            msg["In-Reply-To"] = in_reply_to
+            if references:
+                msg["References"] = references
+            else:
+                msg["References"] = in_reply_to
+
+        try:
+            host = self.config.smtp_host
+            port = self.config.smtp_port
+            username = self.config.smtp_username or self.config.imap_username
+            password = self.config.smtp_password or self.config.imap_password
+
+            if self.config.smtp_use_tls:
+                context = _ssl.create_default_context()
+                with smtplib.SMTP(host, port) as server:
+                    server.starttls(context=context)
+                    if username and password:
+                        server.login(username, password)
+                    server.send_message(msg)
+            else:
+                with smtplib.SMTP(host, port) as server:
+                    if username and password:
+                        server.login(username, password)
+                    server.send_message(msg)
+
+            logger.info("Sent email to %s — subject: %s", msg["To"], subject)
+            return True
+        except Exception as e:
+            logger.error("Failed to send email: %s", e)
             return False
 
     # -- Context manager ----------------------------------------------------

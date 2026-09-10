@@ -15,6 +15,13 @@ storage:
   data_root: "./data"
   auto_wiki_write: false
 
+llm_api:
+  ollama_base_url: ""  # set via env or paste here
+  ollama_model: ""     # set via env or paste here
+  openai_base_url: ""  # set via env or paste here
+  openai_api_key: ""   # set via env or paste here
+  openai_model: ""     # set via env or paste here
+
 models:
   analysis:
     provider: "ollama"

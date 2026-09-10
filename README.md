@@ -149,10 +149,13 @@ The system uses a **dual-instance architecture** that supports two modes:
 | `src/channels/email.py` | `EmailAdapter(ChannelAdapter)` — maps email to conversation service |
 | `src/channels/email_transport.py` | `IMAPClientManager` (persistent + IDLE + move/copy/delete) + smtplib sender |
 | `src/channels/email_idle.py` | `EmailIdleService` — push-based monitoring, routing, startup catch-up |
-| `src/mail/operations.py` | `EmailOperations` — high-level IMAP ops: search, move, copy, delete, folders |
+| `src/mail/operations.py` | `EmailOperations` — high-level IMAP ops: read, search, send, move, copy, delete, folders |
 | `src/ingestion/email_utils.py` | Shared MIME parsing, header extraction, thread mapping |
 | `src/ingestion/email_to_md.py` | Email → Markdown converter |
+| `src/ingestion/email_metadata.py` | `EmailMetadata` — structured metadata extraction (sender, recipients, date, thread ID) |
+| `src/ingestion/chunking.py` | `chunk_email_thread()` — thread-aware chunker preserving email boundaries |
 | `src/plugins/email/plugin.py` | `EmailPlugin(DocumentPlugin)` — ingest emails as RAG documents |
+| `src/plugins/skills/email_ops.py` | `EmailOpsSkill` — LLM tool for email read/send/reply/delete/move |
 
 **Email configuration** in `config/app.yaml`:
 
@@ -189,7 +192,10 @@ email:
 - Thread mapping via Message-ID / In-Reply-To / References headers
 - Dual-instance: separate IMAP connections when ingest and chat differ
 - Single-account: `assistant_name` in subject triggers chat routing
-- Plugin email manipulation: `EmailOperations` provides move/copy/delete/search
+- Plugin email manipulation: `EmailOperations` provides read/send/move/copy/delete/search
+- Email metadata extraction: `EmailMetadata` dataclass with structured fields for all headers, thread context, and body preview
+- Thread-aware chunking: `chunk_email_thread()` preserves email boundaries and keeps headers attached to bodies during RAG ingestion
+- LLM email tool: `EmailOpsSkill` exposes search, read, send, reply, move, copy, delete, and folder listing to the assistant
 
 ### MVP Progress
 
@@ -207,6 +213,9 @@ email:
 * \[x] Email datasource ingestion (MIME parsing, EmailPlugin).
 * \[x] Dual-instance email architecture (separate ingest + chat accounts).
 * \[x] Email operations API (move, copy, delete, search, folders).
+* \[x] Email metadata extraction (`email_metadata.py`).
+* \[x] Email-specific thread chunking (`chunk_email_thread`).
+* \[x] Email LLM tool/skill (`EmailOpsSkill` — read/send/reply/delete/move).
 * \[ ] Real vision/audio/video handlers.
 * \[ ] Automatic wiki promotion.
 
