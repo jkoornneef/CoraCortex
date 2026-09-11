@@ -6,6 +6,7 @@ from src.plugins.base import DocumentPlugin
 from src.plugins.onenote.plugin import OneNotePlugin
 from src.plugins.email.plugin import EmailPlugin
 from src.plugins.music.plugin import MusicPlugin
+from src.plugins.photos.plugin import PhotoAlbumPlugin
 import json
 
 class PluginRegistry:
@@ -17,6 +18,7 @@ class PluginRegistry:
         "onenote": OneNotePlugin,
         "email": EmailPlugin,
         "music": MusicPlugin,
+        "photo_album": PhotoAlbumPlugin,
         # "obsidian": ObsidianPlugin,  # Later
         # "google_workspace": GoogleWorkspacePlugin,  # Later
     }

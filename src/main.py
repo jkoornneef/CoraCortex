@@ -25,6 +25,7 @@ from src.knowledge_sources import KnowledgeSourceStore
 from src.plugins.skills.web_search import WebSearchSkill
 from src.plugins.skills.email_ops import EmailOpsSkill
 from src.ingestion.conversion import register_defaults as register_conversions
+from src.llm.resource_lock import ResourceLock, ResourceLockConfig
 import chromadb
 
 logger = logging.getLogger(__name__)
@@ -42,6 +43,11 @@ class PersonalAssistant:
         self.wiki_store = WikiStore(config.wiki_root)
         self.wiki_store.initialize()
         self.model_router = ModelRouter(config)
+
+        # LLM resource lock — serialises LLM access, user-chat takes priority
+        self.llm_lock = ResourceLock(config.resource_lock)
+        self.model_router.set_resource_lock(self.llm_lock)
+
         self.doc_processor = GenericDocumentProcessor(config)
         self.knowledge_sources = KnowledgeSourceStore(
             config.data_root / "knowledge_sources.json"
@@ -63,6 +69,7 @@ class PersonalAssistant:
         self.response_generator = ResponseGenerator(self.model_router, self.rag_search)
         self.conversation_store = ConversationStore(config.conversation_db_path)
         self.conversation_service = ConversationService(self.conversation_store, self._answer)
+        self.conversation_service.set_resource_lock(self.llm_lock)
         self.web_chat = WebChatAdapter(self.conversation_service, profile_id="owner")
         self.registry.register_channel("web", self.web_chat)
         
@@ -279,6 +286,7 @@ class PersonalAssistant:
         if self.email_chat_idle:
             self.email_chat_idle.stop()
         self.task_scheduler.shutdown()
+        self.llm_lock.shutdown()
         self.conversation_store.close()
         self.doc_processor.close()
 

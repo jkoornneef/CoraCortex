@@ -78,6 +78,59 @@ class WikiAutoPromoteConfig:
     page_types: list[str] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
 
+
+@dataclass
+class ResourceLockConfig:
+    """Configuration for a resource lock (LLM, OCR, TTS, etc.).
+
+    The resource lock serialises access to scarce single-instance
+    resources.  When the user is chatting, background tasks (ingestion,
+    image description, OCR) pause and resume after an idle timeout.
+
+    This protects the LLM, OCR engines, TTS, and speech recognition
+    engines from concurrent access.  The same pattern can be used for
+    any resource that cannot serve two requests simultaneously.
+
+    Parameters
+    ----------
+    enabled:
+        Master switch.  When False, no locking occurs.
+    idle_timeout:
+        Seconds of user inactivity before background tasks resume.
+        Default 120 (2 minutes).
+    resource_name:
+        Label for logging (e.g. "llm", "ocr", "tts").
+    """
+    enabled: bool = True
+    idle_timeout: float = 120.0
+    resource_name: str = "llm"
+
+
+@dataclass
+class PhotoPluginConfig:
+    """Configuration for the photo album plugin.
+
+    Parameters
+    ----------
+    enabled:
+        Whether the photo plugin is active.
+    root_path:
+        Root directory of the photo collection.
+    describe_images:
+        When True, the plugin generates LLM-based image descriptions.
+        Requires a vision model configured in ``models.vision``.
+    vision_model:
+        Model name for image descriptions (e.g. "llava", "qwen3-vl").
+    vision_prompt:
+        Custom prompt for image description.  Uses the built-in prompt
+        when empty.
+    """
+    enabled: bool = False
+    root_path: str = ""
+    describe_images: bool = False
+    vision_model: str = "llava"
+    vision_prompt: str = ""
+
 @dataclass
 class LocaleConfig:
     country: str = "CA"
@@ -210,6 +263,8 @@ class AppConfig:
     plugin_defaults: dict[str, PluginGlobalConfig] = None
     providers: dict[str, LLMProviderConfig] = None
     wiki_auto_promote: WikiAutoPromoteConfig = None
+    resource_lock: ResourceLockConfig = None
+    photo_plugin: PhotoPluginConfig = None
     
     def __post_init__(self):
         if self.locale is None:
@@ -240,6 +295,10 @@ class AppConfig:
             self.providers = _default_providers()
         if self.wiki_auto_promote is None:
             self.wiki_auto_promote = WikiAutoPromoteConfig()
+        if self.resource_lock is None:
+            self.resource_lock = ResourceLockConfig()
+        if self.photo_plugin is None:
+            self.photo_plugin = PhotoPluginConfig()
 
     @property
     def ingest_email(self) -> EmailConfig:
@@ -287,6 +346,8 @@ class AppConfig:
         providers_data = data.get("providers", {})
         wiki_data = data.get("wiki", {})
         wiki_promote_data = wiki_data.get("auto_promote", {}) if wiki_data else {}
+        resource_lock_data = data.get("resource_lock", {})
+        photo_data = data.get("photo_plugin", {})
 
         def route(name: str, *legacy_names: str) -> ModelRoute:
             values = models.get(name)
@@ -378,6 +439,21 @@ class AppConfig:
                 min_confidence=float(wiki_promote_data.get("min_confidence", 0.7)),
                 page_types=wiki_promote_data.get("page_types", []),
                 tags=wiki_promote_data.get("tags", []),
+            ),
+            resource_lock=ResourceLockConfig(
+                enabled=_env_bool(
+                    "CORA_RESOURCE_LOCK_ENABLED",
+                    bool(resource_lock_data.get("enabled", True)),
+                ),
+                idle_timeout=float(resource_lock_data.get("idle_timeout", 120)),
+                resource_name=resource_lock_data.get("resource_name", "llm"),
+            ),
+            photo_plugin=PhotoPluginConfig(
+                enabled=photo_data.get("enabled", False),
+                root_path=photo_data.get("root_path", ""),
+                describe_images=photo_data.get("describe_images", False),
+                vision_model=photo_data.get("vision_model", "llava"),
+                vision_prompt=photo_data.get("vision_prompt", ""),
             ),
         )
     

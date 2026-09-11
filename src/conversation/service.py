@@ -14,6 +14,12 @@ class ConversationService:
     def __init__(self, store: ConversationStore, responder: Responder):
         self.store = store
         self.responder = responder
+        # Optional LLM resource lock — notifies when user is active
+        self._resource_lock = None
+
+    def set_resource_lock(self, lock) -> None:
+        """Inject the LLM resource lock for user-activity notification."""
+        self._resource_lock = lock
 
     def handle_message(
         self,
@@ -42,6 +48,11 @@ class ConversationService:
             channel,
             external_message_id,
         )
+
+        # Notify resource lock that user is active — background tasks pause
+        if self._resource_lock is not None:
+            self._resource_lock.claim_user_priority(task_id=f"chat:{channel}")
+
         history = [
             {"role": message.role, "content": message.content}
             for message in self.store.list_messages(conversation_id)

@@ -14,18 +14,36 @@ class RoutedModel:
     provider: str
     model: str
     provider_configs: tuple = ()  # serialized dict of provider configs
+    resource_lock: object = None  # injected ResourceLock instance
 
     def generate(self, prompt: str) -> str:
         from src.llm.llmrequest import ChatAgent
 
         configs = self.provider_configs[0] if self.provider_configs else None
-        agent = ChatAgent(
-            provider=self.provider,
-            model=self.model,
-            provider_configs=configs,
-        )
-        response, _ = agent.run(prompt)
-        return response
+
+        # Use resource lock if available — serialises LLM access
+        lock = self.resource_lock
+        if lock is not None and getattr(lock, "config", None) and lock.config.enabled:
+            if not lock.acquire(task_id=f"model:{self.provider}/{self.model}", timeout=600):
+                raise TimeoutError("Timed out waiting for LLM resource")
+            try:
+                agent = ChatAgent(
+                    provider=self.provider,
+                    model=self.model,
+                    provider_configs=configs,
+                )
+                response, _ = agent.run(prompt)
+                return response
+            finally:
+                lock.release(task_id=f"model:{self.provider}/{self.model}")
+        else:
+            agent = ChatAgent(
+                provider=self.provider,
+                model=self.model,
+                provider_configs=configs,
+            )
+            response, _ = agent.run(prompt)
+            return response
 
 class ModelRouter:
     """Route tasks to appropriate model/provider"""
@@ -36,6 +54,12 @@ class ModelRouter:
         self.fake_models = fake_models or {}
         # Store provider configs for passing through to ChatAgent
         self._provider_configs = config.providers if config.providers else None
+        # LLM resource lock (injected by main.py)
+        self._resource_lock = None
+
+    def set_resource_lock(self, lock) -> None:
+        """Inject the LLM resource lock for serialised access."""
+        self._resource_lock = lock
     
     def get_model(self, task: TaskCategory):
         """Get model for task"""
@@ -67,6 +91,7 @@ class ModelRouter:
             provider=route.provider,
             model=route.model,
             provider_configs=configs,
+            resource_lock=self._resource_lock,
         )
 
     def get_route(self, interaction_mode: InteractionMode, input_modality: InputModality = InputModality.TEXT,

@@ -213,3 +213,21 @@ wiki:
     min_confidence: 0.7            # minimum proposal confidence (0.0–1.0)
     page_types: []                 # empty = all types; e.g. ["travel", "reference"]
     tags: []                       # empty = all tags; e.g. ["important", "verified"]
+
+# ── Resource Lock ────────────────────────────────────────────────────────
+# Serialises access to scarce single-instance resources (LLM, OCR, TTS).
+# When the user is chatting, background tasks pause and resume after idle.
+resource_lock:
+  enabled: true                   # master switch (also via CORA_RESOURCE_LOCK_ENABLED)
+  idle_timeout: 120               # seconds before background tasks resume (2 min)
+  resource_name: "llm"            # label for logging
+
+# ── Photo Album Plugin ──────────────────────────────────────────────────
+# Ingests photo folder trees with EXIF extraction and optional LLM
+# image descriptions.  Enable describe_images to use the vision model.
+photo_plugin:
+  enabled: false
+  root_path: ""                   # e.g. "D:/Photos"
+  describe_images: false          # requires vision model in models.vision
+  vision_model: "llava"           # model for image descriptions
+  vision_prompt: ""               # custom prompt (uses built-in when empty)

@@ -29,6 +29,7 @@ create it or install dependencies.
 ### Model backend
 
 The default configuration uses Ollama for the analysis and synthesis routes.
+A generic `ResourceLock` serialises access to scarce single-instance resources (LLM, OCR, TTS).  When a user message arrives background tasks pause.  After an idle timeout, background ingestion resumes.
 Install Ollama separately, then install the configured models, for example:
 
 ```bat
@@ -235,6 +236,8 @@ email:
 * \[x] LLM provider configuration — dynamic registry in app.yaml, env var overrides, custom providers.
 * \[x] Automatic wiki promotion — confidence gating, page-type/tag filters, env overrides.
 * \[x] Music plugin — MP3/FLAC/AAC/Ogg ingestion with path metadata and mismatch detection.
+* \[x] Photo Album plugin — image file ingestion with EXIF, path metadata, and optional LLM description.
+  * Each directory can handle a ``context.md`` or ``context.txt`` file to add LLM-friendly context for that directory's contents. (i.e. "Today's photos taken at Magens Bay, St Thomas, USVI during the vacation.")
 * \[ ] Real vision/audio/video handlers.
 * \[x] Automatic wiki promotion (confidence gating, page-type/tag filters).
 

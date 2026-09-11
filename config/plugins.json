@@ -24,6 +24,16 @@
             "root_path": "G:/Music",
             "source_type": "music"
         }
+    },
+    "photo_album": {
+        "plugin_type": "photo_album",
+        "enabled": false,
+        "config": {
+            "root_path": "D:/Photos",
+            "source_type": "photo",
+            "describe_images": false,
+            "vision_model": "llava"
+        }
     }
 }
 

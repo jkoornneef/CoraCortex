@@ -33,6 +33,10 @@ current position whenever the architecture or implementation changes.
 
 `wiki auto-promote: WikiAutoPromoteConfig, confidence gating, page-type/tag filters, 408 tests`
 
+`resource lock: ResourceLock (LLM/OCR/TTS serialisation), user-chat priority, idle timeout`
+
+`photo plugin: PhotoAlbumPlugin, EXIF, path metadata, context.md, LLM descriptions, 508 tests`
+
 **Next phase:** Public Repository Release (Phase 10).
 
 **MVP target:** A local-first personal assistant that can ingest OneNote and
@@ -139,7 +143,7 @@ The objective was to make the current implementation reliable and safe to run ou
 - [x] Implement email connection pooling and error handling.
 - [x] Add email-specific health checks and monitoring.
 - [x] Automatic wiki promotion.
-- [ ] Image description and tagging on ingestion. Photo album imports should tag, other images should be tagged as appropriate or on request.
+- [x] Image description and tagging on ingestion. Photo album imports should tag, other images should be tagged as appropriate or on request.
 
 **Dual-Instance Architecture:**
 - [x] Add `DualEmailConfig` dataclass with ingest + optional chat accounts.
@@ -236,6 +240,7 @@ response contracts.
 - **Email threading:** Email conversations are mapped to CoraCortex conversations using Message-ID and In-Reply-To headers, with deduplication to prevent processing the same email multiple times.
 - **Wiki auto-promotion:** High-confidence conclusions can be automatically promoted to the wiki via `WikiAutoPromoteConfig` (confidence threshold, page-type filter, tag filter).  The legacy `auto_wiki_write` flag is preserved for backward compatibility — when set, it promotes unconditionally without confidence gating.
 - **Music plugin — path-first metadata:** The `MusicPlugin` extracts directory hierarchy (genre/artist/album) as first-class metadata alongside embedded tags.  When the folder structure contradicts the tags (e.g. an Ozzy Osbourne cover inside a "Bee Gees" folder), the Markdown output flags the mismatch so the LLM can reason about provenance correctly.  The plugin uses a generator for memory efficiency with 1000+ file collections.
+- **LLM Resource Lock:** A generic `ResourceLock` serialises access to scarce single-instance resources (LLM, OCR, TTS).  When a user message arrives, `claim_user_priority()` is called and background tasks pause.  After a configurable idle timeout (default 120s), background ingestion resumes.  The lock wraps `RoutedModel.generate()` so every LLM call is automatically protected.  The same pattern can protect OCR engines, TTS, or speech recognition without LLM involvement.
 
 ## Key Implementation Areas
 
@@ -260,15 +265,24 @@ response contracts.
 - [x] `src/ingestion/pdf_to_md.py`, `exif_to_md.py`, `mp3_to_md.py`: binary-source converters registered as PDF/IMAGE/AUDIO → MARKDOWN.
 - [x] `src/ingestion/audio_tags.py`: universal audio tag extractor (MP3, FLAC, AAC/M4A, Ogg, WMA) with path metadata and mismatch detection.
 - [x] `src/plugins/music/plugin.py`: `MusicPlugin(DocumentPlugin)` — music folder tree ingestion for large collections.
+- [x] `src/llm/resource_lock.py`: `ResourceLock` — generic serialisation for LLM, OCR, TTS with user-chat priority and idle timeout.
+- [x] `src/ingestion/photo_metadata.py`: photo EXIF + path metadata + context files + LLM description → Markdown.
+- [x] `src/plugins/photos/plugin.py`: `PhotoAlbumPlugin(DocumentPlugin)` — photo album ingestion with optional LLM image descriptions.
 - [x] `tests/test_music_plugin.py`: 48 tests covering tag extraction, path metadata, mismatch detection, plugin discovery, and registry integration.
+- [x] `tests/test_resource_lock.py`: 15 tests covering mutual exclusion, user priority, idle timeout, guard context manager, config parsing.
+- [x] `tests/test_photo_plugin.py`: 37 tests covering EXIF extraction, path metadata, context files, companion descriptions, plugin discovery.
 - [x] `README.md` and `CONTRIBUTING.md`: public architecture and extension documentation.
 
 ## Verification Record
 
-- Current test suite: `456 passed` at music plugin milestone.
+- Current test suite: `508 passed` at photo plugin + resource lock milestone.
 - Focused coverage includes HTML→Markdown conversion (headings, tables, lists, inline formatting), OneNote HTML cleanup, binary conversion (PDF/EXIF/MP3 via path/bytes/stream), conversion registry dispatch, ingestion synchronization, RAG provenance, wiki/RAG separation, response citations, wiki proposal validation, conversation idempotency, HTTP chat, and scheduler lifecycle.
 - **Phase 9 added:** Email communication adapter tests, email datasource ingestion tests (38 new), email content conversion tests, email metadata extraction tests, and email LLM tool/skill tests.
 - **Phase 10 added:** LLM provider configuration tests (26 new): provider parsing, dynamic registry, env var overrides, custom providers.
 - **Phase 10 added:** Wiki auto-promotion tests (18 new): confidence gating, page-type filters, tag filters, env overrides, legacy compat.
 - **Phase 10 added:** Music plugin tests (48 new): audio tag extraction (MP3/FLAC), path metadata, mismatch detection, plugin discovery, registry integration.
+- **Phase 10 added:** Resource lock tests (15 new): mutual exclusion, user priority, idle timeout, guard context manager, config parsing.
+- **Phase 10 added:** Photo plugin tests (37 new): EXIF extraction, path metadata, context files, companion descriptions, plugin discovery, registry integration.
+- **Phase 10 added:** Resource lock tests (15 new): mutual exclusion, user priority, idle timeout, guard context manager, config parsing.
+- **Phase 10 added:** Photo plugin tests (37 new): EXIF extraction, path metadata, context files, companion descriptions, plugin discovery, registry integration.
 - Every new phase must add focused tests before its checkbox is marked complete.
