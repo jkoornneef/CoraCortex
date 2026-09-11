@@ -3,12 +3,13 @@
 from dataclasses import dataclass
 import json
 import logging
-from typing import List, Optional
+from typing import Any, Callable, List, Optional
 
 from src.llm.model_router import ModelRouter
 from src.config import TaskCategory
 from src.rag.search import RAGSearch
 from src.llm.modality import ExecutionPlan, ProcessingTier
+from src.core.contracts import SkillSchema
 
 logger = logging.getLogger(__name__)
 
@@ -274,5 +275,110 @@ class ResponseGenerator:
             tags=list(proposal.tags),
             metadata={"confidence": proposal.confidence},
         )
+
+    # ------------------------------------------------------------------
+    # Tool-aware synthesis (Phase B)
+    # ------------------------------------------------------------------
+
+    def generate_with_tools(
+        self,
+        query: str,
+        search_results: list,
+        *,
+        skill_schemas: list[SkillSchema],
+        handlers: dict[str, Callable[[dict], Any]],
+        history: list[dict[str, str]] | None = None,
+        execution_plan: ExecutionPlan | None = None,
+    ) -> str:
+        """Synthesize a response that can invoke skill tools.
+
+        This method collects evidence from search results, builds a
+        system prompt listing available tools, and delegates to the
+        synthesis model via :meth:`RoutedModel.generate_with_tools`.
+
+        The LLM may issue one or more tool calls during generation.
+        Each call is executed via *handlers* and the results are fed
+        back into the conversation until the LLM produces a final text
+        answer.
+
+        Parameters
+        ----------
+        query:
+            The user's original question.
+        search_results:
+            Evidence dicts from RAG, wiki, context providers, etc.
+        skill_schemas:
+            Tool schemas for skills the LLM is allowed to invoke.
+        handlers:
+            ``{skill_name: handler}`` mapping for executing tool calls.
+        history:
+            Recent conversation turns.
+        execution_plan:
+            The plan from the action classifier (used for model routing).
+
+        Returns
+        -------
+        The final answer text from the LLM.
+        """
+        llm = self._synthesis_model(execution_plan)
+        context = self._format_context(search_results)
+        conversation = self._format_history(history)
+        tool_list = "\n".join(
+            f"- {s.name}: {s.description}" for s in skill_schemas
+        )
+        today = _today_iso()
+
+        system = (
+            "You are a personal AI assistant with access to the user's "
+            "calendar, to-do list, and other tools.\n"
+            f"Today's date: {today}\n\n"
+            "Available tools:\n"
+            f"{tool_list}\n\n"
+            "RULES:\n"
+            "- Use tools when the user asks you to create, update, delete, "
+            "list, or search calendar events or to-do items.\n"
+            "- When answering questions, first check relevant context "
+            "(calendar events, to-dos) using the tools, then synthesize.\n"
+            "- If you use a tool, incorporate its result into your answer.\n"
+            "- Always cite evidence markers from personal documents when "
+            "referencing them, e.g. [7:2].\n"
+            "- Be concise and helpful.\n"
+        )
+
+        evidence_block = ""
+        if context.strip():
+            evidence_block = (
+                "\nRelevant personal information:\n"
+                f"{context}\n"
+            )
+
+        prompt = (
+            f"User Query: \"{query}\"\n\n"
+            f"Recent conversation:\n{conversation}\n"
+            f"{evidence_block}\n"
+            "Answer the user's query. Use tools as needed.\n"
+        )
+
+        tools_openai = [s.to_openai_tool() for s in skill_schemas]
+
+        response_text, _ = llm.generate_with_tools(
+            prompt,
+            system=system,
+            history=None,
+            tools=tools_openai if tools_openai else None,
+            handlers=handlers if handlers else None,
+            temperature=0.2,
+        )
+
+        # Add citations if we have search results but LLM forgot
+        if search_results:
+            return self._ensure_citations(response_text, search_results)
+        return response_text
+
+
+def _today_iso() -> str:
+    """Return today's date as an ISO date string."""
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     

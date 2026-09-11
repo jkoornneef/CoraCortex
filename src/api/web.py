@@ -13,6 +13,38 @@ from src.health import check_all
 logger = logging.getLogger(__name__)
 
 
+def _todo_dict(item: Any) -> dict:
+    """Serialise a TodoItem for JSON responses."""
+    return {
+        "todo_id": item.todo_id,
+        "title": item.title,
+        "description": item.description,
+        "priority": item.priority.value,
+        "status": item.status.value,
+        "due_date": item.due_date or "",
+        "tags": list(item.tags),
+        "created_at": item.created_at,
+        "updated_at": item.updated_at,
+        "completed_at": item.completed_at,
+    }
+
+
+def _event_dict(evt: Any) -> dict:
+    """Serialise a CalendarEvent for JSON responses."""
+    return {
+        "event_id": evt.event_id,
+        "summary": evt.summary,
+        "description": evt.description,
+        "location": evt.location,
+        "start_time": evt.start_time,
+        "end_time": evt.end_time,
+        "all_day": evt.all_day,
+        "calendar_id": evt.calendar_id,
+        "tags": list(evt.tags),
+        "created_at": evt.created_at,
+    }
+
+
 class _RateLimiter:
     """Simple sliding-window rate limiter keyed by client IP."""
 
@@ -43,6 +75,9 @@ def create_web_server(
     config: Any = None,
     chroma_client: Any = None,
     scheduler: Any = None,
+    todo_store: Any = None,
+    calendar_store: Any = None,
+    web_root: str = "",
 ) -> ThreadingHTTPServer:
     """Create a small JSON HTTP server around the shared web adapter.
 
@@ -65,6 +100,24 @@ def create_web_server(
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_html(self, status: int, html: str):
+            body = html.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_body(self) -> dict:
+            """Read and parse JSON body. Raises on failure."""
+            content_length = int(self.headers.get("Content-Length", "0"))
+            if content_length > max_body_bytes:
+                raise ValueError(f"Request too large (max {max_body_bytes} bytes)")
+            if content_length == 0:
+                return {}
+            raw = self.rfile.read(content_length)
+            return json.loads(raw)
+
         def _check_auth(self) -> bool:
             """Return True if auth is valid (or not required)."""
             if not use_auth:
@@ -78,7 +131,10 @@ def create_web_server(
         # ---- routes ----
 
         def do_GET(self):
-            if self.path == "/health":
+            path = self.path.split("?")[0]  # strip query string
+
+            # --- Health ---
+            if path == "/health":
                 report = check_all(
                     config=config,
                     chroma_client=chroma_client,
@@ -86,15 +142,38 @@ def create_web_server(
                 )
                 status_code = 200 if report.overall.value == "ok" else 503
                 self._send_json(status_code, report.to_dict())
+
+            # --- Dashboard (combined view) ---
+            elif path == "/api/dashboard":
+                self._handle_dashboard()
+
+            # --- Calendar list ---
+            elif path == "/api/calendar":
+                self._handle_calendar_list()
+
+            # --- Calendar today ---
+            elif path == "/api/calendar/today":
+                self._handle_calendar_today()
+
+            # --- Calendar week ---
+            elif path == "/api/calendar/week":
+                self._handle_calendar_week()
+
+            # --- Todo list ---
+            elif path == "/api/todos":
+                self._handle_todo_list()
+
+            # --- Static files (SPA) ---
+            elif path == "/" or path == "/index.html":
+                self._serve_spa()
+
             else:
                 self._send_json(404, {"error": "not found"})
 
         def do_POST(self):
-            if self.path != "/chat":
-                self._send_json(404, {"error": "not found"})
-                return
+            path = self.path.split("?")[0]
 
-            # --- Auth ---
+            # --- Auth (for all POST routes) ---
             if not self._check_auth():
                 return
 
@@ -106,15 +185,248 @@ def create_web_server(
                 self._send_json(429, {"error": "rate limit exceeded"})
                 return
 
-            # --- Request size limit ---
-            content_length = int(self.headers.get("Content-Length", "0"))
-            if content_length > max_body_bytes:
-                self._send_json(413, {"error": f"Request too large (max {max_body_bytes} bytes)"})
+            try:
+                payload = self._read_body()
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/chat":
+                self._handle_chat(payload)
+            elif path == "/api/todos":
+                self._handle_todo_create(payload)
+            elif path == "/api/calendar":
+                self._handle_calendar_create(payload)
+            else:
+                self._send_json(404, {"error": "not found"})
+
+        def do_PUT(self):
+            path = self.path.split("?")[0]
+            if not self._check_auth():
                 return
 
             try:
-                raw = self.rfile.read(content_length)
-                payload = json.loads(raw)
+                payload = self._read_body()
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+
+            if path.startswith("/api/todos/"):
+                todo_id = path.split("/api/todos/")[1]
+                self._handle_todo_update(todo_id, payload)
+            elif path.startswith("/api/calendar/"):
+                event_id = path.split("/api/calendar/")[1]
+                self._handle_calendar_update(event_id, payload)
+            else:
+                self._send_json(404, {"error": "not found"})
+
+        def do_DELETE(self):
+            path = self.path.split("?")[0]
+            if not self._check_auth():
+                return
+
+            if path.startswith("/api/todos/"):
+                todo_id = path.split("/api/todos/")[1]
+                self._handle_todo_delete(todo_id)
+            elif path.startswith("/api/calendar/"):
+                event_id = path.split("/api/calendar/")[1]
+                self._handle_calendar_delete(event_id)
+            else:
+                self._send_json(404, {"error": "not found"})
+
+        # ---- todo handlers ----
+
+        def _handle_todo_list(self):
+            if todo_store is None:
+                self._send_json(503, {"error": "todo store not available"})
+                return
+            from src.core.contracts import TodoStatus
+            status_filter = None
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            for param in qs.split("&"):
+                if param.startswith("status="):
+                    try:
+                        status_filter = TodoStatus(param.split("=", 1)[1])
+                    except ValueError:
+                        pass
+            items = todo_store.list(status=status_filter, limit=100)
+            self._send_json(200, {
+                "count": len(items),
+                "todos": [_todo_dict(t) for t in items],
+            })
+
+        def _handle_todo_create(self, payload: dict):
+            if todo_store is None:
+                self._send_json(503, {"error": "todo store not available"})
+                return
+            title = payload.get("title", "").strip()
+            if not title:
+                self._send_json(400, {"error": "title is required"})
+                return
+            from src.core.contracts import TodoPriority
+            try:
+                priority = TodoPriority(payload.get("priority", "medium"))
+            except ValueError:
+                priority = TodoPriority.MEDIUM
+            item = todo_store.create(
+                title=title,
+                description=payload.get("description", ""),
+                priority=priority,
+                due_date=payload.get("due_date"),
+                tags=tuple(payload.get("tags", [])),
+            )
+            self._send_json(201, _todo_dict(item))
+
+        def _handle_todo_update(self, todo_id: str, payload: dict):
+            if todo_store is None:
+                self._send_json(503, {"error": "todo store not available"})
+                return
+            updated = todo_store.update(todo_id, **payload)
+            if updated is None:
+                self._send_json(404, {"error": f"Todo {todo_id} not found"})
+                return
+            self._send_json(200, _todo_dict(updated))
+
+        def _handle_todo_delete(self, todo_id: str):
+            if todo_store is None:
+                self._send_json(503, {"error": "todo store not available"})
+                return
+            deleted = todo_store.delete(todo_id)
+            if not deleted:
+                self._send_json(404, {"error": f"Todo {todo_id} not found"})
+                return
+            self._send_json(200, {"deleted": todo_id})
+
+        # ---- calendar handlers ----
+
+        def _handle_calendar_list(self):
+            if calendar_store is None:
+                self._send_json(503, {"error": "calendar store not available"})
+                return
+            from datetime import datetime, timedelta, timezone
+            now = datetime.now(timezone.utc)
+            start = now.isoformat()
+            end = (now + timedelta(days=30)).isoformat()
+            # Parse optional query params
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            for param in qs.split("&"):
+                if param.startswith("start="):
+                    start = param.split("=", 1)[1]
+                elif param.startswith("end="):
+                    end = param.split("=", 1)[1]
+            events = calendar_store.list_range(start, end, limit=100)
+            self._send_json(200, {
+                "count": len(events),
+                "events": [_event_dict(e) for e in events],
+            })
+
+        def _handle_calendar_today(self):
+            if calendar_store is None:
+                self._send_json(503, {"error": "calendar store not available"})
+                return
+            events = calendar_store.today()
+            self._send_json(200, {
+                "count": len(events),
+                "events": [_event_dict(e) for e in events],
+            })
+
+        def _handle_calendar_week(self):
+            if calendar_store is None:
+                self._send_json(503, {"error": "calendar store not available"})
+                return
+            events = calendar_store.this_week()
+            self._send_json(200, {
+                "count": len(events),
+                "events": [_event_dict(e) for e in events],
+            })
+
+        def _handle_calendar_create(self, payload: dict):
+            if calendar_store is None:
+                self._send_json(503, {"error": "calendar store not available"})
+                return
+            summary = payload.get("summary", "").strip()
+            if not summary:
+                self._send_json(400, {"error": "summary is required"})
+                return
+            start_time = payload.get("start_time", "")
+            if not start_time:
+                self._send_json(400, {"error": "start_time is required"})
+                return
+            end_time = payload.get("end_time", "")
+            if not end_time:
+                # Auto-derive end_time
+                from datetime import datetime, timedelta
+                try:
+                    dt = datetime.fromisoformat(start_time)
+                    end_time = (dt + timedelta(hours=1)).isoformat()
+                except (ValueError, TypeError):
+                    end_time = start_time
+            event = calendar_store.create(
+                summary=summary,
+                start_time=start_time,
+                end_time=end_time,
+                description=payload.get("description", ""),
+                location=payload.get("location", ""),
+                all_day=payload.get("all_day", False),
+            )
+            self._send_json(201, _event_dict(event))
+
+        def _handle_calendar_update(self, event_id: str, payload: dict):
+            if calendar_store is None:
+                self._send_json(503, {"error": "calendar store not available"})
+                return
+            updated = calendar_store.update(event_id, **payload)
+            if updated is None:
+                self._send_json(404, {"error": f"Event {event_id} not found"})
+                return
+            self._send_json(200, _event_dict(updated))
+
+        def _handle_calendar_delete(self, event_id: str):
+            if calendar_store is None:
+                self._send_json(503, {"error": "calendar store not available"})
+                return
+            deleted = calendar_store.delete(event_id)
+            if not deleted:
+                self._send_json(404, {"error": f"Event {event_id} not found"})
+                return
+            self._send_json(200, {"deleted": event_id})
+
+        # ---- dashboard ----
+
+        def _handle_dashboard(self):
+            from datetime import datetime, timedelta, timezone
+            now = datetime.now(timezone.utc)
+            result: dict[str, Any] = {}
+
+            # Today's events
+            if calendar_store:
+                today = calendar_store.today()
+                result["today_events"] = [_event_dict(e) for e in today]
+
+            # Upcoming events (7 days)
+            if calendar_store:
+                end = (now + timedelta(days=7)).isoformat()
+                upcoming = calendar_store.list_range(now.isoformat(), end)
+                result["upcoming_events"] = [_event_dict(e) for e in upcoming]
+
+            # Open todos
+            if todo_store:
+                due_before = (now + timedelta(days=7)).isoformat()
+                todos = todo_store.list(due_before=due_before, limit=50)
+                result["open_todos"] = [_todo_dict(t) for t in todos]
+
+            # Overdue
+            if todo_store:
+                overdue = todo_store.overdue()
+                result["overdue_todos"] = [_todo_dict(t) for t in overdue]
+
+            result["generated_at"] = now.isoformat()
+            self._send_json(200, result)
+
+        # ---- chat ----
+
+        def _handle_chat(self, payload: dict):
+            try:
                 result = adapter.handle(payload)
             except (ValueError, json.JSONDecodeError) as exc:
                 logger.warning("Bad request: %s", exc)
@@ -124,8 +436,22 @@ def create_web_server(
                 logger.exception("Internal error handling /chat")
                 self._send_json(500, {"error": "internal server error"})
                 return
-
             self._send_json(200, result)
+
+        # ---- static file serving ----
+
+        def _serve_spa(self):
+            """Serve the calendar-todo SPA from the web/ directory."""
+            if not web_root:
+                self._send_json(404, {"error": "web UI not configured"})
+                return
+            from pathlib import Path
+            spa_path = Path(web_root) / "calendar-todo.html"
+            if not spa_path.exists():
+                self._send_json(404, {"error": "SPA not found"})
+                return
+            html = spa_path.read_text(encoding="utf-8")
+            self._send_html(200, html)
 
         def log_message(self, format, *args):
             logger.debug(format, *args)

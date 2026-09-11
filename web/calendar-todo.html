@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CoraCortex — Calendar &amp; Tasks</title>
+<style>
+  :root {
+    --bg: #0f1117; --surface: #1a1d27; --border: #2a2d3a;
+    --text: #e0e0e6; --muted: #8b8fa3; --accent: #6c63ff;
+    --green: #4caf50; --orange: #ff9800; --red: #f44336;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: var(--bg); color: var(--text); }
+
+  header { background: var(--surface); border-bottom: 1px solid var(--border); padding: 16px 24px; display: flex; align-items: center; gap: 16px; }
+  header h1 { font-size: 20px; font-weight: 600; }
+  header .tabs { display: flex; gap: 4px; margin-left: auto; }
+  header .tab { padding: 6px 16px; border-radius: 6px; cursor: pointer; background: transparent; color: var(--muted); border: 1px solid transparent; font-size: 13px; }
+  header .tab.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+  header .tab:hover:not(.active) { background: var(--border); }
+
+  .container { max-width: 960px; margin: 0 auto; padding: 24px; }
+  .section { display: none; }
+  .section.active { display: block; }
+
+  .section h2 { font-size: 16px; color: var(--muted); margin-bottom: 16px; text-transform: uppercase; letter-spacing: 0.5px; }
+
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 14px 18px; margin-bottom: 8px; display: flex; align-items: center; gap: 12px; }
+  .card .time { font-size: 12px; color: var(--accent); min-width: 60px; text-align: right; }
+  .card .info { flex: 1; }
+  .card .title { font-size: 14px; font-weight: 500; }
+  .card .meta { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .card .badge { font-size: 11px; padding: 2px 8px; border-radius: 10px; font-weight: 500; }
+  .badge.urgent { background: var(--red); color: #fff; }
+  .badge.high { background: var(--orange); color: #fff; }
+  .badge.medium { background: var(--border); color: var(--text); }
+  .badge.low { background: transparent; color: var(--muted); border: 1px solid var(--border); }
+
+  .empty { color: var(--muted); font-size: 14px; padding: 32px; text-align: center; }
+
+  /* Add form */
+  .add-form { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin-bottom: 20px; }
+  .add-form h3 { font-size: 14px; margin-bottom: 12px; }
+  .form-row { display: flex; gap: 8px; margin-bottom: 8px; }
+  .form-row input, .form-row select { flex: 1; padding: 8px 12px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 13px; }
+  .form-row input:focus, .form-row select:focus { outline: none; border-color: var(--accent); }
+  .btn { padding: 8px 16px; border-radius: 6px; border: none; cursor: pointer; font-size: 13px; font-weight: 500; }
+  .btn-primary { background: var(--accent); color: #fff; }
+  .btn-primary:hover { opacity: 0.9; }
+  .btn-sm { padding: 4px 10px; font-size: 12px; }
+  .btn-danger { background: var(--red); color: #fff; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>📅 CoraCortex</h1>
+  <div class="tabs">
+    <div class="tab active" data-view="today">Today</div>
+    <div class="tab" data-view="calendar">Calendar</div>
+    <div class="tab" data-view="todos">Tasks</div>
+  </div>
+</header>
+
+<div class="container">
+  <!-- TODAY VIEW -->
+  <div id="today" class="section active">
+    <h2>Today's Events</h2>
+    <div id="today-events"></div>
+    <h2 style="margin-top:24px">Open Tasks</h2>
+    <div id="today-todos"></div>
+  </div>
+
+  <!-- CALENDAR VIEW -->
+  <div id="calendar" class="section">
+    <h2>Upcoming Events (30 days)</h2>
+    <div class="add-form">
+      <h3>Add Event</h3>
+      <div class="form-row">
+        <input id="evt-summary" placeholder="Event title">
+        <input id="evt-start" type="datetime-local">
+        <input id="evt-end" type="datetime-local">
+        <input id="evt-location" placeholder="Location (optional)">
+        <button class="btn btn-primary" onclick="addEvent()">Add</button>
+      </div>
+    </div>
+    <div id="calendar-events"></div>
+  </div>
+
+  <!-- TODOS VIEW -->
+  <div id="todos" class="section">
+    <h2>Open Tasks</h2>
+    <div class="add-form">
+      <h3>Add Task</h3>
+      <div class="form-row">
+        <input id="todo-title" placeholder="Task title">
+        <input id="todo-due" type="date">
+        <select id="todo-priority">
+          <option value="low">Low</option>
+          <option value="medium" selected>Medium</option>
+          <option value="high">High</option>
+          <option value="urgent">Urgent</option>
+        </select>
+        <button class="btn btn-primary" onclick="addTodo()">Add</button>
+      </div>
+    </div>
+    <div id="todo-list"></div>
+  </div>
+</div>
+
+<script>
+const API = '';
+
+// --- Tab switching ---
+document.querySelectorAll('.tab').forEach(tab => {
+  tab.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+    document.querySelectorAll('.section').forEach(s => s.classList.remove('active'));
+    tab.classList.add('active');
+    document.getElementById(tab.dataset.view).classList.add('active');
+    loadView(tab.dataset.view);
+  });
+});
+
+// --- API helpers ---
+async function api(method, path, body) {
+  const opts = { method, headers: {} };
+  if (body) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
+  const res = await fetch(API + path, opts);
+  return res.json();
+}
+
+// --- Render helpers ---
+function fmtTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d)) return iso;
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+function fmtDate(iso) {
+  if (!iso) return '';
+  return iso.slice(0, 10);
+}
+
+function renderEvents(el, events) {
+  if (!events || events.length === 0) { el.innerHTML = '<div class="empty">No events</div>'; return; }
+  el.innerHTML = events.map(e => `
+    <div class="card">
+      <div class="time">${e.all_day ? fmtDate(e.start_time) : fmtTime(e.start_time)}</div>
+      <div class="info">
+        <div class="title">${esc(e.summary)}</div>
+        <div class="meta">${e.location ? '📍 ' + esc(e.location) : ''} ${fmtDate(e.start_time)}${!e.all_day ? ' — ' + fmtTime(e.start_time) + '–' + fmtTime(e.end_time) : ''}</div>
+      </div>
+      <button class="btn btn-sm btn-danger" onclick="deleteEvent('${e.event_id}')">×</button>
+    </div>
+  `).join('');
+}
+
+function renderTodos(el, todos) {
+  if (!todos || todos.length === 0) { el.innerHTML = '<div class="empty">No tasks</div>'; return; }
+  el.innerHTML = todos.map(t => `
+    <div class="card">
+      <span class="badge ${t.priority}">${t.priority}</span>
+      <div class="info">
+        <div class="title">${esc(t.title)}</div>
+        <div class="meta">${t.due_date ? 'Due ' + fmtDate(t.due_date) : 'No due date'}</div>
+      </div>
+      <button class="btn btn-sm btn-primary" onclick="completeTodo('${t.todo_id}')">✓</button>
+      <button class="btn btn-sm btn-danger" onclick="deleteTodo('${t.todo_id}')">×</button>
+    </div>
+  `).join('');
+}
+
+function esc(s) { const d = document.createElement('div'); d.textContent = s || ''; return d.innerHTML; }
+
+// --- Load views ---
+async function loadView(view) {
+  if (view === 'today') {
+    const dash = await api('GET', '/api/dashboard');
+    renderEvents(document.getElementById('today-events'), dash.today_events || []);
+    renderTodos(document.getElementById('today-todos'), (dash.open_todos || []).slice(0, 10));
+  } else if (view === 'calendar') {
+    const data = await api('GET', '/api/calendar');
+    renderEvents(document.getElementById('calendar-events'), data.events || []);
+  } else if (view === 'todos') {
+    const data = await api('GET', '/api/todos');
+    renderTodos(document.getElementById('todo-list'), data.todos || []);
+  }
+}
+
+// --- Add event ---
+async function addEvent() {
+  const summary = document.getElementById('evt-summary').value.trim();
+  const start = document.getElementById('evt-start').value;
+  const end = document.getElementById('evt-end').value;
+  const location = document.getElementById('evt-location').value.trim();
+  if (!summary || !start) { alert('Title and start time required'); return; }
+  await api('POST', '/api/calendar', {
+    summary, start_time: new Date(start).toISOString(),
+    end_time: end ? new Date(end).toISOString() : new Date(new Date(start).getTime() + 3600000).toISOString(),
+    location,
+  });
+  document.getElementById('evt-summary').value = '';
+  document.getElementById('evt-location').value = '';
+  loadView('calendar');
+}
+
+// --- Add todo ---
+async function addTodo() {
+  const title = document.getElementById('todo-title').value.trim();
+  const due = document.getElementById('todo-due').value;
+  const priority = document.getElementById('todo-priority').value;
+  if (!title) { alert('Title required'); return; }
+  await api('POST', '/api/todos', { title, due_date: due || null, priority });
+  document.getElementById('todo-title').value = '';
+  loadView('todos');
+}
+
+// --- Complete todo ---
+async function completeTodo(id) {
+  await api('PUT', '/api/todos/' + id, { status: 'completed' });
+  loadView('todos');
+}
+
+// --- Delete helpers ---
+async function deleteTodo(id) {
+  await api('DELETE', '/api/todos/' + id);
+  loadView('todos');
+}
+async function deleteEvent(id) {
+  await api('DELETE', '/api/calendar/' + id);
+  loadView('calendar');
+}
+
+// --- Init ---
+loadView('today');
+</script>
+</body>
+</html>

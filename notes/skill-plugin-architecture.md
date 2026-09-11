@@ -6,6 +6,8 @@ This document defines the architecture for **action-oriented skill plugins** and
 
 It works alongside the existing design document (`design doc.md`) and extends **Category 4 (Skills)** of the plugin model from simple tool-calling into a rich, composable skill ecosystem.
 
+
+
 ---
 
 ## 2. Problem Statement

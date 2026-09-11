@@ -11,6 +11,7 @@ from src.core.registry import AppRegistry
 from src.ingestion.generic_processor import GenericDocumentProcessor
 from src.rag.search import RAGSearch
 from src.query.analyzer import QueryAnalyzer
+from src.query.action_classifier import ActionClassifier
 from src.response.generator import ResponseGenerator
 from src.llm.model_router import ModelRouter
 from src.channels.web import WebChatAdapter
@@ -24,6 +25,11 @@ from src.wiki import WikiStore
 from src.knowledge_sources import KnowledgeSourceStore
 from src.plugins.skills.web_search import WebSearchSkill
 from src.plugins.skills.email_ops import EmailOpsSkill
+from src.plugins.skills.calendar_ops import CalendarOpsSkill
+from src.plugins.skills.todo_ops import TodoOpsSkill
+from src.stores.todo_store import TodoStore
+from src.stores.calendar_store import CalendarStore
+from src.stores.goal_store import GoalStore
 from src.ingestion.conversion import register_defaults as register_conversions
 from src.llm.resource_lock import ResourceLock, ResourceLockConfig
 import chromadb
@@ -65,7 +71,7 @@ class PersonalAssistant:
         
         self.rag_search = RAGSearch(self.vector_collection, 
                                     self.doc_processor.doc_db)
-        self.query_analyzer = QueryAnalyzer(self.model_router)
+        self.action_classifier = ActionClassifier(self.model_router)
         self.response_generator = ResponseGenerator(self.model_router, self.rag_search)
         self.conversation_store = ConversationStore(config.conversation_db_path)
         self.conversation_service = ConversationService(self.conversation_store, self._answer)
@@ -134,6 +140,19 @@ class PersonalAssistant:
         # Email operations skill — LLM tool for read/send/delete/move
         self.email_ops_skill = EmailOpsSkill(config=config.chat_email)
         self.registry.register_skill("email_ops", self.email_ops_skill)
+
+        # Calendar, todo, and goal stores (SQLite)
+        self.todo_store = TodoStore(config.data_root / "todos.db")
+        self.calendar_store = CalendarStore(config.data_root / "calendar.db")
+        self.goal_store = GoalStore(config.data_root / "goals.db")
+
+        # Calendar operations skill — LLM tool for event management
+        self.calendar_ops_skill = CalendarOpsSkill(store=self.calendar_store)
+        self.registry.register_skill("calendar_ops", self.calendar_ops_skill)
+
+        # Todo operations skill — LLM tool for task management
+        self.todo_ops_skill = TodoOpsSkill(store=self.todo_store)
+        self.registry.register_skill("todo_ops", self.todo_ops_skill)
         
         self.chat_history = []
         self.last_grounded_interaction = None
@@ -159,24 +178,47 @@ class PersonalAssistant:
         return self.web_chat.handle(payload)
 
     def _answer(self, query: str, history: list[dict[str, str]] | None = None) -> str:
-        # 1. Analyze query intent
-        analysis = self.query_analyzer.analyze(query)
-        print(f"Query analysis: {analysis}")
-        
-        # 2. Search documents
-        search_results = []
-        if analysis["search_type"] in ["document_search", "hybrid"]:
+        from src.core.contracts import EvidenceType
+
+        # 1. Classify intent (question / action / both)
+        capabilities = self.registry.skill_registry.all_capabilities()
+        action_plan = self.action_classifier.classify(query, capabilities)
+        logger.info("ActionPlan: intent=%s search=%s skills=%s ctx=%s",
+                     action_plan.intent.value, action_plan.search_type,
+                     action_plan.relevant_skills, action_plan.context_sources)
+        print(f"ActionPlan: intent={action_plan.intent.value} "
+              f"search={action_plan.search_type} "
+              f"skills={action_plan.relevant_skills} "
+              f"context={action_plan.context_sources}")
+
+        # 2. Collect evidence from context providers
+        all_evidence: list[dict] = []
+        for ctx_name in action_plan.context_sources:
+            skill = self.registry.skill_registry.get(ctx_name)
+            if skill is not None:
+                ctx_evidence = skill.get_context(query)
+                if ctx_evidence:
+                    for ev in ctx_evidence:
+                        all_evidence.append({
+                            "evidence_id": ev.evidence_id,
+                            "content": ev.content,
+                            "source_path": ev.source_path or "skill",
+                            "source_title": ev.source_title,
+                        })
+                    print(f"Context from {ctx_name}: {len(ctx_evidence)} items")
+
+        # 3. RAG / Wiki search
+        search_results: list[dict] = list(all_evidence)
+        if action_plan.search_type in ("document_search", "hybrid"):
             evidence = self.rag_search.search_with_wiki(
-                query=query,
-                top_k=10,
-                wiki_store=self.wiki_store,
+                query=query, top_k=10, wiki_store=self.wiki_store,
             )
-            search_results = evidence.rag + evidence.wiki
+            search_results += evidence.rag + evidence.wiki
             print(f"Found {len(evidence.rag)} documents and {len(evidence.wiki)} wiki pages")
-        
-        # 3. Web search if needed
+
+        # 4. Web search if needed
         web_results = None
-        if analysis["search_type"] in ["web_search", "hybrid"]:
+        if action_plan.search_type in ("web_search", "hybrid"):
             if self.web_search.enabled:
                 web_response = self.web_search.execute(query)
                 web_results = web_response.results
@@ -184,16 +226,51 @@ class PersonalAssistant:
                 print(f"Web search returned {len(web_results)} results")
             else:
                 logger.info("Web search requested but disabled in config")
-        
-        # 4. Generate response
-        response = self.response_generator.generate(
-            query=query,
-            search_results=search_results,
-            search_type=analysis["search_type"],
-            history=history or [],
-            execution_plan=analysis,
-            web_results=web_results,
-        )
+
+        # 5. Generate response
+        if action_plan.relevant_skills:
+            # Tool-aware synthesis — LLM can invoke skills
+            skill_schemas = self.registry.skill_registry.schemas_for(
+                list(action_plan.relevant_skills)
+            )
+            handlers = self.registry.skill_registry.get_handlers()
+            # Build an ExecutionPlan for model routing
+            from src.llm.modality import ExecutionPlan, InteractionMode, InputModality, ProcessingTier
+            exec_plan = ExecutionPlan(
+                interaction_mode=InteractionMode.CHAT,
+                input_modality=InputModality.TEXT,
+                processing_tier=ProcessingTier.STANDARD,
+                model_route=self.model_router.get_synthesis_route(),
+                search_type=action_plan.search_type,
+                keywords_to_search=action_plan.keywords_to_search,
+            )
+            response = self.response_generator.generate_with_tools(
+                query=query,
+                search_results=search_results,
+                skill_schemas=skill_schemas,
+                handlers=handlers,
+                history=history or [],
+                execution_plan=exec_plan,
+            )
+        else:
+            # Standard synthesis (no tool calls)
+            from src.llm.modality import ExecutionPlan, InteractionMode, InputModality, ProcessingTier
+            exec_plan = ExecutionPlan(
+                interaction_mode=InteractionMode.CHAT,
+                input_modality=InputModality.TEXT,
+                processing_tier=ProcessingTier.STANDARD,
+                model_route=self.model_router.get_synthesis_route(),
+                search_type=action_plan.search_type,
+                keywords_to_search=action_plan.keywords_to_search,
+            )
+            response = self.response_generator.generate(
+                query=query,
+                search_results=search_results,
+                search_type=action_plan.search_type,
+                history=history or [],
+                execution_plan=exec_plan,
+                web_results=web_results,
+            )
 
         self.last_grounded_interaction = {
             "query": query,
@@ -202,8 +279,6 @@ class PersonalAssistant:
         }
 
         # --- Automatic wiki promotion ---
-        # Uses WikiAutoPromoteConfig for confidence gating and filtering.
-        # The legacy auto_wiki_write flag is preserved for backward compatibility.
         should_auto_promote = (
             self.config.auto_wiki_write
             or self.config.wiki_auto_promote.enabled
@@ -289,6 +364,9 @@ class PersonalAssistant:
         self.llm_lock.shutdown()
         self.conversation_store.close()
         self.doc_processor.close()
+        self.todo_store.close()
+        self.calendar_store.close()
+        self.goal_store.close()
 
     def start_scheduler(self) -> None:
         """Start scheduled tasks after application setup is complete."""
@@ -556,6 +634,450 @@ with gr.Blocks() as demo:
                 remove_source,
                 inputs=managed_source,
                 outputs=[managed_sources, managed_source, source_status],
+            )
+
+        # ---- Dashboard tab (tri-fold view) ----
+        with gr.Tab("Dashboard"):
+            gr.Markdown("## Your Life at a Glance")
+
+            # --- Section A: TODAY ---
+            gr.Markdown("### ⚡ Today")
+
+            def _load_today():
+                from datetime import datetime, timedelta, timezone
+                now = datetime.now(timezone.utc)
+                today_end = (now + timedelta(hours=24)).isoformat()
+                today_str = now.strftime("%Y-%m-%d")
+
+                rows = []
+
+                # Calendar events today
+                try:
+                    events = assistant.calendar_store.list_range(
+                        now.isoformat(), today_end
+                    )
+                    for e in events:
+                        time_str = e.start_time[11:16] if len(e.start_time) > 11 else ""
+                        rows.append(["📅 Event", e.summary, time_str, e.location or ""])
+                except Exception:
+                    pass
+
+                # Todos due today or overdue
+                try:
+                    from src.core.contracts import TodoStatus
+                    todos = assistant.todo_store.list(
+                        status=TodoStatus.OPEN, due_before=today_end, limit=50
+                    )
+                    for t in todos:
+                        due_str = t.due_date[:10] if t.due_date else ""
+                        is_overdue = t.is_overdue
+                        tag = "🔴 OVERDUE" if is_overdue else "📋 Todo"
+                        rows.append([tag, t.title, due_str, t.priority.value])
+                except Exception:
+                    pass
+
+                # Goal steps due today
+                try:
+                    steps = assistant.goal_store.steps_due_today()
+                    for s in steps:
+                        rows.append(["🎯 Step", s.title, s.due_date or "", ""])
+                except Exception:
+                    pass
+
+                if not rows:
+                    rows = [["", "Nothing due today — enjoy your day!", "", ""]]
+                return rows
+
+            today_table = gr.Dataframe(
+                headers=["Type", "Item", "When", "Notes"],
+                value=_load_today(),
+                interactive=False,
+                label="Today's focus",
+            )
+            today_refresh_btn = gr.Button("Refresh Today")
+            today_refresh_btn.click(lambda: _load_today(), outputs=today_table)
+
+            # --- Section B: SHORT TERM (30 days) ---
+            gr.Markdown("### 📆 Next 30 Days")
+
+            def _load_short_term():
+                from datetime import datetime, timedelta, timezone
+                now = datetime.now(timezone.utc)
+                cutoff = (now + timedelta(days=30)).isoformat()
+
+                rows = []
+
+                # Calendar events
+                try:
+                    events = assistant.calendar_store.list_range(
+                        now.isoformat(), cutoff
+                    )
+                    for e in events:
+                        date_str = e.start_time[:10] if e.start_time else ""
+                        time_str = e.start_time[11:16] if len(e.start_time) > 11 else ""
+                        rows.append(["📅 Event", e.summary, date_str, time_str or e.location or ""])
+                except Exception:
+                    pass
+
+                # Todos due soon
+                try:
+                    from src.core.contracts import TodoStatus
+                    todos = assistant.todo_store.list(
+                        status=TodoStatus.OPEN, due_before=cutoff, limit=100
+                    )
+                    for t in todos:
+                        due_str = t.due_date[:10] if t.due_date else ""
+                        rows.append(["📋 Todo", t.title, due_str, t.priority.value])
+                except Exception:
+                    pass
+
+                # Goal steps due soon (grouped by goal)
+                try:
+                    steps = assistant.goal_store.steps_due_soon(days=30)
+                    for s in steps:
+                        goal = assistant.goal_store.get_goal(s.goal_id)
+                        goal_name = goal.title if goal else "?"
+                        due_str = s.due_date[:10] if s.due_date else ""
+                        rows.append(["🎯 Step", f"[{goal_name}] {s.title}", due_str, ""])
+                except Exception:
+                    pass
+
+                if not rows:
+                    rows = [["", "Nothing in the next 30 days", "", ""]]
+                return rows
+
+            short_table = gr.Dataframe(
+                headers=["Type", "Item", "Date", "Detail"],
+                value=_load_short_term(),
+                interactive=False,
+                label="Upcoming items",
+            )
+            short_refresh_btn = gr.Button("Refresh Short Term")
+            short_refresh_btn.click(lambda: _load_short_term(), outputs=short_table)
+
+            # --- Section C: PLANNING RUNWAY ---
+            gr.Markdown("### 🚀 Planning Runway")
+
+            def _load_runway():
+                """Build a text-based view of active goals with step progress."""
+                try:
+                    goals_data = assistant.goal_store.active_goals_with_steps()
+                except Exception:
+                    goals_data = []
+
+                if not goals_data:
+                    return "No active goals. Create one in the **Goals** tab."
+
+                lines = []
+                for goal, steps, progress in goals_data:
+                    pct = int(progress * 100)
+                    bar_len = 10
+                    filled = int(progress * bar_len)
+                    bar = "█" * filled + "░" * (bar_len - filled)
+
+                    days = goal.days_until_target
+                    target_note = ""
+                    if days is not None:
+                        if days < 0:
+                            target_note = f" ⚠️ OVERDUE by {abs(days)} days"
+                        elif days == 0:
+                            target_note = " 📍 TODAY"
+                        else:
+                            target_note = f" ({days} days left)"
+
+                    lines.append(f"**{goal.title}** — {bar} {pct}%{target_note}")
+
+                    if not steps:
+                        lines.append("  _(no steps yet)_")
+                    else:
+                        for step in steps:
+                            icon = {"completed": "✅", "in_progress": "🔄", "pending": "○", "skipped": "⏭"}.get(step.status.value, "?")
+                            due = f"  due: {step.due_date[:10]}" if step.due_date else ""
+                            lines.append(f"  {icon} {step.title}{due}")
+
+                    lines.append("")
+
+                return "\n".join(lines)
+
+            runway_output = gr.Markdown(value=_load_runway())
+            runway_refresh_btn = gr.Button("Refresh Runway")
+            runway_refresh_btn.click(lambda: _load_runway(), outputs=runway_output)
+
+        # ---- Calendar tab ----
+        with gr.Tab("Calendar"):
+            gr.Markdown("## Your Calendar")
+
+            def _load_calendar_events():
+                from datetime import datetime, timedelta, timezone
+                now = datetime.now(timezone.utc)
+                events = assistant.calendar_store.list_range(
+                    now.isoformat(), (now + timedelta(days=30)).isoformat()
+                )
+                return [[e.event_id, e.summary, e.start_time, e.end_time, e.location or ""] for e in events]
+
+            cal_table = gr.Dataframe(
+                headers=["ID", "Summary", "Start", "End", "Location"],
+                value=_load_calendar_events(),
+                interactive=False,
+                label="Upcoming events (30 days)",
+            )
+
+            with gr.Row():
+                cal_summary = gr.Textbox(label="Event title", placeholder="Team standup")
+                cal_start = gr.Textbox(label="Start (ISO datetime)", placeholder="2026-09-12T10:00:00")
+                cal_end = gr.Textbox(label="End (ISO datetime)", placeholder="2026-09-12T11:00:00")
+                cal_location = gr.Textbox(label="Location (optional)", placeholder="Conference room")
+
+            with gr.Row():
+                cal_add_btn = gr.Button("Add Event", variant="primary")
+                cal_refresh_btn = gr.Button("Refresh")
+                cal_delete_id = gr.Textbox(label="Event ID to delete", placeholder="evt_...")
+                cal_delete_btn = gr.Button("Delete", variant="stop")
+
+            cal_status = gr.Textbox(label="Status", interactive=False)
+
+            def add_calendar_event(summary, start, end, location):
+                if not summary or not start:
+                    return _load_calendar_events(), "Title and start time are required."
+                end_time = end if end else ""
+                if not end_time:
+                    from datetime import datetime, timedelta
+                    try:
+                        dt = datetime.fromisoformat(start)
+                        end_time = (dt + timedelta(hours=1)).isoformat()
+                    except (ValueError, TypeError):
+                        end_time = start
+                evt = assistant.calendar_store.create(
+                    summary=summary, start_time=start, end_time=end_time, location=location or ""
+                )
+                return _load_calendar_events(), f"Created: {evt.summary} (ID: {evt.event_id})"
+
+            def delete_calendar_event(event_id):
+                if not event_id:
+                    return _load_calendar_events(), "Enter an event ID to delete."
+                deleted = assistant.calendar_store.delete(event_id)
+                if deleted:
+                    return _load_calendar_events(), f"Deleted: {event_id}"
+                return _load_calendar_events(), f"Not found: {event_id}"
+
+            cal_add_btn.click(
+                add_calendar_event,
+                inputs=[cal_summary, cal_start, cal_end, cal_location],
+                outputs=[cal_table, cal_status],
+            )
+            cal_refresh_btn.click(lambda: _load_calendar_events(), outputs=cal_table)
+            cal_delete_btn.click(
+                delete_calendar_event,
+                inputs=[cal_delete_id],
+                outputs=[cal_table, cal_status],
+            )
+
+        # ---- Tasks tab ----
+        with gr.Tab("Tasks"):
+            gr.Markdown("## Your Tasks")
+
+            def _load_todos():
+                from src.core.contracts import TodoStatus
+                items = assistant.todo_store.list(status=TodoStatus.OPEN, limit=100)
+                return [[t.todo_id, t.title, t.priority.value, t.due_date or "", t.status.value] for t in items]
+
+            todo_table = gr.Dataframe(
+                headers=["ID", "Title", "Priority", "Due Date", "Status"],
+                value=_load_todos(),
+                interactive=False,
+                label="Open tasks",
+            )
+
+            with gr.Row():
+                todo_title = gr.Textbox(label="Task title", placeholder="Buy groceries")
+                todo_due = gr.Textbox(label="Due date (YYYY-MM-DD)", placeholder="2026-09-12")
+                todo_priority = gr.Dropdown(
+                    choices=["low", "medium", "high", "urgent"],
+                    value="medium",
+                    label="Priority",
+                )
+
+            with gr.Row():
+                todo_add_btn = gr.Button("Add Task", variant="primary")
+                todo_refresh_btn = gr.Button("Refresh")
+
+            with gr.Row():
+                todo_complete_id = gr.Textbox(label="Task ID to complete", placeholder="todo_...")
+                todo_complete_btn = gr.Button("Complete", variant="secondary")
+                todo_delete_id = gr.Textbox(label="Task ID to delete", placeholder="todo_...")
+                todo_delete_btn = gr.Button("Delete", variant="stop")
+
+            todo_status = gr.Textbox(label="Status", interactive=False)
+
+            def add_todo(title, due, priority):
+                if not title:
+                    return _load_todos(), "Title is required."
+                from src.core.contracts import TodoPriority
+                try:
+                    p = TodoPriority(priority)
+                except ValueError:
+                    p = TodoPriority.MEDIUM
+                item = assistant.todo_store.create(
+                    title=title, due_date=due if due else None, priority=p
+                )
+                return _load_todos(), f"Created: {item.title} (ID: {item.todo_id})"
+
+            def complete_todo(todo_id):
+                if not todo_id:
+                    return _load_todos(), "Enter a task ID to complete."
+                item = assistant.todo_store.complete(todo_id)
+                if item:
+                    return _load_todos(), f"Completed: {item.title}"
+                return _load_todos(), f"Not found: {todo_id}"
+
+            def delete_todo(todo_id):
+                if not todo_id:
+                    return _load_todos(), "Enter a task ID to delete."
+                deleted = assistant.todo_store.delete(todo_id)
+                if deleted:
+                    return _load_todos(), f"Deleted: {todo_id}"
+                return _load_todos(), f"Not found: {todo_id}"
+
+            todo_add_btn.click(
+                add_todo,
+                inputs=[todo_title, todo_due, todo_priority],
+                outputs=[todo_table, todo_status],
+            )
+            todo_refresh_btn.click(lambda: _load_todos(), outputs=todo_table)
+            todo_complete_btn.click(
+                complete_todo,
+                inputs=[todo_complete_id],
+                outputs=[todo_table, todo_status],
+            )
+            todo_delete_btn.click(
+                delete_todo,
+                inputs=[todo_delete_id],
+                outputs=[todo_table, todo_status],
+            )
+
+        # ---- Goals tab ----
+        with gr.Tab("Goals"):
+            gr.Markdown("## Your Goals & Projects")
+
+            def _load_goals():
+                from src.core.contracts import GoalStatus
+                goals = assistant.goal_store.list_goals(
+                    status=GoalStatus.ACTIVE, include_completed=True, limit=50
+                )
+                return [[g.goal_id, g.title, g.target_date or "", g.status.value, f"{int(assistant.goal_store.goal_progress(g.goal_id) * 100)}%"] for g in goals]
+
+            goal_table = gr.Dataframe(
+                headers=["ID", "Title", "Target Date", "Status", "Progress"],
+                value=_load_goals(),
+                interactive=False,
+                label="Goals",
+            )
+
+            with gr.Row():
+                goal_title = gr.Textbox(label="Goal title", placeholder="Trip to Japan")
+                goal_target = gr.Textbox(label="Target date (YYYY-MM-DD)", placeholder="2025-10-15")
+                goal_desc = gr.Textbox(label="Description (optional)", placeholder="Two-week vacation")
+
+            with gr.Row():
+                goal_add_btn = gr.Button("Create Goal", variant="primary")
+                goal_refresh_btn = gr.Button("Refresh")
+
+            goal_status = gr.Textbox(label="Status", interactive=False)
+
+            def add_goal(title, target, desc):
+                if not title:
+                    return _load_goals(), "Title is required."
+                from src.core.contracts import GoalStatus
+                item = assistant.goal_store.create_goal(
+                    title=title,
+                    description=desc or "",
+                    target_date=target if target else None,
+                )
+                return _load_goals(), f"Created: {item.title} (ID: {item.goal_id})"
+
+            goal_add_btn.click(
+                add_goal,
+                inputs=[goal_title, goal_target, goal_desc],
+                outputs=[goal_table, goal_status],
+            )
+            goal_refresh_btn.click(lambda: _load_goals(), outputs=goal_table)
+
+            # --- Steps for selected goal ---
+            gr.Markdown("### Goal Steps")
+
+            with gr.Row():
+                step_goal_id = gr.Textbox(label="Goal ID", placeholder="goal_...")
+                step_title = gr.Textbox(label="Step title", placeholder="Research visa requirements")
+                step_due = gr.Textbox(label="Due date (optional)", placeholder="2025-09-01")
+
+            with gr.Row():
+                step_add_btn = gr.Button("Add Step", variant="primary")
+                step_complete_id = gr.Textbox(label="Step ID to complete", placeholder="step_...")
+                step_complete_btn = gr.Button("Complete Step", variant="secondary")
+                step_delete_id = gr.Textbox(label="Step ID to delete", placeholder="step_...")
+                step_delete_btn = gr.Button("Delete Step", variant="stop")
+
+            step_status = gr.Textbox(label="Step Status", interactive=False)
+
+            step_table = gr.Dataframe(
+                headers=["Step ID", "Title", "Due", "Status", "Order"],
+                value=[],
+                interactive=False,
+                label="Steps for selected goal",
+            )
+
+            def load_steps(goal_id):
+                if not goal_id:
+                    return []
+                steps = assistant.goal_store.get_steps_for_goal(goal_id)
+                return [[s.step_id, s.title, s.due_date or "", s.status.value, s.sort_order] for s in steps]
+
+            def add_step(goal_id, title, due):
+                if not goal_id or not title:
+                    return load_steps(goal_id), "Goal ID and title are required."
+                step = assistant.goal_store.add_step(
+                    goal_id=goal_id, title=title, due_date=due if due else None
+                )
+                if step:
+                    return load_steps(goal_id), f"Added: {step.title}"
+                return load_steps(goal_id), f"Goal not found: {goal_id}"
+
+            def complete_step(step_id):
+                if not step_id:
+                    return "Enter a step ID."
+                step = assistant.goal_store.complete_step(step_id)
+                if step:
+                    return f"Completed: {step.title}"
+                return f"Step not found: {step_id}"
+
+            def delete_step(step_id):
+                if not step_id:
+                    return "Enter a step ID."
+                deleted = assistant.goal_store.delete_step(step_id)
+                if deleted:
+                    return f"Deleted: {step_id}"
+                return f"Step not found: {step_id}"
+
+            step_add_btn.click(
+                add_step,
+                inputs=[step_goal_id, step_title, step_due],
+                outputs=[step_table, step_status],
+            )
+            step_complete_btn.click(
+                complete_step,
+                inputs=[step_complete_id],
+                outputs=[step_status],
+            )
+            step_delete_btn.click(
+                delete_step,
+                inputs=[step_delete_id],
+                outputs=[step_status],
+            )
+            # Auto-load steps when goal ID is entered
+            step_goal_id.change(
+                load_steps,
+                inputs=[step_goal_id],
+                outputs=[step_table],
             )
 
 if __name__ == "__main__":

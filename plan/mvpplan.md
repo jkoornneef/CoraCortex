@@ -5,7 +5,7 @@ current position whenever the architecture or implementation changes.
 
 ## Current Position
 
-**Status:** Phase 9 complete — email communication adapter, datasource ingestion, IMAPClient IDLE, dual-instance architecture, email metadata extraction, thread-aware chunking, LLM email tool/skill.
+**Status:** Phase 11 complete — skill plugin architecture, action routing, calendar/todo skills, REST API, web UI.
 
 **Completed path:**
 
@@ -37,11 +37,16 @@ current position whenever the architecture or implementation changes.
 
 `photo plugin: PhotoAlbumPlugin, EXIF, path metadata, context.md, LLM descriptions, 508 tests`
 
-**Next phase:** Public Repository Release (Phase 10).
+`skill plugin architecture: SkillPlugin ABC, SkillRegistry, ActionClassifier, tool-aware synthesis`
+
+`calendar & todo: CalendarOpsSkill, TodoOpsSkill, SQLite stores, context providers, 660 tests`
+
+**Next phase:** External provider sync (Google Calendar, Todoist, MS To-Do) and workflow engine.
 
 **MVP target:** A local-first personal assistant that can ingest OneNote and
 local files, answer through web chat with citations, maintain sourced wiki
-conclusions, and run scheduled rescans from a clean public checkout.
+conclusions, run scheduled rescans, manage calendar events and to-do items,
+and invoke action skills from natural language — all from a clean public checkout.
 
 **Architecture diagrams:**
 
@@ -213,6 +218,45 @@ response contracts.
 - [ ] Add a threat model covering local data, credentials, web access, and side-effecting skills.
 - [ ] Run a fresh-environment smoke test from a clean checkout.
 
+### Phase 11: Skill Plugin Architecture & Calendar/Todo System
+
+**Objective:** Enable action-oriented skill plugins with LLM tool-calling, and
+build calendar and todo management as the first full-featured skill plugins.
+
+**Phase A — Foundation:**
+- [x] `SkillPlugin` ABC with `get_tool_schema()`, `execute()`, `get_context()`, `get_capabilities()`.
+- [x] `SkillRegistry` — skill discovery, schema collection, capability queries, handler wrapping.
+- [x] `SkillSchema` and `SkillCapability` contracts (OpenAI function-calling format).
+- [x] `TodoItem` and `CalendarEvent` data models with priority, status, tags, external sync fields.
+- [x] `TodoStore` — SQLite CRUD with filtering, search, priority sorting, overdue detection.
+- [x] `CalendarStore` — SQLite CRUD with date-range queries, today/week helpers, search.
+- [x] Database schema: `todos` and `calendar_events` tables with indexes.
+
+**Phase B — Pipeline Integration:**
+- [x] `ActionClassifier` — two-phase intent classification (question/action/both) using the analysis model route.
+- [x] `ActionPlan` and `IntentType` contracts for classification results.
+- [x] `RoutedModel.generate_with_tools()` — tool-aware generation delegating to `ChatAgent.run()`.
+- [x] `ResponseGenerator.generate_with_tools()` — synthesis with evidence + skill schemas + tool-calling.
+- [x] `AppRegistry.skill_registry` — structured registry alongside legacy skills dict.
+- [x] Pipeline rewired: `ActionClassifier` → context providers → RAG/web → tool-aware or standard synthesis.
+
+**Phase C — Skills:**
+- [x] `CalendarOpsSkill` — list/search/create/update/delete events, context provider (7-day lookahead).
+- [x] `TodoOpsSkill` — list/search/create/update/delete/complete todos, context provider (7-day lookahead).
+- [x] Both skills wired into `main.py` with `TodoStore` and `CalendarStore` instances.
+
+**Phase D — Interface:**
+- [x] REST API: `GET/POST /api/todos`, `GET/POST /api/calendar`, `GET /api/dashboard`, `PUT/DELETE` by ID.
+- [x] Web SPA: dark-themed tri-fold UI (Today / Calendar / Tasks) with add/complete/delete actions.
+- [x] Extended `create_web_server()` with `todo_store`, `calendar_store`, `web_root` parameters.
+
+**Exit criteria:**
+1. "I have a haircut tomorrow at 2pm" → calendar event created via LLM tool call.
+2. "What do I have tomorrow?" → calendar events + open todos surfaced as evidence.
+3. "I need to get a haircut soon" → todo created with appropriate priority/due date.
+4. REST API serves todos and calendar data for the web UI.
+5. All 660 tests pass, no regressions.
+
 **Public MVP smoke test:**
 
 1. Configure a clean local data directory.
@@ -241,6 +285,10 @@ response contracts.
 - **Wiki auto-promotion:** High-confidence conclusions can be automatically promoted to the wiki via `WikiAutoPromoteConfig` (confidence threshold, page-type filter, tag filter).  The legacy `auto_wiki_write` flag is preserved for backward compatibility — when set, it promotes unconditionally without confidence gating.
 - **Music plugin — path-first metadata:** The `MusicPlugin` extracts directory hierarchy (genre/artist/album) as first-class metadata alongside embedded tags.  When the folder structure contradicts the tags (e.g. an Ozzy Osbourne cover inside a "Bee Gees" folder), the Markdown output flags the mismatch so the LLM can reason about provenance correctly.  The plugin uses a generator for memory efficiency with 1000+ file collections.
 - **LLM Resource Lock:** A generic `ResourceLock` serialises access to scarce single-instance resources (LLM, OCR, TTS).  When a user message arrives, `claim_user_priority()` is called and background tasks pause.  After a configurable idle timeout (default 120s), background ingestion resumes.  The lock wraps `RoutedModel.generate()` so every LLM call is automatically protected.  The same pattern can protect OCR engines, TTS, or speech recognition without LLM involvement.
+- **Skill plugin architecture:** Skills implement `SkillPlugin` ABC with `get_tool_schema()` (OpenAI function format), `execute()`, optional `get_context()` (read-only evidence), and `get_capabilities()`.  The `SkillRegistry` manages discovery, schema collection, and handler wrapping with exception safety.  The `ActionClassifier` uses a lightweight LLM call to classify intent (question/action/both) and identify relevant skills before full synthesis.  Tool-aware synthesis passes skill schemas to the LLM via `RoutedModel.generate_with_tools()`, which delegates to the existing multi-iteration tool loop in `ChatAgent.run()`.
+- **Context providers:** Skills that implement `get_context(query)` supply read-only evidence for question-answering.  The `ActionClassifier` identifies which context providers are relevant, and their evidence is fed into the same pipeline as RAG results.  Evidence IDs use stable, human-readable formats (e.g. `cal:2026-09-12:team_standup`) so the LLM can cite them.
+- **Calendar/Todo as skills:** `CalendarOpsSkill` and `TodoOpsSkill` are both action skills (CRUD) and context providers (upcoming events/todos as evidence).  The internal SQLite store is the source of truth; external provider sync (Google, Todoist) is a future adapter pattern.
+- **Two-phase action routing:** The `ActionClassifier` classifies intent with the fast analysis model, then only relevant skill schemas are passed to the synthesis model.  This avoids sending all tool schemas for simple questions while maintaining flexibility for complex multi-skill queries.
 
 ## Key Implementation Areas
 
@@ -272,17 +320,26 @@ response contracts.
 - [x] `tests/test_resource_lock.py`: 15 tests covering mutual exclusion, user priority, idle timeout, guard context manager, config parsing.
 - [x] `tests/test_photo_plugin.py`: 37 tests covering EXIF extraction, path metadata, context files, companion descriptions, plugin discovery.
 - [x] `README.md` and `CONTRIBUTING.md`: public architecture and extension documentation.
+- [x] `src/plugins/skills/base.py`: `SkillPlugin` ABC — the interface for all action/context skills.
+- [x] `src/plugins/skills/registry.py`: `SkillRegistry` — skill discovery, schema collection, handler wrapping.
+- [x] `src/plugins/skills/calendar_ops.py`: `CalendarOpsSkill` — calendar CRUD + context provider.
+- [x] `src/plugins/skills/todo_ops.py`: `TodoOpsSkill` — todo CRUD + context provider.
+- [x] `src/query/action_classifier.py`: `ActionClassifier` — two-phase intent classification (question/action/both).
+- [x] `src/stores/todo_store.py`: `TodoStore` — SQLite persistence for user-facing to-do items.
+- [x] `src/stores/calendar_store.py`: `CalendarStore` — SQLite persistence for calendar events.
+- [x] `src/core/contracts.py`: added `SkillSchema`, `SkillCapability`, `TodoItem`, `CalendarEvent`, `ActionPlan`, `IntentType`.
+- [x] `src/llm/model_router.py`: `RoutedModel.generate_with_tools()` for tool-aware generation.
+- [x] `src/response/generator.py`: `ResponseGenerator.generate_with_tools()` for synthesis with skill invocation.
+- [x] `src/api/web.py`: REST API endpoints for todos, calendar, and dashboard.
+- [x] `web/calendar-todo.html`: dark-themed tri-fold web SPA (Today / Calendar / Tasks).
+- [x] `notes/skill-plugin-architecture.md`: architecture design document.
+- [x] `notes/calendar-todo-system.md`: vision document for the workflow management layer.
 
 ## Verification Record
 
-- Current test suite: `508 passed` at photo plugin + resource lock milestone.
-- Focused coverage includes HTML→Markdown conversion (headings, tables, lists, inline formatting), OneNote HTML cleanup, binary conversion (PDF/EXIF/MP3 via path/bytes/stream), conversion registry dispatch, ingestion synchronization, RAG provenance, wiki/RAG separation, response citations, wiki proposal validation, conversation idempotency, HTTP chat, and scheduler lifecycle.
-- **Phase 9 added:** Email communication adapter tests, email datasource ingestion tests (38 new), email content conversion tests, email metadata extraction tests, and email LLM tool/skill tests.
-- **Phase 10 added:** LLM provider configuration tests (26 new): provider parsing, dynamic registry, env var overrides, custom providers.
-- **Phase 10 added:** Wiki auto-promotion tests (18 new): confidence gating, page-type filters, tag filters, env overrides, legacy compat.
-- **Phase 10 added:** Music plugin tests (48 new): audio tag extraction (MP3/FLAC), path metadata, mismatch detection, plugin discovery, registry integration.
-- **Phase 10 added:** Resource lock tests (15 new): mutual exclusion, user priority, idle timeout, guard context manager, config parsing.
-- **Phase 10 added:** Photo plugin tests (37 new): EXIF extraction, path metadata, context files, companion descriptions, plugin discovery, registry integration.
-- **Phase 10 added:** Resource lock tests (15 new): mutual exclusion, user priority, idle timeout, guard context manager, config parsing.
-- **Phase 10 added:** Photo plugin tests (37 new): EXIF extraction, path metadata, context files, companion descriptions, plugin discovery, registry integration.
+- Current test suite: `660 passed` at skill plugin architecture + calendar/todo milestone.
+- Focused coverage includes HTML→Markdown conversion, OneNote HTML cleanup, binary conversion, conversion registry dispatch, ingestion synchronization, RAG provenance, wiki/RAG separation, response citations, wiki proposal validation, conversation idempotency, HTTP chat, scheduler lifecycle, skill plugin contracts, action classification, calendar/todo CRUD, and REST API endpoints.
+- **Phase 9 added:** Email communication adapter tests, email datasource ingestion tests, email content conversion tests, email metadata extraction tests, and email LLM tool/skill tests.
+- **Phase 10 added:** LLM provider configuration tests (26), wiki auto-promotion tests (18), music plugin tests (48), resource lock tests (15), photo plugin tests (37).
+- **Phase 11 added:** Skill architecture tests (30), action classifier + pipeline integration tests (19), calendar/todo skill tests (45), REST API endpoint tests (20), store CRUD tests (38).
 - Every new phase must add focused tests before its checkbox is marked complete.

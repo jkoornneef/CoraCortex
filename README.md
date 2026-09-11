@@ -238,6 +238,11 @@ email:
 * \[x] Music plugin — MP3/FLAC/AAC/Ogg ingestion with path metadata and mismatch detection.
 * \[x] Photo Album plugin — image file ingestion with EXIF, path metadata, and optional LLM description.
   * Each directory can handle a ``context.md`` or ``context.txt`` file to add LLM-friendly context for that directory's contents. (i.e. "Today's photos taken at Magens Bay, St Thomas, USVI during the vacation.")
+* \[x] **Skill plugin architecture** — action-oriented plugins with OpenAI-compatible tool schemas, context providers, and the `SkillPlugin` ABC.
+* \[x] **Action routing** — two-phase `ActionClassifier` (question/action/both) routes queries to relevant skills; tool-aware synthesis lets the LLM invoke skills during response generation.
+* \[x] **Calendar & Todo system** — `CalendarOpsSkill` and `TodoOpsSkill` with full CRUD, context providers for upcoming events/todos, and SQLite persistence.
+* \[x] **REST API & Web UI** — CRUD endpoints for todos and calendar (`/api/todos`, `/api/calendar`, `/api/dashboard`) plus a dark-themed tri-fold web SPA.
 * \[ ] Real vision/audio/video handlers.
-* \[x] Automatic wiki promotion (confidence gating, page-type/tag filters).
+* \[ ] External provider sync (Google Calendar, Todoist, MS To-Do).
+* \[ ] Workflow engine for multi-step planning (vacation planner, medication reminders).
 

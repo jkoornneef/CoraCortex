@@ -39,7 +39,12 @@ class AppRegistry:
         self.handlers: dict[str, Any] = {}
 
         # Category 3 — skills (tool-calling) keyed by skill name
+        # Legacy dict for backward compatibility with existing callers
         self.skills: dict[str, Any] = {}
+
+        # Category 3b — structured skill registry (Phase B+)
+        from src.plugins.skills.registry import SkillRegistry
+        self.skill_registry: SkillRegistry = SkillRegistry()
 
         # Category 4 — channel adapters keyed by channel name
         self.channels: dict[str, Any] = {}
@@ -57,12 +62,25 @@ class AppRegistry:
         key = extension.lower() if extension.startswith(".") else f".{extension.lower()}"
         return self.handlers.get(key)
 
-    # -- skills ------------------------------------------------------------
+    # -- skills (legacy dict) ----------------------------------------------
 
     def register_skill(self, name: str, skill: Any) -> None:
-        """Register a skill (tool-calling capability)."""
+        """Register a skill in both the legacy dict and the new registry.
+
+        If *skill* is a :class:`SkillPlugin` instance it is also added to
+        the structured :attr:`skill_registry`.  Plain objects are only
+        added to the legacy dict for backward compatibility.
+        """
         self.skills[name] = skill
         logger.debug("Registered skill: %s", name)
+
+        # Also register in the structured registry if it's a SkillPlugin
+        try:
+            from src.plugins.skills.base import SkillPlugin
+            if isinstance(skill, SkillPlugin):
+                self.skill_registry.register(skill)
+        except ImportError:
+            pass
 
     def get_skill(self, name: str) -> Any | None:
         return self.skills.get(name)

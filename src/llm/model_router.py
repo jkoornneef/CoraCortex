@@ -1,7 +1,10 @@
 # src/llm/model_router.py
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 import os
+from typing import Any, Callable
 
 from src.config import AppConfig, TaskCategory
 from src.llm.modality import ExecutionPlan, InputModality, InteractionMode, ModelRoute, ProcessingTier
@@ -44,6 +47,65 @@ class RoutedModel:
             )
             response, _ = agent.run(prompt)
             return response
+
+    def generate_with_tools(
+        self,
+        prompt: str,
+        *,
+        system: str | None = None,
+        history: list | None = None,
+        tools: list | None = None,
+        handlers: dict[str, Callable] | None = None,
+        temperature: float = 0.2,
+    ) -> tuple[str, list]:
+        """Tool-aware generation that delegates to ChatAgent.run().
+
+        Unlike :meth:`generate`, this method passes ``tools`` and
+        ``handlers`` through to the LLM so it can issue function calls
+        during response generation.
+
+        Returns
+        -------
+        A ``(response_text, messages_history)`` tuple.
+        """
+        from src.llm.llmrequest import ChatAgent
+
+        configs = self.provider_configs[0] if self.provider_configs else None
+
+        lock = self.resource_lock
+        if lock is not None and getattr(lock, "config", None) and lock.config.enabled:
+            if not lock.acquire(task_id=f"model:{self.provider}/{self.model}", timeout=600):
+                raise TimeoutError("Timed out waiting for LLM resource")
+            try:
+                agent = ChatAgent(
+                    provider=self.provider,
+                    model=self.model,
+                    provider_configs=configs,
+                )
+                return agent.run(
+                    prompt,
+                    system=system,
+                    history=history,
+                    tools=tools,
+                    handlers=handlers,
+                    temperature=temperature,
+                )
+            finally:
+                lock.release(task_id=f"model:{self.provider}/{self.model}")
+        else:
+            agent = ChatAgent(
+                provider=self.provider,
+                model=self.model,
+                provider_configs=configs,
+            )
+            return agent.run(
+                prompt,
+                system=system,
+                history=history,
+                tools=tools,
+                handlers=handlers,
+                temperature=temperature,
+            )
 
 class ModelRouter:
     """Route tasks to appropriate model/provider"""
@@ -126,4 +188,24 @@ class _FactoryRoutedModel(RoutedModel):
 
     def generate(self, prompt: str) -> str:
         return self._factory(self.provider, self.model).generate(prompt)
+
+    def generate_with_tools(
+        self,
+        prompt: str,
+        *,
+        system: str | None = None,
+        history: list | None = None,
+        tools: list | None = None,
+        handlers: dict[str, Callable] | None = None,
+        temperature: float = 0.2,
+    ) -> tuple[str, list]:
+        # Delegate to the factory model which should support tools
+        return self._factory(self.provider, self.model).generate_with_tools(
+            prompt,
+            system=system,
+            history=history,
+            tools=tools,
+            handlers=handlers,
+            temperature=temperature,
+        )
     

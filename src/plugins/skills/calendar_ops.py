@@ -1,0 +1,337 @@
+"""
+Calendar Operations Skill — LLM tool-calling interface for calendar events.
+
+Exposes list, search, create, update, and delete operations to the LLM
+through the standard :class:`SkillPlugin` interface.
+
+The LLM can invoke any action via a single ``execute()`` call:
+
+.. code-block:: json
+
+    {
+        "action": "create",
+        "summary": "Team standup",
+        "start_time": "2026-09-12T10:00:00",
+        "end_time": "2026-09-12T10:30:00"
+    }
+
+Context provider
+----------------
+When the ``ActionClassifier`` lists ``calendar_ops`` as a context source,
+:meth:`get_context` queries the store for upcoming events and returns them
+as :class:`Evidence` items the synthesis LLM can cite.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from src.core.contracts import (
+    Evidence,
+    EvidenceType,
+    SkillCapability,
+    SkillSchema,
+)
+from src.plugins.skills.base import SkillPlugin
+from src.stores.calendar_store import CalendarStore
+
+logger = logging.getLogger(__name__)
+
+
+class CalendarOpsSkill(SkillPlugin):
+    """LLM-callable skill for calendar event management.
+
+    Parameters
+    ----------
+    store:
+        A :class:`CalendarStore` instance for persistence.
+    """
+
+    def __init__(self, store: CalendarStore) -> None:
+        self._store = store
+
+    # -- SkillPlugin interface ----------------------------------------------
+
+    @property
+    def name(self) -> str:
+        return "calendar_ops"
+
+    @property
+    def description(self) -> str:
+        return (
+            "List, search, create, update, or delete calendar events. "
+            "Actions: list, search, create, update, delete."
+        )
+
+    def get_tool_schema(self) -> SkillSchema:
+        return SkillSchema(
+            name=self.name,
+            description=self.description,
+            parameters={
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "search", "create", "update", "delete"],
+                        "description": "The operation to perform",
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "Event title (for create/update)",
+                    },
+                    "start_time": {
+                        "type": "string",
+                        "description": (
+                            "ISO datetime for event start (for create/update). "
+                            "Examples: '2026-09-12T14:00:00', '2026-12-25' for all-day"
+                        ),
+                    },
+                    "end_time": {
+                        "type": "string",
+                        "description": "ISO datetime for event end (for create/update)",
+                    },
+                    "location": {
+                        "type": "string",
+                        "description": "Event location (for create/update)",
+                    },
+                    "all_day": {
+                        "type": "boolean",
+                        "description": "Whether this is an all-day event (for create)",
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "Event description/notes (for create/update)",
+                    },
+                    "event_id": {
+                        "type": "string",
+                        "description": "Event ID (required for update/delete)",
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Search keyword (for search/list)",
+                    },
+                    "date_range": {
+                        "type": "string",
+                        "description": (
+                            "Date range filter for list: 'today', 'tomorrow', "
+                            "'week', 'month', or ISO dates like '2026-09-01/2026-09-30'"
+                        ),
+                    },
+                },
+                "required": ["action"],
+            },
+        )
+
+    def execute(self, action: str = "list", **kwargs: Any) -> dict[str, Any]:
+        """Dispatch to the appropriate action handler."""
+        handlers = {
+            "list": self._handle_list,
+            "search": self._handle_search,
+            "create": self._handle_create,
+            "update": self._handle_update,
+            "delete": self._handle_delete,
+        }
+        handler = handlers.get(action)
+        if handler is None:
+            return {"error": f"Unknown action: {action}", "success": False}
+        try:
+            return handler(**kwargs)
+        except Exception as exc:
+            logger.error("CalendarOpsSkill.%s failed: %s", action, exc)
+            return {"error": str(exc), "success": False}
+
+    def get_context(self, query: str) -> list[Evidence] | None:
+        """Supply upcoming calendar events as evidence for the synthesis LLM.
+
+        Returns events from today through the next 7 days, formatted as
+        :class:`Evidence` with stable citation IDs.
+        """
+        now = datetime.now(timezone.utc)
+        start = now.isoformat()
+        end = (now + timedelta(days=7)).isoformat()
+
+        events = self._store.list_range(start, end)
+        if not events:
+            return None
+
+        evidence: list[Evidence] = []
+        for evt in events:
+            # Build a stable, human-readable evidence_id
+            date_part = evt.start_time[:10] if evt.start_time else "unknown"
+            slug = evt.summary.lower().replace(" ", "_")[:30]
+            eid = f"cal:{date_part}:{slug}"
+
+            time_str = ""
+            if not evt.all_day and evt.start_time:
+                try:
+                    dt = datetime.fromisoformat(evt.start_time)
+                    time_str = dt.strftime(" at %I:%M %p").lstrip("0")
+                except (ValueError, TypeError):
+                    pass
+
+            content = f"{evt.summary} — {date_part}{time_str}"
+            if evt.location:
+                content += f" @ {evt.location}"
+
+            evidence.append(Evidence(
+                evidence_id=eid,
+                content=content,
+                source_path="calendar",
+                source_title=evt.summary,
+                evidence_type=EvidenceType.SKILL,
+                metadata={"event_id": evt.event_id},
+            ))
+        return evidence
+
+    def get_capabilities(self) -> SkillCapability:
+        return SkillCapability(
+            skill_name=self.name,
+            provides_context=True,
+            has_side_effects=True,
+            context_description="Upcoming calendar events and appointments",
+        )
+
+    # -- action handlers ---------------------------------------------------
+
+    def _handle_list(
+        self,
+        query: str = "",
+        date_range: str = "week",
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """List events, optionally filtered by date range."""
+        now = datetime.now(timezone.utc)
+        start, end = self._parse_date_range(date_range, now)
+
+        events = self._store.list_range(start, end)
+        return {
+            "success": True,
+            "count": len(events),
+            "events": [self._event_summary(e) for e in events],
+        }
+
+    def _handle_search(self, query: str = "", **kwargs: Any) -> dict[str, Any]:
+        """Keyword search across events."""
+        if not query:
+            return {"error": "query is required for search", "success": False}
+        events = self._store.search(query)
+        return {
+            "success": True,
+            "count": len(events),
+            "events": [self._event_summary(e) for e in events],
+        }
+
+    def _handle_create(
+        self,
+        summary: str = "",
+        start_time: str = "",
+        end_time: str = "",
+        location: str = "",
+        description: str = "",
+        all_day: bool = False,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Create a new calendar event."""
+        if not summary:
+            return {"error": "summary is required for create", "success": False}
+        if not start_time:
+            return {"error": "start_time is required for create", "success": False}
+        if not end_time:
+            # Default: 1 hour after start for timed events, next day for all-day
+            end_time = self._auto_end_time(start_time, all_day)
+
+        event = self._store.create(
+            summary=summary,
+            start_time=start_time,
+            end_time=end_time,
+            location=location,
+            description=description,
+            all_day=all_day,
+        )
+        return {
+            "success": True,
+            "event_id": event.event_id,
+            "summary": event.summary,
+            "start_time": event.start_time,
+            "end_time": event.end_time,
+        }
+
+    def _handle_update(self, event_id: str = "", **kwargs: Any) -> dict[str, Any]:
+        """Update an existing event."""
+        if not event_id:
+            return {"error": "event_id is required for update", "success": False}
+        # Filter to allowed fields
+        allowed = {"summary", "start_time", "end_time", "location", "description", "all_day"}
+        fields = {k: v for k, v in kwargs.items() if k in allowed and k != "action"}
+        if not fields:
+            return {"error": "no valid fields to update", "success": False}
+
+        updated = self._store.update(event_id, **fields)
+        if updated is None:
+            return {"error": f"Event {event_id} not found", "success": False}
+        return {
+            "success": True,
+            "event_id": updated.event_id,
+            "summary": updated.summary,
+            "start_time": updated.start_time,
+        }
+
+    def _handle_delete(self, event_id: str = "", **kwargs: Any) -> dict[str, Any]:
+        """Delete an event."""
+        if not event_id:
+            return {"error": "event_id is required for delete", "success": False}
+        deleted = self._store.delete(event_id)
+        if not deleted:
+            return {"error": f"Event {event_id} not found", "success": False}
+        return {"success": True, "deleted": event_id}
+
+    # -- helpers ------------------------------------------------------------
+
+    @staticmethod
+    def _event_summary(evt: Any) -> dict[str, Any]:
+        return {
+            "event_id": evt.event_id,
+            "summary": evt.summary,
+            "start_time": evt.start_time,
+            "end_time": evt.end_time,
+            "location": evt.location or "",
+            "all_day": evt.all_day,
+        }
+
+    @staticmethod
+    def _parse_date_range(
+        range_str: str, now: datetime
+    ) -> tuple[str, str]:
+        """Parse a human-readable date range into ISO start/end strings."""
+        range_str = range_str.lower().strip()
+        if range_str == "today":
+            day = now.strftime("%Y-%m-%d")
+            return f"{day}T00:00:00", f"{day}T23:59:59"
+        if range_str == "tomorrow":
+            day = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+            return f"{day}T00:00:00", f"{day}T23:59:59"
+        if range_str == "week":
+            return now.isoformat(), (now + timedelta(days=7)).isoformat()
+        if range_str == "month":
+            return now.isoformat(), (now + timedelta(days=30)).isoformat()
+        # Try explicit range like "2026-09-01/2026-09-30"
+        if "/" in range_str:
+            parts = range_str.split("/", 1)
+            return parts[0], parts[1]
+        # Default: next 7 days
+        return now.isoformat(), (now + timedelta(days=7)).isoformat()
+
+    @staticmethod
+    def _auto_end_time(start_time: str, all_day: bool) -> str:
+        """Infer an end time when the caller doesn't provide one."""
+        try:
+            dt = datetime.fromisoformat(start_time)
+            if all_day:
+                # All-day: end = start + 1 day
+                return (dt + timedelta(days=1)).isoformat()
+            # Timed event: end = start + 1 hour
+            return (dt + timedelta(hours=1)).isoformat()
+        except (ValueError, TypeError):
+            return start_time

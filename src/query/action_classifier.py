@@ -1,0 +1,213 @@
+"""
+Action classifier — determines intent and routes to relevant skills.
+
+This module replaces the intent-classification role of :class:`QueryAnalyzer`
+with a two-phase approach:
+
+1. **Classification** — A lightweight LLM call determines whether the user
+   wants information, an action, or both, and identifies which skills are
+   relevant.
+2. **Skill routing** — The :class:`ActionPlan` drives the pipeline: context
+   providers are queried for evidence, skill schemas are passed to the
+   synthesis LLM for tool-calling, and RAG/web search runs as before.
+
+The classifier uses the **analysis** model route (fast/cheap) to keep
+latency low.  Full tool schemas are only loaded for skills identified in
+this first pass.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass
+
+from src.core.contracts import ActionPlan, IntentType, SkillCapability
+from src.llm.modality import ExecutionPlan, InputModality, InteractionMode, ModelRoute, ProcessingTier
+from src.llm.model_router import ModelRouter
+
+logger = logging.getLogger(__name__)
+
+
+class ActionClassifier:
+    """Classify user intent and identify relevant skills.
+
+    Parameters
+    ----------
+    model_router:
+        The application model router.  Uses the **analysis** route for
+        classification (fast/cheap model).
+    """
+
+    def __init__(self, model_router: ModelRouter) -> None:
+        self.model_router = model_router
+
+    def classify(
+        self,
+        query: str,
+        capabilities: list[SkillCapability],
+    ) -> ActionPlan:
+        """Classify the user query and return an :class:`ActionPlan`.
+
+        Parameters
+        ----------
+        query:
+            The user's raw message.
+        capabilities:
+            Capabilities from all registered skills.  Only names and
+            descriptions are sent to the LLM — not full tool schemas.
+
+        Returns
+        -------
+        An :class:`ActionPlan` with intent, search type, relevant skills,
+        and context sources.
+        """
+        mode, modality = self._classify_mode(query)
+        route = self.model_router.get_analysis_route()
+        llm = self.model_router.get_model_for_plan(ExecutionPlan(
+            interaction_mode=mode,
+            input_modality=modality,
+            processing_tier=ProcessingTier.FAST,
+            model_route=route,
+        ))
+
+        # Build the skill catalogue for the LLM
+        skill_catalogue = self._format_capabilities(capabilities)
+
+        prompt = f"""
+You are an intent classifier for a personal AI assistant.
+
+Available skills:
+{skill_catalogue}
+
+Current date: {_today_iso()}
+
+Classify this user query:
+
+"{query}"
+
+Determine:
+1. Is this a question (needs information), an action (wants to create/modify/delete something), or both?
+2. Which skills, if any, are relevant?
+3. Should the assistant search personal documents, the web, both, or neither?
+4. Which skills can provide context (read-only info) for this query?
+
+Respond with JSON only:
+{{
+    "intent": "question | action | both",
+    "search_type": "document_search | web_search | hybrid | none",
+    "relevant_skills": ["skill_name", ...],
+    "context_sources": ["skill_name", ...],
+    "reasoning": "brief explanation",
+    "keywords_to_search": ["keyword1", ...]
+}}
+
+Rules:
+- "What do I have tomorrow?" → intent=question, context_sources=["calendar_ops", "todo_ops"], search_type=document_search
+- "I have a haircut tomorrow at 2pm" → intent=action, relevant_skills=["calendar_ops"], search_type=none
+- "I need to get a haircut soon" → intent=action, relevant_skills=["todo_ops"], search_type=none
+- "What's the weather?" → intent=question, search_type=web_search
+- "When is my next dentist appointment and can you book a follow-up?" → intent=both, relevant_skills=["calendar_ops", "todo_ops"]
+- Always include context_sources for calendar_ops/todo_ops when the query relates to schedule, tasks, or time
+"""
+        response = llm.generate(prompt)
+
+        try:
+            result = json.loads(response)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            logger.warning("ActionClassifier JSON parse failed, defaulting to question/document_search")
+            result = {
+                "intent": "question",
+                "search_type": "document_search",
+                "relevant_skills": [],
+                "context_sources": [],
+                "reasoning": "default fallback",
+                "keywords_to_search": [query],
+            }
+
+        # Handle non-dict JSON (e.g. LLM returns a bare string)
+        if not isinstance(result, dict):
+            logger.warning("ActionClassifier got non-dict JSON: %s", type(result).__name__)
+            result = {
+                "intent": "question",
+                "search_type": "document_search",
+                "relevant_skills": [],
+                "context_sources": [],
+                "reasoning": "default fallback",
+                "keywords_to_search": [query],
+            }
+
+        # Normalise intent
+        intent_str = result.get("intent", "question").lower().strip()
+        try:
+            intent = IntentType(intent_str)
+        except ValueError:
+            intent = IntentType.QUESTION
+
+        # Normalise search_type
+        search_type = result.get("search_type", "document_search")
+        if search_type not in {"document_search", "web_search", "hybrid", "none"}:
+            search_type = "document_search"
+
+        # Normalise skill lists — deduplicate, strip unknowns
+        known_names = {c.skill_name for c in capabilities}
+        relevant = tuple(
+            s for s in result.get("relevant_skills", []) if s in known_names
+        )
+        context = tuple(
+            s for s in result.get("context_sources", []) if s in known_names
+        )
+        keywords = tuple(result.get("keywords_to_search", ()))
+        reasoning = result.get("reasoning", "")
+
+        plan = ActionPlan(
+            intent=intent,
+            search_type=search_type,
+            relevant_skills=relevant,
+            context_sources=context,
+            reasoning=reasoning,
+            keywords_to_search=keywords,
+        )
+        logger.debug("ActionPlan: %s", plan)
+        return plan
+
+    # -- helpers ------------------------------------------------------------
+
+    @staticmethod
+    def _format_capabilities(capabilities: list[SkillCapability]) -> str:
+        """Format skill capabilities into a readable catalogue for the LLM."""
+        if not capabilities:
+            return "(no skills registered)"
+        lines: list[str] = []
+        for cap in capabilities:
+            flags: list[str] = []
+            if cap.provides_context:
+                flags.append("context")
+            if cap.has_side_effects:
+                flags.append("action")
+            flag_str = f" [{', '.join(flags)}]" if flags else ""
+            desc = cap.context_description or "(no description)"
+            lines.append(f"- {cap.skill_name}{flag_str}: {desc}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _classify_mode(query: str) -> tuple[InteractionMode, InputModality]:
+        """Fast keyword heuristic for interaction mode and input modality."""
+        text = query.lower()
+        if any(w in text for w in ("video", "footage", "clip")):
+            return InteractionMode.VIDEO, InputModality.VIDEO
+        if any(w in text for w in ("audio", "voice", "speech", "transcribe")):
+            return InteractionMode.SPEECH, InputModality.AUDIO
+        if any(w in text for w in ("image", "photo", "picture", "visual")):
+            return InteractionMode.VISION, InputModality.IMAGE
+        if any(w in text for w in ("process", "ingest", "index", "document")):
+            return InteractionMode.PROCESS, InputModality.DOCUMENT
+        if text.strip():
+            return InteractionMode.CHAT, InputModality.TEXT
+        return InteractionMode.UNKNOWN, InputModality.UNKNOWN
+
+
+def _today_iso() -> str:
+    """Return today's date as an ISO date string for the LLM prompt."""
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
