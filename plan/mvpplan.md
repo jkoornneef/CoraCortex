@@ -29,6 +29,8 @@ current position whenever the architecture or implementation changes.
 
 `provider config: LLMProviderConfig, dynamic provider registry, app.yaml providers section, 390 tests`
 
+`music plugin: MusicPlugin, audio_tags.py (MP3/FLAC/AAC/Ogg), path metadata, mismatch detection, 456 tests`
+
 `wiki auto-promote: WikiAutoPromoteConfig, confidence gating, page-type/tag filters, 408 tests`
 
 **Next phase:** Public Repository Release (Phase 10).
@@ -233,6 +235,7 @@ response contracts.
 - **Email as dual-purpose:** Email infrastructure serves both communication (chat) and datasource (ingestion) roles, but they are separate adapters with distinct responsibilities.
 - **Email threading:** Email conversations are mapped to CoraCortex conversations using Message-ID and In-Reply-To headers, with deduplication to prevent processing the same email multiple times.
 - **Wiki auto-promotion:** High-confidence conclusions can be automatically promoted to the wiki via `WikiAutoPromoteConfig` (confidence threshold, page-type filter, tag filter).  The legacy `auto_wiki_write` flag is preserved for backward compatibility — when set, it promotes unconditionally without confidence gating.
+- **Music plugin — path-first metadata:** The `MusicPlugin` extracts directory hierarchy (genre/artist/album) as first-class metadata alongside embedded tags.  When the folder structure contradicts the tags (e.g. an Ozzy Osbourne cover inside a "Bee Gees" folder), the Markdown output flags the mismatch so the LLM can reason about provenance correctly.  The plugin uses a generator for memory efficiency with 1000+ file collections.
 
 ## Key Implementation Areas
 
@@ -255,13 +258,17 @@ response contracts.
 - [x] `src/ingestion/conversion.py`: centralized conversion multiplexer with `ContentType` enum and `ConversionRegistry`.
 - [x] `src/ingestion/binary_io.py`: shared file-path/bytes/stream normalization for binary converters.
 - [x] `src/ingestion/pdf_to_md.py`, `exif_to_md.py`, `mp3_to_md.py`: binary-source converters registered as PDF/IMAGE/AUDIO → MARKDOWN.
+- [x] `src/ingestion/audio_tags.py`: universal audio tag extractor (MP3, FLAC, AAC/M4A, Ogg, WMA) with path metadata and mismatch detection.
+- [x] `src/plugins/music/plugin.py`: `MusicPlugin(DocumentPlugin)` — music folder tree ingestion for large collections.
+- [x] `tests/test_music_plugin.py`: 48 tests covering tag extraction, path metadata, mismatch detection, plugin discovery, and registry integration.
 - [x] `README.md` and `CONTRIBUTING.md`: public architecture and extension documentation.
 
 ## Verification Record
 
-- Current test suite: `408 passed` at wiki auto-promotion milestone.
+- Current test suite: `456 passed` at music plugin milestone.
 - Focused coverage includes HTML→Markdown conversion (headings, tables, lists, inline formatting), OneNote HTML cleanup, binary conversion (PDF/EXIF/MP3 via path/bytes/stream), conversion registry dispatch, ingestion synchronization, RAG provenance, wiki/RAG separation, response citations, wiki proposal validation, conversation idempotency, HTTP chat, and scheduler lifecycle.
 - **Phase 9 added:** Email communication adapter tests, email datasource ingestion tests (38 new), email content conversion tests, email metadata extraction tests, and email LLM tool/skill tests.
 - **Phase 10 added:** LLM provider configuration tests (26 new): provider parsing, dynamic registry, env var overrides, custom providers.
 - **Phase 10 added:** Wiki auto-promotion tests (18 new): confidence gating, page-type filters, tag filters, env overrides, legacy compat.
+- **Phase 10 added:** Music plugin tests (48 new): audio tag extraction (MP3/FLAC), path metadata, mismatch detection, plugin discovery, registry integration.
 - Every new phase must add focused tests before its checkbox is marked complete.

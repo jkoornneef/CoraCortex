@@ -213,11 +213,12 @@ def register_defaults() -> None:
             name="exif_to_md",
         )
     if not registry.has(ContentType.AUDIO, ContentType.MARKDOWN):
+        from src.ingestion.audio_tags import audio_tags_to_markdown
         registry.register(
             input_type=ContentType.AUDIO,
             output_type=ContentType.MARKDOWN,
-            handler=mp3_tags_to_markdown,
-            name="mp3_tags_to_md",
+            handler=audio_tags_to_markdown,
+            name="audio_tags_to_md",
         )
     if not registry.has(ContentType.EMAIL, ContentType.MARKDOWN):
         from src.ingestion.email_to_md import email_to_markdown

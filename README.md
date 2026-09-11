@@ -234,6 +234,7 @@ email:
 * \[x] Email LLM tool/skill (`EmailOpsSkill` — read/send/reply/delete/move).
 * \[x] LLM provider configuration — dynamic registry in app.yaml, env var overrides, custom providers.
 * \[x] Automatic wiki promotion — confidence gating, page-type/tag filters, env overrides.
+* \[x] Music plugin — MP3/FLAC/AAC/Ogg ingestion with path metadata and mismatch detection.
 * \[ ] Real vision/audio/video handlers.
 * \[x] Automatic wiki promotion (confidence gating, page-type/tag filters).
 

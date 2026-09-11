@@ -273,7 +273,7 @@ class GenericDocumentProcessor:
                 # No EXIF data, corrupt image, etc. — keep a linked-resource placeholder
                 return f"[Image: {file_path.name}]"
         
-        elif suffix == ".mp3":
+        elif suffix in (".mp3", ".flac", ".m4a", ".aac", ".mp4", ".ogg", ".opus", ".wma"):
             from src.ingestion.conversion import convert, ContentType
             try:
                 return convert(ContentType.AUDIO, ContentType.MARKDOWN, file_path)
@@ -354,7 +354,9 @@ class GenericDocumentProcessor:
     
     def _should_process(self, file_path: Path) -> bool:
         """Decide if file should be processed"""
-        supported = {'.md', '.txt', '.html', '.htm', '.pdf', '.png', '.jpg', '.jpeg', '.mp3', '.eml', '.msg'}
+        supported = {'.md', '.txt', '.html', '.htm', '.pdf', '.png', '.jpg', '.jpeg',
+                     '.mp3', '.flac', '.m4a', '.aac', '.mp4', '.ogg', '.opus', '.wma',
+                     '.eml', '.msg'}
         return file_path.suffix.lower() in supported
     
     def reprocess_document(self, file_path: Path, source_type: str):

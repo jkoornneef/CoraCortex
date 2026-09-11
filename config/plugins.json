@@ -16,6 +16,14 @@
             "clean_html": true,
             "extract_path_metadata": true
         }
+    },
+    "music_collection": {
+        "plugin_type": "music",
+        "enabled": false,
+        "config": {
+            "root_path": "G:/Music",
+            "source_type": "music"
+        }
     }
 }
 
