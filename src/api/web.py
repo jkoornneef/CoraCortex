@@ -304,7 +304,8 @@ def create_web_server(
                 self._send_json(503, {"error": "calendar store not available"})
                 return
             from datetime import datetime, timedelta, timezone
-            now = datetime.now(timezone.utc)
+            from src.clock import now as _clock_now
+            now = _clock_now()
             start = now.isoformat()
             end = (now + timedelta(days=30)).isoformat()
             # Parse optional query params

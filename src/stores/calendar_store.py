@@ -21,8 +21,7 @@ from src.core.contracts import CalendarEvent, CalendarEventStatus
 logger = logging.getLogger(__name__)
 
 
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+from src.clock import now as _clock_now, now_iso as _now_iso
 
 
 class CalendarStore:
@@ -255,7 +254,7 @@ class CalendarStore:
 
     def today(self, *, calendar_id: str | None = None) -> list[CalendarEvent]:
         """Return events scheduled for today (UTC)."""
-        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        today_str = _clock_now().strftime("%Y-%m-%d")
         return self.list_range(
             f"{today_str}T00:00:00",
             f"{today_str}T23:59:59",
@@ -264,7 +263,7 @@ class CalendarStore:
 
     def this_week(self, *, calendar_id: str | None = None) -> list[CalendarEvent]:
         """Return events for the next 7 days (UTC)."""
-        now = datetime.now(timezone.utc)
+        now = _clock_now()
         end = now + __import__("datetime").timedelta(days=7)
         return self.list_range(
             now.isoformat(),
