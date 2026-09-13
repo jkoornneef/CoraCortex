@@ -41,11 +41,6 @@ Here's a practical starter set organized by category:
         "description": "Execute Python code snippets",
         "params": ["code", "timeout?"],
         "returns": "output/error"
-    },
-    "open_application": {
-        "description": "Launch Windows/Mac/Linux apps",
-        "params": ["app_name", "args?"],
-        "cross_platform": "Use platform detection"
     }
 }
 ```
@@ -103,11 +98,6 @@ Here's a practical starter set organized by category:
     },
     "clipboard": {
         "description": "Read/write clipboard",
-        "optional": true
-    },
-    "ahk": {
-        "description": "Run AutoHotkey scripts",
-        "params": ["script_path", "params?"],
         "optional": true
     },
     "ocr_image": {

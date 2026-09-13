@@ -202,6 +202,16 @@ email:
     # set different imap_host for dual mode
 ```
 
+**LLM Tool Calling:**
+- Agentic tool calling can be enabled and disabled per model, and plugin.
+- Individual tools can also be allowed or disallowed per model and plugin.
+- All tools are enabled by default unless explicitly disallowed.
+- A plugin must explicitly declare which tools it supports, so the system knows which tools can be invoked for that plugin.
+- This protects the system from executing unauthorized or potentially harmful tools, ensuring that only explicitly allowed tools can be invoked.
+- Further this allows for a clearer and leaner context for the LLM, as it only needs to consider the tools that are explicitly allowed for the current plugin and model.
+- List of supported tools: 
+  - ["read_file", "write_file", "read_image", "list_directory", "get_file_info", "run_command", "run_python", "query_rag", "copy_file", "delete_file", "create_directory", "delete_directory", "get_system_info", "clipboard", "screenshot", "ocr_image"]
+  
 **Design decisions:**
 - IMAPClient IDLE mode: server pushes notifications, no polling/scheduler
 - smtplib: stdlib for outbound email, no new dependency
