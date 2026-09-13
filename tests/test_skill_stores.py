@@ -318,9 +318,10 @@ class TestCalendarStoreQueries:
 
     def test_today(self, cal_db: CalendarStore):
         self._populate(cal_db)
-        # Today is 2026-09-11 — no events on this day in our test data
+        # Frozen at 2026-09-13T12:00 UTC — Dentist is at 14:00 today
         today = cal_db.today()
-        assert len(today) == 0
+        assert len(today) == 1
+        assert today[0].summary == "Dentist"
 
     def test_search(self, cal_db: CalendarStore):
         self._populate(cal_db)

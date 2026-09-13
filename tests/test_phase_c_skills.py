@@ -115,8 +115,9 @@ class TestCalendarOpsSkillActions:
         assert "start_time" in result["error"]
 
     def test_list_events(self, cal_skill: CalendarOpsSkill, cal_store: CalendarStore):
-        cal_store.create("Event A", "2026-09-12T10:00:00", "2026-09-12T11:00:00")
-        cal_store.create("Event B", "2026-09-13T10:00:00", "2026-09-13T11:00:00")
+        # Use dates within the week starting from frozen time (2026-09-13T12:00 UTC)
+        cal_store.create("Event A", "2026-09-13T14:00:00", "2026-09-13T15:00:00")
+        cal_store.create("Event B", "2026-09-14T10:00:00", "2026-09-14T11:00:00")
         result = cal_skill.execute(action="list", date_range="week")
         assert result["success"] is True
         assert result["count"] == 2
@@ -162,7 +163,8 @@ class TestCalendarOpsSkillActions:
 
 class TestCalendarOpsSkillContext:
     def test_context_returns_events(self, cal_skill: CalendarOpsSkill, cal_store: CalendarStore):
-        cal_store.create("Standup", "2026-09-12T10:00:00", "2026-09-12T10:30:00")
+        # Frozen at 2026-09-13T12:00 UTC — tomorrow is 2026-09-14
+        cal_store.create("Standup", "2026-09-14T10:00:00", "2026-09-14T10:30:00")
         evidence = cal_skill.get_context("what do I have tomorrow")
         assert evidence is not None
         assert len(evidence) == 1
@@ -174,7 +176,8 @@ class TestCalendarOpsSkillContext:
         assert evidence is None
 
     def test_context_evidence_id_format(self, cal_skill: CalendarOpsSkill, cal_store: CalendarStore):
-        cal_store.create("Team lunch", "2026-09-12T12:00:00", "2026-09-12T13:00:00")
+        # Frozen at 2026-09-13T12:00 UTC — tomorrow is 2026-09-14
+        cal_store.create("Team lunch", "2026-09-14T12:00:00", "2026-09-14T13:00:00")
         evidence = cal_skill.get_context("meetings")
         assert evidence is not None
         assert evidence[0].evidence_id.startswith("cal:")

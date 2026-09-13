@@ -186,10 +186,11 @@ class TestCalendarAPI:
 
     def test_create_and_list(self, server):
         _, port = server
+        # Use a future time so it's within the API's "from now" window
         status, evt = _post(port, "/api/calendar", {
             "summary": "Team standup",
-            "start_time": "2026-09-12T10:00:00",
-            "end_time": "2026-09-12T10:30:00",
+            "start_time": "2026-09-13T14:00:00",
+            "end_time": "2026-09-13T14:30:00",
         })
         assert status == 201
         assert evt["summary"] == "Team standup"

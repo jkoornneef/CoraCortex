@@ -148,7 +148,8 @@ class CalendarOpsSkill(SkillPlugin):
         Returns events from today through the next 7 days, formatted as
         :class:`Evidence` with stable citation IDs.
         """
-        now = datetime.now(timezone.utc)
+        from src.clock import now as _clock_now
+        now = _clock_now()
         start = now.isoformat()
         end = (now + timedelta(days=7)).isoformat()
 
@@ -202,7 +203,8 @@ class CalendarOpsSkill(SkillPlugin):
         **kwargs: Any,
     ) -> dict[str, Any]:
         """List events, optionally filtered by date range."""
-        now = datetime.now(timezone.utc)
+        from src.clock import now as _clock_now
+        now = _clock_now()
         start, end = self._parse_date_range(date_range, now)
 
         events = self._store.list_range(start, end)
