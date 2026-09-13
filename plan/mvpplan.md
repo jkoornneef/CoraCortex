@@ -5,7 +5,7 @@ current position whenever the architecture or implementation changes.
 
 ## Current Position
 
-**Status:** Phase 11 complete — skill plugin architecture, action routing, calendar/todo skills, REST API, web UI.
+**Status:** Phase 12 complete — plugin tool policy, agent tool registry, clock abstraction, Phase 10 release prep.
 
 **Completed path:**
 
@@ -40,6 +40,14 @@ current position whenever the architecture or implementation changes.
 `skill plugin architecture: SkillPlugin ABC, SkillRegistry, ActionClassifier, tool-aware synthesis`
 
 `calendar & todo: CalendarOpsSkill, TodoOpsSkill, SQLite stores, context providers, 660 tests`
+
+`plugin tool policy: PluginToolPolicy, cascading 6-level tool filter, plugins.json tool/model_requirements`
+
+`agent tools: 16 tools (read/write/list/exec/RAG/delete/copy/system/clipboard/screenshot/OCR)`
+
+`clock abstraction: src.clock — frozen/offset/real time for test reproducibility`
+
+`phase 10 prep: version banner, clean config, pyproject.toml, SECURITY.md, sample corpus`
 
 **Next phase:** External provider sync (Google Calendar, Todoist, MS To-Do) and workflow engine.
 
@@ -207,15 +215,15 @@ response contracts.
 ### Phase 10: Public Repository Release
 
 - [x] Startup banner on launch, ASCII art.
-- [ ] Add version to startup banner
+- [x] Add version to startup banner
 - [x] Refactor LLM provider configuration to centralize in app.yaml and ensure proper overriding of environment variables.
 - [x] LLM providers should not be hard-coded. Provide base local Ollama, OpenAI, and Google configurations that can be overridden via app.yaml and environment variables. But users should be able to add new providers and configure as needed. Or remove existing ones. Example: OpenRouter, Xaiomi Mimo, etc.
-- [ ] Add clean setup instructions and supported Python versions.
-- [ ] Add example configuration with no personal paths or credentials.
-- [ ] Add dependency metadata and a documented test command.
-- [ ] Add synthetic/sample corpus for ingestion and retrieval demonstrations.
+- [x] Add clean setup instructions and supported Python versions.
+- [x] Add example configuration with no personal paths or credentials.
+- [x] Add dependency metadata and a documented test command.
+- [x] Add synthetic/sample corpus for ingestion and retrieval demonstrations.
 - [ ] Add architecture documentation and a plugin development guide.
-- [ ] Add a threat model covering local data, credentials, web access, and side-effecting skills.
+- [x] Add a threat model covering local data, credentials, web access, and side-effecting skills.
 - [ ] Run a fresh-environment smoke test from a clean checkout.
 
 ### Phase 11: Skill Plugin Architecture & Calendar/Todo System

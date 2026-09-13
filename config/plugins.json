@@ -1,26 +1,9 @@
 {
     "onenote_default": {
         "plugin_type": "onenote",
-        "enabled": true,
-        "config": {
-            "export_path": "c:/Users/jim/OneDrive/Documents/OneNoteExports/Exports/md",
-            "clean_html": true,
-            "extract_path_metadata": true
-        },
-        "tools": {
-            "enabled": true,
-            "disallowed": ["write_file"]
-        },
-        "model_requirements": {
-            "vision": false,
-            "tools": false
-        }
-    },
-    "onenote_archived": {
-        "plugin_type": "onenote",
         "enabled": false,
         "config": {
-            "export_path": "d:/archive/onenote_2023/md",
+            "export_path": "/path/to/onenote/exports/md",
             "clean_html": true,
             "extract_path_metadata": true
         },
@@ -37,7 +20,7 @@
         "plugin_type": "music",
         "enabled": false,
         "config": {
-            "root_path": "G:/Music",
+            "root_path": "/path/to/music",
             "source_type": "music"
         },
         "tools": {
@@ -53,7 +36,7 @@
         "plugin_type": "photo_album",
         "enabled": false,
         "config": {
-            "root_path": "D:/Photos",
+            "root_path": "/path/to/photos",
             "source_type": "photo",
             "describe_images": false,
             "vision_model": "llava"

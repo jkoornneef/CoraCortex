@@ -12,19 +12,39 @@ CoraCortex is a modular, local-first AI framework (Cora) for personal knowledge 
 
 Most AI assistants are LLM-first: the model orchestrates, calls tools, and hopes it picked the right ones. This flips it. Your query hits a plugin-first architecture: LLM parses intent → plugin executes deterministically → LLM synthesizes results → plugin acts and formats response. No hallucinated function calls. No tool ambiguity. Just: understand → execute → interpret → respond. Everything runs locally. Swap your LLM backend (OpenAI, Ollama, whatever) without touching your plugin logic.
 
-## Windows Demo Setup
+## Quick Start
 
-Run these commands from the repository root in PowerShell or Command Prompt:
+### Requirements
+
+- **Python 3.11+** (3.12 or 3.13 recommended)
+- **Ollama** (local LLM) or an API key for OpenAI/Google
+
+### Windows Setup
 
 ```bat
 py -3.13 -m venv .venv
-.venv\\Scripts\\python.exe -m pip install --upgrade pip
-.venv\\Scripts\\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe -m pip install --upgrade pip
+.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-The repository also includes `start\_venv.bat` and `end\_venv.bat` for interactive
-shell use. They only activate/deactivate an existing environment; they do not
-create it or install dependencies.
+### Linux / macOS Setup
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip
+pip install -r requirements.txt
+```
+
+### Run Tests
+
+```bash
+# Unit tests only (fast)
+pytest tests/ -v
+
+# Include live Ollama integration tests
+pytest tests/ -m integration -v
+```
 
 ### Model backend
 
@@ -88,6 +108,22 @@ run\_windows.bat
 The launcher uses the repository's `.venv`, starts `src.main` from the project
 root, and should open the Gradio interface at the local URL printed by Gradio,
 normally `http://127.0.0.1:7860`.
+
+### Sample Data
+
+The `samples/` directory contains demo files for testing ingestion and retrieval:
+
+- `samples/welcome.md` — Project overview and quick start
+- `samples/meeting-notes.md` — Sample meeting notes
+- `samples/travel-aruba.md` — Travel planning document
+- `samples/recipe-pasta.md` — Recipe collection
+- `samples/architecture-alpha.md` — Technical architecture doc
+
+To try ingestion, copy files to `kb/` and use the Knowledge Base tab:
+
+```bat
+copy samples\*.md kb\
+```
 
 ### Demo flow
 
