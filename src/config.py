@@ -360,10 +360,34 @@ class AppConfig:
             tier = values.get("tier", "standard")
             if tier == "simple":
                 tier = ProcessingTier.FAST.value
+            # Parse capability overrides
+            vision_val = values.get("vision")
+            if vision_val is not None:
+                vision_val = bool(vision_val)
+            tools_data = values.get("tools")
+            tools_enabled = None
+            tools_disallowed: tuple[str, ...] = ()
+            if isinstance(tools_data, dict):
+                tools_enabled = bool(tools_data.get("enabled", True))
+                disallowed = tools_data.get("disallowed", [])
+                tools_disallowed = tuple(disallowed) if disallowed else ()
+            elif tools_data is not None:
+                tools_enabled = bool(tools_data)
+            audio_val = values.get("audio")
+            if audio_val is not None:
+                audio_val = bool(audio_val)
+            tts_val = values.get("tts")
+            if tts_val is not None:
+                tts_val = bool(tts_val)
             return ModelRoute(
                 provider=values.get("provider", "ollama"),
                 model=values.get("model", "llama3.1"),
                 tier=ProcessingTier(tier),
+                vision=vision_val,
+                tools_enabled=tools_enabled,
+                tools_disallowed=tools_disallowed,
+                audio=audio_val,
+                tts=tts_val,
             )
         
         return cls(

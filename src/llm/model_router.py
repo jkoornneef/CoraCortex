@@ -122,6 +122,10 @@ class ModelRouter:
     def set_resource_lock(self, lock) -> None:
         """Inject the LLM resource lock for serialised access."""
         self._resource_lock = lock
+
+    def set_capability_resolver(self, resolver) -> None:
+        """Inject the capability resolver for model capability lookups."""
+        self._capability_resolver = resolver
     
     def get_model(self, task: TaskCategory):
         """Get model for task"""

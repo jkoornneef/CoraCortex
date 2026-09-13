@@ -14,6 +14,7 @@ from src.query.analyzer import QueryAnalyzer
 from src.query.action_classifier import ActionClassifier
 from src.response.generator import ResponseGenerator
 from src.llm.model_router import ModelRouter
+from src.llm.capability_resolver import CapabilityResolver
 from src.channels.web import WebChatAdapter
 from src.channels.email import EmailAdapter
 from src.channels.email_idle import EmailIdleService
@@ -53,6 +54,11 @@ class PersonalAssistant:
         # LLM resource lock — serialises LLM access, user-chat takes priority
         self.llm_lock = ResourceLock(config.resource_lock)
         self.model_router.set_resource_lock(self.llm_lock)
+
+        # Resolve model capabilities on startup (queries /api/show, caches results)
+        self.capability_resolver = CapabilityResolver(config.providers)
+        self.capability_resolver.resolve_all(config.model_routes)
+        self.model_router.set_capability_resolver(self.capability_resolver)
 
         self.doc_processor = GenericDocumentProcessor(config)
         self.knowledge_sources = KnowledgeSourceStore(

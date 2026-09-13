@@ -54,16 +54,23 @@ models:
     provider: "ollama"
     model: "mistral"
     tier: "fast"
+    vision: true
+    tools:
+      enabled: true
+      disallowed: ["file_write", "clipboard"]
 
   synthesis:
     provider: "ollama"
     model: "neural-chat"
     tier: "standard"
+    tools:
+      enabled: false
 
   vision:
     provider: "google"
     model: "vision-api"
     tier: "complex"
+    vision: true
 
   speech:
     provider: "ollama"
@@ -79,16 +86,21 @@ models:
     provider: "ollama"
     model: "mistral"
     tier: "simple"
+    tools:
+      enabled: false
   
   summarization:
     provider: "ollama"
     model: "neural-chat"
     tier: "standard"
+    tools:
+      enabled: false
   
   ocr:
     provider: "google"
     model: "vision-api"
     tier: "complex"
+    vision: true
 
 locale:
   country: "CA"
