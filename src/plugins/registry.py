@@ -3,15 +3,45 @@
 from pathlib import Path
 from typing import Dict, Optional
 from src.plugins.base import DocumentPlugin
+from src.plugins.tool_policy import PluginToolPolicy
 from src.plugins.onenote.plugin import OneNotePlugin
 from src.plugins.email.plugin import EmailPlugin
 from src.plugins.music.plugin import MusicPlugin
 from src.plugins.photos.plugin import PhotoAlbumPlugin
 import json
+import logging
+
+logger = logging.getLogger(__name__)
 
 class PluginRegistry:
     """
     Manage plugin discovery and instantiation.
+    
+    Each plugin entry in ``plugins.json`` may include optional ``tools``
+    and ``model_requirements`` blocks that are parsed into a
+    :class:`PluginToolPolicy`.  The policy controls which LLM tools the
+    plugin may request and what model capabilities it requires.
+    
+    Example ``plugins.json`` entry with tool policy::
+    
+        {
+            "music_collection": {
+                "plugin_type": "music",
+                "enabled": true,
+                "config": {
+                    "root_path": "G:/Music",
+                    "source_type": "music"
+                },
+                "tools": {
+                    "enabled": true,
+                    "disallowed": ["write_file", "clipboard"]
+                },
+                "model_requirements": {
+                    "vision": false,
+                    "tools": true
+                }
+            }
+        }
     """
     
     BUILT_IN_PLUGINS = {
@@ -27,6 +57,7 @@ class PluginRegistry:
         self.config_path = config_path or Path("./config/plugins.json")
         self.plugins: Dict[str, DocumentPlugin] = {}
         self.plugin_configs: Dict[str, dict] = {}
+        self.tool_policies: Dict[str, PluginToolPolicy] = {}
         
         self._load_configs()
     
@@ -34,18 +65,8 @@ class PluginRegistry:
         """
         Load plugin configurations from file.
         
-        Example config/plugins.json:
-        {
-            "onenote_exports": {
-                "plugin_type": "onenote",
-                "enabled": true,
-                "config": {
-                    "export_path": "c:/export/onenote/md",
-                    "clean_html": true,
-                    "extract_path_metadata": true
-                }
-            }
-        }
+        Each entry is parsed for ``tools`` and ``model_requirements``
+        blocks via :meth:`PluginToolPolicy.from_config`.
         """
         
         if not self.config_path.exists():
@@ -62,11 +83,18 @@ class PluginRegistry:
         """
         Register a plugin configuration.
         
-        plugin_id: unique identifier for this plugin instance
-        config: {
-            "plugin_type": "onenote",
-            "config": { ... }
-        }
+        Parameters
+        ----------
+        plugin_id:
+            Unique identifier for this plugin instance.
+        config:
+            Full plugins.json entry.  Recognised top-level keys:
+            
+            - ``plugin_type`` — plugin class key (required)
+            - ``enabled`` — whether to load this plugin
+            - ``config`` — plugin-specific settings (passed to the class)
+            - ``tools`` — tool permission overrides (optional)
+            - ``model_requirements`` — capability requirements (optional)
         """
         
         plugin_type = config.get("plugin_type")
@@ -77,15 +105,43 @@ class PluginRegistry:
         
         self.plugin_configs[plugin_id] = config
         
-        # Instantiate plugin
+        # Parse tool policy from plugins.json
+        policy = PluginToolPolicy.from_config(config)
+        self.tool_policies[plugin_id] = policy
+        
+        if policy.tools_disallowed:
+            logger.info(
+                "Plugin %s: disallowed tools = %s",
+                plugin_id, policy.tools_disallowed,
+            )
+        if not policy.tools_enabled:
+            logger.info("Plugin %s: tools DISABLED (master kill switch)", plugin_id)
+        
+        # Instantiate plugin — pass tool_policy if the class accepts it
         plugin_class = self.BUILT_IN_PLUGINS[plugin_type]
-        plugin = plugin_class(plugin_config)
+        try:
+            plugin = plugin_class(plugin_config, tool_policy=policy)
+        except TypeError:
+            # Backward compat: older plugins that don't accept tool_policy
+            plugin = plugin_class(plugin_config)
+            plugin.tool_policy = policy
         
         if not plugin.validate_config():
             raise ValueError(f"Invalid config for {plugin_id}")
         
         self.plugins[plugin_id] = plugin
         print(f"✓ Registered plugin: {plugin_id} ({plugin_type})")
+        if policy.tools_disallowed or not policy.tools_enabled:
+            print(f"  └─ Tool policy: enabled={policy.tools_enabled}, "
+                  f"disallowed={policy.tools_disallowed}")
+    
+    def get_tool_policy(self, plugin_id: str) -> PluginToolPolicy:
+        """Return the tool policy for a registered plugin.
+        
+        Returns a fully permissive default policy if the plugin is
+        not found or was registered without an explicit policy.
+        """
+        return self.tool_policies.get(plugin_id, PluginToolPolicy())
     
     def get_plugin(self, plugin_id: str) -> Optional[DocumentPlugin]:
         """Get a specific plugin by ID"""

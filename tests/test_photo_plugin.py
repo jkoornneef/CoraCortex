@@ -288,6 +288,7 @@ class TestPhotoPluginRegistry:
         reg.config_path = tmp_path / "plugins.json"
         reg.plugins = {}
         reg.plugin_configs = {}
+        reg.tool_policies = {}
 
         reg.register_plugin_config("my_photos", {
             "plugin_type": "photo_album",

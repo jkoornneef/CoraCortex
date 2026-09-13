@@ -28,6 +28,7 @@ from src.ingestion.email_utils import (
     parse_email,
 )
 from src.plugins.base import DocumentPlugin, PluginDocument
+from src.plugins.tool_policy import PluginToolPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +50,7 @@ class EmailPlugin(DocumentPlugin):
     version = "1.0.0"
     description = "Email datasource ingestion plugin"
     
-    def __init__(self, config: dict):
+    def __init__(self, config: dict, tool_policy: PluginToolPolicy | None = None):
         """Initialize email plugin.
         
         Parameters
@@ -59,8 +60,10 @@ class EmailPlugin(DocumentPlugin):
             - cache_path: Path to directory containing cached .eml files
             - mailbox: Mailbox name (default: "INBOX")
             - source_type: Source type label (default: "email")
+        tool_policy:
+            Optional tool/capability restrictions from plugins.json.
         """
-        super().__init__(config)
+        super().__init__(config, tool_policy=tool_policy)
         
         # Required config
         cache_path = config.get("cache_path")

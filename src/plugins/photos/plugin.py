@@ -38,6 +38,7 @@ from src.ingestion.photo_metadata import (
     read_context_file,
 )
 from src.plugins.base import DocumentPlugin, PluginDocument
+from src.plugins.tool_policy import PluginToolPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -97,8 +98,8 @@ class PhotoAlbumPlugin(DocumentPlugin):
     version = "1.0.0"
     description = "Photo album ingestion — EXIF, path metadata, optional LLM description"
 
-    def __init__(self, config: dict):
-        super().__init__(config)
+    def __init__(self, config: dict, tool_policy: PluginToolPolicy | None = None):
+        super().__init__(config, tool_policy=tool_policy)
 
         root = config.get("root_path") or config.get("photo_path")
         if not root:
@@ -229,9 +230,19 @@ class PhotoAlbumPlugin(DocumentPlugin):
     ) -> str | None:
         """Generate an image description via the LLM vision model.
 
-        Respects the LLM resource lock — if the user is chatting,
-        this call blocks until the resource is available.
+        Respects both the tool policy and the LLM resource lock.
+        If the tool policy disables tools or vision, the call is skipped.
         """
+        # ── Tool policy gate ──
+        policy = self.tool_policy
+        if not policy.model_vision:
+            logger.debug(
+                "Photo plugin: model_requirements.vision=false — "
+                "skipping LLM description for %s",
+                file_path.name,
+            )
+            return None
+
         try:
             from src.llm.llmrequest import ChatAgent
 

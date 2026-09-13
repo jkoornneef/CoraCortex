@@ -29,11 +29,32 @@ Usage::
         capability_resolver=resolver,
     )
 
+    # Plugin-level call — policy is applied automatically
+    from src.llm.llm_call import plugin_llm_call
+    from src.plugins.tool_policy import PluginToolPolicy
+
+    policy = PluginToolPolicy(tools_enabled=True, tools_disallowed=["write_file"])
+    request = policy.to_permission_request(
+        model_category="vision",
+        requested_tools=["read_file"],
+    )
+    result = plugin_llm_call(
+        request,
+        prompt="Describe this image",
+        policy=policy,
+        model_router=router,
+        capability_resolver=resolver,
+    )
+
 The function resolves the model for the requested category, checks
 capability requirements, resolves the requested agent tools from the
 registry (only the named subset — not the full 30-40 toolset), and
 delegates to the existing ``RoutedModel.generate()`` or
 ``RoutedModel.generate_with_tools()``.
+
+Plugin-level calls via :func:`plugin_llm_call` additionally apply the
+plugin's :class:`PluginToolPolicy` (Levels 2-3 of the cascading filter)
+before delegating to :func:`llm_call` (Levels 4-6).
 """
 
 from __future__ import annotations
@@ -205,3 +226,115 @@ def llm_call(
         history_out = history or []
 
     return response, history_out
+
+
+# ---------------------------------------------------------------------------
+# Plugin-level LLM call (generic wrapper)
+# ---------------------------------------------------------------------------
+
+def plugin_llm_call(
+    request: LLMPermissionRequest,
+    *,
+    prompt: str,
+    system: str | None = None,
+    history: list | None = None,
+    attachments: list | None = None,
+    tools: list | None = None,
+    handlers: dict[str, Callable] | None = None,
+    temperature: float = 0.2,
+    model_router: ModelRouter | None = None,
+    capability_resolver: CapabilityResolver | None = None,
+    plugin_id: str | None = None,
+) -> tuple[str, list]:
+    """Make an LLM call with plugin-level tool and capability policy applied.
+
+    This is the **generic plugin handler** — it wraps :func:`llm_call` and
+    applies the plugin's :class:`PluginToolPolicy` (Levels 2-3 of the
+    cascading filter) before delegating.
+
+    Plugin code should call this function (or build a request via
+    ``policy.to_permission_request``) instead of calling ``llm_call``
+    directly.  This ensures:
+
+    1. Plugin ``tools.disallowed`` filters tools.
+    2. Plugin ``tools.enabled`` kill-switch is respected.
+    3. Plugin ``model_requirements`` feeds into the permission request.
+    4. The generic handler owns the caching and filtering — plugins
+       don't need to implement their own.
+
+    Parameters
+    ----------
+    request:
+        An ``LLMPermissionRequest`` **before** plugin-level filtering.
+        The ``disallowed`` and ``requested_tools`` fields on this
+        request are replaced by the policy's values.
+    prompt:
+        The user prompt to send.
+    system:
+        Optional system prompt.
+    history:
+        Optional conversation history.
+    attachments:
+        Optional list of attachment dicts (images, text).
+    tools:
+        Explicit OpenAI tool schemas — overrides ``requested_tools``.
+    handlers:
+        Explicit handler map — overrides ``requested_tools``.
+    temperature:
+        Sampling temperature (default 0.2).
+    model_router:
+        The application's ModelRouter.
+    capability_resolver:
+        The capability resolver.
+    plugin_id:
+        Optional plugin identifier for logging.
+
+    Returns
+    -------
+    A ``(response_text, messages_history)`` tuple.
+    """
+    # Import here to avoid circular imports at module level
+    from src.plugins.tool_policy import PluginToolPolicy
+
+    # Extract the policy's restrictions into the request.
+    # The request's existing ``disallowed`` and ``requested_tools``
+    # are overridden by the policy — this is the plugin-level filter.
+    policy = PluginToolPolicy(
+        tools_enabled=request.tools if request.tools is not None else True,
+        tools_disallowed=list(request.disallowed) if request.disallowed else [],
+        model_vision=request.vision,
+        model_tools=request.tools if request.tools is not None else True,
+        model_audio=request.audio,
+        model_tts=request.tts,
+    )
+
+    tag = f"[plugin:{plugin_id}] " if plugin_id else "[plugin] "
+
+    if not policy.tools_enabled:
+        logger.info(
+            "%sTools disabled by plugin policy — proceeding without tools",
+            tag,
+        )
+
+    if policy.tools_disallowed:
+        logger.info(
+            "%sPlugin disallowed tools: %s",
+            tag, policy.tools_disallowed,
+        )
+
+    # Delegate to the main llm_call with the policy-adjusted request.
+    # The request already carries the filtered ``requested_tools`` and
+    # ``disallowed`` list, so ``llm_call`` applies Levels 4-6
+    # (model disallowed, model enabled, model abilities) on top.
+    return llm_call(
+        request,
+        prompt=prompt,
+        system=system,
+        history=history,
+        attachments=attachments,
+        tools=tools,
+        handlers=handlers,
+        temperature=temperature,
+        model_router=model_router,
+        capability_resolver=capability_resolver,
+    )

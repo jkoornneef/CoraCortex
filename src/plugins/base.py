@@ -3,8 +3,11 @@
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Optional, Generator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
+
+from src.plugins.tool_policy import PluginToolPolicy
+
 
 @dataclass
 class PluginDocument:
@@ -23,13 +26,25 @@ class PluginDocument:
             self.processed_at = datetime.now()
 
 class DocumentPlugin(ABC):
-    """Abstract base for all document source plugins"""
+    """Abstract base for all document source plugins.
+    
+    Each plugin carries a :class:`PluginToolPolicy` that controls which
+    LLM tools the plugin may request and what model capabilities it
+    requires.  The policy is loaded from the ``tools`` and
+    ``model_requirements`` blocks in ``plugins.json``.
+    
+    Subclasses that make LLM calls should use
+    :meth:`tool_policy.to_permission_request` to build an
+    ``LLMPermissionRequest``, or use the generic
+    :func:`src.llm.llm_call.plugin_llm_call` wrapper which applies
+    the policy automatically.
+    """
     
     name: str  # e.g., "onenote", "obsidian", "google_workspace"
     version: str = "1.0.0"
     description: str = ""
     
-    def __init__(self, config: dict):
+    def __init__(self, config: dict, tool_policy: PluginToolPolicy | None = None):
         """
         config: Plugin-specific configuration
         Example for OneNote:
@@ -38,8 +53,11 @@ class DocumentPlugin(ABC):
             "clean_html": True,
             "extract_path_metadata": True
         }
+        tool_policy: Optional tool/capability restrictions from plugins.json.
+            When *None*, a fully permissive default policy is created.
         """
         self.config = config
+        self.tool_policy = tool_policy or PluginToolPolicy()
     
     @abstractmethod
     def discover_documents(self) -> Generator[Path, None, None]:

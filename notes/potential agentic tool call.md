@@ -79,9 +79,14 @@ Here's a practical starter set organized by category:
         "description": "Delete files (with confirmation)",
         "safety": "Ask user first"
     },
-    "create_folder": {
+    "create_directory": {
         "description": "Create directories",
         "params": ["folder_path"]
+    },
+    "delete_directory": {
+        "description": "Delete directories (with confirmation)",
+        "params": ["folder_path", "recursive?", "ensure_empty?"],
+        "safety": "Ask user first"
     },
     "get_system_info": {
         "description": "Get OS, Python version, disk space",
@@ -98,6 +103,11 @@ Here's a practical starter set organized by category:
     },
     "clipboard": {
         "description": "Read/write clipboard",
+        "optional": true
+    },
+    "ahk": {
+        "description": "Run AutoHotkey scripts",
+        "params": ["script_path", "params?"],
         "optional": true
     },
     "ocr_image": {
@@ -150,10 +160,6 @@ Here's a practical starter set organized by category:
 #### Safety Considerations
 ⚠️ run_command: Log all executions, restrict dangerous commands
 
-⚠️ write_file: Ask for confirmation, warn about overwrites
-
-⚠️ delete_file: Require explicit confirmation
-
 ✅ read_*: Safe by default
 
 #### Priority Order
@@ -163,8 +169,3 @@ Here's a practical starter set organized by category:
 - run_command
 - query_rag (we have due to prompt vs process seperation, but we should allow an agent to call it directly for additional information)
 - web_search (we have due to prompt vs process seperation, but we should allow an agent to call it directly for additional information)
-
-##### Then add:
-- write_file
-- list_directory
-- create_folder

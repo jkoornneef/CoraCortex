@@ -30,6 +30,7 @@ from src.ingestion.audio_tags import (
     get_audio_extension,
 )
 from src.plugins.base import DocumentPlugin, PluginDocument
+from src.plugins.tool_policy import PluginToolPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -62,8 +63,8 @@ class MusicPlugin(DocumentPlugin):
     version = "1.0.0"
     description = "Music folder tree ingestion — MP3, FLAC, AAC, Ogg via mutagen tags"
 
-    def __init__(self, config: dict):
-        super().__init__(config)
+    def __init__(self, config: dict, tool_policy: PluginToolPolicy | None = None):
+        super().__init__(config, tool_policy=tool_policy)
 
         root = config.get("root_path") or config.get("music_path")
         if not root:

@@ -5,6 +5,7 @@ from typing import Generator, Optional
 import re
 from datetime import datetime
 from src.plugins.base import DocumentPlugin, PluginDocument
+from src.plugins.tool_policy import PluginToolPolicy
 from src.plugins.onenote.parser import OneNoteExportParser
 from src.plugins.onenote.html_cleaner import OneNoteHTMLCleaner
 from src.plugins.onenote.metadata_extractor import OneNoteMetadataExtractor
@@ -22,8 +23,8 @@ class OneNotePlugin(DocumentPlugin):
     version = "1.0.0"
     description = "OneNote markdown export plugin with path-based metadata extraction"
     
-    def __init__(self, config: dict):
-        super().__init__(config)
+    def __init__(self, config: dict, tool_policy: PluginToolPolicy | None = None):
+        super().__init__(config, tool_policy=tool_policy)
         self.export_path = Path(config.get("export_path"))
         self.clean_html = config.get("clean_html", True)
         self.extract_path_metadata = config.get("extract_path_metadata", True)

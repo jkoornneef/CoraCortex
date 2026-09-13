@@ -451,6 +451,7 @@ class TestMusicPluginRegistry:
         registry.config_path = tmp_path / "plugins.json"
         registry.plugins = {}
         registry.plugin_configs = {}
+        registry.tool_policies = {}
 
         registry.register_plugin_config("my_music", {
             "plugin_type": "music",
