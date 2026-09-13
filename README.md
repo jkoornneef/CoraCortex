@@ -12,6 +12,13 @@ CoraCortex is a modular, local-first AI framework (Cora) for personal knowledge 
 
 Most AI assistants are LLM-first: the model orchestrates, calls tools, and hopes it picked the right ones. This flips it. Your query hits a plugin-first architecture: LLM parses intent → plugin executes deterministically → LLM synthesizes results → plugin acts and formats response. No hallucinated function calls. No tool ambiguity. Just: understand → execute → interpret → respond. Everything runs locally. Swap your LLM backend (OpenAI, Ollama, whatever) without touching your plugin logic.
 
+## Documentation
+
+- **[Architecture](docs/ARCHITECTURE.md)** — System overview, data flow, LLM call hierarchy, tool permission pipeline
+- **[Plugin Guide](docs/PLUGIN-GUIDE.md)** — How to build Document Plugins and Skill Plugins
+- **[Security](SECURITY.md)** — Threat model, credential handling, skill risks
+- **[Contributing](CONTRIBUTING.md)** — Development setup, code style, PR process
+
 ## Quick Start
 
 ### Requirements

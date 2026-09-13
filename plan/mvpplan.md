@@ -47,7 +47,7 @@ current position whenever the architecture or implementation changes.
 
 `clock abstraction: src.clock — frozen/offset/real time for test reproducibility`
 
-`phase 10 prep: version banner, clean config, pyproject.toml, SECURITY.md, sample corpus`
+`phase 10 prep: version banner, clean config, pyproject.toml, SECURITY.md, sample corpus, architecture docs, plugin guide`
 
 **Next phase:** External provider sync (Google Calendar, Todoist, MS To-Do) and workflow engine.
 
@@ -222,7 +222,7 @@ response contracts.
 - [x] Add example configuration with no personal paths or credentials.
 - [x] Add dependency metadata and a documented test command.
 - [x] Add synthetic/sample corpus for ingestion and retrieval demonstrations.
-- [ ] Add architecture documentation and a plugin development guide.
+- [x] Add architecture documentation and a plugin development guide.
 - [x] Add a threat model covering local data, credentials, web access, and side-effecting skills.
 - [ ] Run a fresh-environment smoke test from a clean checkout.
 
@@ -342,6 +342,9 @@ build calendar and todo management as the first full-featured skill plugins.
 - [x] `web/calendar-todo.html`: dark-themed tri-fold web SPA (Today / Calendar / Tasks).
 - [x] `notes/skill-plugin-architecture.md`: architecture design document.
 - [x] `notes/calendar-todo-system.md`: vision document for the workflow management layer.
+- [x] `docs/ARCHITECTURE.md`: system architecture, data flow, extension points, LLM call hierarchy.
+- [x] `docs/PLUGIN-GUIDE.md`: plugin development guide for DocumentPlugin and SkillPlugin types.
+- [x] `SECURITY.md`: threat model covering local data, credentials, LLM providers, skills, web interface.
 
 ## Verification Record
 
