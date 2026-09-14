@@ -233,6 +233,48 @@ class ConversionHandlerConfig:
 
 
 @dataclass
+class GoogleWorkspaceConfig:
+    """Google Workspace integration settings."""
+    enabled: bool = False
+    credentials_path: str = "config/google_credentials.json"
+    token_path: str = "data/google_tokens.json"
+    scopes: list[str] = None  # default: ["gmail", "calendar", "tasks", "drive"]
+    # Gmail
+    gmail_enabled: bool = False
+    gmail_channel_enabled: bool = False
+    gmail_ingestion_enabled: bool = False
+    gmail_labels: list[str] = None  # default: ["INBOX"]
+    gmail_max_results: int = 25
+    gmail_sync_interval_minutes: int = 5
+    # Calendar
+    calendar_enabled: bool = False
+    calendar_sync_enabled: bool = True
+    calendar_sync_interval_minutes: int = 15
+    calendar_id: str = "primary"
+    # Tasks
+    tasks_enabled: bool = False
+    tasks_sync_enabled: bool = True
+    tasks_sync_interval_minutes: int = 15
+    tasks_list_id: str = "@default"
+    # Drive
+    drive_enabled: bool = False
+    drive_folder_ids: list[str] = None
+    drive_file_types: list[str] = None  # default: ["document", "spreadsheet", "presentation", "pdf"]
+    drive_max_file_size_mb: int = 25
+    drive_sync_interval_minutes: int = 60
+
+    def __post_init__(self):
+        if self.scopes is None:
+            self.scopes = ["gmail", "calendar", "tasks", "drive"]
+        if self.gmail_labels is None:
+            self.gmail_labels = ["INBOX"]
+        if self.drive_folder_ids is None:
+            self.drive_folder_ids = []
+        if self.drive_file_types is None:
+            self.drive_file_types = ["document", "spreadsheet", "presentation", "pdf"]
+
+
+@dataclass
 class PluginGlobalConfig:
     """Global default settings for a plugin type (e.g. onenote, pdf)."""
     clean_html: bool = True
@@ -265,6 +307,7 @@ class AppConfig:
     wiki_auto_promote: WikiAutoPromoteConfig = None
     resource_lock: ResourceLockConfig = None
     photo_plugin: PhotoPluginConfig = None
+    google_workspace: GoogleWorkspaceConfig = None
     
     def __post_init__(self):
         if self.locale is None:
@@ -299,6 +342,8 @@ class AppConfig:
             self.resource_lock = ResourceLockConfig()
         if self.photo_plugin is None:
             self.photo_plugin = PhotoPluginConfig()
+        if self.google_workspace is None:
+            self.google_workspace = GoogleWorkspaceConfig()
 
     @property
     def ingest_email(self) -> EmailConfig:
@@ -348,6 +393,7 @@ class AppConfig:
         wiki_promote_data = wiki_data.get("auto_promote", {}) if wiki_data else {}
         resource_lock_data = data.get("resource_lock", {})
         photo_data = data.get("photo_plugin", {})
+        gws_data = data.get("google_workspace", {})
 
         def route(name: str, *legacy_names: str) -> ModelRoute:
             values = models.get(name)
@@ -478,6 +524,31 @@ class AppConfig:
                 describe_images=photo_data.get("describe_images", False),
                 vision_model=photo_data.get("vision_model", "llava"),
                 vision_prompt=photo_data.get("vision_prompt", ""),
+            ),
+            google_workspace=GoogleWorkspaceConfig(
+                enabled=gws_data.get("enabled", False),
+                credentials_path=gws_data.get("credentials_path", "config/google_credentials.json"),
+                token_path=gws_data.get("token_path", "data/google_tokens.json"),
+                scopes=gws_data.get("scopes", ["gmail", "calendar", "tasks", "drive"]),
+                gmail_enabled=gws_data.get("gmail", {}).get("enabled", False),
+                gmail_channel_enabled=gws_data.get("gmail", {}).get("channel_enabled", False),
+                gmail_ingestion_enabled=gws_data.get("gmail", {}).get("ingestion_enabled", False),
+                gmail_labels=gws_data.get("gmail", {}).get("labels", ["INBOX"]),
+                gmail_max_results=gws_data.get("gmail", {}).get("max_results", 25),
+                gmail_sync_interval_minutes=gws_data.get("gmail", {}).get("sync_interval_minutes", 5),
+                calendar_enabled=gws_data.get("calendar", {}).get("enabled", False),
+                calendar_sync_enabled=gws_data.get("calendar", {}).get("sync_enabled", True),
+                calendar_sync_interval_minutes=gws_data.get("calendar", {}).get("sync_interval_minutes", 15),
+                calendar_id=gws_data.get("calendar", {}).get("calendar_id", "primary"),
+                tasks_enabled=gws_data.get("tasks", {}).get("enabled", False),
+                tasks_sync_enabled=gws_data.get("tasks", {}).get("sync_enabled", True),
+                tasks_sync_interval_minutes=gws_data.get("tasks", {}).get("sync_interval_minutes", 15),
+                tasks_list_id=gws_data.get("tasks", {}).get("task_list_id", "@default"),
+                drive_enabled=gws_data.get("drive", {}).get("enabled", False),
+                drive_folder_ids=gws_data.get("drive", {}).get("folder_ids", []),
+                drive_file_types=gws_data.get("drive", {}).get("file_types", ["document", "spreadsheet", "presentation", "pdf"]),
+                drive_max_file_size_mb=gws_data.get("drive", {}).get("max_file_size_mb", 25),
+                drive_sync_interval_minutes=gws_data.get("drive", {}).get("sync_interval_minutes", 60),
             ),
         )
     

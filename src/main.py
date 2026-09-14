@@ -160,6 +160,13 @@ class PersonalAssistant:
         self.todo_ops_skill = TodoOpsSkill(store=self.todo_store)
         self.registry.register_skill("todo_ops", self.todo_ops_skill)
         
+        # ── Google Workspace integration ──────────────────────────────────
+        self.google_oauth = None
+        self.google_client = None
+        self.google_calendar_sync = None
+        self.google_tasks_sync = None
+        self._init_google_workspace()
+        
         self.chat_history = []
         self.last_grounded_interaction = None
     
@@ -182,6 +189,146 @@ class PersonalAssistant:
     def handle_web_message(self, payload: dict) -> dict:
         """Handle a normalized web request through durable conversation state."""
         return self.web_chat.handle(payload)
+
+    def _init_google_workspace(self) -> None:
+        """Initialize Google Workspace services if configured.
+
+        Sets up OAuth, creates service clients, registers Gmail adapter,
+        and starts Calendar/Tasks sync services.
+        """
+        gws = self.config.google_workspace
+        if not gws or not gws.enabled:
+            return
+
+        try:
+            from src.google.oauth import GoogleOAuthManager
+            from src.google.client import GoogleServiceClient
+
+            # Initialize OAuth manager
+            self.google_oauth = GoogleOAuthManager(
+                credentials_path=gws.credentials_path,
+                token_path=gws.token_path,
+                scopes=gws.scopes,
+            )
+
+            if not self.google_oauth.is_authenticated():
+                print(
+                    "⚠ Google Workspace is configured but not authenticated. "
+                    f"Run `python -m src.google.oauth --authenticate` or set up "
+                    f"OAuth via the CLI.  Tokens will be stored at: {gws.token_path}"
+                )
+                return
+
+            # Create authenticated service client
+            self.google_client = GoogleServiceClient(self.google_oauth)
+            print("✓ Google Workspace authenticated")
+
+            # Gmail channel adapter
+            if gws.gmail_enabled and gws.gmail_channel_enabled:
+                try:
+                    from src.google.gmail_adapter import GmailAdapter
+                    gmail_service = self.google_client.get_service("gmail")
+                    gmail_adapter = GmailAdapter(
+                        conversation_service=self.conversation_service,
+                        profile_id="owner",
+                        service=gmail_service,
+                    )
+                    self.registry.register_channel("gmail", gmail_adapter)
+                    print("✓ Gmail channel adapter registered")
+                except Exception as exc:
+                    logger.warning("Failed to init Gmail channel: %s", exc)
+
+            # Gmail ingestion plugin — inject service into plugin config
+            if gws.gmail_enabled and gws.gmail_ingestion_enabled:
+                try:
+                    gmail_service = self.google_client.get_service("gmail")
+                    # The plugin is loaded by PluginRegistry; we inject the service
+                    # via the config dict.  The registry will use it.
+                    gmail_plugin = self.registry.plugins.get_plugin("google_gmail")
+                    if gmail_plugin:
+                        gmail_plugin._gmail = gmail_service
+                        print("✓ Gmail ingestion plugin activated")
+                except Exception as exc:
+                    logger.warning("Failed to activate Gmail ingestion: %s", exc)
+
+            # Google Calendar sync
+            if gws.calendar_enabled:
+                try:
+                    from src.google.calendar_sync import GoogleCalendarSync
+                    cal_service = self.google_client.get_service("calendar")
+                    self.google_calendar_sync = GoogleCalendarSync(
+                        service=cal_service,
+                        store=self.calendar_store,
+                        calendar_id=gws.calendar_id,
+                    )
+                    # Schedule periodic sync
+                    if gws.calendar_sync_enabled:
+                        self._schedule_google_sync(
+                            "google_calendar_sync",
+                            self.google_calendar_sync.sync,
+                            gws.calendar_sync_interval_minutes,
+                        )
+                    print("✓ Google Calendar sync initialized")
+                except Exception as exc:
+                    logger.warning("Failed to init Google Calendar sync: %s", exc)
+
+            # Google Tasks sync
+            if gws.tasks_enabled:
+                try:
+                    from src.google.tasks_sync import GoogleTasksSync
+                    tasks_service = self.google_client.get_service("tasks")
+                    self.google_tasks_sync = GoogleTasksSync(
+                        service=tasks_service,
+                        store=self.todo_store,
+                        task_list_id=gws.tasks_list_id,
+                    )
+                    # Schedule periodic sync
+                    if gws.tasks_sync_enabled:
+                        self._schedule_google_sync(
+                            "google_tasks_sync",
+                            self.google_tasks_sync.sync,
+                            gws.tasks_sync_interval_minutes,
+                        )
+                    print("✓ Google Tasks sync initialized")
+                except Exception as exc:
+                    logger.warning("Failed to init Google Tasks sync: %s", exc)
+
+            # Google Drive plugin — inject service into plugin config
+            if gws.drive_enabled:
+                try:
+                    drive_service = self.google_client.get_service("drive")
+                    drive_plugin = self.registry.plugins.get_plugin("google_drive")
+                    if drive_plugin:
+                        drive_plugin._drive = drive_service
+                        print("✓ Google Drive ingestion plugin activated")
+                except Exception as exc:
+                    logger.warning("Failed to activate Google Drive: %s", exc)
+
+        except ImportError as exc:
+            logger.warning(
+                "Google Workspace dependencies not installed: %s. "
+                "Install with: pip install google-api-python-client google-auth-oauthlib",
+                exc,
+            )
+        except Exception as exc:
+            logger.error("Failed to initialize Google Workspace: %s", exc)
+
+    def _schedule_google_sync(
+        self, name: str, func, interval_minutes: int
+    ) -> None:
+        """Schedule a periodic Google sync job via APScheduler."""
+        try:
+            from apscheduler.triggers.interval import IntervalTrigger
+            self.task_scheduler._scheduler.add_job(
+                func,
+                trigger=IntervalTrigger(minutes=interval_minutes),
+                id=name,
+                name=name.replace("_", " ").title(),
+                replace_existing=True,
+                max_instances=1,
+            )
+        except Exception as exc:
+            logger.warning("Failed to schedule %s: %s", name, exc)
 
     def _answer(self, query: str, history: list[dict[str, str]] | None = None) -> str:
         from src.core.contracts import EvidenceType

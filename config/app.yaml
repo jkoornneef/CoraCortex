@@ -128,6 +128,43 @@ skills:
     max_results: 5
     timeout: 10
 
+# ── Google Workspace ─────────────────────────────────────────────────────────
+# Unified Google OAuth2 integration for Gmail, Calendar, Tasks, Drive.
+# Set credentials_path to your OAuth2 client secrets JSON from Google Cloud.
+# Individual services can be enabled/disabled independently.
+google_workspace:
+  enabled: false
+  credentials_path: "config/google_credentials.json"   # OAuth2 client secrets
+  token_path: "data/google_tokens.json"                # auto-managed token store
+  scopes: ["gmail", "calendar", "tasks", "drive"]    # services to request
+  # Gmail — alternative channel and/or ingestion source
+  gmail:
+    enabled: false
+    channel_enabled: false          # true = use as communication channel
+    ingestion_enabled: false        # true = use as RAG ingestion source
+    labels: ["INBOX"]              # Gmail label IDs to monitor
+    max_results: 25                 # per-fetch limit (rate-limited)
+    sync_interval_minutes: 5
+  # Calendar — bidirectional sync with local CalendarStore
+  calendar:
+    enabled: false
+    sync_enabled: true
+    sync_interval_minutes: 15
+    calendar_id: "primary"          # Google Calendar ID
+  # Tasks — bidirectional sync with local TodoStore
+  tasks:
+    enabled: false
+    sync_enabled: true
+    sync_interval_minutes: 15
+    task_list_id: "@default"        # Google Tasks list ID
+  # Drive — ingestion source for Docs/Sheets/Slides/PDFs
+  drive:
+    enabled: false
+    folder_ids: []                  # empty = entire Drive
+    file_types: ["document", "spreadsheet", "presentation", "pdf"]
+    max_file_size_mb: 25
+    sync_interval_minutes: 60
+
 # ── Web Server ──────────────────────────────────────────────────────────────
 web_server:
   host: "127.0.0.1"

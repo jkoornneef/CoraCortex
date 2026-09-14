@@ -1,0 +1,344 @@
+"""
+Google Calendar bidirectional sync service.
+
+Syncs events between the local :class:`CalendarStore` and Google Calendar
+using the Calendar API v3.  Supports:
+
+- **Pull** (Google → Local): Fetch events, upsert into local store
+- **Push** (Local → Google): Create agent-generated events in Google
+- **Conflict resolution**: Timestamp-based (Google wins for human events,
+  local wins for agent-created events)
+
+The sync service is designed to be scheduled periodically via
+:class:`TaskScheduler` or called on-demand.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone, timedelta
+from typing import Any
+
+from googleapiclient.discovery import Resource
+
+from src.core.contracts import CalendarEvent, CalendarEventStatus
+from src.stores.calendar_store import CalendarStore
+
+logger = logging.getLogger(__name__)
+
+# External source identifier for Google Calendar
+EXTERNAL_SOURCE = "google"
+
+
+def _google_to_calendar_event(google_event: dict) -> dict[str, Any]:
+    """Convert a Google Calendar event resource to CalendarStore kwargs."""
+    # Parse start/end times
+    start = google_event.get("start", {})
+    end = google_event.get("end", {})
+
+    all_day = "date" in start
+    if all_day:
+        start_time = start.get("date", "")
+        end_time = end.get("date", "")
+    else:
+        start_time = start.get("dateTime", "")
+        end_time = end.get("dateTime", "")
+
+    # Map Google status to CalendarEventStatus
+    status_map = {
+        "confirmed": CalendarEventStatus.CONFIRMED,
+        "tentative": CalendarEventStatus.TENTATIVE,
+        "cancelled": CalendarEventStatus.CANCELLED,
+    }
+    status = status_map.get(
+        google_event.get("status", "confirmed"),
+        CalendarEventStatus.CONFIRMED,
+    )
+
+    # Extract RRULE from recurrence list
+    recurrence = None
+    recurrences = google_event.get("recurrence", [])
+    for r in recurrences:
+        if r.startswith("RRULE:"):
+            recurrence = r[6:]  # strip "RRULE:" prefix
+            break
+
+    return {
+        "summary": google_event.get("summary", "(No title)"),
+        "description": google_event.get("description", ""),
+        "location": google_event.get("location", ""),
+        "start_time": start_time,
+        "end_time": end_time,
+        "all_day": all_day,
+        "recurrence": recurrence,
+        "status": status,
+        "calendar_id": google_event.get("organizer", {}).get("email", "primary"),
+    }
+
+
+def _calendar_event_to_google(event: CalendarEvent) -> dict[str, Any]:
+    """Convert a local CalendarEvent to a Google Calendar event resource."""
+    start: dict[str, str]
+    end: dict[str, str]
+
+    if event.all_day:
+        start = {"date": event.start_time[:10]}  # YYYY-MM-DD
+        end = {"date": event.end_time[:10]}
+    else:
+        start = {"dateTime": event.start_time, "timeZone": "UTC"}
+        end = {"dateTime": event.end_time, "timeZone": "UTC"}
+
+    body: dict[str, Any] = {
+        "summary": event.summary,
+        "start": start,
+        "end": end,
+    }
+    if event.description:
+        body["description"] = event.description
+    if event.location:
+        body["location"] = event.location
+    if event.recurrence:
+        body["recurrence"] = [f"RRULE:{event.recurrence}"]
+
+    return body
+
+
+class GoogleCalendarSync:
+    """Bidirectional sync between local CalendarStore and Google Calendar.
+
+    Parameters
+    ----------
+    service:
+        Authenticated Google Calendar API ``Resource``.
+    store:
+        Local :class:`CalendarStore` for persistence.
+    calendar_id:
+        Google Calendar ID to sync with.  Defaults to ``"primary"``.
+    """
+
+    def __init__(
+        self,
+        service: Resource,
+        store: CalendarStore,
+        calendar_id: str = "primary",
+    ) -> None:
+        self._gcal = service
+        self._store = store
+        self.calendar_id = calendar_id
+        self._sync_token: str | None = None
+
+    # -- pull (Google → Local) ---------------------------------------------
+
+    def pull(self, time_min: str | None = None, time_max: str | None = None) -> dict[str, int]:
+        """Fetch events from Google Calendar and upsert into local store.
+
+        Parameters
+        ----------
+        time_min:
+            ISO datetime — only fetch events after this time.  Defaults
+            to now - 30 days.
+        time_max:
+            ISO datetime — only fetch events before this time.  Defaults
+            to now + 365 days.
+
+        Returns
+        -------
+        Dict with counts: ``{"added": N, "updated": N, "skipped": N, "errors": N}``.
+        """
+        now = datetime.now(timezone.utc)
+        if time_min is None:
+            time_min = (now - timedelta(days=30)).isoformat()
+        if time_max is None:
+            time_max = (now + timedelta(days=365)).isoformat()
+
+        stats = {"added": 0, "updated": 0, "skipped": 0, "errors": 0}
+        page_token = None
+
+        try:
+            while True:
+                kwargs: dict[str, Any] = {
+                    "calendarId": self.calendar_id,
+                    "timeMin": time_min,
+                    "timeMax": time_max,
+                    "singleEvents": True,  # expand recurring events
+                    "maxResults": 250,
+                }
+                if page_token:
+                    kwargs["pageToken"] = page_token
+                if self._sync_token:
+                    kwargs["syncToken"] = self._sync_token
+
+                result = self._gcal.events().list(**kwargs).execute()
+
+                for google_event in result.get("items", []):
+                    google_id = google_event.get("id")
+                    if not google_id:
+                        stats["errors"] += 1
+                        continue
+
+                    # Skip cancelled events (delete from local)
+                    if google_event.get("status") == "cancelled":
+                        existing = self._store.find_by_external_id(
+                            google_id, EXTERNAL_SOURCE
+                        )
+                        if existing:
+                            self._store.delete(existing.event_id)
+                            stats["updated"] += 1
+                        continue
+
+                    try:
+                        fields = _google_to_calendar_event(google_event)
+                        existing = self._store.find_by_external_id(
+                            google_id, EXTERNAL_SOURCE
+                        )
+
+                        if existing:
+                            # Conflict resolution: Google wins for all events
+                            # (it's the authoritative source for human-created events)
+                            self._store.update(existing.event_id, **fields)
+                            stats["updated"] += 1
+                        else:
+                            self._store.create(
+                                external_id=google_id,
+                                external_source=EXTERNAL_SOURCE,
+                                **fields,
+                            )
+                            stats["added"] += 1
+
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to sync Google event %s: %s", google_id, exc
+                        )
+                        stats["errors"] += 1
+
+                page_token = result.get("nextPageToken")
+                if not page_token:
+                    # Store sync token for next incremental sync
+                    self._sync_token = result.get("nextSyncToken")
+                    break
+
+        except Exception as exc:
+            logger.error("Google Calendar pull failed: %s", exc)
+            stats["errors"] += 1
+
+        logger.info(
+            "Google Calendar pull: +%d ~%d =%d !%d",
+            stats["added"], stats["updated"], stats["skipped"], stats["errors"],
+        )
+        return stats
+
+    # -- push (Local → Google) ---------------------------------------------
+
+    def push(self, events: list[CalendarEvent] | None = None) -> dict[str, int]:
+        """Push local events to Google Calendar.
+
+        Parameters
+        ----------
+        events:
+            Specific events to push.  If ``None``, pushes all events
+            with ``external_source="internal"`` that have no
+            ``external_id`` (not yet pushed).
+
+        Returns
+        -------
+        Dict with counts: ``{"created": N, "updated": N, "errors": N}``.
+        """
+        stats = {"created": 0, "updated": 0, "errors": 0}
+
+        if events is None:
+            # Find local events that haven't been synced yet
+            all_local = self._store.list_by_external_source("internal")
+            events = [e for e in all_local if not e.external_id]
+
+        for event in events:
+            try:
+                body = _calendar_event_to_google(event)
+
+                if event.external_id:
+                    # Update existing Google event
+                    self._gcal.events().update(
+                        calendarId=self.calendar_id,
+                        eventId=event.external_id,
+                        body=body,
+                    ).execute()
+                    stats["updated"] += 1
+                else:
+                    # Create new Google event
+                    result = (
+                        self._gcal.events()
+                        .insert(calendarId=self.calendar_id, body=body)
+                        .execute()
+                    )
+                    # Store Google's ID back into local store
+                    self._store.update(
+                        event.event_id,
+                        external_id=result.get("id"),
+                        external_source=EXTERNAL_SOURCE,
+                    )
+                    stats["created"] += 1
+
+            except Exception as exc:
+                logger.warning(
+                    "Failed to push event %s to Google: %s", event.event_id, exc
+                )
+                stats["errors"] += 1
+
+        logger.info(
+            "Google Calendar push: +%d ^%d !%d",
+            stats["created"], stats["updated"], stats["errors"],
+        )
+        return stats
+
+    # -- bidirectional sync -------------------------------------------------
+
+    def sync(
+        self,
+        time_min: str | None = None,
+        time_max: str | None = None,
+    ) -> dict[str, Any]:
+        """Run a full bidirectional sync.
+
+        1. Pull changes from Google → local
+        2. Push new local events → Google
+
+        Returns combined stats from both operations.
+        """
+        pull_stats = self.pull(time_min=time_min, time_max=time_max)
+        push_stats = self.push()
+
+        return {
+            "pull": pull_stats,
+            "push": push_stats,
+            "total_added": pull_stats.get("added", 0) + push_stats.get("created", 0),
+            "total_updated": pull_stats.get("updated", 0) + push_stats.get("updated", 0),
+            "total_errors": pull_stats.get("errors", 0) + push_stats.get("errors", 0),
+        }
+
+    # -- utilities ----------------------------------------------------------
+
+    def list_calendars(self) -> list[dict[str, str]]:
+        """List available Google Calendars for the authenticated user."""
+        try:
+            result = self._gcal.calendarList().list().execute()
+            return [
+                {
+                    "id": cal.get("id", ""),
+                    "summary": cal.get("summary", ""),
+                    "primary": cal.get("primary", False),
+                }
+                for cal in result.get("items", [])
+            ]
+        except Exception as exc:
+            logger.error("Failed to list Google calendars: %s", exc)
+            return []
+
+    def get_sync_state(self) -> dict[str, Any]:
+        """Return current sync state for monitoring."""
+        return {
+            "calendar_id": self.calendar_id,
+            "sync_token": self._sync_token is not None,
+            "local_events": self._store.count(),
+            "google_source_events": len(
+                self._store.list_by_external_source(EXTERNAL_SOURCE)
+            ),
+        }

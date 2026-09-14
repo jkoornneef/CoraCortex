@@ -292,6 +292,58 @@ class CalendarStore:
         row = self.conn.execute("SELECT COUNT(*) FROM calendar_events").fetchone()
         return row[0] if row else 0
 
+    # -- external sync helpers ----------------------------------------------
+
+    def find_by_external_id(
+        self, external_id: str, external_source: str
+    ) -> CalendarEvent | None:
+        """Return an event matching the given external provider ID.
+
+        Parameters
+        ----------
+        external_id:
+            The ID from the external provider (e.g. Google Calendar event ID).
+        external_source:
+            The provider name (e.g. ``"google"``).
+        """
+        row = self.conn.execute(
+            "SELECT * FROM calendar_events WHERE external_id = ? AND external_source = ?",
+            (external_id, external_source),
+        ).fetchone()
+        return self._row_to_event(row) if row else None
+
+    def upsert_by_external_id(
+        self,
+        external_id: str,
+        external_source: str,
+        **fields: Any,
+    ) -> CalendarEvent:
+        """Create or update an event by its external provider ID.
+
+        If an event with the given ``external_id`` and ``external_source``
+        already exists, it is updated.  Otherwise a new event is created.
+
+        Returns the created or updated :class:`CalendarEvent`.
+        """
+        existing = self.find_by_external_id(external_id, external_source)
+        if existing:
+            return self.update(existing.event_id, **fields) or existing
+        return self.create(
+            external_id=external_id,
+            external_source=external_source,
+            **fields,
+        )
+
+    def list_by_external_source(
+        self, external_source: str, *, limit: int = 500
+    ) -> list[CalendarEvent]:
+        """Return all events synced from a given external source."""
+        rows = self.conn.execute(
+            "SELECT * FROM calendar_events WHERE external_source = ? ORDER BY start_time LIMIT ?",
+            (external_source, limit),
+        ).fetchall()
+        return [self._row_to_event(r) for r in rows]
+
     # -- internal -----------------------------------------------------------
 
     @staticmethod

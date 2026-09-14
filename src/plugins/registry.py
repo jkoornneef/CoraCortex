@@ -8,6 +8,8 @@ from src.plugins.onenote.plugin import OneNotePlugin
 from src.plugins.email.plugin import EmailPlugin
 from src.plugins.music.plugin import MusicPlugin
 from src.plugins.photos.plugin import PhotoAlbumPlugin
+from src.google.gmail_plugin import GmailIngestionPlugin
+from src.google.drive_plugin import GoogleDrivePlugin
 import json
 import logging
 
@@ -49,8 +51,9 @@ class PluginRegistry:
         "email": EmailPlugin,
         "music": MusicPlugin,
         "photo_album": PhotoAlbumPlugin,
+        "gmail": GmailIngestionPlugin,
+        "google_drive": GoogleDrivePlugin,
         # "obsidian": ObsidianPlugin,  # Later
-        # "google_workspace": GoogleWorkspacePlugin,  # Later
     }
     
     def __init__(self, config_path: Optional[Path] = None):

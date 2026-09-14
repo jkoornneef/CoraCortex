@@ -296,6 +296,58 @@ class TodoStore:
             if item.is_overdue
         ]
 
+    def find_by_external_id(
+        self, external_id: str, external_source: str
+    ) -> TodoItem | None:
+        """Return a todo matching the given external provider ID.
+
+        Parameters
+        ----------
+        external_id:
+            The ID from the external provider (e.g. Google Tasks task ID).
+        external_source:
+            The provider name (e.g. ``"google_tasks"``).
+        """
+        row = self.conn.execute(
+            "SELECT * FROM todos WHERE external_id = ? AND external_source = ?",
+            (external_id, external_source),
+        ).fetchone()
+        return self._row_to_item(row) if row else None
+
+    def upsert_by_external_id(
+        self,
+        external_id: str,
+        external_source: str,
+        **fields: Any,
+    ) -> TodoItem:
+        """Create or update a todo by its external provider ID.
+
+        If a todo with the given ``external_id`` and ``external_source``
+        already exists, it is updated.  Otherwise a new item is created.
+
+        Returns the created or updated :class:`TodoItem`.
+        """
+        existing = self.find_by_external_id(external_id, external_source)
+        if existing:
+            return self.update(existing.todo_id, **fields) or existing
+        return self.create(
+            external_id=external_id,
+            external_source=external_source,
+            **fields,
+        )
+
+    def list_by_external_source(
+        self, external_source: str, *, limit: int = 500
+    ) -> list[TodoItem]:
+        """Return all todos synced from a given external source."""
+        clauses = ["external_source = ?"]
+        params: list[Any] = [external_source, limit]
+        rows = self.conn.execute(
+            "SELECT * FROM todos WHERE external_source = ? ORDER BY created_at LIMIT ?",
+            params,
+        ).fetchall()
+        return [self._row_to_item(r) for r in rows]
+
     def search(self, query: str, *, limit: int = 20) -> list[TodoItem]:
         """Simple keyword search across title and description."""
         pattern = f"%{query}%"

@@ -296,6 +296,10 @@ email:
 * \[x] **Calendar & Todo system** — `CalendarOpsSkill` and `TodoOpsSkill` with full CRUD, context providers for upcoming events/todos, and SQLite persistence.
 * \[x] **REST API & Web UI** — CRUD endpoints for todos and calendar (`/api/todos`, `/api/calendar`, `/api/dashboard`) plus a dark-themed tri-fold web SPA.
 * \[ ] Real vision/audio/video handlers.
-* \[ ] External provider sync (Google Calendar, Todoist, MS To-Do).
+* \[x] External provider sync Google Workspace. 
+  * Download OAuth2 client secrets from Google Cloud Console → save as config/google_credentials.json
+  * Set google_workspace.enabled: true in app.yaml and configure which services to enable
+* \[ ] External provider sync Todoist.
+* \[ ] External provider sync MS Graph API.
 * \[ ] Workflow engine for multi-step planning (vacation planner, medication reminders).
 

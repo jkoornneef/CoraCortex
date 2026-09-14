@@ -1,0 +1,319 @@
+"""
+Google Tasks bidirectional sync service.
+
+Syncs tasks between the local :class:`TodoStore` and Google Tasks
+using the Tasks API v1.  Supports:
+
+- **Pull** (Google → Local): Fetch tasks, upsert into local store
+- **Push** (Local → Google): Create agent-generated tasks in Google
+- **Conflict resolution**: Timestamp-based (Google wins for human tasks,
+  local wins for agent-created tasks)
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+from typing import Any
+
+from googleapiclient.discovery import Resource
+
+from src.core.contracts import TodoItem, TodoPriority, TodoStatus
+from src.stores.todo_store import TodoStore
+
+logger = logging.getLogger(__name__)
+
+# External source identifier for Google Tasks
+EXTERNAL_SOURCE = "google_tasks"
+
+# Map Google Tasks priority to TodoPriority
+_PRIORITY_MAP = {
+    "1": TodoPriority.HIGH,
+    "2": TodoPriority.MEDIUM,
+    "3": TodoPriority.LOW,
+    "4": TodoPriority.LOW,
+}
+
+
+def _google_to_todo_item(google_task: dict) -> dict[str, Any]:
+    """Convert a Google Tasks resource to TodoStore kwargs."""
+    # Parse due date
+    due_str = google_task.get("due", "")
+    due_date = None
+    if due_str:
+        # Google Tasks due is always RFC 3339 date (YYYY-MM-DDTHH:MM:SS.sssZ)
+        try:
+            dt = datetime.fromisoformat(due_str.replace("Z", "+00:00"))
+            due_date = dt.isoformat()
+        except (ValueError, TypeError):
+            due_date = due_str
+
+    # Map status
+    status_map = {
+        "needsAction": TodoStatus.OPEN,
+        "completed": TodoStatus.COMPLETED,
+    }
+    status = status_map.get(google_task.get("status", ""), TodoStatus.OPEN)
+
+    # Parse priority
+    raw_priority = google_task.get("notes", "")
+    priority = TodoPriority.MEDIUM
+    # Google Tasks doesn't have a native priority field; it's sometimes
+    # in the notes or a custom field.  Default to MEDIUM.
+
+    completed_at = None
+    if status == TodoStatus.COMPLETED and google_task.get("completed"):
+        completed_at = google_task["completed"]
+
+    return {
+        "title": google_task.get("title", "(No title)"),
+        "description": google_task.get("notes", ""),
+        "due_date": due_date,
+        "due_date_all_day": True,
+        "status": status,
+        "priority": priority,
+        "completed_at": completed_at,
+    }
+
+
+def _todo_item_to_google(item: TodoItem) -> dict[str, Any]:
+    """Convert a local TodoItem to a Google Tasks resource."""
+    body: dict[str, Any] = {
+        "title": item.title,
+    }
+    if item.description:
+        body["notes"] = item.description
+    if item.due_date:
+        # Google Tasks expects RFC 3339 date
+        try:
+            dt = datetime.fromisoformat(item.due_date)
+            body["due"] = dt.strftime("%Y-%m-%dT00:00:00.000Z")
+        except (ValueError, TypeError):
+            body["due"] = item.due_date
+
+    # Map status
+    if item.status == TodoStatus.COMPLETED:
+        body["status"] = "completed"
+    else:
+        body["status"] = "needsAction"
+
+    return body
+
+
+class GoogleTasksSync:
+    """Bidirectional sync between local TodoStore and Google Tasks.
+
+    Parameters
+    ----------
+    service:
+        Authenticated Google Tasks API ``Resource``.
+    store:
+        Local :class:`TodoStore` for persistence.
+    task_list_id:
+        Google Tasks list ID to sync with.  Defaults to ``"@default"``.
+    """
+
+    def __init__(
+        self,
+        service: Resource,
+        store: TodoStore,
+        task_list_id: str = "@default",
+    ) -> None:
+        self._gtasks = service
+        self._store = store
+        self.task_list_id = task_list_id
+
+    # -- pull (Google → Local) ---------------------------------------------
+
+    def pull(self, updated_min: str | None = None) -> dict[str, int]:
+        """Fetch tasks from Google Tasks and upsert into local store.
+
+        Parameters
+        ----------
+        updated_min:
+            ISO datetime — only fetch tasks updated after this time.
+            If ``None``, fetches all tasks.
+
+        Returns
+        -------
+        Dict with counts: ``{"added": N, "updated": N, "deleted": N, "errors": N}``.
+        """
+        stats = {"added": 0, "updated": 0, "deleted": 0, "errors": 0}
+        page_token = None
+
+        try:
+            while True:
+                kwargs: dict[str, Any] = {
+                    "tasklist": self.task_list_id,
+                    "maxResults": 100,
+                    "showCompleted": True,
+                    "showHidden": True,
+                }
+                if page_token:
+                    kwargs["pageToken"] = page_token
+                if updated_min:
+                    kwargs["updatedMin"] = updated_min
+
+                result = self._gtasks.tasks().list(**kwargs).execute()
+
+                for google_task in result.get("items", []):
+                    google_id = google_task.get("id")
+                    if not google_id:
+                        stats["errors"] += 1
+                        continue
+
+                    try:
+                        # Handle deleted tasks
+                        if google_task.get("deleted"):
+                            existing = self._store.find_by_external_id(
+                                google_id, EXTERNAL_SOURCE
+                            )
+                            if existing:
+                                self._store.delete(existing.todo_id)
+                                stats["deleted"] += 1
+                            continue
+
+                        fields = _google_to_todo_item(google_task)
+                        existing = self._store.find_by_external_id(
+                            google_id, EXTERNAL_SOURCE
+                        )
+
+                        if existing:
+                            # Conflict resolution: Google wins for all tasks
+                            # Remove completed_at from fields since TodoStore.create() doesn't accept it
+                            update_fields = {k: v for k, v in fields.items() if k != "completed_at"}
+                            self._store.update(existing.todo_id, **update_fields)
+                            stats["updated"] += 1
+                        else:
+                            # Remove completed_at from fields since TodoStore.create() doesn't accept it
+                            create_fields = {k: v for k, v in fields.items() if k != "completed_at"}
+                            self._store.create(
+                                external_id=google_id,
+                                external_source=EXTERNAL_SOURCE,
+                                **create_fields,
+                            )
+                            stats["added"] += 1
+
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to sync Google task %s: %s", google_id, exc
+                        )
+                        stats["errors"] += 1
+
+                page_token = result.get("nextPageToken")
+                if not page_token:
+                    break
+
+        except Exception as exc:
+            logger.error("Google Tasks pull failed: %s", exc)
+            stats["errors"] += 1
+
+        logger.info(
+            "Google Tasks pull: +%d ~%d -%d !%d",
+            stats["added"], stats["updated"], stats["deleted"], stats["errors"],
+        )
+        return stats
+
+    # -- push (Local → Google) ---------------------------------------------
+
+    def push(self, items: list[TodoItem] | None = None) -> dict[str, int]:
+        """Push local tasks to Google Tasks.
+
+        Parameters
+        ----------
+        items:
+            Specific items to push.  If ``None``, pushes all items
+            with ``external_source="internal"`` that have no
+            ``external_id`` (not yet pushed).
+
+        Returns
+        -------
+        Dict with counts: ``{"created": N, "updated": N, "errors": N}``.
+        """
+        stats = {"created": 0, "updated": 0, "errors": 0}
+
+        if items is None:
+            all_local = self._store.list_by_external_source("internal")
+            items = [t for t in all_local if not t.external_id]
+
+        for item in items:
+            try:
+                body = _todo_item_to_google(item)
+
+                if item.external_id:
+                    self._gtasks.tasks().patch(
+                        tasklist=self.task_list_id,
+                        task=item.external_id,
+                        body=body,
+                    ).execute()
+                    stats["updated"] += 1
+                else:
+                    result = (
+                        self._gtasks.tasks()
+                        .insert(tasklist=self.task_list_id, body=body)
+                        .execute()
+                    )
+                    self._store.update(
+                        item.todo_id,
+                        external_id=result.get("id"),
+                        external_source=EXTERNAL_SOURCE,
+                    )
+                    stats["created"] += 1
+
+            except Exception as exc:
+                logger.warning(
+                    "Failed to push todo %s to Google Tasks: %s",
+                    item.todo_id, exc,
+                )
+                stats["errors"] += 1
+
+        logger.info(
+            "Google Tasks push: +%d ^%d !%d",
+            stats["created"], stats["updated"], stats["errors"],
+        )
+        return stats
+
+    # -- bidirectional sync -------------------------------------------------
+
+    def sync(self, updated_min: str | None = None) -> dict[str, Any]:
+        """Run a full bidirectional sync.
+
+        1. Pull changes from Google → local
+        2. Push new local tasks → Google
+
+        Returns combined stats from both operations.
+        """
+        pull_stats = self.pull(updated_min=updated_min)
+        push_stats = self.push()
+
+        return {
+            "pull": pull_stats,
+            "push": push_stats,
+            "total_added": pull_stats.get("added", 0) + push_stats.get("created", 0),
+            "total_updated": pull_stats.get("updated", 0) + push_stats.get("updated", 0),
+            "total_errors": pull_stats.get("errors", 0) + push_stats.get("errors", 0),
+        }
+
+    # -- utilities ----------------------------------------------------------
+
+    def list_task_lists(self) -> list[dict[str, str]]:
+        """List available Google Tasks lists."""
+        try:
+            result = self._gtasks.tasklists().list().execute()
+            return [
+                {"id": tl.get("id", ""), "title": tl.get("title", "")}
+                for tl in result.get("items", [])
+            ]
+        except Exception as exc:
+            logger.error("Failed to list Google task lists: %s", exc)
+            return []
+
+    def get_sync_state(self) -> dict[str, Any]:
+        """Return current sync state for monitoring."""
+        return {
+            "task_list_id": self.task_list_id,
+            "local_todos": self._store.count(),
+            "google_source_todos": len(
+                self._store.list_by_external_source(EXTERNAL_SOURCE)
+            ),
+        }

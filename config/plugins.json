@@ -49,6 +49,41 @@
             "vision": true,
             "tools": false
         }
+    },
+    "google_gmail": {
+        "plugin_type": "gmail",
+        "enabled": false,
+        "config": {
+            "labels": ["INBOX"],
+            "max_results": 25,
+            "source_type": "gmail"
+        },
+        "tools": {
+            "enabled": true,
+            "disallowed": ["write_file"]
+        },
+        "model_requirements": {
+            "vision": false,
+            "tools": false
+        }
+    },
+    "google_drive": {
+        "plugin_type": "google_drive",
+        "enabled": false,
+        "config": {
+            "folder_ids": [],
+            "file_types": ["document", "spreadsheet", "presentation", "pdf"],
+            "max_file_size_mb": 25,
+            "source_type": "google_drive"
+        },
+        "tools": {
+            "enabled": true,
+            "disallowed": ["write_file"]
+        },
+        "model_requirements": {
+            "vision": false,
+            "tools": false
+        }
     }
 }
 

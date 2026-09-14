@@ -229,6 +229,20 @@ def register_defaults() -> None:
             name="email_to_md",
         )
 
+    # Google Workspace converters (GDoc HTML, GSheet CSV, GSlide text)
+    from src.ingestion.gdrive_converters import (
+        gdoc_html_to_markdown,
+        gsheet_csv_to_markdown,
+        gslide_text_to_markdown,
+    )
+    if not registry.has(ContentType.HTML, ContentType.MARKDOWN):
+        registry.register(
+            input_type=ContentType.HTML,
+            output_type=ContentType.MARKDOWN,
+            handler=gdoc_html_to_markdown,
+            name="gdoc_html_to_md",
+        )
+
 
 # ---------------------------------------------------------------------------
 # Public dispatch function
