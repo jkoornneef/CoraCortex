@@ -33,6 +33,8 @@ from src.stores.calendar_store import CalendarStore
 from src.stores.goal_store import GoalStore
 from src.ingestion.conversion import register_defaults as register_conversions
 from src.llm.resource_lock import ResourceLock, ResourceLockConfig
+from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+from src.plugins.orchestrators.vacation.store import TripStore
 import chromadb
 
 logger = logging.getLogger(__name__)
@@ -77,7 +79,10 @@ class PersonalAssistant:
         
         self.rag_search = RAGSearch(self.vector_collection, 
                                     self.doc_processor.doc_db)
-        self.action_classifier = ActionClassifier(self.model_router)
+        self.action_classifier = ActionClassifier(
+            self.model_router,
+            orchestrator_registry=self.registry.orchestrator_registry,
+        )
         self.response_generator = ResponseGenerator(self.model_router, self.rag_search)
         self.conversation_store = ConversationStore(config.conversation_db_path)
         self.conversation_service = ConversationService(self.conversation_store, self._answer)
@@ -159,7 +164,15 @@ class PersonalAssistant:
         # Todo operations skill — LLM tool for task management
         self.todo_ops_skill = TodoOpsSkill(store=self.todo_store)
         self.registry.register_skill("todo_ops", self.todo_ops_skill)
-        
+
+        # ── Orchestrators (long-running workflows) ───────────────────────
+        self.trip_store = TripStore(config.data_root / "trips.db")
+        self.vacation_planner = VacationPlannerOrchestrator(
+            trip_store=self.trip_store,
+        )
+        self.registry.orchestrator_registry.register(self.vacation_planner)
+        logger.info("Registered orchestrator: vacation_planner")
+
         # ── Google Workspace integration ──────────────────────────────────
         self.google_oauth = None
         self.google_client = None
@@ -453,6 +466,26 @@ class PersonalAssistant:
 
     def _answer(self, query: str, history: list[dict[str, str]] | None = None) -> str:
         from src.core.contracts import EvidenceType
+        from src.clock import now_iso as _now_iso
+
+        # 0. Check for active orchestrator — if one is active and wants
+        #    to handle this message, it takes over the pipeline.
+        active_orch = self.registry.orchestrator_registry.get_active()
+        if active_orch and active_orch.can_handle(query, history or []):
+            logger.info("Orchestrator %s handling message", active_orch.name)
+            try:
+                response = active_orch.handle_message(
+                    query,
+                    history or [],
+                    llm_call=self._orchestrator_llm_call,
+                    rag_search=self.rag_search.search,
+                    skill_registry=self.registry.skill_registry,
+                    now_iso=_now_iso(),
+                )
+                return response.message
+            except Exception as exc:
+                logger.error("Orchestrator %s failed: %s", active_orch.name, exc)
+                # Fall through to normal pipeline on orchestrator failure
 
         # 1. Classify intent (question / action / both)
         capabilities = self.registry.skill_registry.all_capabilities()
@@ -464,6 +497,30 @@ class PersonalAssistant:
               f"search={action_plan.search_type} "
               f"skills={action_plan.relevant_skills} "
               f"context={action_plan.context_sources}")
+
+        # 1b. Activate orchestrator if the classifier suggests one
+        if action_plan.activate_orchestrator:
+            orch = self.registry.orchestrator_registry.activate(
+                action_plan.activate_orchestrator
+            )
+            if orch:
+                logger.info("Activated orchestrator: %s", orch.name)
+                print(f"Activated orchestrator: {orch.name}")
+                # Re-route this message through the orchestrator
+                try:
+                    from src.clock import now_iso as _now_iso
+                    response = orch.handle_message(
+                        query,
+                        history or [],
+                        llm_call=self._orchestrator_llm_call,
+                        rag_search=self.rag_search.search,
+                        skill_registry=self.registry.skill_registry,
+                        now_iso=_now_iso(),
+                    )
+                    return response.message
+                except Exception as exc:
+                    logger.error("Orchestrator %s failed: %s", orch.name, exc)
+                    # Fall through to normal pipeline
 
         # 2. Collect evidence from context providers
         all_evidence: list[dict] = []
@@ -581,6 +638,30 @@ class PersonalAssistant:
                 logger.info("Automatic wiki write skipped: %s", exc)
 
         return response
+
+    def _orchestrator_llm_call(self, prompt: str, system: str = "") -> str:
+        """LLM call helper for orchestrators.
+
+        Uses the analysis route (fast/cheap) for extraction and follow-up
+        generation.  Orchestrators call this instead of touching the model
+        router directly.
+        """
+        from src.llm.modality import (
+            ExecutionPlan,
+            InputModality,
+            InteractionMode,
+            ProcessingTier,
+        )
+
+        route = self.model_router.get_analysis_route()
+        plan = ExecutionPlan(
+            interaction_mode=InteractionMode.CHAT,
+            input_modality=InputModality.TEXT,
+            processing_tier=ProcessingTier.FAST,
+            model_route=route,
+        )
+        llm = self.model_router.get_model_for_plan(plan)
+        return llm.generate(prompt, system=system) if system else llm.generate(prompt)
 
     def promote_last_to_wiki(self) -> str:
         """Save the latest grounded answer as a validated wiki page."""

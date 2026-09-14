@@ -225,6 +225,7 @@ class ActionPlan:
     context_sources: tuple[str, ...] = ()    # context providers to query
     reasoning: str = ""
     keywords_to_search: tuple[str, ...] = ()
+    activate_orchestrator: str | None = None  # orchestrator name to activate
 
     def __post_init__(self) -> None:
         if not isinstance(self.intent, IntentType):

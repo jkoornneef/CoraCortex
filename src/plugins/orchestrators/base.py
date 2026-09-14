@@ -1,0 +1,203 @@
+"""
+Abstract base class for orchestrator plugins.
+
+Orchestrators are the **workflow** extension point in CoraCortex.  They
+manage long-running, multi-phase workflows that persist across conversation
+sessions — things like vacation planning, project management, or medication
+tracking.
+
+Unlike :class:`SkillPlugin` (single-turn, stateless), orchestrators:
+
+* Own a state machine with named phases.
+* Persist state in their own SQLite tables.
+* Call the LLM, RAG, and atomic skills as *tools*.
+* Intercept the conversation pipeline when they are active.
+
+Lifecycle
+---------
+1. Instantiate with a store / dependencies.
+2. Register via :meth:`OrchestratorRegistry.register`.
+3. When the ``ActionClassifier`` detects the orchestrator's domain, it
+   activates the orchestrator via :meth:`OrchestratorRegistry.activate`.
+4. While active, the orchestrator intercepts all messages in
+   ``PersonalAssistant._answer`` before the normal pipeline runs.
+5. The orchestrator deactivates itself (or the user explicitly disengages).
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Callable
+
+
+class OrchestratorStatus(str, Enum):
+    """Lifecycle status of an orchestrator instance."""
+
+    ACTIVE = "active"
+    PAUSED = "paused"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+
+
+@dataclass
+class OrchestratorResponse:
+    """What an orchestrator returns after handling a message.
+
+    Attributes
+    ----------
+    message:
+        Response text for the user.
+    actions_taken:
+        Human-readable list of actions the orchestrator performed
+        (e.g. "Created calendar event: Cruise Jan 15-29").
+    needs_input:
+        ``True`` if the orchestrator is waiting for a user reply before
+        proceeding to the next step.
+    context_for_llm:
+        Optional extra context the orchestrator wants the synthesis LLM
+        to incorporate if normal pipeline processing follows.
+    """
+
+    message: str
+    actions_taken: list[str] = field(default_factory=list)
+    needs_input: bool = False
+    context_for_llm: str = ""
+
+
+class OrchestratorPlugin(ABC):
+    """Base class for stateful, multi-phase workflow orchestrators.
+
+    Subclasses **must** implement :meth:`name`, :meth:`description`,
+    :attr:`phase`, :attr:`status`, :meth:`get_context`, and
+    :meth:`handle_message`.  Optionally override :meth:`check_in` for
+    scheduled time-based progression and :meth:`can_handle` for custom
+    routing logic.
+    """
+
+    # -- required -----------------------------------------------------------
+
+    @property
+    @abstractmethod
+    def name(self) -> str:
+        """Unique identifier, e.g. ``'vacation_planner'``."""
+        ...
+
+    @property
+    @abstractmethod
+    def description(self) -> str:
+        """Human-readable description for the ``ActionClassifier``."""
+        ...
+
+    # -- state --------------------------------------------------------------
+
+    @property
+    @abstractmethod
+    def phase(self) -> str:
+        """Current workflow phase name (e.g. ``'initial_planning'``).
+
+        Used for status display and action classification.
+        """
+        ...
+
+    @property
+    @abstractmethod
+    def status(self) -> OrchestratorStatus:
+        """Current lifecycle status."""
+        ...
+
+    @abstractmethod
+    def get_context(self) -> list[dict[str, Any]] | None:
+        """Return current orchestrator state as context for the LLM.
+
+        Called whenever the orchestrator is active, to give the LLM
+        awareness of the current workflow state.
+
+        Returns a list of context dicts with ``'content'`` and ``'source'``
+        keys, or ``None`` if no context is relevant.
+        """
+        ...
+
+    # -- execution ----------------------------------------------------------
+
+    @abstractmethod
+    def handle_message(
+        self,
+        message: str,
+        history: list[dict[str, str]],
+        *,
+        llm_call: Callable[..., str],
+        rag_search: Callable[..., Any],
+        skill_registry: Any,
+        now_iso: str,
+    ) -> OrchestratorResponse:
+        """Handle a user message within this orchestrator's workflow.
+
+        This is the main entry point.  The orchestrator:
+
+        1. Determines the current phase from persisted state.
+        2. Decides what to do next (ask question, execute action, etc.).
+        3. Uses ``llm_call`` / ``rag_search`` / ``skill_registry`` as tools.
+        4. Persists any state changes.
+        5. Returns an :class:`OrchestratorResponse`.
+
+        Parameters
+        ----------
+        message:
+            The user's current message.
+        history:
+            Full conversation history ``[{role, content}, ...]``.
+        llm_call:
+            Callable to invoke the LLM for NL understanding / generation.
+            Signature: ``(prompt: str, system: str = ...) -> str``.
+        rag_search:
+            Callable to search RAG / wiki.
+            Signature: ``(query: str, top_k: int = ...) -> list[Evidence]``.
+        skill_registry:
+            The application :class:`SkillRegistry` for calling atomic skills.
+        now_iso:
+            Current datetime in ISO-8601 format.
+        """
+        ...
+
+    def check_in(
+        self,
+        *,
+        llm_call: Callable[..., str],
+        rag_search: Callable[..., Any],
+        skill_registry: Any,
+        now_iso: str,
+    ) -> OrchestratorResponse | None:
+        """Scheduled check-in called by the scheduler.
+
+        Override this to implement time-based workflow progression (e.g.
+        "1 month before trip, check for itinerary updates").
+
+        Returns an :class:`OrchestratorResponse` if there's something to
+        tell the user, or ``None`` if no action is needed.
+        """
+        return None
+
+    # -- routing ------------------------------------------------------------
+
+    def can_handle(
+        self, message: str, history: list[dict[str, str]]
+    ) -> bool:
+        """Quick check whether this orchestrator should handle *message*.
+
+        The default returns ``True`` when status is :attr:`ACTIVE`.  Override
+        for smarter routing (e.g. checking message keywords).
+        """
+        return self.status == OrchestratorStatus.ACTIVE
+
+    # -- lifecycle ----------------------------------------------------------
+
+    def suspend(self) -> None:
+        """Suspend the orchestrator (e.g. user wants to talk about something
+        else).  The orchestrator remains registered and can be resumed."""
+        pass
+
+    def resume(self) -> None:
+        """Resume a suspended orchestrator."""
+        pass

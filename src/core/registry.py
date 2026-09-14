@@ -46,6 +46,10 @@ class AppRegistry:
         from src.plugins.skills.registry import SkillRegistry
         self.skill_registry: SkillRegistry = SkillRegistry()
 
+        # Category 3c — orchestrator registry (long-running workflows)
+        from src.plugins.orchestrators.registry import OrchestratorRegistry
+        self.orchestrator_registry: OrchestratorRegistry = OrchestratorRegistry()
+
         # Category 4 — channel adapters keyed by channel name
         self.channels: dict[str, Any] = {}
 

@@ -39,8 +39,9 @@ class ActionClassifier:
         classification (fast/cheap model).
     """
 
-    def __init__(self, model_router: ModelRouter) -> None:
+    def __init__(self, model_router: ModelRouter, orchestrator_registry=None) -> None:
         self.model_router = model_router
+        self._orchestrator_registry = orchestrator_registry
 
     def classify(
         self,
@@ -74,12 +75,35 @@ class ActionClassifier:
         # Build the skill catalogue for the LLM
         skill_catalogue = self._format_capabilities(capabilities)
 
+        # Build orchestrator catalogue if registry is available
+        orch_section = ""
+        if self._orchestrator_registry:
+            orch_list = self._orchestrator_registry.list_all()
+            if orch_list:
+                orch_descriptions = "\n".join(
+                    f"- {o.name}: {o.description}" for o in orch_list
+                )
+                orch_section = f"""
+Available orchestrators (activate for multi-step workflows):
+{orch_descriptions}
+
+If the user's request matches an orchestrator's domain, include it as:
+  "activate_orchestrator": "<orchestrator_name>"
+
+Rules for orchestrators:
+- "I'm planning a trip/vacation/cruise" → activate_orchestrator="vacation_planner"
+- "Help me plan a vacation" → activate_orchestrator="vacation_planner"
+- "We're going on a cruise" → activate_orchestrator="vacation_planner"
+- Do NOT activate for simple questions like "what's the weather" or single actions
+- Only activate when the user wants to START a multi-step planning workflow
+"""
+
         prompt = f"""
 You are an intent classifier for a personal AI assistant.
 
 Available skills:
 {skill_catalogue}
-
+{orch_section}
 Current date: {_today_iso()}
 
 Classify this user query:
@@ -160,6 +184,17 @@ Rules:
         keywords = tuple(result.get("keywords_to_search", ()))
         reasoning = result.get("reasoning", "")
 
+        # Validate activate_orchestrator
+        activate_orch = result.get("activate_orchestrator")
+        if activate_orch and self._orchestrator_registry:
+            if not self._orchestrator_registry.has(activate_orch):
+                logger.debug(
+                    "Classifier suggested unknown orchestrator: %s", activate_orch
+                )
+                activate_orch = None
+        else:
+            activate_orch = None
+
         plan = ActionPlan(
             intent=intent,
             search_type=search_type,
@@ -167,6 +202,7 @@ Rules:
             context_sources=context,
             reasoning=reasoning,
             keywords_to_search=keywords,
+            activate_orchestrator=activate_orch,
         )
         logger.debug("ActionPlan: %s", plan)
         return plan
