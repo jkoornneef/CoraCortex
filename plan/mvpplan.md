@@ -5,7 +5,7 @@ current position whenever the architecture or implementation changes.
 
 ## Current Position
 
-**Status:** Phase 12 complete — plugin tool policy, agent tool registry, clock abstraction, Phase 10 release prep.
+**Status:** Phase 12 complete — plugin tool policy, agent tool registry, clock abstraction, Phase 10 release prep, Google Workspace integration, Microsoft Graph API integration.
 
 **Completed path:**
 
@@ -49,7 +49,11 @@ current position whenever the architecture or implementation changes.
 
 `phase 10 prep: version banner, clean config, pyproject.toml, SECURITY.md, sample corpus, architecture docs, plugin guide`
 
-**Next phase:** External provider sync (Google Calendar, Todoist, MS To-Do) and workflow engine.
+`google workspace: OAuth2, Gmail adapter/ingestion, Calendar sync, Tasks sync, Drive ingestion, format converters`
+
+`microsoft graph: MSAL OAuth2, Outlook Mail adapter/ingestion, Outlook Calendar sync, To-Do sync, OneDrive ingestion`
+
+**Next phase:** Todoist provider sync and workflow engine.
 
 **MVP target:** A local-first personal assistant that can ingest OneNote and
 local files, answer through web chat with citations, maintain sourced wiki
@@ -149,6 +153,17 @@ The objective was to make the current implementation reliable and safe to run ou
 - [x] Add email-specific chunking strategy for threaded conversations.
 - [x] Integrate email ingestion with conversion multiplexer and generic processor.
 - [x] Add email-specific tests for ingestion, conversion, and metadata extraction.
+* [x] External provider sync Google Workspace. 
+  * Download OAuth2 client secrets from Google Cloud Console → save as config/google_credentials.json
+  * Set google_workspace.enabled: true in app.yaml and configure which services to enable
+* [ ] External provider sync Todoist.
+* [x] External provider sync MS Graph API.
+  * Uses MSAL (Microsoft Authentication Library) for OAuth2 — works with personal Microsoft accounts
+  * Register app at https://entra.microsoft.com → App registrations → "Personal Microsoft accounts only"
+  * Set microsoft_graph.enabled: true and microsoft_graph.client_id in app.yaml
+  * Services: Outlook Mail (channel + ingestion), Outlook Calendar (bidirectional sync), Microsoft To-Do (bidirectional sync), OneDrive (ingestion)
+  * OneDrive off by default (local sync covers Windows; cross-platform API available for Mac/Linux)
+* [ ] Workflow engine for multi-step planning (vacation planner, medication reminders).
 
 **Shared Infrastructure:**
 - [x] Create email utility module for common IMAP/SMTP operations.
@@ -348,7 +363,7 @@ build calendar and todo management as the first full-featured skill plugins.
 
 ## Verification Record
 
-- Current test suite: `660 passed` at skill plugin architecture + calendar/todo milestone.
+- Current test suite: `993 passed` at Google Workspace + Microsoft Graph integration milestone.
 - Focused coverage includes HTML→Markdown conversion, OneNote HTML cleanup, binary conversion, conversion registry dispatch, ingestion synchronization, RAG provenance, wiki/RAG separation, response citations, wiki proposal validation, conversation idempotency, HTTP chat, scheduler lifecycle, skill plugin contracts, action classification, calendar/todo CRUD, and REST API endpoints.
 - **Phase 9 added:** Email communication adapter tests, email datasource ingestion tests, email content conversion tests, email metadata extraction tests, and email LLM tool/skill tests.
 - **Phase 10 added:** LLM provider configuration tests (26), wiki auto-promotion tests (18), music plugin tests (48), resource lock tests (15), photo plugin tests (37).

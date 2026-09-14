@@ -84,6 +84,41 @@
             "vision": false,
             "tools": false
         }
+    },
+    "outlook_mail": {
+        "plugin_type": "outlook_mail",
+        "enabled": false,
+        "config": {
+            "folder": "inbox",
+            "max_results": 25,
+            "source_type": "outlook_mail"
+        },
+        "tools": {
+            "enabled": true,
+            "disallowed": ["write_file"]
+        },
+        "model_requirements": {
+            "vision": false,
+            "tools": false
+        }
+    },
+    "onedrive": {
+        "plugin_type": "onedrive",
+        "enabled": false,
+        "config": {
+            "folder_path": "/",
+            "max_file_size_mb": 25,
+            "file_extensions": [],
+            "source_type": "onedrive"
+        },
+        "tools": {
+            "enabled": true,
+            "disallowed": ["write_file"]
+        },
+        "model_requirements": {
+            "vision": false,
+            "tools": false
+        }
     }
 }
 

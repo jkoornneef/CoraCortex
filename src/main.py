@@ -167,6 +167,12 @@ class PersonalAssistant:
         self.google_tasks_sync = None
         self._init_google_workspace()
         
+        self.microsoft_oauth = None
+        self.microsoft_client = None
+        self.microsoft_calendar_sync = None
+        self.microsoft_tasks_sync = None
+        self._init_microsoft_graph()
+        
         self.chat_history = []
         self.last_grounded_interaction = None
     
@@ -329,6 +335,121 @@ class PersonalAssistant:
             )
         except Exception as exc:
             logger.warning("Failed to schedule %s: %s", name, exc)
+
+    def _init_microsoft_graph(self) -> None:
+        """Initialize Microsoft Graph services if configured.
+
+        Sets up MSAL OAuth, creates Graph client, registers Outlook adapter,
+        and starts Calendar/Tasks sync services.
+        """
+        ms = self.config.microsoft_graph
+        if not ms or not ms.enabled or not ms.client_id:
+            return
+
+        try:
+            from src.microsoft.oauth import MicrosoftOAuthManager
+            from src.microsoft.client import MicrosoftGraphClient
+
+            # Initialize OAuth manager
+            self.microsoft_oauth = MicrosoftOAuthManager(
+                client_id=ms.client_id,
+                token_path=ms.token_path,
+                scopes=ms.scopes,
+                authority=f"https://login.microsoftonline.com/{ms.authority}",
+            )
+
+            if not self.microsoft_oauth.is_authenticated():
+                print(
+                    "\u26a0 Microsoft Graph is configured but not authenticated. "
+                    f"Run authenticate via the CLI.  "
+                    f"Tokens will be stored at: {ms.token_path}"
+                )
+                return
+
+            # Create authenticated Graph client
+            self.microsoft_client = MicrosoftGraphClient(self.microsoft_oauth)
+            print("✓ Microsoft Graph authenticated")
+
+            # Outlook Mail channel adapter
+            if ms.mail_enabled and ms.mail_channel_enabled:
+                try:
+                    from src.microsoft.outlook_adapter import OutlookAdapter
+                    outlook_adapter = OutlookAdapter(
+                        conversation_service=self.conversation_service,
+                        profile_id="owner",
+                        client=self.microsoft_client,
+                    )
+                    self.registry.register_channel("outlook", outlook_adapter)
+                    print("✓ Outlook Mail channel adapter registered")
+                except Exception as exc:
+                    logger.warning("Failed to init Outlook channel: %s", exc)
+
+            # Outlook Mail ingestion plugin — inject client
+            if ms.mail_enabled and ms.mail_ingestion_enabled:
+                try:
+                    outlook_plugin = self.registry.plugins.get_plugin("outlook_mail")
+                    if outlook_plugin:
+                        outlook_plugin._graph = self.microsoft_client
+                        print("✓ Outlook Mail ingestion plugin activated")
+                except Exception as exc:
+                    logger.warning("Failed to activate Outlook ingestion: %s", exc)
+
+            # Outlook Calendar sync
+            if ms.calendar_enabled:
+                try:
+                    from src.microsoft.calendar_sync import OutlookCalendarSync
+                    self.microsoft_calendar_sync = OutlookCalendarSync(
+                        client=self.microsoft_client,
+                        store=self.calendar_store,
+                        calendar_id=ms.calendar_id,
+                    )
+                    if ms.calendar_sync_enabled:
+                        self._schedule_google_sync(
+                            "outlook_calendar_sync",
+                            self.microsoft_calendar_sync.sync,
+                            ms.calendar_sync_interval_minutes,
+                        )
+                    print("✓ Outlook Calendar sync initialized")
+                except Exception as exc:
+                    logger.warning("Failed to init Outlook Calendar sync: %s", exc)
+
+            # Microsoft To-Do sync
+            if ms.tasks_enabled:
+                try:
+                    from src.microsoft.tasks_sync import OutlookTasksSync
+                    self.microsoft_tasks_sync = OutlookTasksSync(
+                        client=self.microsoft_client,
+                        store=self.todo_store,
+                        task_list_id=ms.tasks_list_id or None,
+                    )
+                    if ms.tasks_sync_enabled:
+                        self._schedule_google_sync(
+                            "ms_todo_sync",
+                            self.microsoft_tasks_sync.sync,
+                            ms.tasks_sync_interval_minutes,
+                        )
+                    print("✓ Microsoft To-Do sync initialized")
+                except Exception as exc:
+                    logger.warning("Failed to init MS To-Do sync: %s", exc)
+
+            # OneDrive plugin — inject client
+            if ms.onedrive_enabled:
+                try:
+                    onedrive_plugin = self.registry.plugins.get_plugin("onedrive")
+                    if onedrive_plugin:
+                        onedrive_plugin._graph = self.microsoft_client
+                        print("✓ OneDrive ingestion plugin activated")
+                except Exception as exc:
+                    logger.warning("Failed to activate OneDrive: %s", exc)
+
+        except ImportError as exc:
+            logger.warning(
+                "Microsoft Graph dependencies not installed: %s. "
+                "Install with: pip install msal",
+                exc,
+            )
+        except Exception as exc:
+            logger.error("Failed to initialize Microsoft Graph: %s", exc)
 
     def _answer(self, query: str, history: list[dict[str, str]] | None = None) -> str:
         from src.core.contracts import EvidenceType

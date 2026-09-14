@@ -1,0 +1,200 @@
+"""Tests for Microsoft To-Do bidirectional sync."""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock
+
+import pytest
+
+from src.core.contracts import TodoItem, TodoPriority, TodoStatus
+from src.stores.todo_store import TodoStore
+from src.microsoft.tasks_sync import (
+    OutlookTasksSync,
+    _graph_task_to_todo,
+    _todo_item_to_graph,
+    EXTERNAL_SOURCE,
+)
+
+
+@pytest.fixture
+def store(tmp_path) -> TodoStore:
+    return TodoStore(tmp_path / "todos.db")
+
+
+@pytest.fixture
+def mock_client() -> MagicMock:
+    return MagicMock()
+
+
+@pytest.fixture
+def sync(store, mock_client) -> OutlookTasksSync:
+    return OutlookTasksSync(
+        client=mock_client,
+        store=store,
+        task_list_id="list-123",
+    )
+
+
+class TestConversion:
+    """Test Graph ↔ local task conversion."""
+
+    def test_graph_task_to_todo_open(self) -> None:
+        graph_task = {
+            "id": "ms_task_1",
+            "title": "Buy groceries",
+            "isCompleted": False,
+            "body": {"content": "Milk, eggs", "contentType": "text"},
+        }
+        fields = _graph_task_to_todo(graph_task)
+        assert fields["title"] == "Buy groceries"
+        assert fields["status"] == TodoStatus.OPEN
+        assert fields["description"] == "Milk, eggs"
+
+    def test_graph_task_to_todo_completed(self) -> None:
+        graph_task = {
+            "id": "ms_task_2",
+            "title": "Done task",
+            "isCompleted": True,
+            "completedDateTime": {"dateTime": "2026-10-15T12:00:00Z"},
+        }
+        fields = _graph_task_to_todo(graph_task)
+        assert fields["status"] == TodoStatus.COMPLETED
+        assert fields["completed_at"] == "2026-10-15T12:00:00Z"
+
+    def test_graph_task_to_todo_with_due_date(self) -> None:
+        graph_task = {
+            "id": "ms_task_3",
+            "title": "Due task",
+            "isCompleted": False,
+            "dueDateTime": {"dateTime": "2026-10-20T04:00:00.000Z", "timeZone": "UTC"},
+        }
+        fields = _graph_task_to_todo(graph_task)
+        assert fields["due_date"] is not None
+        assert "2026-10-20" in fields["due_date"]
+
+    def test_todo_item_to_graph_open(self) -> None:
+        item = TodoItem(
+            todo_id="local_1",
+            title="Task to push",
+            description="Details",
+            status=TodoStatus.OPEN,
+            due_date="2026-10-20",
+        )
+        body = _todo_item_to_graph(item)
+        assert body["title"] == "Task to push"
+        assert body["isCompleted"] is False
+        assert body["dueDateTime"]["dateTime"] == "2026-10-20"
+
+    def test_todo_item_to_graph_completed(self) -> None:
+        item = TodoItem(
+            todo_id="local_2",
+            title="Done",
+            status=TodoStatus.COMPLETED,
+        )
+        body = _todo_item_to_graph(item)
+        assert body["isCompleted"] is True
+
+
+class TestPull:
+    """Test pull (Graph → Local) sync."""
+
+    def test_pull_adds_new_tasks(self, sync, store) -> None:
+        sync._graph.get_all_pages.return_value = [
+            {
+                "id": "ms_task_1",
+                "title": "Buy groceries",
+                "isCompleted": False,
+            },
+        ]
+        stats = sync.pull()
+        assert stats["added"] == 1
+        items = store.list_by_external_source(EXTERNAL_SOURCE)
+        assert len(items) == 1
+        assert items[0].title == "Buy groceries"
+
+    def test_pull_updates_existing_tasks(self, sync, store) -> None:
+        store.create(
+            title="Old",
+            external_id="ms_task_1",
+            external_source=EXTERNAL_SOURCE,
+        )
+        sync._graph.get_all_pages.return_value = [
+            {
+                "id": "ms_task_1",
+                "title": "Updated",
+                "isCompleted": False,
+            },
+        ]
+        stats = sync.pull()
+        assert stats["updated"] == 1
+        items = store.list_by_external_source(EXTERNAL_SOURCE)
+        assert items[0].title == "Updated"
+
+    def test_pull_handles_api_error(self, sync) -> None:
+        sync._graph.get_all_pages.return_value = []
+        sync._graph.get.side_effect = Exception("API error")
+        stats = sync.pull()
+        assert "errors" in stats
+
+
+class TestPush:
+    """Test push (Local → Graph) sync."""
+
+    def test_push_creates_new_tasks(self, sync, store) -> None:
+        item = store.create(title="Agent task")
+        sync._graph.post.return_value = {"id": "ms_task_new"}
+
+        stats = sync.push(items=[item])
+        assert stats["created"] == 1
+        updated = store.get(item.todo_id)
+        assert updated.external_id == "ms_task_new"
+
+    def test_push_updates_existing_tasks(self, sync, store) -> None:
+        item = store.create(
+            title="Synced",
+            external_id="ms_task_existing",
+            external_source=EXTERNAL_SOURCE,
+        )
+        stats = sync.push(items=[item])
+        assert stats["updated"] == 1
+
+    def test_push_handles_api_error(self, sync, store) -> None:
+        item = store.create(title="Failing")
+        sync._graph.post.return_value = None
+        stats = sync.push(items=[item])
+        assert stats["errors"] == 1
+
+
+class TestSync:
+    """Test bidirectional sync."""
+
+    def test_sync_returns_combined_stats(self, sync, store) -> None:
+        sync._graph.get_all_pages.return_value = [
+            {"id": "ms_task_1", "title": "From Graph", "isCompleted": False},
+        ]
+        sync._graph.post.return_value = {"id": "ms_task_new"}
+        store.create(title="Local task")
+
+        result = sync.sync()
+        assert "pull" in result
+        assert "push" in result
+
+
+class TestListTaskLists:
+    """Test task list listing."""
+
+    def test_list_task_lists(self, sync) -> None:
+        sync._graph.get.return_value = {
+            "value": [
+                {"id": "list_1", "displayName": "Personal"},
+                {"id": "list_2", "displayName": "Work"},
+            ]
+        }
+        lists = sync.list_task_lists()
+        assert len(lists) == 2
+        assert lists[0]["name"] == "Personal"
+
+    def test_list_task_lists_error(self, sync) -> None:
+        sync._graph.get.return_value = None
+        lists = sync.list_task_lists()
+        assert lists == []

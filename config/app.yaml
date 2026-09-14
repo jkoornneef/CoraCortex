@@ -165,6 +165,44 @@ google_workspace:
     max_file_size_mb: 25
     sync_interval_minutes: 60
 
+# ── Microsoft Graph API ──────────────────────────────────────────────────────
+# Unified Microsoft Graph integration for Outlook Mail, Calendar, To-Do, OneDrive.
+# Uses MSAL (Microsoft Authentication Library) for OAuth2.
+# Works with personal Microsoft accounts (outlook.com, hotmail.com, live.com).
+# Register an app at https://entra.microsoft.com → App registrations
+microsoft_graph:
+  enabled: false
+  client_id: ""                      # Azure AD app (client) ID
+  token_path: "data/microsoft_tokens.json"  # auto-managed token store
+  authority: "consumers"              # consumers | organizations
+  scopes: ["mail", "calendar", "tasks", "files"]
+  # Outlook Mail — alternative channel and/or ingestion source
+  mail:
+    enabled: false
+    channel_enabled: false            # true = use as communication channel
+    ingestion_enabled: false          # true = use as RAG ingestion source
+    folder: "inbox"
+    max_results: 25
+    sync_interval_minutes: 5
+  # Outlook Calendar — bidirectional sync with local CalendarStore
+  calendar:
+    enabled: false
+    sync_enabled: true
+    sync_interval_minutes: 15
+    calendar_id: "default"            # "default" = user's primary calendar
+  # Microsoft To-Do — bidirectional sync with local TodoStore
+  tasks:
+    enabled: false
+    sync_enabled: true
+    sync_interval_minutes: 15
+    task_list_id: ""                  # empty = default list
+  # OneDrive — ingestion source (off by default; local sync covers Windows)
+  onedrive:
+    enabled: false
+    folder_path: "/"                  # OneDrive folder to sync
+    max_file_size_mb: 25
+    file_extensions: []               # empty = all readable files
+
 # ── Web Server ──────────────────────────────────────────────────────────────
 web_server:
   host: "127.0.0.1"

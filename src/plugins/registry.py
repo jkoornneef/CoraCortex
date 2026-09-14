@@ -10,6 +10,8 @@ from src.plugins.music.plugin import MusicPlugin
 from src.plugins.photos.plugin import PhotoAlbumPlugin
 from src.google.gmail_plugin import GmailIngestionPlugin
 from src.google.drive_plugin import GoogleDrivePlugin
+from src.microsoft.outlook_plugin import OutlookIngestionPlugin
+from src.microsoft.onedrive_plugin import OneDrivePlugin
 import json
 import logging
 
@@ -53,6 +55,8 @@ class PluginRegistry:
         "photo_album": PhotoAlbumPlugin,
         "gmail": GmailIngestionPlugin,
         "google_drive": GoogleDrivePlugin,
+        "outlook_mail": OutlookIngestionPlugin,
+        "onedrive": OneDrivePlugin,
         # "obsidian": ObsidianPlugin,  # Later
     }
     

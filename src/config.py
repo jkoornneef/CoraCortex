@@ -233,6 +233,44 @@ class ConversionHandlerConfig:
 
 
 @dataclass
+class MicrosoftGraphConfig:
+    """Microsoft Graph API integration settings."""
+    enabled: bool = False
+    client_id: str = ""                    # Azure AD app client ID
+    token_path: str = "data/microsoft_tokens.json"
+    authority: str = "consumers"            # consumers | organizations
+    scopes: list[str] = None  # default: ["mail", "calendar", "tasks", "files"]
+    # Outlook Mail
+    mail_enabled: bool = False
+    mail_channel_enabled: bool = False
+    mail_ingestion_enabled: bool = False
+    mail_folder: str = "inbox"
+    mail_max_results: int = 25
+    mail_sync_interval_minutes: int = 5
+    # Outlook Calendar
+    calendar_enabled: bool = False
+    calendar_sync_enabled: bool = True
+    calendar_sync_interval_minutes: int = 15
+    calendar_id: str = "default"
+    # Microsoft To-Do
+    tasks_enabled: bool = False
+    tasks_sync_enabled: bool = True
+    tasks_sync_interval_minutes: int = 15
+    tasks_list_id: str = ""               # empty = default list
+    # OneDrive
+    onedrive_enabled: bool = False
+    onedrive_folder_path: str = "/"
+    onedrive_max_file_size_mb: int = 25
+    onedrive_file_extensions: list[str] = None
+
+    def __post_init__(self):
+        if self.scopes is None:
+            self.scopes = ["mail", "calendar", "tasks", "files"]
+        if self.onedrive_file_extensions is None:
+            self.onedrive_file_extensions = []
+
+
+@dataclass
 class GoogleWorkspaceConfig:
     """Google Workspace integration settings."""
     enabled: bool = False
@@ -308,6 +346,7 @@ class AppConfig:
     resource_lock: ResourceLockConfig = None
     photo_plugin: PhotoPluginConfig = None
     google_workspace: GoogleWorkspaceConfig = None
+    microsoft_graph: MicrosoftGraphConfig = None
     
     def __post_init__(self):
         if self.locale is None:
@@ -344,6 +383,8 @@ class AppConfig:
             self.photo_plugin = PhotoPluginConfig()
         if self.google_workspace is None:
             self.google_workspace = GoogleWorkspaceConfig()
+        if self.microsoft_graph is None:
+            self.microsoft_graph = MicrosoftGraphConfig()
 
     @property
     def ingest_email(self) -> EmailConfig:
@@ -394,6 +435,7 @@ class AppConfig:
         resource_lock_data = data.get("resource_lock", {})
         photo_data = data.get("photo_plugin", {})
         gws_data = data.get("google_workspace", {})
+        ms_data = data.get("microsoft_graph", {})
 
         def route(name: str, *legacy_names: str) -> ModelRoute:
             values = models.get(name)
@@ -549,6 +591,31 @@ class AppConfig:
                 drive_file_types=gws_data.get("drive", {}).get("file_types", ["document", "spreadsheet", "presentation", "pdf"]),
                 drive_max_file_size_mb=gws_data.get("drive", {}).get("max_file_size_mb", 25),
                 drive_sync_interval_minutes=gws_data.get("drive", {}).get("sync_interval_minutes", 60),
+            ),
+            microsoft_graph=MicrosoftGraphConfig(
+                enabled=ms_data.get("enabled", False),
+                client_id=ms_data.get("client_id", ""),
+                token_path=ms_data.get("token_path", "data/microsoft_tokens.json"),
+                authority=ms_data.get("authority", "consumers"),
+                scopes=ms_data.get("scopes", ["mail", "calendar", "tasks", "files"]),
+                mail_enabled=ms_data.get("mail", {}).get("enabled", False),
+                mail_channel_enabled=ms_data.get("mail", {}).get("channel_enabled", False),
+                mail_ingestion_enabled=ms_data.get("mail", {}).get("ingestion_enabled", False),
+                mail_folder=ms_data.get("mail", {}).get("folder", "inbox"),
+                mail_max_results=ms_data.get("mail", {}).get("max_results", 25),
+                mail_sync_interval_minutes=ms_data.get("mail", {}).get("sync_interval_minutes", 5),
+                calendar_enabled=ms_data.get("calendar", {}).get("enabled", False),
+                calendar_sync_enabled=ms_data.get("calendar", {}).get("sync_enabled", True),
+                calendar_sync_interval_minutes=ms_data.get("calendar", {}).get("sync_interval_minutes", 15),
+                calendar_id=ms_data.get("calendar", {}).get("calendar_id", "default"),
+                tasks_enabled=ms_data.get("tasks", {}).get("enabled", False),
+                tasks_sync_enabled=ms_data.get("tasks", {}).get("sync_enabled", True),
+                tasks_sync_interval_minutes=ms_data.get("tasks", {}).get("sync_interval_minutes", 15),
+                tasks_list_id=ms_data.get("tasks", {}).get("task_list_id", ""),
+                onedrive_enabled=ms_data.get("onedrive", {}).get("enabled", False),
+                onedrive_folder_path=ms_data.get("onedrive", {}).get("folder_path", "/"),
+                onedrive_max_file_size_mb=ms_data.get("onedrive", {}).get("max_file_size_mb", 25),
+                onedrive_file_extensions=ms_data.get("onedrive", {}).get("file_extensions", []),
             ),
         )
     

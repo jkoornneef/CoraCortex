@@ -1,0 +1,214 @@
+"""
+Microsoft Graph API HTTP client.
+
+Provides a thin wrapper around ``requests`` that handles:
+- Bearer token injection
+- Automatic token refresh on 401
+- Rate-limit backoff (429 / Retry-After)
+- Pagination helpers
+- JSON serialization
+
+All Microsoft 365 services (Mail, Calendar, Tasks, OneDrive) are accessed
+through this single client via ``https://graph.microsoft.com/v1.0``.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from typing import Any
+
+import requests
+
+from src.microsoft.oauth import MicrosoftOAuthManager, GRAPH_BASE_URL
+
+logger = logging.getLogger(__name__)
+
+
+class MicrosoftGraphClient:
+    """HTTP client for Microsoft Graph API.
+
+    Parameters
+    ----------
+    oauth_manager:
+        A configured :class:`MicrosoftOAuthManager` that provides valid
+        OAuth2 access tokens.
+    base_url:
+        Graph API base URL.  Defaults to ``v1.0``.
+    """
+
+    def __init__(
+        self,
+        oauth_manager: MicrosoftOAuthManager,
+        base_url: str = GRAPH_BASE_URL,
+    ) -> None:
+        self._oauth = oauth_manager
+        self._base_url = base_url.rstrip("/")
+        self._session = requests.Session()
+
+    # -- low-level request --------------------------------------------------
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: dict | None = None,
+        params: dict | None = None,
+        headers: dict | None = None,
+        timeout: int = 30,
+    ) -> dict[str, Any] | None:
+        """Make an authenticated request to the Graph API.
+
+        Returns the parsed JSON response, or ``None`` on error.
+        """
+        token = self._oauth.get_access_token()
+        if not token:
+            logger.error("No valid Microsoft access token available.")
+            return None
+
+        url = f"{self._base_url}{path}"
+        req_headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        if headers:
+            req_headers.update(headers)
+
+        max_retries = 3
+        for attempt in range(max_retries):
+            try:
+                resp = self._session.request(
+                    method, url,
+                    json=json, params=params,
+                    headers=req_headers, timeout=timeout,
+                )
+
+                # Rate limit backoff
+                if resp.status_code == 429:
+                    retry_after = int(resp.headers.get("Retry-After", 5))
+                    logger.warning("Graph API rate limited. Retrying in %ds", retry_after)
+                    time.sleep(retry_after)
+                    continue
+
+                # Token expired — refresh and retry once
+                if resp.status_code == 401 and attempt == 0:
+                    logger.info("Graph API 401 — refreshing token")
+                    new_token = self._oauth.get_access_token()
+                    if new_token:
+                        req_headers["Authorization"] = f"Bearer {new_token}"
+                        continue
+                    return None
+
+                if resp.status_code >= 400:
+                    logger.error(
+                        "Graph API %s %s → %d: %s",
+                        method, path, resp.status_code, resp.text[:500],
+                    )
+                    return None
+
+                # 204 No Content (DELETE success)
+                if resp.status_code == 204:
+                    return {}
+
+                return resp.json()
+
+            except requests.exceptions.Timeout:
+                logger.warning("Graph API request timed out (attempt %d)", attempt + 1)
+            except requests.exceptions.ConnectionError as exc:
+                logger.warning("Graph API connection error: %s", exc)
+            except Exception as exc:
+                logger.error("Graph API request failed: %s", exc)
+                return None
+
+        return None
+
+    # -- convenience methods ------------------------------------------------
+
+    def get(self, path: str, **kwargs) -> dict[str, Any] | None:
+        """GET request."""
+        return self._request("GET", path, **kwargs)
+
+    def post(self, path: str, json: dict | None = None, **kwargs) -> dict[str, Any] | None:
+        """POST request."""
+        return self._request("POST", path, json=json, **kwargs)
+
+    def patch(self, path: str, json: dict | None = None, **kwargs) -> dict[str, Any] | None:
+        """PATCH request."""
+        return self._request("PATCH", path, json=json, **kwargs)
+
+    def delete(self, path: str, **kwargs) -> dict[str, Any] | None:
+        """DELETE request."""
+        return self._request("DELETE", path, **kwargs)
+
+    # -- pagination helper --------------------------------------------------
+
+    def get_all_pages(
+        self, path: str, *, max_pages: int = 10, **kwargs
+    ) -> list[dict]:
+        """Follow ``@odata.nextLink`` to collect all pages of results.
+
+        Parameters
+        ----------
+        path:
+            Initial Graph API path (e.g. ``/me/messages``).
+        max_pages:
+            Safety limit on pagination depth.
+
+        Returns
+        -------
+        Flattened list of all ``value`` items across pages.
+        """
+        all_items: list[dict] = []
+        current_path = path
+
+        for _ in range(max_pages):
+            result = self.get(current_path, **kwargs)
+            if result is None:
+                break
+
+            items = result.get("value", [])
+            all_items.extend(items)
+
+            next_link = result.get("@odata.nextLink")
+            if not next_link:
+                break
+
+            # nextLink is a full URL — extract the path portion
+            if next_link.startswith("http"):
+                from urllib.parse import urlparse
+                parsed = urlparse(next_link)
+                current_path = parsed.path
+                if parsed.query:
+                    current_path += f"?{parsed.query}"
+            else:
+                current_path = next_link
+
+        return all_items
+
+    # -- test connection ----------------------------------------------------
+
+    def test_connection(self) -> dict[str, bool]:
+        """Test connectivity to each configured Graph API service.
+
+        Returns a dict mapping service names to True (OK) or False (error).
+        """
+        results: dict[str, bool] = {}
+
+        tests = {
+            "mail": "/me/mailFolders/inbox",
+            "calendar": "/me/calendar",
+            "tasks": "/me/todo/lists",
+            "files": "/me/drive",
+        }
+
+        for name, path in tests.items():
+            try:
+                result = self.get(path, timeout=10)
+                results[name] = result is not None
+            except Exception as exc:
+                logger.warning("Graph API %s test failed: %s", name, exc)
+                results[name] = False
+
+        return results

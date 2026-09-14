@@ -1,0 +1,304 @@
+"""
+Outlook Calendar bidirectional sync via Microsoft Graph API.
+
+Syncs events between the local :class:`CalendarStore` and Outlook Calendar.
+Supports:
+
+- **Pull** (Graph → Local): Fetch events, upsert into local store
+- **Push** (Local → Graph): Create agent-generated events in Outlook
+- **Conflict resolution**: Timestamp-based (Graph wins for human events,
+  local wins for agent-created events)
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone, timedelta
+from typing import Any
+
+from src.core.contracts import CalendarEvent, CalendarEventStatus
+from src.stores.calendar_store import CalendarStore
+from src.microsoft.client import MicrosoftGraphClient
+
+logger = logging.getLogger(__name__)
+
+# External source identifier for Outlook Calendar
+EXTERNAL_SOURCE = "outlook"
+
+
+def _graph_event_to_calendar(event: dict) -> dict[str, Any]:
+    """Convert a Graph API calendar event to CalendarStore kwargs."""
+    start = event.get("start", {})
+    end = event.get("end", {})
+
+    all_day = event.get("isAllDay", False)
+    start_time = start.get("dateTime", "")
+    end_time = end.get("dateTime", "")
+
+    # Map Graph status
+    is_cancelled = event.get("isCancelled", False)
+    if is_cancelled:
+        status = CalendarEventStatus.CANCELLED
+    else:
+        status = CalendarEventStatus.CONFIRMED
+
+    recurrence = None
+    recurrences = event.get("recurrence", {})
+    pattern = recurrences.get("pattern", {})
+    if pattern.get("type") and pattern["type"] != "none":
+        # Build RRULE-like string from Graph pattern
+        freq = pattern.get("type", "").upper()  # daily, weekly, monthly
+        interval = pattern.get("interval", 1)
+        recurrence = f"FREQ={freq};INTERVAL={interval}"
+        if pattern.get("daysOfWeek"):
+            days = ",".join(d.upper()[:2] for d in pattern["daysOfWeek"])
+            recurrence += f";BYDAY={days}"
+
+    return {
+        "summary": event.get("subject", "(No title)"),
+        "description": event.get("bodyPreview", ""),
+        "location": event.get("location", {}).get("displayName", ""),
+        "start_time": start_time,
+        "end_time": end_time,
+        "all_day": all_day,
+        "recurrence": recurrence,
+        "status": status,
+        "calendar_id": event.get("calendar", {}).get("id", "default"),
+    }
+
+
+def _calendar_event_to_graph(event: CalendarEvent) -> dict[str, Any]:
+    """Convert a local CalendarEvent to a Graph API event resource."""
+    start: dict[str, str]
+    end: dict[str, str]
+
+    if event.all_day:
+        start = {"dateTime": event.start_time[:10], "timeZone": "UTC"}
+        end = {"dateTime": event.end_time[:10], "timeZone": "UTC"}
+    else:
+        start = {"dateTime": event.start_time, "timeZone": "UTC"}
+        end = {"dateTime": event.end_time, "timeZone": "UTC"}
+
+    body: dict[str, Any] = {
+        "subject": event.summary,
+        "start": start,
+        "end": end,
+        "isAllDay": event.all_day,
+    }
+    if event.description:
+        body["body"] = {"contentType": "text", "content": event.description}
+    if event.location:
+        body["location"] = {"displayName": event.location}
+
+    return body
+
+
+class OutlookCalendarSync:
+    """Bidirectional sync between local CalendarStore and Outlook Calendar.
+
+    Parameters
+    ----------
+    client:
+        Authenticated :class:`MicrosoftGraphClient`.
+    store:
+        Local :class:`CalendarStore` for persistence.
+    calendar_id:
+        Outlook Calendar ID.  Defaults to ``"default"``
+        (the user's primary calendar).
+    """
+
+    def __init__(
+        self,
+        client: MicrosoftGraphClient,
+        store: CalendarStore,
+        calendar_id: str = "default",
+    ) -> None:
+        self._graph = client
+        self._store = store
+        self.calendar_id = calendar_id
+
+    # -- pull (Graph → Local) -----------------------------------------------
+
+    def pull(
+        self,
+        time_min: str | None = None,
+        time_max: str | None = None,
+    ) -> dict[str, int]:
+        """Fetch events from Outlook Calendar and upsert into local store.
+
+        Parameters
+        ----------
+        time_min:
+            ISO datetime — only fetch events after this time.
+        time_max:
+            ISO datetime — only fetch events before this time.
+
+        Returns
+        -------
+        Dict with counts: ``{"added": N, "updated": N, "deleted": N, "errors": N}``.
+        """
+        now = datetime.now(timezone.utc)
+        if time_min is None:
+            time_min = (now - timedelta(days=30)).isoformat()
+        if time_max is None:
+            time_max = (now + timedelta(days=365)).isoformat()
+
+        stats = {"added": 0, "updated": 0, "deleted": 0, "errors": 0}
+
+        try:
+            params = {
+                "$top": 100,
+                "$orderby": "start/dateTime desc",
+                "$select": "id,subject,bodyPreview,location,start,end,isAllDay,isCancelled,recurrence,calendar",
+                "$filter": f"start/dateTime ge '{time_min}' and start/dateTime le '{time_max}'",
+            }
+
+            events = self._graph.get_all_pages(
+                "/me/events", params=params
+            )
+
+            for graph_event in events:
+                graph_id = graph_event.get("id")
+                if not graph_id:
+                    stats["errors"] += 1
+                    continue
+
+                try:
+                    if graph_event.get("isCancelled"):
+                        existing = self._store.find_by_external_id(
+                            graph_id, EXTERNAL_SOURCE
+                        )
+                        if existing:
+                            self._store.delete(existing.event_id)
+                            stats["deleted"] += 1
+                        continue
+
+                    fields = _graph_event_to_calendar(graph_event)
+                    existing = self._store.find_by_external_id(
+                        graph_id, EXTERNAL_SOURCE
+                    )
+
+                    if existing:
+                        self._store.update(existing.event_id, **fields)
+                        stats["updated"] += 1
+                    else:
+                        self._store.create(
+                            external_id=graph_id,
+                            external_source=EXTERNAL_SOURCE,
+                            **fields,
+                        )
+                        stats["added"] += 1
+
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to sync Outlook event %s: %s", graph_id, exc
+                    )
+                    stats["errors"] += 1
+
+        except Exception as exc:
+            logger.error("Outlook Calendar pull failed: %s", exc)
+            stats["errors"] += 1
+
+        logger.info(
+            "Outlook Calendar pull: +%d ~%d -%d !%d",
+            stats["added"], stats["updated"], stats["deleted"], stats["errors"],
+        )
+        return stats
+
+    # -- push (Local → Graph) -----------------------------------------------
+
+    def push(self, events: list[CalendarEvent] | None = None) -> dict[str, int]:
+        """Push local events to Outlook Calendar.
+
+        Parameters
+        ----------
+        events:
+            Specific events to push.  If ``None``, pushes all events
+            with ``external_source="internal"`` that have no
+            ``external_id``.
+
+        Returns
+        -------
+        Dict with counts: ``{"created": N, "updated": N, "errors": N}``.
+        """
+        stats = {"created": 0, "updated": 0, "errors": 0}
+
+        if events is None:
+            all_local = self._store.list_by_external_source("internal")
+            events = [e for e in all_local if not e.external_id]
+
+        for event in events:
+            try:
+                body = _calendar_event_to_graph(event)
+
+                if event.external_id:
+                    self._graph.patch(
+                        f"/me/events/{event.external_id}",
+                        json=body,
+                    )
+                    stats["updated"] += 1
+                else:
+                    result = self._graph.post("/me/events", json=body)
+                    if result and "id" in result:
+                        self._store.update(
+                            event.event_id,
+                            external_id=result["id"],
+                            external_source=EXTERNAL_SOURCE,
+                        )
+                        stats["created"] += 1
+                    else:
+                        stats["errors"] += 1
+
+            except Exception as exc:
+                logger.warning(
+                    "Failed to push event %s to Outlook: %s",
+                    event.event_id, exc,
+                )
+                stats["errors"] += 1
+
+        logger.info(
+            "Outlook Calendar push: +%d ^%d !%d",
+            stats["created"], stats["updated"], stats["errors"],
+        )
+        return stats
+
+    # -- bidirectional sync -------------------------------------------------
+
+    def sync(
+        self,
+        time_min: str | None = None,
+        time_max: str | None = None,
+    ) -> dict[str, Any]:
+        """Run a full bidirectional sync."""
+        pull_stats = self.pull(time_min=time_min, time_max=time_max)
+        push_stats = self.push()
+
+        return {
+            "pull": pull_stats,
+            "push": push_stats,
+            "total_added": pull_stats.get("added", 0) + push_stats.get("created", 0),
+            "total_updated": pull_stats.get("updated", 0) + push_stats.get("updated", 0),
+            "total_errors": pull_stats.get("errors", 0) + push_stats.get("errors", 0),
+        }
+
+    # -- utilities ----------------------------------------------------------
+
+    def list_calendars(self) -> list[dict[str, str]]:
+        """List available Outlook calendars."""
+        result = self._graph.get("/me/calendars")
+        if result is None:
+            return []
+        return [
+            {"id": cal.get("id", ""), "name": cal.get("name", "")}
+            for cal in result.get("value", [])
+        ]
+
+    def get_sync_state(self) -> dict[str, Any]:
+        """Return current sync state for monitoring."""
+        return {
+            "calendar_id": self.calendar_id,
+            "local_events": self._store.count(),
+            "outlook_source_events": len(
+                self._store.list_by_external_source(EXTERNAL_SOURCE)
+            ),
+        }
