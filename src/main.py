@@ -180,6 +180,13 @@ class PersonalAssistant:
         )
         self.registry.register_skill("road_trip_planner", self.road_trip_planner)
 
+        # Flight planner — composite skill (coordinates calendar + todo + web)
+        from src.plugins.skills.flight_planner import FlightPlannerSkill
+        self.flight_planner = FlightPlannerSkill(
+            llm_call=self._orchestrator_llm_call,
+        )
+        self.registry.register_skill("flight_planner", self.flight_planner)
+
         # ── Orchestrators (long-running workflows) ───────────────────────
         self.trip_store = TripStore(config.data_root / "trips.db")
         self.vacation_planner = VacationPlannerOrchestrator(
