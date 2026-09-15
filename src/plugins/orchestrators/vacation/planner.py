@@ -45,6 +45,10 @@ from src.plugins.orchestrators.vacation.prompts import (
     suggest_excursions,
     extract_ports_from_itinerary,
     confirm_itinerary,
+    check_in_analysis,
+    document_check_analysis,
+    generate_document_todos,
+    check_in_reminder_message,
 )
 from src.plugins.orchestrators.vacation.store import TripStore
 
@@ -150,14 +154,26 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         rag_search: Callable[..., Any],
         skill_registry: Any,
         now_iso: str,
+        checkin_purpose: str = "scheduled_review",
     ) -> OrchestratorResponse | None:
-        """Scheduled check-in — review trip progress."""
+        """Scheduled check-in — review trip progress, check documents,
+        and suggest next actions.
+
+        Called by the scheduler when a check-in timer fires, or by the
+        user asking for a trip status update.
+        """
         if self._trip is None:
             self._trip = self._store.get_active_trip()
         if self._trip is None or self._trip.status != "active":
             return None
 
-        # Gather open todos
+        trip = self._trip
+        actions_taken: list[str] = []
+
+        # 1. Calculate days until trip
+        days_until = self._days_until(trip.start_date) if trip.start_date else None
+
+        # 2. Gather open todos
         open_todos: list[str] = []
         todo_skill = skill_registry.get("todo_ops") if skill_registry else None
         if todo_skill:
@@ -172,14 +188,187 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             except Exception as exc:
                 logger.debug("Failed to list todos during check-in: %s", exc)
 
-        # Generate progress report
-        prompt = generate_trip_progress_report(self._trip, open_todos)
-        report = llm_call(prompt, system="You are a travel planning assistant.")
+        # 3. Search RAG for updates since last check-in
+        rag_evidence = ""
+        rag_results = []
+        try:
+            # Search for recent trip-related notes
+            results = rag_search(f"{trip.destination} trip updates notes")
+            if results:
+                rag_results.extend(results)
+            # Search for any document-related notes
+            doc_results = rag_search("passport visa vaccine travel documents")
+            if doc_results:
+                rag_results.extend(doc_results)
+            if rag_results:
+                rag_evidence = "\n".join(
+                    getattr(r, "content", str(r)) for r in rag_results
+                )
+        except Exception as exc:
+            logger.debug("RAG search during check-in failed: %s", exc)
+
+        # 4. Generate check-in analysis with LLM
+        prompt = check_in_analysis(
+            trip, open_todos, rag_evidence,
+            days_until if days_until is not None else -1,
+            checkin_purpose,
+        )
+        report = llm_call(
+            prompt,
+            system="You are a travel planning assistant conducting a check-in.",
+        )
+
+        # 5. If we're getting close to the trip, check documents
+        document_summary = ""
+        if days_until is not None and days_until <= 60:
+            doc_analysis = self._check_documents(trip, rag_search, llm_call, skill_registry)
+            if doc_analysis:
+                document_summary = doc_analysis
+                actions_taken.append("Checked document requirements")
+
+        # 6. Mark this check-in as complete
+        pending_checkins = self._store.get_pending_checkins(before_iso=now_iso)
+        for ci in pending_checkins:
+            if ci.trip_id == trip.trip_id:
+                self._store.mark_checkin_complete(
+                    ci.checkin_id,
+                    notes=f"Completed during {checkin_purpose}",
+                )
+                actions_taken.append(f"Completed check-in: {ci.purpose}")
+                break
+
+        # 7. Build response
+        parts = [report]
+        if document_summary:
+            parts.append(f"\n---\n\n{document_summary}")
+        if actions_taken:
+            parts.append("\n**Actions taken:**")
+            for action in actions_taken:
+                parts.append(f"- ✓ {action}")
 
         return OrchestratorResponse(
-            message=report,
+            message="\n".join(parts),
+            actions_taken=actions_taken,
             needs_input=False,
         )
+
+    def schedule_checkins(self, now_iso: str) -> list[str]:
+        """Schedule check-in reminders based on trip dates.
+
+        Creates TripCheckIn records in the store.  Called after trip
+        creation or when dates change.
+
+        Returns a list of check-in purposes that were scheduled.
+        """
+        if self._trip is None:
+            self._trip = self._store.get_active_trip()
+        if self._trip is None or not self._trip.start_date:
+            return []
+
+        trip = self._trip
+        start = datetime.fromisoformat(trip.start_date)
+        now = datetime.fromisoformat(now_iso)
+        scheduled: list[str] = []
+
+        # Check-in schedule: 30 days, 14 days, 7 days before trip
+        checkin_offsets = [
+            (30, "one_month_review"),
+            (14, "two_week_prep"),
+            (7, "final_check"),
+        ]
+
+        # Also schedule itinerary review 60 days out (if trip is far enough)
+        checkin_offsets_with_60 = [(60, "itinerary_review")] + checkin_offsets
+
+        for days_before, purpose in checkin_offsets_with_60:
+            checkin_date = start - timedelta(days=days_before)
+            if checkin_date > now:
+                # Check if this check-in already exists
+                existing = self._store.get_checkins_for_trip(trip.trip_id)
+                already_scheduled = any(
+                    ci.purpose == purpose for ci in existing
+                )
+                if not already_scheduled:
+                    ci = TripCheckIn(
+                        checkin_id=str(uuid.uuid4())[:12],
+                        trip_id=trip.trip_id,
+                        scheduled_at=checkin_date.isoformat(),
+                        purpose=purpose,
+                    )
+                    self._store.save_checkin(ci)
+                    scheduled.append(purpose)
+
+        if scheduled:
+            logger.info(
+                "Scheduled %d check-ins for trip %s: %s",
+                len(scheduled), trip.trip_id, scheduled,
+            )
+        return scheduled
+
+    def _check_documents(
+        self,
+        trip: Trip,
+        rag_search: Callable[..., Any],
+        llm_call: Callable[..., str],
+        skill_registry: Any,
+    ) -> str:
+        """Check document requirements and create todos for missing items."""
+        # 1. Search RAG for document-related notes
+        rag_evidence = ""
+        try:
+            results = rag_search("passport visa vaccine travel documents expiry")
+            if results:
+                rag_evidence = "\n".join(
+                    getattr(r, "content", str(r)) for r in results
+                )
+        except Exception:
+            pass
+
+        # 2. Use LLM to analyze document requirements
+        prompt = document_check_analysis(trip, rag_evidence)
+        response = llm_call(
+            prompt,
+            system="Analyze travel document requirements. JSON only.",
+        )
+        analysis = self._extractor._parse_json(response)
+
+        if not analysis:
+            return ""
+
+        # 3. Generate todos for items that need action
+        todo_skill = skill_registry.get("todo_ops") if skill_registry else None
+        if todo_skill and analysis:
+            todos_prompt = generate_document_todos(trip, str(analysis))
+            todos_response = llm_call(
+                todos_prompt,
+                system="Generate document-check todos. JSON array only.",
+            )
+            todos = self._extractor._parse_json(todos_response)
+            if isinstance(todos, list):
+                for todo in todos:
+                    if isinstance(todo, dict) and todo.get("title"):
+                        try:
+                            todo_skill.execute(
+                                action="create",
+                                title=todo["title"],
+                                priority=todo.get("priority", "medium"),
+                            )
+                        except Exception as exc:
+                            logger.debug("Failed to create document todo: %s", exc)
+
+        # 4. Return summary
+        summary = analysis.get("summary", "")
+        if not summary:
+            # Build summary from individual items
+            parts = []
+            for key in ("passport", "visas", "vaccines", "insurance"):
+                item = analysis.get(key, {})
+                if isinstance(item, dict) and item.get("status") == "needs_action":
+                    parts.append(f"- **{key.title()}**: {item.get('action', 'needs attention')}")
+            if parts:
+                summary = "Document items needing attention:\n" + "\n".join(parts)
+
+        return summary
 
     # -- Phase: Initial Planning -------------------------------------------
 
@@ -230,6 +419,12 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             )
         else:
             # Phase is complete — generate confirmation
+            # Schedule check-ins now that we have dates
+            scheduled = self.schedule_checkins(now_iso)
+            if scheduled:
+                actions_taken.append(
+                    f"Scheduled {len(scheduled)} check-ins: {', '.join(scheduled)}"
+                )
             response_text = self._build_confirmation(actions_taken)
             return OrchestratorResponse(
                 message=response_text,
@@ -514,6 +709,13 @@ Respond with JSON only: {{"intent": "..."}}
         # Mark itinerary as confirmed
         trip.model_extra["itinerary_confirmed"] = True
         self._store.save_trip(trip)
+
+        # Schedule check-ins if not already done
+        scheduled = self.schedule_checkins(now_iso)
+        if scheduled:
+            actions_taken.append(
+                f"Scheduled {len(scheduled)} check-ins: {', '.join(scheduled)}"
+            )
 
         # Gather preferences and suggest excursions
         preferences = self._gather_preferences(rag_search, llm_call)
@@ -857,6 +1059,22 @@ Respond with JSON only: {{"intent": "..."}}
         )
 
     # -- Helpers ------------------------------------------------------------
+
+    @staticmethod
+    def _days_until(date_str: str | None) -> int | None:
+        """Return the number of days from now until *date_str*, or None."""
+        if not date_str:
+            return None
+        try:
+            target = datetime.fromisoformat(date_str)
+            now = datetime.now(timezone.utc)
+            # If target is naive, assume UTC
+            if target.tzinfo is None:
+                target = target.replace(tzinfo=timezone.utc)
+            delta = target - now
+            return delta.days
+        except (ValueError, TypeError):
+            return None
 
     def _determine_phase(self) -> VacationPhase:
         """Infer the current phase from data completeness."""

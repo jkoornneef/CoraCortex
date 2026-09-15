@@ -327,3 +327,138 @@ INITIAL_TODO_TEMPLATES: dict[TripType | None, list[dict[str, str]]] = {
         {"title": "Check passport validity", "priority": "high"},
     ],
 }
+
+
+# ---------------------------------------------------------------------------
+# Phase 3: Scheduled Check-Ins & Document Checks
+# ---------------------------------------------------------------------------
+
+
+def check_in_analysis(
+    trip: Trip,
+    open_todos: list[str],
+    rag_evidence: str,
+    days_until_trip: int,
+    checkin_purpose: str,
+) -> str:
+    """Prompt for the scheduled check-in analysis.
+
+    The VP uses this to generate a progress report and identify what
+    needs attention.
+    """
+    todo_list = "\n".join(f"- {t}" for t in open_todos) if open_todos else "None"
+    return f"""
+You are a travel planning assistant conducting a scheduled check-in.
+
+{trip.to_context_block()}
+
+Days until trip: {days_until_trip}
+Check-in purpose: {checkin_purpose}
+
+Open action items:
+{todo_list}
+
+Personal knowledge base entries:
+{rag_evidence or "(none found)"}
+
+Based on the above, provide a concise check-in report:
+1. **Progress summary** — What's been planned, what's confirmed
+2. **Items needing attention** — What's overdue or approaching deadline
+3. **Document readiness** — Passport, visas, vaccines status (flag any risks)
+4. **Suggested next actions** — What should the user do before the next check-in
+5. **Anything new from the knowledge base** — Recent trip-related notes or updates
+
+Be brief and actionable.  Focus on what matters NOW given the time until trip.
+If something is urgent (passport expiring, visa required, vaccine deadline), highlight it.
+"""
+
+
+def document_check_analysis(
+    trip: Trip,
+    rag_evidence: str,
+) -> str:
+    """Prompt for analyzing document readiness (passport, visa, vaccines)."""
+    return f"""
+Analyze the document requirements for this trip.
+
+{trip.to_context_block()}
+
+Relevant knowledge base entries:
+{rag_evidence or "(none found)"}
+
+Determine:
+1. **Passport**: Does the user need a valid passport? Any known expiry concerns?
+2. **Visas**: Which ports/countries require visas for this trip?
+3. **Vaccines**: Any required or recommended vaccinations for the destinations?
+4. **Travel insurance**: Is travel insurance recommended/required?
+5. **Other documents**: Driver's license (for road trips), cruise documents, etc.
+
+For each item, respond with:
+- Required: yes/no/unknown
+- Status: "ready" / "needs_action" / "unknown"
+- Action needed: specific step the user should take
+- Deadline: if applicable
+
+Respond with a JSON object:
+{{
+    "passport": {{"required": true, "status": "unknown", "action": "...", "deadline": "..."}},
+    "visas": {{"required": true, "status": "unknown", "action": "...", "deadline": "...", "countries": [...]}},
+    "vaccines": {{"required": true, "status": "unknown", "action": "...", "deadline": "...", "names": [...]}},
+    "insurance": {{"required": true, "status": "unknown", "action": "...", "deadline": "..."}},
+    "other": [{{"document": "...", "required": true, "status": "unknown", "action": "..."}}],
+    "summary": "brief overall assessment"
+}}
+
+Return JSON only.
+"""
+
+
+def generate_document_todos(trip: Trip, document_analysis: str) -> str:
+    """Prompt for generating specific document-check todos."""
+    return f"""
+Based on the document analysis below, generate specific, actionable todos.
+
+Trip: {trip.to_context_block()}
+
+Document analysis:
+{document_analysis}
+
+Create a todo for each item that needs action.  For each todo:
+- title: specific action (e.g. "Renew passport - expires 2027-03-15")
+- priority: high (if deadline < 30 days), medium (30-60 days), low (> 60 days)
+- due_date: ISO date if known, null otherwise
+
+Respond with a JSON array of todos:
+[
+    {{"title": "...", "priority": "high|medium|low", "due_date": "YYYY-MM-DD or null"}}
+]
+
+Only include items that need action.  Skip items already marked "ready".
+Return JSON only.
+"""
+
+
+def check_in_reminder_message(
+    trip: Trip,
+    days_until_trip: int,
+    pending_items: list[str],
+) -> str:
+    """Prompt for generating a check-in reminder message to the user."""
+    items = "\n".join(f"- {item}" for item in pending_items) if pending_items else "Everything looks on track!"
+    return f"""
+Generate a friendly check-in reminder for the user.
+
+{trip.to_context_block()}
+
+Days until trip: {days_until_trip}
+
+Pending items:
+{items}
+
+Write a brief, encouraging check-in message (2-4 sentences):
+1. Acknowledge the countdown
+2. Highlight the most important pending item
+3. Offer to help with the next step
+
+Be warm and supportive, not nagging.
+"""

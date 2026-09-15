@@ -638,3 +638,273 @@ class TestPhase2Prompts:
         prompt = confirm_itinerary(trip, "7-day cruise, Aruba and Cozumel")
         assert "Caribbean" in prompt
         assert "Aruba" in prompt
+
+
+# ===========================================================================
+# Phase 3: Scheduled Check-Ins & Document Checks
+# ===========================================================================
+
+
+# ---------------------------------------------------------------------------
+# _days_until helper
+# ---------------------------------------------------------------------------
+
+class TestDaysUntil:
+    def test_future_date(self):
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+        # 2027-01-15 is in the future relative to frozen clock (2026-09-13)
+        result = VacationPlannerOrchestrator._days_until("2027-01-15")
+        assert result is not None
+        assert result > 100  # roughly 124 days
+
+    def test_past_date(self):
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+        result = VacationPlannerOrchestrator._days_until("2026-01-01")
+        assert result is not None
+        assert result < 0
+
+    def test_none_date(self):
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+        assert VacationPlannerOrchestrator._days_until(None) is None
+
+    def test_invalid_date(self):
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+        assert VacationPlannerOrchestrator._days_until("not-a-date") is None
+
+
+# ---------------------------------------------------------------------------
+# Check-in scheduling
+# ---------------------------------------------------------------------------
+
+class TestCheckInScheduling:
+    @pytest.fixture
+    def store(self, tmp_path: Path):
+        return TripStore(tmp_path / "trips.db")
+
+    def test_schedule_checkins_creates_records(self, store: TripStore):
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+
+        trip = Trip(
+            trip_id="t1",
+            name="Caribbean Cruise",
+            destination="Caribbean",
+            start_date="2027-03-15",  # ~180 days from frozen clock
+            created_at="2026-09-13T12:00:00",
+        )
+        store.save_trip(trip)
+        planner = VacationPlannerOrchestrator(trip_store=store)
+        planner._trip = trip
+
+        scheduled = planner.schedule_checkins("2026-09-13T12:00:00")
+
+        assert len(scheduled) > 0
+        assert "one_month_review" in scheduled
+        assert "two_week_prep" in scheduled
+        assert "final_check" in scheduled
+        assert "itinerary_review" in scheduled
+
+        # Verify check-ins were persisted
+        checkins = store.get_checkins_for_trip("t1")
+        assert len(checkins) == len(scheduled)
+
+    def test_schedule_checkins_no_duplicate(self, store: TripStore):
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+
+        trip = Trip(
+            trip_id="t1",
+            name="Trip",
+            start_date="2027-03-15",
+            created_at="2026-09-13T12:00:00",
+        )
+        store.save_trip(trip)
+        planner = VacationPlannerOrchestrator(trip_store=store)
+        planner._trip = trip
+
+        # Schedule twice
+        planner.schedule_checkins("2026-09-13T12:00:00")
+        second = planner.schedule_checkins("2026-09-13T12:00:00")
+
+        # Second call should schedule nothing (all already exist)
+        assert len(second) == 0
+
+    def test_schedule_checkins_no_dates(self, store: TripStore):
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+
+        trip = Trip(trip_id="t1", name="Trip", created_at="2026-09-13T12:00:00")
+        store.save_trip(trip)
+        planner = VacationPlannerOrchestrator(trip_store=store)
+        planner._trip = trip
+
+        scheduled = planner.schedule_checkins("2026-09-13T12:00:00")
+        assert scheduled == []
+
+
+# ---------------------------------------------------------------------------
+# Enhanced check_in
+# ---------------------------------------------------------------------------
+
+class TestEnhancedCheckIn:
+    @pytest.fixture
+    def store(self, tmp_path: Path):
+        return TripStore(tmp_path / "trips.db")
+
+    @pytest.fixture
+    def planner_with_trip(self, store: TripStore):
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+
+        trip = Trip(
+            trip_id="t1",
+            name="Caribbean Cruise",
+            trip_type=TripType.CRUISE,
+            destination="Caribbean",
+            start_date="2027-01-15",
+            end_date="2027-01-29",
+            created_at="2026-09-13T12:00:00",
+        )
+        store.save_trip(trip)
+        planner = VacationPlannerOrchestrator(trip_store=store)
+        planner._trip = trip
+        return planner
+
+    def test_check_in_returns_report(self, planner_with_trip):
+        """Check-in should return a progress report."""
+        def mock_llm(prompt, system=""):
+            if "check-in" in prompt.lower() or "Check-in" in prompt:
+                return "Your cruise is 4 months away. Passport check is pending."
+            if "document" in prompt.lower():
+                return '{"passport": {"required": true, "status": "unknown", "action": "Check expiry"}}'
+            if "todos" in prompt.lower():
+                return '[]'
+            return "No issues found."
+
+        response = planner_with_trip.check_in(
+            llm_call=mock_llm,
+            rag_search=lambda q: [],
+            skill_registry=MockSkillRegistry(),
+            now_iso="2026-09-13T12:00:00",
+        )
+
+        assert response is not None
+        assert response.message  # Has a report
+        assert response.needs_input is False
+
+    def test_check_in_no_trip(self, store: TripStore):
+        """Check-in with no active trip should return None."""
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+
+        planner = VacationPlannerOrchestrator(trip_store=store)
+        response = planner.check_in(
+            llm_call=lambda p, **kw: "",
+            rag_search=lambda q: [],
+            skill_registry=MockSkillRegistry(),
+            now_iso="2026-09-13T12:00:00",
+        )
+        assert response is None
+
+    def test_check_in_near_trip_checks_documents(self, planner_with_trip):
+        """Check-in within 60 days should check documents."""
+        # Set trip to be 30 days away (within 60-day threshold)
+        planner_with_trip._trip.start_date = "2026-10-13"
+        planner_with_trip._store.save_trip(planner_with_trip._trip)
+
+        doc_checked = [False]
+        def mock_llm(prompt, system=""):
+            if "document" in prompt.lower() or "passport" in prompt.lower():
+                doc_checked[0] = True
+                return '{"passport": {"required": true, "status": "needs_action", "action": "Renew passport"}, "summary": "Passport needs renewal"}'
+            if "todos" in prompt.lower():
+                return '[{"title": "Renew passport", "priority": "high"}]'
+            return "Your trip is 30 days away. Final preparations needed."
+
+        response = planner_with_trip.check_in(
+            llm_call=mock_llm,
+            rag_search=lambda q: [],
+            skill_registry=MockSkillRegistry(),
+            now_iso="2026-09-13T12:00:00",
+        )
+
+        assert response is not None
+        # Document analysis should have been triggered
+        assert doc_checked[0] or "document" in response.message.lower()
+
+    def test_check_in_far_from_trip_skips_documents(self, planner_with_trip):
+        """Check-in more than 60 days out should skip document checks."""
+        # Trip is ~124 days away (frozen clock is 2026-09-13, trip is 2027-01-15)
+        doc_checked = [False]
+        def mock_llm(prompt, system=""):
+            if "document" in prompt.lower() and "analysis" in prompt.lower():
+                doc_checked[0] = True
+            return "Your trip is 4 months away. Plenty of time."
+
+        response = planner_with_trip.check_in(
+            llm_call=mock_llm,
+            rag_search=lambda q: [],
+            skill_registry=MockSkillRegistry(),
+            now_iso="2026-09-13T12:00:00",
+        )
+
+        assert response is not None
+        # Document analysis should NOT have been triggered (too far out)
+        assert not doc_checked[0]
+
+    def test_check_in_marks_complete(self, planner_with_trip):
+        """Check-in should mark pending check-ins as complete."""
+        # Create a pending check-in
+        ci = TripCheckIn(
+            checkin_id="ci_test",
+            trip_id="t1",
+            scheduled_at="2026-09-13T12:00:00",
+            purpose="one_month_review",
+        )
+        planner_with_trip._store.save_checkin(ci)
+
+        def mock_llm(prompt, system=""):
+            return "Check-in report."
+
+        planner_with_trip.check_in(
+            llm_call=mock_llm,
+            rag_search=lambda q: [],
+            skill_registry=MockSkillRegistry(),
+            now_iso="2026-09-13T12:00:00",
+        )
+
+        # Check-in should be marked complete
+        checkins = planner_with_trip._store.get_checkins_for_trip("t1")
+        completed = [c for c in checkins if c.completed]
+        assert len(completed) >= 1
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 Prompts
+# ---------------------------------------------------------------------------
+
+class TestPhase3Prompts:
+    def test_check_in_analysis(self):
+        from src.plugins.orchestrators.vacation.prompts import check_in_analysis
+        trip = Trip(trip_id="t1", name="Cruise", destination="Caribbean", start_date="2027-01-15")
+        prompt = check_in_analysis(trip, ["Check passport"], "No notes", 124, "one_month_review")
+        assert "Caribbean" in prompt
+        assert "124" in prompt
+        assert "one_month_review" in prompt
+        assert "Check passport" in prompt
+
+    def test_document_check_analysis(self):
+        from src.plugins.orchestrators.vacation.prompts import document_check_analysis
+        trip = Trip(trip_id="t1", name="Cruise", destination="Caribbean")
+        prompt = document_check_analysis(trip, "Passport expires 2027-06")
+        assert "Caribbean" in prompt
+        assert "Passport expires" in prompt
+
+    def test_generate_document_todos(self):
+        from src.plugins.orchestrators.vacation.prompts import generate_document_todos
+        trip = Trip(trip_id="t1", name="Cruise", destination="Caribbean")
+        prompt = generate_document_todos(trip, "Passport needs renewal")
+        assert "Caribbean" in prompt
+        assert "Passport needs renewal" in prompt
+
+    def test_check_in_reminder_message(self):
+        from src.plugins.orchestrators.vacation.prompts import check_in_reminder_message
+        trip = Trip(trip_id="t1", name="Cruise", destination="Caribbean", start_date="2027-01-15")
+        prompt = check_in_reminder_message(trip, 30, ["Book excursion at Aruba"])
+        assert "30" in prompt
+        assert "Aruba" in prompt

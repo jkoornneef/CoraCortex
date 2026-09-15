@@ -663,6 +663,42 @@ class PersonalAssistant:
         llm = self.model_router.get_model_for_plan(plan)
         return llm.generate(prompt, system=system) if system else llm.generate(prompt)
 
+    def run_orchestrator_checkins(self) -> str:
+        """Check for due orchestrator check-ins and fire them.
+
+        Called by the scheduler (e.g., daily cron job) to process any
+        pending check-ins from active orchestrators.
+
+        Returns a summary of what was checked.
+        """
+        from src.clock import now_iso as _now_iso
+
+        orch = self.registry.orchestrator_registry.get_active()
+        if orch is None:
+            return "No active orchestrator."
+
+        # Check if this orchestrator has a check_in method
+        if not hasattr(orch, "check_in"):
+            return f"Orchestrator '{orch.name}' does not support check-ins."
+
+        try:
+            response = orch.check_in(
+                llm_call=self._orchestrator_llm_call,
+                rag_search=self.rag_search.search,
+                skill_registry=self.registry.skill_registry,
+                now_iso=_now_iso(),
+            )
+            if response and response.message:
+                logger.info(
+                    "Orchestrator check-in from %s: %s",
+                    orch.name, response.message[:200],
+                )
+                return response.message
+            return f"No check-in needed for '{orch.name}'."
+        except Exception as exc:
+            logger.error("Orchestrator check-in failed: %s", exc)
+            return f"Check-in failed: {exc}"
+
     def promote_last_to_wiki(self) -> str:
         """Save the latest grounded answer as a validated wiki page."""
         if not self.last_grounded_interaction:
