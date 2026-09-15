@@ -126,3 +126,64 @@ class TripExtractor:
             trip.model_extra.update(additional)
 
         return trip
+
+    @staticmethod
+    def parse_itinerary_response(response: dict[str, Any]) -> dict[str, Any]:
+        """Parse the LLM's email itinerary analysis into structured data.
+
+        Returns a dict suitable for merging into Trip.model_extra.
+        """
+        if not response.get("itinerary_found"):
+            return {}
+
+        result: dict[str, Any] = {
+            "itinerary_confirmed": True,
+            "itinerary_source": "email",
+        }
+
+        if response.get("raw_text"):
+            result["itinerary_raw"] = response["raw_text"]
+        if response.get("summary"):
+            result["itinerary_summary"] = response["summary"]
+        if response.get("ports_of_call"):
+            result["ports_of_call"] = response["ports_of_call"]
+        if response.get("key_details"):
+            result.update(response["key_details"])
+        if response.get("excursions"):
+            result["excursions"] = response["excursions"]
+
+        return result
+
+    @staticmethod
+    def parse_preferences_response(response: dict[str, Any]) -> dict[str, Any]:
+        """Parse the LLM's preference analysis into model_extra."""
+        result: dict[str, Any] = {}
+        if response.get("likes"):
+            result["preferences_likes"] = response["likes"]
+        if response.get("dislikes"):
+            result["preferences_dislikes"] = response["dislikes"]
+        if response.get("patterns"):
+            result["preferences_patterns"] = response["patterns"]
+        if response.get("destination_suggestions"):
+            result["destination_suggestions"] = response["destination_suggestions"]
+        return result
+
+    @staticmethod
+    def parse_excursion_suggestions(response: dict[str, Any]) -> list[dict[str, Any]]:
+        """Parse excursion suggestions into a list for Trip.excursions."""
+        suggestions = response.get("suggestions", [])
+        if isinstance(suggestions, list):
+            return suggestions
+        return []
+
+    @staticmethod
+    def parse_ports_response(response: dict[str, Any]) -> dict[str, Any]:
+        """Parse port extraction response into model_extra updates."""
+        result: dict[str, Any] = {}
+        if response.get("ports_of_call"):
+            result["ports_of_call"] = response["ports_of_call"]
+        if response.get("dates_at_port"):
+            result["dates_at_port"] = response["dates_at_port"]
+        if response.get("is_confirmed"):
+            result["itinerary_confirmed"] = True
+        return result

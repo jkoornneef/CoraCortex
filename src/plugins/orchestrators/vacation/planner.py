@@ -40,6 +40,11 @@ from src.plugins.orchestrators.vacation.prompts import (
     analyze_rag_context,
     get_missing_fields,
     generate_trip_progress_report,
+    analyze_email_itinerary,
+    analyze_preferences,
+    suggest_excursions,
+    extract_ports_from_itinerary,
+    confirm_itinerary,
 )
 from src.plugins.orchestrators.vacation.store import TripStore
 
@@ -241,16 +246,321 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         skill_registry: Any,
         now_iso: str,
     ) -> OrchestratorResponse:
-        """Research destinations, check for itineraries, look up preferences."""
+        """Research destinations, check for itineraries, look up preferences,
+        suggest excursions, and handle itinerary confirmation."""
         actions_taken: list[str] = []
+        trip = self._trip
+
+        # 1. Detect what the user wants in this phase
+        intent = self._detect_itinerary_intent(message, llm_call)
+
+        # 2. Route based on detected intent
+        if intent == "provide_itinerary":
+            return self._handle_provide_itinerary(
+                message, llm_call, rag_search, skill_registry, now_iso
+            )
+        elif intent == "search_email":
+            return self._handle_email_search(
+                message, llm_call, skill_registry, now_iso
+            )
+        elif intent == "confirm":
+            return self._handle_itinerary_confirm(
+                message, llm_call, rag_search, skill_registry, now_iso
+            )
+        elif intent == "research":
+            return self._handle_research(
+                message, llm_call, rag_search, skill_registry, now_iso
+            )
+        else:
+            # Default: comprehensive itinerary-building flow
+            return self._handle_default_itinerary(
+                message, llm_call, rag_search, skill_registry, now_iso
+            )
+
+    def _detect_itinerary_intent(
+        self, message: str, llm_call: Callable[..., str]
+    ) -> str:
+        """Use LLM to detect what the user wants in the itinerary phase."""
+        msg_lower = message.lower().strip()
+
+        # Fast keyword detection before LLM call
+        email_keywords = ["email", "check my mail", "inbox", "search email", "look in email"]
+        confirm_keywords = ["confirm", "looks good", "that's correct", "yes that's right", "confirmed"]
+        itinerary_keywords = ["itinerary", "here's the plan", "cruise line", "booking confirmation",
+                              "here's our schedule", " ports of call", "we're booked"]
+
+        for kw in email_keywords:
+            if kw in msg_lower:
+                return "search_email"
+        for kw in confirm_keywords:
+            if kw in msg_lower:
+                return "confirm"
+        for kw in itinerary_keywords:
+            if kw in msg_lower:
+                return "provide_itinerary"
+
+        # Fall back to LLM for ambiguous messages
+        prompt = f"""
+The user is planning a trip to {self._trip.destination if self._trip else 'TBD'}.
+They are in the itinerary-building phase.
+
+User message: "{message}"
+
+What does the user want to do?
+- "provide_itinerary": sharing/pasting itinerary details or booking info
+- "search_email": wants to check email for itinerary
+- "research": wants to research destinations, excursions, activities
+- "ask_question": has a question about the trip
+- "confirm": confirming the itinerary is correct
+- "other": general chat or unclear
+
+Respond with JSON only: {{"intent": "..."}}
+"""
+        try:
+            response = llm_call(prompt, system="Classify the user's intent. JSON only.")
+            import json as _json
+            result = _json.loads(response.strip().strip("`").replace("```json", "").replace("```", ""))
+            return result.get("intent", "other")
+        except Exception:
+            return "other"
+
+    def _handle_provide_itinerary(
+        self,
+        message: str,
+        llm_call: Callable[..., str],
+        rag_search: Callable[..., Any],
+        skill_registry: Any,
+        now_iso: str,
+    ) -> OrchestratorResponse:
+        """User is providing itinerary details (pasted or described)."""
+        actions_taken: list[str] = []
+        trip = self._trip
+
+        # 1. If it's a cruise, extract ports of call
+        ports_prompt = extract_ports_from_itinerary(trip, message)
+        ports_response = llm_call(
+            ports_prompt,
+            system="Extract ports of call from itinerary text. JSON only.",
+        )
+        ports_data = self._extractor._parse_json(ports_response)
+        ports_updates = TripExtractor.parse_ports_response(ports_data)
+
+        # 2. Merge itinerary data into trip
+        trip.model_extra["itinerary_raw"] = message
+        trip.model_extra["itinerary_source"] = "user_input"
+        trip.model_extra["itinerary_confirmed"] = True
+        trip.itinerary_raw = message
+        trip.itinerary_source = "user_input"
+        if ports_updates.get("ports_of_call"):
+            trip.ports_of_call = ports_updates["ports_of_call"]
+        if ports_updates.get("dates_at_port"):
+            trip.model_extra["dates_at_port"] = ports_updates["dates_at_port"]
+
+        # 3. Now analyze preferences from RAG to suggest excursions
+        preferences = self._gather_preferences(rag_search, llm_call)
+        if preferences:
+            trip.model_extra.update(TripExtractor.parse_preferences_response(preferences))
+
+        # 4. Suggest excursions if we have ports
+        excursion_suggestions = []
+        if trip.ports_of_call and preferences:
+            excursions = self._suggest_excursions_for_trip(
+                trip, preferences, rag_search, llm_call
+            )
+            if excursions:
+                excursion_suggestions = excursions
+                trip.excursions = excursions
+                actions_taken.append(f"Suggested {len(excursions)} excursions")
+
+        # 5. Create todos for next steps
+        todo_skill = skill_registry.get("todo_ops") if skill_registry else None
+        if todo_skill:
+            for todo in self._generate_itinerary_todos():
+                try:
+                    todo_skill.execute(**todo)
+                    actions_taken.append(f"Created todo: {todo.get('title', '')}")
+                except Exception as exc:
+                    logger.debug("Failed to create todo: %s", exc)
+
+        # 6. Save trip
+        self._store.save_trip(trip)
+
+        # 7. Build response
+        response_text = self._build_itinerary_response(
+            trip, excursion_suggestions, actions_taken
+        )
+        return OrchestratorResponse(
+            message=response_text,
+            actions_taken=actions_taken,
+            needs_input=True,
+        )
+
+    def _handle_email_search(
+        self,
+        message: str,
+        llm_call: Callable[..., str],
+        skill_registry: Any,
+        now_iso: str,
+    ) -> OrchestratorResponse:
+        """Search email for itinerary-related messages."""
+        actions_taken: list[str] = []
+        trip = self._trip
+
+        email_skill = skill_registry.get("email_ops") if skill_registry else None
+        if not email_skill:
+            return OrchestratorResponse(
+                message=(
+                    "I don't have access to email search right now. "
+                    "Could you paste the itinerary details instead, or "
+                    "try again later?"
+                ),
+                needs_input=True,
+            )
+
+        # Search for itinerary-related emails
+        search_terms = [
+            f"{trip.destination}" if trip.destination else "",
+            "itinerary",
+            "booking confirmation",
+            "cruise" if trip.trip_type == TripType.CRUISE else "",
+            "flight" if trip.transport_mode == "fly" else "",
+        ]
+        search_query = " ".join(t for t in search_terms if t)
+
+        try:
+            result = email_skill.execute(
+                action="search",
+                criteria="SUBJECT",
+                args=[search_query],
+                max_messages=5,
+            )
+        except Exception as exc:
+            logger.warning("Email search failed: %s", exc)
+            return OrchestratorResponse(
+                message=(
+                    "I had trouble searching your email. Could you paste "
+                    "the itinerary details directly?"
+                ),
+                needs_input=True,
+            )
+
+        if not result.get("success") or not result.get("data"):
+            return OrchestratorResponse(
+                message=(
+                    f"I didn't find any emails matching '{search_query}'. "
+                    "Could you paste the itinerary or booking confirmation?"
+                ),
+                needs_input=True,
+            )
+
+        # Use LLM to analyze email results for itinerary data
+        email_output = result.get("output", "")
+        analysis_prompt = analyze_email_itinerary(trip, email_output)
+        analysis_response = llm_call(
+            analysis_prompt,
+            system="Analyze email results for travel itinerary data. JSON only.",
+        )
+        analysis_data = self._extractor._parse_json(analysis_response)
+
+        # Parse and merge itinerary data
+        itinerary_updates = TripExtractor.parse_itinerary_response(analysis_data)
+        if itinerary_updates:
+            trip.model_extra.update(itinerary_updates)
+            if itinerary_updates.get("itinerary_raw"):
+                trip.itinerary_raw = itinerary_updates["itinerary_raw"]
+            if itinerary_updates.get("ports_of_call"):
+                trip.ports_of_call = itinerary_updates["ports_of_call"]
+            actions_taken.append("Extracted itinerary from email")
+            self._store.save_trip(trip)
+
+        # Generate response
+        if itinerary_updates.get("itinerary_confirmed"):
+            summary = analysis_data.get("summary", "Itinerary found in email")
+            ports = trip.ports_of_call
+            response_parts = [f"**Found itinerary in email!**\n\n{summary}"]
+            if ports:
+                response_parts.append(f"\n**Ports of call:** {', '.join(ports)}")
+            response_parts.append(
+                "\nDoes this look right? I can start researching excursions "
+                "and activities for each port."
+            )
+            return OrchestratorResponse(
+                message="\n".join(response_parts),
+                actions_taken=actions_taken,
+                needs_input=True,
+            )
+        else:
+            return OrchestratorResponse(
+                message=(
+                    "I found some emails but couldn't extract a clear itinerary. "
+                    "Could you paste the booking confirmation or itinerary details?"
+                ),
+                actions_taken=actions_taken,
+                needs_input=True,
+            )
+
+    def _handle_itinerary_confirm(
+        self,
+        message: str,
+        llm_call: Callable[..., str],
+        rag_search: Callable[..., Any],
+        skill_registry: Any,
+        now_iso: str,
+    ) -> OrchestratorResponse:
+        """User confirms the itinerary is correct — advance to research."""
+        actions_taken: list[str] = []
+        trip = self._trip
+
+        # Mark itinerary as confirmed
+        trip.model_extra["itinerary_confirmed"] = True
+        self._store.save_trip(trip)
+
+        # Gather preferences and suggest excursions
+        preferences = self._gather_preferences(rag_search, llm_call)
+        excursion_suggestions = []
+        if trip.ports_of_call:
+            excursion_suggestions = self._suggest_excursions_for_trip(
+                trip, preferences or {}, rag_search, llm_call
+            )
+            if excursion_suggestions:
+                trip.excursions = excursion_suggestions
+                self._store.save_trip(trip)
+                actions_taken.append(f"Suggested {len(excursion_suggestions)} excursions")
+
+        # Create research todos
+        todo_skill = skill_registry.get("todo_ops") if skill_registry else None
+        if todo_skill:
+            for todo in self._generate_research_todos():
+                try:
+                    todo_skill.execute(**todo)
+                    actions_taken.append(f"Created todo: {todo.get('title', '')}")
+                except Exception as exc:
+                    logger.debug("Failed to create todo: %s", exc)
+
+        response_text = self._build_itinerary_response(
+            trip, excursion_suggestions, actions_taken
+        )
+        return OrchestratorResponse(
+            message=response_text,
+            actions_taken=actions_taken,
+            needs_input=True,
+        )
+
+    def _handle_research(
+        self,
+        message: str,
+        llm_call: Callable[..., str],
+        rag_search: Callable[..., Any],
+        skill_registry: Any,
+        now_iso: str,
+    ) -> OrchestratorResponse:
+        """User wants to research destinations, excursions, etc."""
         context_pieces: list[tuple[str, str]] = []
 
-        # 1. Search RAG for past trip notes related to the destination
+        # 1. Search RAG for past trip notes
         if self._trip and self._trip.destination:
             try:
-                rag_results = rag_search(
-                    f"{self._trip.destination} trip notes"
-                )
+                rag_results = rag_search(f"{self._trip.destination} trip notes")
                 if rag_results:
                     evidence_text = "\n".join(
                         getattr(r, "content", str(r)) for r in rag_results
@@ -259,7 +569,7 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             except Exception as exc:
                 logger.debug("RAG search for past trips failed: %s", exc)
 
-        # 2. Search RAG for travel preferences
+        # 2. Search RAG for preferences
         try:
             pref_results = rag_search("travel preferences likes dislikes")
             if pref_results:
@@ -270,7 +580,7 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         except Exception as exc:
             logger.debug("RAG search for preferences failed: %s", exc)
 
-        # 3. Use LLM to analyze context and generate suggestions
+        # 3. Use LLM to analyze and suggest
         if context_pieces:
             rag_block = "\n\n---\n\n".join(
                 f"### {label}\n{content}" for label, content in context_pieces
@@ -284,24 +594,242 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             )
             return OrchestratorResponse(
                 message=analysis,
-                actions_taken=actions_taken,
                 needs_input=True,
                 context_for_llm=rag_block,
             )
 
-        # 4. No RAG results — ask what they'd like to research
+        # 4. No RAG results — generic research prompt
         return OrchestratorResponse(
             message=(
-                f"Great, your trip to **{self._trip.destination}** is set up! "
-                "I don't have any past trip notes about this destination yet.\n\n"
-                "What would you like to research? For example:\n"
-                "- Excursions and activities\n"
-                "- Restaurants and dining\n"
+                f"I don't have any past notes about "
+                f"**{self._trip.destination}** yet.\n\n"
+                "What would you like me to research? I can help with:\n"
+                "- Excursions and activities at each port\n"
+                "- Restaurants and local cuisine\n"
                 "- Weather and packing advice\n"
-                "- Visa and health requirements"
+                "- Visa and health requirements\n"
+                "- Local customs and tips"
             ),
             needs_input=True,
         )
+
+    def _handle_default_itinerary(
+        self,
+        message: str,
+        llm_call: Callable[..., str],
+        rag_search: Callable[..., Any],
+        skill_registry: Any,
+        now_iso: str,
+    ) -> OrchestratorResponse:
+        """Default handler when intent is unclear — show status and options."""
+        trip = self._trip
+        parts = [
+            f"Here's where we are with your **{trip.name}**:",
+            f"- Destination: {trip.destination}",
+            f"- Dates: {trip.start_date} to {trip.end_date}",
+        ]
+        if trip.ports_of_call:
+            parts.append(f"- Ports: {', '.join(trip.ports_of_call)}")
+        if trip.itinerary_raw:
+            parts.append("- Itinerary: ✓ received")
+        else:
+            parts.append("- Itinerary: not yet received")
+
+        parts.append("")
+        parts.append("What would you like to do next?")
+        parts.append("- **Paste your itinerary** or booking confirmation")
+        parts.append("- **Check email** for itinerary")
+        parts.append("- **Research** destinations and excursions")
+
+        return OrchestratorResponse(
+            message="\n".join(parts),
+            needs_input=True,
+        )
+
+    # -- Itinerary helpers --------------------------------------------------
+
+    def _gather_preferences(
+        self,
+        rag_search: Callable[..., Any],
+        llm_call: Callable[..., str],
+    ) -> dict[str, Any] | None:
+        """Search RAG for past trips and preferences, analyze with LLM."""
+        trip = self._trip
+        past_notes = ""
+        pref_notes = ""
+
+        # Search for past trip notes
+        try:
+            # Search for general trip notes
+            general_results = rag_search("trip vacation travel notes")
+            if general_results:
+                past_notes = "\n".join(
+                    getattr(r, "content", str(r)) for r in general_results
+                )
+            # Also search for destination-specific notes
+            if trip and trip.destination:
+                dest_results = rag_search(f"{trip.destination} visited been to")
+                if dest_results:
+                    dest_text = "\n".join(
+                        getattr(r, "content", str(r)) for r in dest_results
+                    )
+                    past_notes = f"{past_notes}\n\n---\n\n{dest_text}" if past_notes else dest_text
+        except Exception as exc:
+            logger.debug("RAG search for past trips failed: %s", exc)
+
+        # Search for preferences
+        try:
+            pref_results = rag_search("travel preferences likes dislikes enjoy hate")
+            if pref_results:
+                pref_notes = "\n".join(
+                    getattr(r, "content", str(r)) for r in pref_results
+                )
+        except Exception as exc:
+            logger.debug("RAG search for preferences failed: %s", exc)
+
+        if not past_notes and not pref_notes:
+            return None
+
+        prompt = analyze_preferences(trip, past_notes, pref_notes)
+        response = llm_call(
+            prompt,
+            system="Analyze travel preferences from past trips. JSON only.",
+        )
+        return self._extractor._parse_json(response)
+
+    def _suggest_excursions_for_trip(
+        self,
+        trip: Trip,
+        preferences: dict[str, Any],
+        rag_search: Callable[..., Any],
+        llm_call: Callable[..., str],
+    ) -> list[dict[str, Any]]:
+        """Suggest excursions based on preferences and past behavior."""
+        # Format preferences for prompt
+        likes = preferences.get("likes", [])
+        dislikes = preferences.get("dislikes", [])
+        pref_text = "Likes: " + ", ".join(likes) if likes else "No preferences known"
+        if dislikes:
+            pref_text += "\nDislikes: " + ", ".join(dislikes)
+
+        # Search for past excursions
+        past_excursions = ""
+        try:
+            results = rag_search("excursions tours activities done visited")
+            if results:
+                past_excursions = "\n".join(
+                    getattr(r, "content", str(r)) for r in results
+                )
+        except Exception:
+            pass
+
+        prompt = suggest_excursions(
+            trip, trip.ports_of_call, pref_text, past_excursions
+        )
+        response = llm_call(
+            prompt,
+            system="Suggest excursions based on user preferences. JSON only.",
+        )
+        data = self._extractor._parse_json(response)
+        return TripExtractor.parse_excursion_suggestions(data)
+
+    def _generate_itinerary_todos(self) -> list[dict[str, str]]:
+        """Generate todos after itinerary is received."""
+        trip = self._trip
+        if trip is None:
+            return []
+
+        todos: list[dict[str, str]] = []
+
+        # Cruise: book excursions for each port
+        if trip.trip_type == TripType.CRUISE and trip.ports_of_call:
+            for port in trip.ports_of_call:
+                todos.append({
+                    "action": "create",
+                    "title": f"Research excursions at {port}",
+                    "priority": "medium",
+                })
+
+        # Check visa requirements for all ports
+        if trip.ports_of_call:
+            todos.append({
+                "action": "create",
+                "title": f"Check visa requirements for: {', '.join(trip.ports_of_call)}",
+                "priority": "high",
+            })
+
+        # Travel insurance
+        todos.append({
+            "action": "create",
+            "title": "Purchase travel insurance",
+            "priority": "medium",
+        })
+
+        return todos
+
+    def _generate_research_todos(self) -> list[dict[str, str]]:
+        """Generate todos after itinerary confirmation."""
+        trip = self._trip
+        if trip is None:
+            return []
+
+        todos: list[dict[str, str]] = []
+
+        if trip.ports_of_call:
+            for port in trip.ports_of_call[:3]:  # Limit to first 3 ports
+                todos.append({
+                    "action": "create",
+                    "title": f"Book excursion at {port}",
+                    "priority": "medium",
+                })
+
+        return todos
+
+    def _build_itinerary_response(
+        self,
+        trip: Trip,
+        excursion_suggestions: list[dict[str, Any]],
+        actions_taken: list[str],
+    ) -> str:
+        """Build a response after itinerary processing."""
+        parts = [f"**{trip.name}** — itinerary updated!"]
+
+        if trip.ports_of_call:
+            parts.append(f"\n**Ports of call:** {', '.join(trip.ports_of_call)}")
+
+        if trip.itinerary_raw:
+            # Show a preview of the itinerary
+            preview = trip.itinerary_raw[:200]
+            if len(trip.itinerary_raw) > 200:
+                preview += "..."
+            parts.append(f"\n**Itinerary:** {preview}")
+
+        if excursion_suggestions:
+            parts.append("\n**Excursion suggestions:**")
+            for exc in excursion_suggestions[:5]:  # Show top 5
+                name = exc.get("name", "Unknown")
+                port = exc.get("port", "")
+                exc_type = exc.get("type", "")
+                priority = exc.get("priority", "")
+                why = exc.get("why", "")
+                line = f"- **{name}**"
+                if port:
+                    line += f" ({port})"
+                if exc_type:
+                    line += f" [{exc_type}]"
+                if priority:
+                    line += f" — {priority}"
+                parts.append(line)
+                if why:
+                    parts.append(f"  {why}")
+
+        if actions_taken:
+            parts.append("\n**Actions taken:**")
+            for action in actions_taken:
+                parts.append(f"- ✓ {action}")
+
+        parts.append("\nWhat would you like to do next?")
+        return "\n".join(parts)
 
     # -- Phase: Preparation ------------------------------------------------
 

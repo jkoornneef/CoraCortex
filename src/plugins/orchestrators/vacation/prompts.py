@@ -111,6 +111,192 @@ Keep it brief and actionable.
 """
 
 
+# ---------------------------------------------------------------------------
+# Phase 2: Itinerary Building prompts
+# ---------------------------------------------------------------------------
+
+
+def analyze_email_itinerary(
+    trip: Trip,
+    email_results: str,
+) -> str:
+    """Prompt for the LLM to analyze email search results for an itinerary."""
+    return f"""
+We're looking for a travel itinerary in the user's emails.
+
+Trip: {trip.to_context_block()}
+
+Email search results:
+{email_results}
+
+Analyze these emails. Determine:
+1. Is there an itinerary, booking confirmation, or travel plan in any of these emails?
+2. If yes, extract: destination details, dates, ports of call (for cruises),
+   flight numbers, hotel names, excursion bookings, booking references.
+3. If no itinerary found, say so clearly.
+
+Respond with a JSON object:
+{{
+    "itinerary_found": true/false,
+    "summary": "brief summary of the itinerary if found",
+    "ports_of_call": ["port1", "port2"],
+    "key_details": {{
+        "cruise_line": "name or null",
+        "airline": "name or null",
+        "hotel": "name or null",
+        "booking_reference": "ref or null"
+    }},
+    "excursions": [{{"name": "...", "date": "...", "port": "..."}}],
+    "raw_text": "the full itinerary text extracted from the email"
+}}
+
+Return JSON only.
+"""
+
+
+def analyze_preferences(
+    trip: Trip,
+    past_trip_notes: str,
+    preference_notes: str,
+) -> str:
+    """Prompt for analyzing past trips to extract user preferences."""
+    return f"""
+We're planning a trip to {trip.destination or 'TBD'}.
+Analyze the user's past travel history to extract their preferences.
+
+Past trip notes:
+{past_trip_notes or "(none found)"}
+
+Personal preference notes:
+{preference_notes or "(none found)"}
+
+Extract the following:
+1. **Likes**: What does the user enjoy? (historic sites, beaches, hiking, museums, local food, nightlife, etc.)
+2. **Dislikes**: What do they avoid? (crowded places, long tours, certain foods, etc.)
+3. **Patterns**: Any recurring themes? (always visits museums, prefers boutique hotels, etc.)
+4. **Destination-specific**: For {trip.destination or 'this destination'}, what would they likely enjoy based on their history?
+
+Respond with a JSON object:
+{{
+    "likes": ["item1", "item2"],
+    "dislikes": ["item1", "item2"],
+    "patterns": ["pattern1", "pattern2"],
+    "destination_suggestions": ["suggestion1", "suggestion2"],
+    "reasoning": "brief explanation of how you derived these"
+}}
+
+Return JSON only.
+"""
+
+
+def suggest_excursions(
+    trip: Trip,
+    ports_of_call: list[str],
+    preferences: str,
+    past_excursions: str,
+) -> str:
+    """Prompt for suggesting excursions based on preferences and past behavior."""
+    ports_str = ", ".join(ports_of_call) if ports_of_call else trip.destination or "TBD"
+    return f"""
+Suggest excursions for a trip to: {ports_str}
+
+User preferences:
+{preferences}
+
+Past excursions they've done (avoid repeating unless they loved them):
+{past_excursions or "(none known)"}
+
+Trip type: {trip.trip_type.value if trip.trip_type else 'unknown'}
+Travel party: {trip.travel_party.value if trip.travel_party else 'unknown'}
+
+Generate excursion suggestions:
+1. Consider the user's preferences (likes historic sites, not beaches, etc.)
+2. Avoid suggesting things they've already done unless they specifically enjoyed them
+3. Consider the travel party (family-friendly for families, etc.)
+4. Consider the trip type (cruise = port excursions, resort = nearby attractions)
+
+Respond with a JSON object:
+{{
+    "suggestions": [
+        {{
+            "name": "excursion name",
+            "port": "port/location",
+            "type": "historic|nature|adventure|cultural|culinary|other",
+            "why": "why this fits their preferences",
+            "duration": "half-day|full-day|flexible",
+            "priority": "must-do|recommended|optional"
+        }}
+    ],
+    "general_tips": ["tip1", "tip2"]
+}}
+
+Return JSON only.
+"""
+
+
+def extract_ports_from_itinerary(trip: Trip, itinerary_text: str) -> str:
+    """Prompt for extracting ports of call from itinerary text."""
+    return f"""
+Extract the ports of call or stops from this cruise/itinerary.
+
+Trip: {trip.to_context_block()}
+
+Itinerary text:
+{itinerary_text}
+
+Respond with a JSON object:
+{{
+    "ports_of_call": ["port1", "port2", "port3"],
+    "dates_at_port": {{"port1": "date or null", "port2": "date or null"}},
+    "is_confirmed": true/false
+}}
+
+Return JSON only.
+"""
+
+
+def confirm_itinerary(trip: Trip, itinerary_summary: str) -> str:
+    """Prompt for generating an itinerary confirmation message."""
+    return f"""
+Generate a friendly confirmation message for this itinerary.
+
+Trip: {trip.to_context_block()}
+
+Itinerary details:
+{itinerary_summary}
+
+Write a brief, enthusiastic confirmation that:
+1. Summarizes the key details
+2. Lists the ports/stops
+3. Mentions what comes next in planning
+
+Keep it to 3-5 sentences.
+"""
+
+
+# User message intent detection for itinerary phase
+ITINERARY_INTENT_PROMPT = f"""
+The user is in the itinerary-building phase of trip planning.
+Determine what the user wants to do with this message.
+
+Trip destination: {{{{destination}}}}
+Current state: {{{{phase_state}}}}
+
+User message: "{{{{message}}}}"
+
+Classify the user's intent:
+- "provide_itinerary": user is sharing or pasting an itinerary
+- "search_email": user wants to check email for itinerary
+- "research": user wants to research destinations/excursions
+- "ask_question": user has a question about the trip
+- "confirm": user confirms the itinerary is correct
+- "other": something else
+
+Respond with JSON only:
+{{"intent": "classify_value", "extracted_data": "any data extracted from the message"}}
+"""
+
+
 # Phase-specific field requirements
 REQUIRED_BY_PHASE: dict[VacationPhase, list[str]] = {
     VacationPhase.INITIAL_PLANNING: ["destination", "start_date"],

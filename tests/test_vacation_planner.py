@@ -291,3 +291,350 @@ class TestGetMissingFields:
         )
         missing = get_missing_fields(trip)
         assert missing == []
+
+
+# ===========================================================================
+# Phase 2: Itinerary Building tests
+# ===========================================================================
+
+
+# ---------------------------------------------------------------------------
+# Helper: mock skill for testing
+# ---------------------------------------------------------------------------
+
+class MockSkill:
+    """Minimal skill mock that records execute() calls."""
+    def __init__(self, name: str, result: dict | None = None):
+        self.name = name
+        self._result = result or {"success": True, "output": "ok", "data": None}
+        self.calls: list[tuple] = []
+
+    def execute(self, **kwargs) -> dict:
+        self.calls.append((kwargs,))
+        return self._result
+
+
+class MockSkillRegistry:
+    """Minimal skill registry for testing orchestrator skill delegation."""
+    def __init__(self, skills: dict[str, MockSkill] | None = None):
+        self._skills = skills or {}
+
+    def get(self, name: str):
+        return self._skills.get(name)
+
+
+# ---------------------------------------------------------------------------
+# TripExtractor — Phase 2 parse methods
+# ---------------------------------------------------------------------------
+
+class TestExtractorItinerary:
+    def test_parse_itinerary_found(self):
+        response = {
+            "itinerary_found": True,
+            "summary": "7-day Caribbean cruise on Royal Caribbean",
+            "ports_of_call": ["Aruba", "Cozumel", "Grand Cayman"],
+            "key_details": {
+                "cruise_line": "Royal Caribbean",
+                "booking_reference": "RC-12345",
+            },
+            "excursions": [
+                {"name": "Snorkeling", "date": "2027-01-17", "port": "Aruba"},
+            ],
+            "raw_text": "Day 1: Depart Miami...\nDay 2: At sea...",
+        }
+        result = TripExtractor.parse_itinerary_response(response)
+        assert result["itinerary_confirmed"] is True
+        assert result["itinerary_source"] == "email"
+        assert result["ports_of_call"] == ["Aruba", "Cozumel", "Grand Cayman"]
+        assert result["cruise_line"] == "Royal Caribbean"
+        assert result["booking_reference"] == "RC-12345"
+        assert len(result["excursions"]) == 1
+        assert "Day 1" in result["itinerary_raw"]
+
+    def test_parse_itinerary_not_found(self):
+        result = TripExtractor.parse_itinerary_response({"itinerary_found": False})
+        assert result == {}
+
+    def test_parse_preferences(self):
+        response = {
+            "likes": ["historic sites", "local food", "museums"],
+            "dislikes": ["crowded beaches", "long bus tours"],
+            "patterns": ["always visits local markets", "prefers walking tours"],
+            "destination_suggestions": ["Arikok National Park", "Oranjestad walking tour"],
+        }
+        result = TripExtractor.parse_preferences_response(response)
+        assert result["preferences_likes"] == ["historic sites", "local food", "museums"]
+        assert result["preferences_dislikes"] == ["crowded beaches", "long bus tours"]
+        assert len(result["preferences_patterns"]) == 2
+        assert len(result["destination_suggestions"]) == 2
+
+    def test_parse_excursion_suggestions(self):
+        response = {
+            "suggestions": [
+                {
+                    "name": "Arikok National Park Hike",
+                    "port": "Aruba",
+                    "type": "nature",
+                    "why": "User enjoys hiking and nature",
+                    "duration": "full-day",
+                    "priority": "must-do",
+                },
+            ],
+            "general_tips": ["Book excursions early"],
+        }
+        excursions = TripExtractor.parse_excursion_suggestions(response)
+        assert len(excursions) == 1
+        assert excursions[0]["name"] == "Arikok National Park Hike"
+        assert excursions[0]["priority"] == "must-do"
+
+    def test_parse_excursion_suggestions_empty(self):
+        assert TripExtractor.parse_excursion_suggestions({}) == []
+        assert TripExtractor.parse_excursion_suggestions({"suggestions": "not a list"}) == []
+
+    def test_parse_ports_response(self):
+        response = {
+            "ports_of_call": ["Aruba", "Cozumel"],
+            "dates_at_port": {"Aruba": "2027-01-18", "Cozumel": "2027-01-20"},
+            "is_confirmed": True,
+        }
+        result = TripExtractor.parse_ports_response(response)
+        assert result["ports_of_call"] == ["Aruba", "Cozumel"]
+        assert result["dates_at_port"]["Aruba"] == "2027-01-18"
+        assert result["itinerary_confirmed"] is True
+
+    def test_parse_ports_response_empty(self):
+        result = TripExtractor.parse_ports_response({})
+        assert result == {}
+
+
+# ---------------------------------------------------------------------------
+# VacationPlannerOrchestrator — Phase 2 integration
+# ---------------------------------------------------------------------------
+
+class TestVacationPlannerPhase2:
+    """Tests for the itinerary-building phase of the VacationPlanner."""
+
+    @pytest.fixture
+    def store(self, tmp_path: Path):
+        return TripStore(tmp_path / "trips.db")
+
+    @pytest.fixture
+    def planner_with_trip(self, store: TripStore):
+        """Planner with a trip already in initial_planning phase."""
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+
+        trip = Trip(
+            trip_id="t1",
+            name="Caribbean Cruise",
+            trip_type=TripType.CRUISE,
+            travel_party=TravelParty.FAMILY,
+            destination="Caribbean",
+            start_date="2027-01-15",
+            end_date="2027-01-29",
+            transport_mode="fly",
+            created_at="2026-09-13T12:00:00",
+        )
+        store.save_trip(trip)
+        planner = VacationPlannerOrchestrator(trip_store=store)
+        return planner
+
+    def test_phase_is_itinerary_building(self, planner_with_trip):
+        """Trip with destination + dates but no itinerary should be in itinerary_building."""
+        planner_with_trip._trip = planner_with_trip._store.get_active_trip()
+        phase = planner_with_trip._determine_phase()
+        assert phase == VacationPhase.ITINERARY_BUILDING
+
+    def test_provide_itinerary_extracts_ports(self, planner_with_trip):
+        """User providing itinerary text should extract ports of call."""
+        planner_with_trip._trip = planner_with_trip._store.get_active_trip()
+
+        call_count = [0]
+        def mock_llm(prompt, system=""):
+            call_count[0] += 1
+            # First call: intent detection → provide_itinerary
+            # (skipped by keyword detection, but just in case)
+            # Second call: extract ports
+            if "ports" in prompt.lower():
+                return json.dumps({
+                    "ports_of_call": ["Aruba", "Cozumel", "Grand Cayman"],
+                    "dates_at_port": {"Aruba": "2027-01-18"},
+                    "is_confirmed": True,
+                })
+            # Third call: analyze preferences (no RAG → returns empty)
+            if "preferences" in prompt.lower():
+                return json.dumps({"likes": [], "dislikes": []})
+            # Fourth call: suggest excursions
+            if "excursion" in prompt.lower():
+                return json.dumps({"suggestions": []})
+            return '{"intent": "other"}'
+
+        def mock_rag(query):
+            return []
+
+        mock_todo = MockSkill("todo_ops")
+        registry = MockSkillRegistry({"todo_ops": mock_todo})
+
+        response = planner_with_trip.handle_message(
+            "Here's our itinerary: Day 1 Aruba, Day 2 Cozumel, Day 3 Grand Cayman",
+            [],
+            llm_call=mock_llm,
+            rag_search=mock_rag,
+            skill_registry=registry,
+            now_iso="2026-09-13T12:00:00",
+        )
+
+        # Ports should appear in the response
+        assert "Aruba" in response.message
+        assert "Cozumel" in response.message
+        # Trip should have ports updated
+        assert planner_with_trip._trip.ports_of_call == ["Aruba", "Cozumel", "Grand Cayman"]
+        assert planner_with_trip._trip.model_extra.get("itinerary_confirmed") is True
+
+    def test_email_search_uses_email_ops(self, planner_with_trip):
+        """User asking to check email should invoke email_ops skill."""
+        planner_with_trip._trip = planner_with_trip._store.get_active_trip()
+
+        email_result = {
+            "success": True,
+            "output": "Found 2 messages about Caribbean cruise booking",
+            "data": [{"uid": 1, "subject": "Booking Confirmation"}, {"uid": 2, "subject": "Cruise Itinerary"}],
+        }
+        mock_email = MockSkill("email_ops", result=email_result)
+        registry = MockSkillRegistry({"email_ops": mock_email})
+
+        def mock_llm(prompt, system=""):
+            # The email analysis prompt contains "travel itinerary" or "email"
+            if "itinerary" in prompt.lower() and "email" in prompt.lower():
+                return json.dumps({
+                    "itinerary_found": True,
+                    "summary": "7-day cruise, Jan 15-22",
+                    "ports_of_call": ["Aruba", "Cozumel"],
+                    "key_details": {"cruise_line": "Royal Caribbean"},
+                    "excursions": [],
+                    "raw_text": "Cruise itinerary: Miami → Aruba → Cozumel → Miami",
+                })
+            return '{"intent": "search_email"}'
+
+        response = planner_with_trip.handle_message(
+            "Can you check my email for the cruise booking?",
+            [],
+            llm_call=mock_llm,
+            rag_search=lambda q: [],
+            skill_registry=registry,
+            now_iso="2026-09-13T12:00:00",
+        )
+
+        assert "Found itinerary" in response.message or "Aruba" in response.message
+        assert len(mock_email.calls) == 1  # email_ops was called
+        # Verify itinerary was extracted into trip
+        assert planner_with_trip._trip.model_extra.get("itinerary_confirmed") is True
+        assert planner_with_trip._trip.ports_of_call == ["Aruba", "Cozumel"]
+
+    def test_email_search_no_skill(self, planner_with_trip):
+        """Email search without email_ops skill should return helpful message."""
+        planner_with_trip._trip = planner_with_trip._store.get_active_trip()
+
+        def mock_llm(prompt, system=""):
+            return '{"intent": "search_email"}'
+
+        response = planner_with_trip.handle_message(
+            "Check my email for the itinerary",
+            [],
+            llm_call=mock_llm,
+            rag_search=lambda q: [],
+            skill_registry=MockSkillRegistry(),
+            now_iso="2026-09-13T12:00:00",
+        )
+
+        assert "don't have access to email" in response.message
+
+    def test_confirm_itinerary_creates_todos(self, planner_with_trip):
+        """Confirming itinerary should create excursion-related todos."""
+        planner_with_trip._trip = planner_with_trip._store.get_active_trip()
+        planner_with_trip._trip.ports_of_call = ["Aruba", "Cozumel"]
+        planner_with_trip._store.save_trip(planner_with_trip._trip)
+
+        mock_todo = MockSkill("todo_ops")
+        registry = MockSkillRegistry({"todo_ops": mock_todo})
+
+        def mock_llm(prompt, system=""):
+            if "Analyze travel preferences" in prompt:
+                return json.dumps({"likes": ["historic sites"]})
+            if "Suggest excursions" in prompt:
+                return json.dumps({"suggestions": []})
+            return '{"intent": "confirm"}'
+
+        response = planner_with_trip.handle_message(
+            "Looks good! Confirmed.",
+            [],
+            llm_call=mock_llm,
+            rag_search=lambda q: [],
+            skill_registry=registry,
+            now_iso="2026-09-13T12:00:00",
+        )
+
+        # Should have created todos for visa checks
+        assert len(mock_todo.calls) > 0
+
+    def test_intent_detection_keywords(self, planner_with_trip):
+        """Keyword-based intent detection should work for common phrases."""
+        planner_with_trip._trip = planner_with_trip._store.get_active_trip()
+
+        # Email intent
+        assert planner_with_trip._detect_itinerary_intent(
+            "check my email for the booking", lambda p, **kw: "{}"
+        ) == "search_email"
+
+        # Confirm intent
+        assert planner_with_trip._detect_itinerary_intent(
+            "looks good, confirmed!", lambda p, **kw: "{}"
+        ) == "confirm"
+
+        # Provide itinerary intent
+        assert planner_with_trip._detect_itinerary_intent(
+            "here's the itinerary: Day 1 Aruba", lambda p, **kw: "{}"
+        ) == "provide_itinerary"
+
+
+# ---------------------------------------------------------------------------
+# Prompt templates — Phase 2
+# ---------------------------------------------------------------------------
+
+class TestPhase2Prompts:
+    def test_analyze_email_itinerary(self):
+        from src.plugins.orchestrators.vacation.prompts import analyze_email_itinerary
+        trip = Trip(trip_id="t1", name="Cruise", destination="Caribbean")
+        prompt = analyze_email_itinerary(trip, "Found 2 emails about cruise")
+        assert "Caribbean" in prompt
+        assert "email" in prompt.lower()
+        assert "itinerary" in prompt.lower()
+
+    def test_analyze_preferences(self):
+        from src.plugins.orchestrators.vacation.prompts import analyze_preferences
+        trip = Trip(trip_id="t1", name="Trip", destination="Aruba")
+        prompt = analyze_preferences(trip, "Visited Aruba in 2023", "Likes hiking")
+        assert "Aruba" in prompt
+        assert "Visited Aruba" in prompt
+        assert "Likes hiking" in prompt
+
+    def test_suggest_excursions(self):
+        from src.plugins.orchestrators.vacation.prompts import suggest_excursions
+        trip = Trip(trip_id="t1", name="Trip", trip_type=TripType.CRUISE)
+        prompt = suggest_excursions(trip, ["Aruba", "Cozumel"], "Likes historic sites", "")
+        assert "Aruba" in prompt
+        assert "Cozumel" in prompt
+        assert "historic sites" in prompt
+
+    def test_extract_ports(self):
+        from src.plugins.orchestrators.vacation.prompts import extract_ports_from_itinerary
+        trip = Trip(trip_id="t1", name="Cruise")
+        prompt = extract_ports_from_itinerary(trip, "Day 1: Aruba, Day 2: Cozumel")
+        assert "Aruba" in prompt
+        assert "Cozumel" in prompt
+
+    def test_confirm_itinerary(self):
+        from src.plugins.orchestrators.vacation.prompts import confirm_itinerary
+        trip = Trip(trip_id="t1", name="Cruise", destination="Caribbean")
+        prompt = confirm_itinerary(trip, "7-day cruise, Aruba and Cozumel")
+        assert "Caribbean" in prompt
+        assert "Aruba" in prompt
