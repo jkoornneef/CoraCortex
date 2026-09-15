@@ -66,6 +66,14 @@ class PersonalAssistant:
         self.knowledge_sources = KnowledgeSourceStore(
             config.data_root / "knowledge_sources.json"
         )
+
+        # Auto-register kb_root so it appears in the Knowledge Base tab
+        # without requiring the user to type the path manually.
+        kb_resolved = str(config.kb_root.resolve())
+        if not any(
+            s.directory == kb_resolved for s in self.knowledge_sources.list_sources()
+        ):
+            self.knowledge_sources.add(config.kb_root, "mixed")
         
         # Initialize vector DB
         self.chroma_client = chromadb.PersistentClient(
@@ -164,6 +172,13 @@ class PersonalAssistant:
         # Todo operations skill — LLM tool for task management
         self.todo_ops_skill = TodoOpsSkill(store=self.todo_store)
         self.registry.register_skill("todo_ops", self.todo_ops_skill)
+
+        # Road trip planner — composite skill (coordinates calendar + todo + web)
+        from src.plugins.skills.road_trip_planner import RoadTripPlannerSkill
+        self.road_trip_planner = RoadTripPlannerSkill(
+            llm_call=self._orchestrator_llm_call,
+        )
+        self.registry.register_skill("road_trip_planner", self.road_trip_planner)
 
         # ── Orchestrators (long-running workflows) ───────────────────────
         self.trip_store = TripStore(config.data_root / "trips.db")

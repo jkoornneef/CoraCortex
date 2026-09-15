@@ -1,0 +1,866 @@
+# CoraCortex Manual Test Plan
+
+This document provides a step-by-step manual testing guide for verifying all major CoraCortex features. Each test section includes setup steps, actions to perform, and verification criteria.
+
+---
+
+## How the Knowledge Base Tab Works
+
+The `kb/` directory is **created automatically** on first run and **auto-registered** as a `mixed` source. It appears in the **Registered folders** table and **Managed folder** dropdown immediately.
+
+- **To index it:** select `kb` in the Managed folder dropdown and click **Refresh** (or **Force Refresh**).
+- **To add other directories:** type the path in the **Folder** textbox, pick a source type, and click **Add and Index**.
+
+The source registry is persisted in `data/knowledge_sources.json` across restarts.
+
+---
+
+## Prerequisites
+
+1. **Start Ollama** with required models:
+   ```bash
+   ollama pull mistral
+   ollama pull neural-chat
+   ```
+
+2. **Start CoraCortex**:
+   ```bash
+   run_windows.bat
+   ```
+
+3. **Open the Gradio interface** at `http://127.0.0.1:7860`
+
+4. **Clear any previous test data** (optional but recommended for clean testing):
+   - Delete contents of `kb/` folder
+   - Delete contents of `wiki/` folder
+   - Delete contents of `data/` folder (except email_cache if needed)
+
+---
+
+## Test 1: RAG Ingestion with Single File
+
+**Goal**: Verify that adding a single file to the knowledge base and querying it works correctly.
+
+### Setup
+
+1. Copy a single test file to the `kb/` folder:
+   ```bash
+   copy samples\travel-aruba.md kb\
+   ```
+
+2. Open the Gradio interface at `http://127.0.0.1:7860` and navigate to the **Knowledge Base** tab.
+
+3. The `kb` folder should already appear in the **Registered folders** table (auto-registered on startup as `mixed`).
+
+4. Select `kb` in the **Managed folder** dropdown and click **Force Refresh** to index the new file.
+
+5. Wait for ingestion to complete. Check terminal output for:
+   - "Processing..." messages
+   - "Ingestion complete" or similar success message
+   - No error messages
+
+### Test Actions
+
+1. Navigate to the **Chat** tab.
+
+2. Enter the following prompt:
+   ```
+   When did we visit Aruba?
+   ```
+
+3. Wait for the response.
+
+### Verification
+
+- [ ] Response mentions Aruba vacation details from the travel-aruba.md file
+- [ ] Response includes cited sources (e.g., `[7:2]` or similar evidence IDs)
+- [ ] Terminal output shows "intent analysis" and "retrieved result counts"
+- [ ] No error messages in terminal
+
+### Expected Response
+
+The response should reference information from `samples/travel-aruba.md`, such as:
+- Aruba is a Caribbean island
+- Key attractions (Eagle Beach, Arikok National Park, etc.)
+- Travel tips (best time to visit, currency, etc.)
+
+---
+
+## Test 2: Image Ingestion and Search
+
+**Goal**: Verify that image files are ingested and searchable via the Photo Album plugin.
+
+### Setup
+
+1. Create a test images directory:
+   ```bash
+   mkdir kb\test-photos
+   ```
+
+2. Copy sample images to the directory (you'll need to provide your own images):
+   - Copy 2-3 JPG/PNG images to `kb\test-photos\`
+   - Example: `photo_butterfly.jpg`, `photo_landscape.png`
+
+3. (Optional) Add context files:
+   ```bash
+   echo "Photos from summer vacation" > kb\test-photos\context.md
+   ```
+
+4. Register and ingest the directory via the **Knowledge Base** tab:
+   - In the **Folder** textbox, type: `./kb/test-photos`
+   - In the **Source Type** dropdown, select `local`
+   - Click **Add and Index**
+
+> **Note:** Only `kb/` itself is auto-registered. Subdirectories like `test-photos` must be added manually.
+
+### Test Actions
+
+1. Navigate to the **Chat** tab.
+
+2. Enter the following prompt:
+   ```
+   What images are in the test-photos folder?
+   ```
+
+3. Wait for the response.
+
+### Verification
+
+- [ ] Response describes the images in the folder
+- [ ] If images contain recognizable objects, the response mentions them
+- [ ] If context.md exists, the response incorporates that context
+- [ ] Terminal shows photo plugin processing messages
+
+### Alternative Test (if vision model configured)
+
+1. Ask a more specific question:
+   ```
+   Describe the butterfly image in the test-photos folder.
+   ```
+
+2. Verify the response includes visual description details.
+
+---
+
+## Test 3: Music Ingestion and Search
+
+**Goal**: Verify that audio files are ingested and searchable via the Music plugin.
+
+### Setup
+
+1. Create a test music directory:
+   ```bash
+   mkdir kb\test-music
+   ```
+
+2. Copy sample audio files to the directory:
+   - Copy 2-3 MP3/FLAC files to `kb\test-music\`
+   - Ensure files have proper ID3 tags (title, artist, album)
+
+3. Register and ingest the directory via the **Knowledge Base** tab:
+   - In the **Folder** textbox, type: `./kb/test-music`
+   - In the **Source Type** dropdown, select `local`
+   - Click **Add and Index**
+
+> **Note:** Only `kb/` itself is auto-registered. Subdirectories like `test-music` must be added manually.
+
+### Test Actions
+
+1. Navigate to the **Chat** tab.
+
+2. Enter the following prompt:
+   ```
+   What songs are in the test-music folder?
+   ```
+
+3. Wait for the response.
+
+### Verification
+
+- [ ] Response lists the songs with their metadata (title, artist, album)
+- [ ] Response includes file names and paths
+- [ ] Terminal shows music plugin processing messages
+
+### Alternative Test
+
+1. Ask about specific metadata:
+   ```
+   What artist is featured in the test-music folder?
+   ```
+
+2. Verify the response correctly identifies the artist from ID3 tags.
+
+---
+
+## Test 4: Wiki Updates
+
+**Goal**: Verify that the wiki system is being updated correctly.
+
+### Setup
+
+1. Enable auto_wiki_write in config:
+   - Edit `config/app.yaml`
+   - Set `auto_wiki_write: true`
+   - Restart CoraCortex
+
+2. Alternatively, enable auto_promote:
+   ```yaml
+   wiki:
+     auto_promote:
+       enabled: true
+       min_confidence: 0.7
+   ```
+
+### Test Actions
+
+1. Navigate to the **Chat** tab.
+
+2. Ask a question that should generate a wiki-worthy answer:
+   ```
+   Summarize the Aruba travel information from our knowledge base.
+   ```
+
+3. Wait for the response.
+
+4. Check the `wiki/` folder:
+   ```bash
+   dir wiki\
+   ```
+
+5. Check `wiki/index.md` for new entries.
+
+6. Check `wiki/log.md` for recent write operations.
+
+### Verification
+
+- [ ] Wiki folder contains updated files
+- [ ] `wiki/index.md` lists any new pages
+- [ ] `wiki/log.md` shows recent write operations with timestamps
+- [ ] New wiki page contains summarized travel information
+- [ ] Terminal shows wiki write/promote messages
+
+### Manual Wiki Save Test
+
+1. Ask a question in Chat.
+
+2. Use the **Save Last Answer to Wiki** button (if available in UI).
+
+3. Verify the wiki is updated immediately.
+
+---
+
+## Test 5: Skill Plugin Invocation (Calendar)
+
+**Goal**: Verify that skill plugins are invoked correctly via LLM tool calling.
+
+### Setup
+
+1. Ensure the analysis model has tools enabled in `config/app.yaml`:
+   ```yaml
+   models:
+     analysis:
+       tools:
+         enabled: true
+   ```
+
+2. Ensure calendar_ops skill is registered.
+
+### Test Actions
+
+1. Navigate to the **Chat** tab.
+
+2. Enter the following prompt:
+   ```
+   Create a calendar event for tomorrow at 2pm called "Test Meeting"
+   ```
+
+3. Wait for the response.
+
+4. Verify the event was created:
+   - Check terminal output for tool call logs
+   - Check the API endpoint: `http://127.0.0.1:8765/api/calendar`
+
+### Verification
+
+- [ ] Response confirms the event was created
+- [ ] Terminal shows tool call to `calendar_ops` with action `create`
+- [ ] API endpoint returns the new event
+- [ ] Event details match: summary="Test Meeting", time=tomorrow 2pm
+
+### Additional Calendar Tests
+
+1. List events:
+   ```
+   What calendar events do I have this week?
+   ```
+
+2. Verify response lists existing events.
+
+---
+
+## Test 6: Skill Plugin Invocation (Todo)
+
+**Goal**: Verify that todo skill plugins are invoked correctly.
+
+### Test Actions
+
+1. Navigate to the **Chat** tab.
+
+2. Create a todo:
+   ```
+   Add a todo: "Buy groceries" with high priority
+   ```
+
+3. Wait for the response.
+
+4. Verify the todo was created:
+   - Check terminal output for tool call logs
+   - Check the API endpoint: `http://127.0.0.1:8765/api/todos`
+
+### Verification
+
+- [ ] Response confirms the todo was created
+- [ ] Terminal shows tool call to `todo_ops` with action `create`
+- [ ] API endpoint returns the new todo
+- [ ] Todo details match: title="Buy groceries", priority=high
+
+### Additional Todo Tests
+
+1. List todos:
+   ```
+   What are my open todos?
+   ```
+
+2. Mark a todo complete:
+   ```
+   Mark the "Buy groceries" todo as complete
+   ```
+
+---
+
+## Test 7: Web Search Integration
+
+**Goal**: Verify that web search is invoked when needed.
+
+### Test Actions
+
+1. Navigate to the **Chat** tab.
+
+2. Ask a question that requires web search:
+   ```
+   What is the current weather in New York City?
+   ```
+
+3. Wait for the response.
+
+### Verification
+
+- [ ] Terminal shows web search tool invocation
+- [ ] Response includes current weather information
+- [ ] Response cites web search results if applicable
+
+---
+
+## Test 8: Email Communication (Optional)
+
+**Goal**: Verify email channel integration (requires email configuration).
+
+### Setup
+
+1. Configure email in `config/app.yaml`:
+   ```yaml
+   email:
+     account:
+       imap_host: "imap.gmail.com"
+       imap_username: "your-email@gmail.com"
+       imap_password: "your-app-password"
+       smtp_host: "smtp.gmail.com"
+       smtp_port: 587
+       smtp_use_tls: true
+   ```
+
+2. Restart CoraCortex.
+
+### Test Actions
+
+1. Send an email to the configured account with subject containing "Cora".
+
+2. Wait for the email to be processed.
+
+3. Check terminal output for email processing messages.
+
+### Verification
+
+- [ ] Terminal shows email received and processed
+- [ ] Email content is ingested into RAG (if ingest mode enabled)
+- [ ] Email triggers chat response (if chat mode enabled)
+
+---
+
+## Test 9: Web UI (Calendar & Tasks)
+
+**Goal**: Verify the web UI for calendar and tasks.
+
+### Setup
+
+1. Open the web UI at `http://127.0.0.1:8765` (or configured port).
+
+2. Navigate to the Calendar & Tasks page.
+
+### Test Actions
+
+1. **Add a Todo**:
+   - Click "Add Todo" button
+   - Enter title: "Web UI Test Todo"
+   - Select priority: Medium
+   - Click Save
+
+2. **Add a Calendar Event**:
+   - Click "Add Event" button
+   - Enter summary: "Web UI Test Event"
+   - Set date/time
+   - Click Save
+
+3. **Verify Persistence**:
+   - Refresh the page
+   - Verify todos and events still appear
+
+### Verification
+
+- [ ] Todos can be created via UI
+- [ ] Calendar events can be created via UI
+- [ ] Todos can be marked complete
+- [ ] Calendar events can be edited/deleted
+- [ ] Data persists after page refresh
+- [ ] UI is responsive and dark-themed
+
+---
+
+## Test 10: Conversation Persistence
+
+**Goal**: Verify that conversation history is persisted across sessions.
+
+### Test Actions
+
+1. Navigate to the **Chat** tab.
+
+2. Send a message:
+   ```
+   Remember that my favorite color is blue.
+   ```
+
+3. Wait for the response.
+
+4. Close the browser tab.
+
+5. Reopen the Gradio interface.
+
+6. Navigate to the **Chat** tab.
+
+7. Ask:
+   ```
+   What is my favorite color?
+   ```
+
+### Verification
+
+- [ ] Response correctly recalls "blue" from previous conversation
+- [ ] Conversation history is maintained
+- [ ] Multiple conversations can be managed (if conversation IDs supported)
+
+---
+
+## Test 11: Scheduled Rescans
+
+**Goal**: Verify that scheduled rescans are working.
+
+### Setup
+
+1. Check the scheduler configuration in `config/app.yaml`.
+
+2. Ensure rescans are enabled.
+
+### Test Actions
+
+1. Add a file to the `kb/` folder:
+   ```bash
+   copy samples\recipe-pasta.md kb\
+   ```
+
+2. Wait for the scheduled rescan interval (check config for timing).
+
+3. Check terminal output for rescan messages.
+
+### Verification
+
+- [ ] Terminal shows scheduled rescan triggered
+- [ ] New file is automatically discovered and ingested
+- [ ] No manual intervention required
+
+---
+
+## Test 12: Error Handling and Logging
+
+**Goal**: Verify that errors are handled gracefully and logged.
+
+### Test Actions
+
+1. Try to ingest a non-existent directory:
+   ```
+   (via UI) Process Directory: kb\nonexistent
+   ```
+
+2. Try to create a calendar event with invalid data:
+   ```
+   Create a calendar event with no title
+   ```
+
+3. Check the logs:
+   ```bash
+   dir data\*.log
+   ```
+
+### Verification
+
+- [ ] Error messages are displayed in the UI (not crashes)
+- [ ] Terminal shows error details with timestamps
+- [ ] Log files contain error information
+- [ ] Application continues running after errors
+
+---
+
+## Test 13: Health Check Endpoint
+
+**Goal**: Verify the health check endpoint is working.
+
+### Test Actions
+
+1. Open a browser or use curl:
+   ```bash
+   curl http://127.0.0.1:8765/health
+   ```
+
+2. Check the response.
+
+### Verification
+
+- [ ] Response contains `"status": "ok"`
+- [ ] Response includes `"uptime_seconds"`
+- [ ] Response includes `"subsystems"` with status of each component
+
+---
+
+## Test 14: Tool Policy Enforcement
+
+**Goal**: Verify that tool policies are enforced correctly.
+
+### Setup
+
+1. Check `plugins.json` for tool restrictions.
+
+2. Ensure some tools are disallowed for certain plugins.
+
+### Test Actions
+
+1. Ask a question that would normally trigger a disallowed tool.
+
+2. Check terminal output for tool policy decisions.
+
+### Verification
+
+- [ ] Disallowed tools are not executed
+- [ ] Terminal shows "tool disallowed" or similar messages
+- [ ] Application continues functioning without errors
+
+---
+
+## Test 15: Multi-Provider LLM Support
+
+**Goal**: Verify that different LLM providers can be used.
+
+### Setup
+
+1. Configure an alternative provider in `config/app.yaml`:
+   ```yaml
+   models:
+     analysis:
+       provider: "openai"
+       model: "gpt-4o"
+   ```
+
+2. Set the API key environment variable:
+   ```bash
+   set OPENAI_API_KEY=your-key-here
+   ```
+
+3. Restart CoraCortex.
+
+### Test Actions
+
+1. Navigate to the **Chat** tab.
+
+2. Ask a question:
+   ```
+   What is the capital of France?
+   ```
+
+3. Check terminal output for provider information.
+
+### Verification
+
+- [ ] Terminal shows OpenAI provider being used
+- [ ] Response is generated correctly
+- [ ] No errors related to provider configuration
+
+---
+
+## Test 16: Google Workspace Integration (Optional)
+
+**Goal**: Verify Google Workspace sync (requires OAuth setup).
+
+### Setup
+
+1. Download OAuth2 client secrets from Google Cloud Console.
+
+2. Save as `config/google_credentials.json`.
+
+3. Enable in `config/app.yaml`:
+   ```yaml
+   google_workspace:
+     enabled: true
+     credentials_path: "config/google_credentials.json"
+   ```
+
+4. Restart CoraCortex and complete OAuth flow.
+
+### Test Actions
+
+1. Trigger a sync via the UI or API.
+
+2. Check terminal output for sync messages.
+
+3. Verify data appears in local stores.
+
+### Verification
+
+- [ ] OAuth flow completes successfully
+- [ ] Calendar events sync from Google
+- [ ] Tasks sync from Google
+- [ ] Gmail messages are ingested (if enabled)
+- [ ] Drive files are ingested (if enabled)
+
+---
+
+## Test 17: Microsoft Graph Integration (Optional)
+
+**Goal**: Verify Microsoft Graph sync (requires app registration).
+
+### Setup
+
+1. Register an app at https://entra.microsoft.com.
+
+2. Configure in `config/app.yaml`:
+   ```yaml
+   microsoft_graph:
+     enabled: true
+     client_id: "your-client-id"
+   ```
+
+3. Restart CoraCortex and complete OAuth flow.
+
+### Test Actions
+
+1. Trigger a sync via the UI or API.
+
+2. Check terminal output for sync messages.
+
+3. Verify data appears in local stores.
+
+### Verification
+
+- [ ] OAuth flow completes successfully
+- [ ] Outlook Calendar events sync
+- [ ] Microsoft To-Do tasks sync
+- [ ] Outlook Mail is ingested (if enabled)
+- [ ] OneDrive files are ingested (if enabled)
+
+---
+
+## Test 18: Vacation Planner Orchestrator
+
+**Goal**: Verify the vacation planner orchestrator works end-to-end.
+
+### Test Actions
+
+1. Navigate to the **Chat** tab.
+
+2. Start a vacation planning conversation:
+   ```
+   I want to plan a family cruise to the Caribbean for 2 weeks in January 2027.
+   ```
+
+3. Follow the conversation flow, providing details as prompted.
+
+4. Check terminal output for orchestrator messages.
+
+### Verification
+
+- [ ] Orchestrator recognizes vacation planning intent
+- [ ] Trip model is created with correct details
+- [ ] Missing fields are prompted (destination, dates, etc.)
+- [ ] Trip progresses through planning phases
+- [ ] Final plan includes stops, activities, and logistics
+- [ ] Calendar events and todos are created for the trip
+
+---
+
+## Test 19: Road Trip Planner Skill
+
+**Goal**: Verify the road trip planner composite skill.
+
+### Test Actions
+
+1. Navigate to the **Chat** tab.
+
+2. Start a road trip planning request:
+   ```
+   Plan a road trip from New York to Miami with overnight stops.
+   ```
+
+3. Follow the conversation flow.
+
+4. Check terminal output for skill invocations.
+
+### Verification
+
+- [ ] Road trip planner skill is invoked
+- [ ] Route is calculated with stops
+- [ ] Rest stops, gas stations, and meal stops are suggested
+- [ ] Overnight stays are recommended
+- [ ] Calendar events are created for stops
+- [ ] Todos are created for preparation tasks
+
+---
+
+## Test 20: End-to-End Workflow (Simple Trip Sequence)
+
+**Goal**: Verify a complete workflow from ingestion to response to action.
+
+### Setup
+
+1. Ensure the Aruba travel file is in `kb/`:
+   ```bash
+   copy samples\travel-aruba.md kb\
+   ```
+
+2. Ingest the file.
+
+### Test Actions
+
+1. **Ask about the trip**:
+   ```
+   What are the best beaches in Aruba?
+   ```
+
+2. **Get recommendations**:
+   ```
+   Based on the Aruba information, what should I pack?
+   ```
+
+3. **Create preparation tasks**:
+   ```
+   Create todos for Aruba trip preparation: check passport, book flights, pack sunscreen.
+   ```
+
+4. **Add calendar events**:
+   ```
+   Create calendar events for the Aruba trip: departure on Jan 15, return on Jan 29.
+   ```
+
+5. **Save to wiki**:
+   ```
+   Save the Aruba trip summary to the wiki.
+   ```
+
+### Verification
+
+- [ ] RAG retrieves Aruba travel information
+- [ ] Response includes beach recommendations from the document
+- [ ] Packing list is generated based on the document context
+- [ ] Three todos are created with correct titles
+- [ ] Two calendar events are created with correct dates
+- [ ] Wiki page is created with trip summary
+- [ ] Terminal shows all tool calls and operations
+- [ ] No errors throughout the workflow
+
+---
+
+## Troubleshooting
+
+### Common Issues
+
+1. **Ollama not running**:
+   - Start Ollama: `ollama serve`
+   - Verify models: `ollama list`
+
+2. **Ingestion fails**:
+   - Check file permissions
+   - Verify file formats are supported
+   - Check terminal for error messages
+
+3. **Tool calls not working**:
+   - Verify `tools.enabled: true` in model config
+   - Check `plugins.json` for tool restrictions
+   - Ensure skill plugins are registered
+
+4. **Wiki not updating**:
+   - Verify `auto_wiki_write: true` or `wiki.auto_promote.enabled: true`
+   - Check confidence threshold in config
+   - Look for wiki write errors in terminal
+
+5. **Web UI not accessible**:
+   - Check port configuration in `config/app.yaml`
+   - Verify no other service is using the port
+   - Check firewall settings
+
+### Log Files
+
+- **Application logs**: `data/*.log`
+- **Wiki log**: `wiki/log.md`
+- **Terminal output**: Real-time messages during execution
+
+---
+
+## Test Results Template
+
+| Test | Status | Notes |
+|------|--------|-------|
+| 1. RAG Single File | ☐ Pass ☐ Fail | |
+| 2. Image Ingestion | ☐ Pass ☐ Fail ☐ Skip | |
+| 3. Music Ingestion | ☐ Pass ☐ Fail ☐ Skip | |
+| 4. Wiki Updates | ☐ Pass ☐ Fail | |
+| 5. Calendar Skill | ☐ Pass ☐ Fail | |
+| 6. Todo Skill | ☐ Pass ☐ Fail | |
+| 7. Web Search | ☐ Pass ☐ Fail | |
+| 8. Email (Optional) | ☐ Pass ☐ Fail ☐ Skip | |
+| 9. Web UI | ☐ Pass ☐ Fail | |
+| 10. Conversation Persistence | ☐ Pass ☐ Fail | |
+| 11. Scheduled Rescans | ☐ Pass ☐ Fail | |
+| 12. Error Handling | ☐ Pass ☐ Fail | |
+| 13. Health Check | ☐ Pass ☐ Fail | |
+| 14. Tool Policy | ☐ Pass ☐ Fail | |
+| 15. Multi-Provider LLM | ☐ Pass ☐ Fail ☐ Skip | |
+| 16. Google Workspace | ☐ Pass ☐ Fail ☐ Skip | |
+| 17. Microsoft Graph | ☐ Pass ☐ Fail ☐ Skip | |
+| 18. Vacation Planner | ☐ Pass ☐ Fail | |
+| 19. Road Trip Planner | ☐ Pass ☐ Fail | |
+| 20. End-to-End Workflow | ☐ Pass ☐ Fail | |
+
+---
+
+## Notes
+
+- Tests marked "Optional" require external service configuration
+- Some tests may require specific file formats or content
+- Check terminal output throughout for detailed debugging information
+- Report issues with full terminal output and error messages

@@ -908,3 +908,320 @@ class TestPhase3Prompts:
         prompt = check_in_reminder_message(trip, 30, ["Book excursion at Aruba"])
         assert "30" in prompt
         assert "Aruba" in prompt
+
+
+# ===========================================================================
+# Phase 4: Preparation & Sub-Workflows
+# ===========================================================================
+
+
+# ---------------------------------------------------------------------------
+# RoadTripPlanner composite skill
+# ---------------------------------------------------------------------------
+
+class TestRoadTripPlanner:
+    def test_plan_trip_basic(self):
+        from src.plugins.skills.road_trip_planner import RoadTripPlannerSkill
+        skill = RoadTripPlannerSkill()
+        result = skill.execute(
+            action="plan",
+            origin="New York",
+            destination="Miami",
+            travel_date="2027-01-10",
+        )
+        assert result["success"] is True
+        assert "New York" in result["output"]
+        assert "Miami" in result["output"]
+        assert result["data"] is not None
+
+    def test_plan_trip_missing_args(self):
+        from src.plugins.skills.road_trip_planner import RoadTripPlannerSkill
+        skill = RoadTripPlannerSkill()
+        result = skill.execute(action="plan")
+        assert result["success"] is False
+        assert "required" in result["output"].lower() or "origin" in result["output"].lower()
+
+    def test_plan_trip_with_llm(self):
+        from src.plugins.skills.road_trip_planner import RoadTripPlannerSkill
+        def mock_llm(prompt, system=""):
+            return json.dumps({
+                "total_distance_miles": 1200,
+                "total_driving_hours": 18,
+                "days": [
+                    {
+                        "day": 1, "date": "2027-01-10",
+                        "start": "New York", "end": "Charlotte",
+                        "driving_hours": 9,
+                        "stops": [
+                            {"type": "rest", "name": "Rest stop", "location": "NJ", "duration": "15 min", "notes": ""},
+                            {"type": "food", "name": "Lunch spot", "location": "Virginia", "duration": "45 min", "notes": ""},
+                        ],
+                    },
+                    {
+                        "day": 2, "date": "2027-01-11",
+                        "start": "Charlotte", "end": "Miami",
+                        "driving_hours": 9,
+                        "stops": [
+                            {"type": "gas", "name": "Gas station", "location": "SC", "duration": "10 min", "notes": ""},
+                            {"type": "hotel", "name": "Miami Hotel", "location": "Miami", "duration": "overnight", "notes": ""},
+                        ],
+                    },
+                ],
+                "hotel_suggestions": [
+                    {"name": "Miami Hotel", "location": "Miami", "type": "mid-range", "night": 2}
+                ],
+            })
+
+        skill = RoadTripPlannerSkill(llm_call=mock_llm)
+        result = skill.execute(
+            action="plan",
+            origin="New York",
+            destination="Miami",
+            travel_date="2027-01-10",
+        )
+        assert result["success"] is True
+        assert result["data"]["total_distance_miles"] == 1200
+        assert len(result["data"]["days"]) == 2
+
+    def test_add_stop(self):
+        from src.plugins.skills.road_trip_planner import RoadTripPlannerSkill
+        skill = RoadTripPlannerSkill()
+        # First create a plan
+        skill.execute(action="plan", origin="A", destination="B")
+        # Then add a stop
+        result = skill.execute(
+            action="add_stop",
+            stop_type="attraction",
+            name="Fun Park",
+            location="Somewhere",
+            day=1,
+        )
+        assert result["success"] is True
+        assert "Fun Park" in result["output"]
+
+    def test_add_stop_no_plan(self):
+        from src.plugins.skills.road_trip_planner import RoadTripPlannerSkill
+        skill = RoadTripPlannerSkill()
+        result = skill.execute(action="add_stop", name="Test")
+        assert result["success"] is False
+
+    def test_get_plan(self):
+        from src.plugins.skills.road_trip_planner import RoadTripPlannerSkill
+        skill = RoadTripPlannerSkill()
+        # No plan yet
+        result = skill.execute(action="get_plan")
+        assert result["success"] is False
+        # Create plan
+        skill.execute(action="plan", origin="A", destination="B")
+        result = skill.execute(action="get_plan")
+        assert result["success"] is True
+
+    def test_create_todos(self):
+        from src.plugins.skills.road_trip_planner import RoadTripPlannerSkill
+        skill = RoadTripPlannerSkill()
+        skill.execute(
+            action="plan",
+            origin="A", destination="B",
+        )
+        result = skill.execute(action="create_todos")
+        assert result["success"] is True
+        assert isinstance(result["data"], list)
+
+    def test_unknown_action(self):
+        from src.plugins.skills.road_trip_planner import RoadTripPlannerSkill
+        skill = RoadTripPlannerSkill()
+        result = skill.execute(action="nonexistent")
+        assert result["success"] is False
+
+    def test_tool_schema(self):
+        from src.plugins.skills.road_trip_planner import RoadTripPlannerSkill
+        skill = RoadTripPlannerSkill()
+        schema = skill.get_tool_schema()
+        assert schema.name == "road_trip_planner"
+        assert "plan" in str(schema.parameters)
+        assert "add_stop" in str(schema.parameters)
+
+
+# ---------------------------------------------------------------------------
+# VP Packing List & Road Trip & Checklist
+# ---------------------------------------------------------------------------
+
+class TestVacationPlannerPhase4:
+    @pytest.fixture
+    def store(self, tmp_path: Path):
+        return TripStore(tmp_path / "trips.db")
+
+    @pytest.fixture
+    def prep_planner(self, store: TripStore):
+        """Planner with a trip in preparation phase."""
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+
+        trip = Trip(
+            trip_id="t1",
+            name="Caribbean Cruise",
+            trip_type=TripType.CRUISE,
+            travel_party=TravelParty.FAMILY,
+            destination="Caribbean",
+            start_date="2027-01-15",
+            end_date="2027-01-29",
+            transport_mode="drive",
+            phase=VacationPhase.PREPARATION.value,
+            created_at="2026-09-13T12:00:00",
+        )
+        trip.model_extra["itinerary_confirmed"] = True
+        trip.model_extra["bookings_complete"] = True
+        trip.ports_of_call = ["Aruba", "Cozumel"]
+        trip.excursions = [{"name": "Snorkeling", "type": "nature", "port": "Aruba"}]
+        store.save_trip(trip)
+        planner = VacationPlannerOrchestrator(trip_store=store)
+        planner._trip = trip
+        return planner
+
+    def test_packing_list_intent(self, prep_planner):
+        """'Generate a packing list' should trigger packing list flow."""
+        def mock_llm(prompt, system=""):
+            if "packing" in prompt.lower():
+                return json.dumps({
+                    "categories": [
+                        {
+                            "name": "Documents",
+                            "items": [
+                                {"item": "Passport", "quantity": 1, "packed": False, "notes": "valid 6+ months"},
+                                {"item": "Cruise tickets", "quantity": 1, "packed": False, "notes": ""},
+                            ],
+                        },
+                        {
+                            "name": "Clothing",
+                            "items": [
+                                {"item": "Swimsuit", "quantity": 2, "packed": False, "notes": ""},
+                                {"item": "Formal outfit", "quantity": 1, "packed": False, "notes": "for formal night"},
+                            ],
+                        },
+                    ],
+                    "general_tips": ["Pack medications in carry-on", "Bring a lanyard for cruise card"],
+                    "estimated_weight": "moderate",
+                })
+            return "What would you like to do?"
+
+        response = prep_planner.handle_message(
+            "Generate a packing list",
+            [],
+            llm_call=mock_llm,
+            rag_search=lambda q: [],
+            skill_registry=MockSkillRegistry(),
+            now_iso="2026-09-13T12:00:00",
+        )
+
+        assert "Packing List" in response.message
+        assert "Passport" in response.message
+        assert "Swimsuit" in response.message
+        assert any("packing list" in a.lower() for a in response.actions_taken)
+
+    def test_road_trip_intent(self, prep_planner):
+        """'Plan the drive' should trigger road trip flow."""
+        road_trip_skill = MockSkill("road_trip_planner", result={
+            "success": True,
+            "output": "Road trip planned: Home → Caribbean (500 miles, 8h)",
+            "data": {
+                "total_distance_miles": 500,
+                "total_driving_hours": 8,
+                "days": [{"day": 1, "start": "Home", "end": "Caribbean", "driving_hours": 8, "stops": []}],
+            },
+        })
+        registry = MockSkillRegistry({"road_trip_planner": road_trip_skill})
+
+        response = prep_planner.handle_message(
+            "Plan the drive to the cruise port",
+            [],
+            llm_call=lambda p, **kw: "{}",
+            rag_search=lambda q: [],
+            skill_registry=registry,
+            now_iso="2026-09-13T12:00:00",
+        )
+
+        assert "Road trip" in response.message or "drive" in response.message.lower()
+
+    def test_final_checklist_intent(self, prep_planner):
+        """'What's left to do' should trigger checklist flow."""
+        def mock_llm(prompt, system=""):
+            if "checklist" in prompt.lower() or "preparation" in prompt.lower():
+                return "**Final Checklist:**\n1. Pack bags\n2. Check passport\n3. Confirm excursions"
+            return "What would you like to do?"
+
+        response = prep_planner.handle_message(
+            "What's left to do before the trip?",
+            [],
+            llm_call=mock_llm,
+            rag_search=lambda q: [],
+            skill_registry=MockSkillRegistry(),
+            now_iso="2026-09-13T12:00:00",
+        )
+
+        assert response.message  # Should have content
+        assert response.needs_input is True
+
+    def test_document_check_intent(self, prep_planner):
+        """'Check passport' should trigger document check."""
+        def mock_llm(prompt, system=""):
+            if "document" in prompt.lower() or "passport" in prompt.lower():
+                return '{"passport": {"required": true, "status": "needs_action", "action": "Renew passport"}, "summary": "Passport needs renewal"}'
+            if "todos" in prompt.lower():
+                return '[{"title": "Renew passport", "priority": "high"}]'
+            return "Checking documents..."
+
+        response = prep_planner.handle_message(
+            "Check my passport status",
+            [],
+            llm_call=mock_llm,
+            rag_search=lambda q: [],
+            skill_registry=MockSkillRegistry(),
+            now_iso="2026-09-13T12:00:00",
+        )
+
+        assert response.message
+        assert response.needs_input is True
+
+    def test_default_preparation_shows_options(self, prep_planner):
+        """Unclear message should show preparation options."""
+        response = prep_planner.handle_message(
+            "Hey, how's the trip planning going?",
+            [],
+            llm_call=lambda p, **kw: "",
+            rag_search=lambda q: [],
+            skill_registry=MockSkillRegistry(),
+            now_iso="2026-09-13T12:00:00",
+        )
+
+        assert "Packing list" in response.message
+        assert "Road trip" in response.message
+        assert "Checklist" in response.message
+        assert "Documents" in response.message
+
+
+# ---------------------------------------------------------------------------
+# Phase 4 Prompts
+# ---------------------------------------------------------------------------
+
+class TestPhase4Prompts:
+    def test_generate_packing_list(self):
+        from src.plugins.orchestrators.vacation.prompts import generate_packing_list
+        trip = Trip(trip_id="t1", name="Cruise", destination="Caribbean", trip_type=TripType.CRUISE)
+        prompt = generate_packing_list(trip, "", "Sunny 85F", "Snorkeling at Aruba")
+        assert "Caribbean" in prompt
+        assert "Snorkeling" in prompt
+        assert "85F" in prompt
+
+    def test_road_trip_plan(self):
+        from src.plugins.orchestrators.vacation.prompts import road_trip_plan
+        prompt = road_trip_plan("New York", "Miami", "2027-01-10", "Cruise trip", "Family-friendly")
+        assert "New York" in prompt
+        assert "Miami" in prompt
+        assert "Family-friendly" in prompt
+
+    def test_final_preparation_checklist(self):
+        from src.plugins.orchestrators.vacation.prompts import final_preparation_checklist
+        trip = Trip(trip_id="t1", name="Cruise", destination="Caribbean")
+        prompt = final_preparation_checklist(trip, 14, ["Passport checked"], ["Book hotel"])
+        assert "14" in prompt
+        assert "Passport checked" in prompt
+        assert "Book hotel" in prompt

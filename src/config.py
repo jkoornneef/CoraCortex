@@ -479,13 +479,13 @@ class AppConfig:
             )
         
         return cls(
-            kb_root=Path(storage.get("kb_root", "./kb")),
-            wiki_root=Path(storage.get("wiki_root", "./wiki")),
-            data_root=Path(storage.get("data_root", "./data")),
-            vector_db_path=Path(storage.get("vector_db_path", "./data/chroma.db")),
-            metadata_db_path=Path(storage.get("metadata_db_path", "./data/metadata.db")),
-            conversation_db_path=Path(storage.get("conversation_db_path", "./data/conversations.db")),
-            task_root=Path(storage.get("task_root", "./tasks")),
+            kb_root=Path(storage.get("kb_root", "./kb")).resolve(),
+            wiki_root=Path(storage.get("wiki_root", "./wiki")).resolve(),
+            data_root=Path(storage.get("data_root", "./data")).resolve(),
+            vector_db_path=Path(storage.get("vector_db_path", "./data/chroma.db")).resolve(),
+            metadata_db_path=Path(storage.get("metadata_db_path", "./data/metadata.db")).resolve(),
+            conversation_db_path=Path(storage.get("conversation_db_path", "./data/conversations.db")).resolve(),
+            task_root=Path(storage.get("task_root", "./tasks")).resolve(),
             auto_wiki_write=_env_bool(
                 "CORA_AUTO_WIKI_WRITE",
                 bool(storage.get("auto_wiki_write", False)),

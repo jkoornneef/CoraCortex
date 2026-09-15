@@ -462,3 +462,158 @@ Write a brief, encouraging check-in message (2-4 sentences):
 
 Be warm and supportive, not nagging.
 """
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: Preparation & Sub-Workflows
+# ---------------------------------------------------------------------------
+
+
+def generate_packing_list(
+    trip: Trip,
+    past_packing_lists: str,
+    weather_info: str,
+    activities: str,
+) -> str:
+    """Prompt for generating a tailored packing list."""
+    return f"""
+Generate a packing list for this trip.
+
+{trip.to_context_block()}
+
+Weather forecast:
+{weather_info or "Not available — use general seasonal advice for the destination."}
+
+Planned activities and excursions:
+{activities or "No specific activities planned yet."}
+
+Past packing lists (for reference — adapt, don't copy blindly):
+{past_packing_lists or "No past packing lists found."}
+
+Create a comprehensive, categorized packing list.  Consider:
+1. **Climate and weather** — what's appropriate for the season and destination?
+2. **Activities** — hiking gear, swimwear, formal wear, etc.
+3. **Travel party** — family needs, kids' items, etc.
+4. **Documents** — passport, tickets, copies, insurance cards
+5. **Health** — medications, first aid, sunscreen, insect repellent
+6. **Electronics** — chargers, adapters, cameras
+7. **Cruise-specific** (if applicable) — cabin essentials, lanyards, formal night outfits
+
+Respond with a JSON object:
+{{
+    "categories": [
+        {{
+            "name": "Category name",
+            "items": [
+                {{
+                    "item": "Item name",
+                    "quantity": 1,
+                    "packed": false,
+                    "notes": "optional note (e.g. 'carry-on only' or 'for formal night')"
+                }}
+            ]
+        }}
+    ],
+    "general_tips": ["tip1", "tip2"],
+    "estimated_weight": "light|moderate|heavy"
+}}
+
+Return JSON only.
+"""
+
+
+def road_trip_plan(
+    origin: str,
+    destination: str,
+    travel_date: str,
+    trip_context: str,
+    preferences: str,
+) -> str:
+    """Prompt for planning a road trip with stops."""
+    return f"""
+Plan a road trip from {origin} to {destination}.
+
+Travel date: {travel_date}
+Trip context: {trip_context}
+User preferences: {preferences}
+
+Plan the route with:
+1. **Total distance and driving time**
+2. **Rest stops** — every 2-3 hours or at interesting locations
+3. **Gas stops** — plan fuel breaks (assume tank range ~300 miles)
+4. **Meal stops** — recommend restaurants or food areas along the route
+5. **Overnight stops** (if multi-day) — hotel recommendations by area
+6. **Points of interest** — attractions along the way worth stopping for
+
+Consider:
+- User preferences (family-friendly, preferred hotel types, food preferences)
+- Driving fatigue — no more than 8-10 hours of driving per day
+- Scenic routes vs highway efficiency
+- Time of year and weather conditions
+
+Respond with a JSON object:
+{{
+    "total_distance_miles": 0,
+    "total_driving_hours": 0,
+    "days": [
+        {{
+            "day": 1,
+            "date": "YYYY-MM-DD",
+            "start": "city",
+            "end": "city",
+            "driving_hours": 0,
+            "stops": [
+                {{
+                    "type": "rest|gas|food|attraction|hotel",
+                    "name": "stop name",
+                    "location": "city/address",
+                    "duration": "estimated time at stop",
+                    "notes": "recommendation or tip"
+                }}
+            ]
+        }}
+    ],
+    "hotel_suggestions": [
+        {{"name": "...", "location": "...", "type": "budget|mid-range|luxury", "night": 1}}
+    ],
+    "total_estimated_cost": {{"gas": 0, "hotels": 0, "food": 0}}
+}}
+
+Return JSON only.
+"""
+
+
+def final_preparation_checklist(
+    trip: Trip,
+    days_until_trip: int,
+    completed_items: list[str],
+    pending_items: list[str],
+) -> str:
+    """Prompt for generating a final preparation checklist."""
+    completed = "\n".join(f"✓ {item}" for item in completed_items) if completed_items else "None yet"
+    pending = "\n".join(f"○ {item}" for item in pending_items) if pending_items else "None — you're all set!"
+    return f"""
+Generate a final preparation checklist for a trip that is {days_until_trip} days away.
+
+{trip.to_context_block()}
+
+Already completed:
+{completed}
+
+Still pending:
+{pending}
+
+Create a clear, actionable checklist covering:
+1. **Documents** — passport, visas, copies, insurance, tickets
+2. **Bookings** — flights, hotels, excursions confirmed?
+3. **Health** — medications packed, vaccines done, first aid ready
+4. **Home prep** — mail held, plants watered, pets arranged, alarm set
+5. **Packing** — suitcase ready, carry-on essentials, chargers
+6. **Transport** — to airport/port, parking, ride-share scheduled
+7. **Communication** — emergency contacts, travel notifications to bank
+
+Write a friendly, organized checklist.  Group by category.
+Highlight anything that's urgent given the {days_until_trip}-day timeline.
+
+Keep it to a manageable list — not overwhelming.
+"""

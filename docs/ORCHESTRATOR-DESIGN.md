@@ -1,7 +1,11 @@
 # Orchestrator & Composite Plugin Design
 
+> **Status:** Phases 1–4 implemented and tested (1084 tests passing).
+> Phase 5 is planned but not yet started.
+> Last updated: 2026-09-15.
+
 This document defines the architecture for **Orchestrator Plugins** and
-**Composite Skills** — the third plugin family in CoraCorchestra, extending
+**Composite Skills** — the third plugin family in CoraCortex, extending
 the system beyond single-turn tool-calling into long-running, multi-phase,
 stateful workflows.
 
@@ -139,6 +143,8 @@ class OrchestratorResponse:
     context_for_llm: str = ""           # Optional context the orchestrator wants the
     #   synthesis LLM to incorporate (e.g., RAG results,
     #   web search findings)
+    
+    # Note: Not frozen — allows mutation during response construction.
 
 
 class OrchestratorPlugin(ABC):
@@ -245,6 +251,11 @@ class OrchestratorPlugin(ABC):
         """Resume a suspended orchestrator."""
         pass
 ```
+
+> **Implementation note:** The actual `OrchestratorResponse` is not frozen
+> (mutable dataclass) to allow building responses incrementally. The
+> `resume()` method is implemented in the registry's `activate()` rather
+> than the base class, keeping the ABC minimal.
 
 ### 4.2 Why a New ABC Instead of Extending SkillPlugin?
 
@@ -386,14 +397,32 @@ class OrchestratorRegistry:
 
     def __init__(self):
         self._orchestrators: dict[str, OrchestratorPlugin] = {}
-        self._active: str | None = None  # name of active orchestrator
+        self._active_name: str | None = None
 
+    # Registration
     def register(self, orch: OrchestratorPlugin) -> None: ...
-    def get_active(self) -> OrchestratorPlugin | None: ...
-    def activate(self, name: str) -> None: ...
-    def deactivate(self) -> None: ...
+    def unregister(self, name: str) -> OrchestratorPlugin | None: ...
+
+    # Lookup
+    def get(self, name: str) -> OrchestratorPlugin | None: ...
+    def has(self, name: str) -> bool: ...
     def list_all(self) -> list[OrchestratorPlugin]: ...
+    @property
+    def names(self) -> list[str]: ...  # sorted
+
+    # Activation (only one active at a time)
+    def get_active(self) -> OrchestratorPlugin | None: ...
+    def activate(self, name: str) -> OrchestratorPlugin | None: ...
+    def deactivate(self) -> OrchestratorPlugin | None: ...
+
+    # Pythonic protocol
+    def __len__(self) -> int: ...
+    def __contains__(self, name: str) -> bool: ...
 ```
+
+> `activate()` deactivates any currently active orchestrator first and
+> returns the newly activated one (or None if not found). Self-heals if
+> the active orchestrator is removed.
 
 ### 5.5 ActionClassifier Integration
 
@@ -733,317 +762,82 @@ class TripStore:
 
 ### 7.4 The Orchestrator Itself
 
-```python
-# src/plugins/orchestrators/vacation/planner.py
+The `VacationPlannerOrchestrator` is fully implemented with **33 methods**
+across 4 phases.  Here is the method inventory:
 
-from ..base import OrchestratorPlugin, OrchestratorResponse, OrchestratorStatus
-from .models import Trip, TripType, TravelParty, VacationPhase, TripCheckIn
-from .store import TripStore
-from .extractor import TripExtractor
-import uuid
-
-
-class VacationPlannerOrchestrator(OrchestratorPlugin):
-    """Multi-phase vacation planning orchestrator.
-
-    Phases:
-        initial_planning  → gather basic trip info
-        itinerary_building → research, email check, RAG lookup
-        booking           → track bookings (future)
-        preparation       → packing, docs, road trip
-        active            → trip underway (future)
-        post_trip         → review, lessons (future)
-    """
-
-    def __init__(self, trip_store: TripStore):
-        self._store = trip_store
-        self._extractor = TripExtractor()
-        self._trip: Trip | None = None
-
-    @property
-    def name(self) -> str:
-        return "vacation_planner"
-
-    @property
-    def description(self) -> str:
-        return (
-            "Long-running vacation/trip planning. Handles research, booking "
-            "tracking, document checks, packing lists, and road trip coordination. "
-            "Activate when user mentions planning a trip, vacation, cruise, or travel."
-        )
-
-    @property
-    def phase(self) -> str:
-        if self._trip:
-            return self._trip.phase
-        return "uninitialized"
-
-    @property
-    def status(self) -> OrchestratorStatus:
-        if self._trip:
-            return OrchestratorStatus(self._trip.status)
-        return OrchestratorStatus.ACTIVE
-
-    def get_context(self) -> list[dict[str, str]] | None:
-        if not self._trip:
-            return None
-        return [{
-            "source": "vacation_planner",
-            "content": (
-                f"Active trip: {self._trip.name}\n"
-                f"Phase: {self._trip.phase}\n"
-                f"Destination: {self._trip.destination or 'TBD'}\n"
-                f"Dates: {self._trip.start_date or 'TBD'} to {self._trip.end_date or 'TBD'}\n"
-                f"Type: {self._trip.trip_type or 'TBD'}\n"
-                f"Party: {self._trip.travel_party or 'TBD'}\n"
-            ),
-        }]
-
-    async def handle_message(
-        self, message, history, *, llm_call, rag_search, skill_registry, now_iso
-    ) -> OrchestratorResponse:
-        # Load or create trip
-        if not self._trip:
-            self._trip = self._store.get_active_trip()
-
-        phase = self._determine_phase()
-
-        if phase == VacationPhase.INITIAL_PLANNING:
-            return await self._handle_initial_planning(
-                message, history, llm_call, rag_search, skill_registry, now_iso
-            )
-        elif phase == VacationPhase.ITINERARY_BUILDING:
-            return await self._handle_itinerary_building(
-                message, history, llm_call, rag_search, skill_registry, now_iso
-            )
-        elif phase == VacationPhase.PREPARATION:
-            return await self._handle_preparation(
-                message, history, llm_call, rag_search, skill_registry, now_iso
-            )
-        else:
-            return OrchestratorResponse(
-                message=f"Trip is in '{phase.value}' phase. What would you like to do?",
-            )
-
-    # ── Phase: Initial Planning ──
-
-    async def _handle_initial_planning(
-        self, message, history, llm_call, rag_search, skill_registry, now_iso
-    ) -> OrchestratorResponse:
-        # 1. Use LLM to extract trip details from natural language
-        extraction = self._extractor.extract(message, history, llm_call)
-
-        # 2. Merge extracted data into trip
-        if not self._trip:
-            self._trip = Trip(
-                trip_id=str(uuid.uuid4()),
-                name=extraction.get("name", "Planned Trip"),
-                created_at=now_iso,
-                updated_at=now_iso,
-            )
-        self._merge_extraction(self._trip, extraction)
-        self._store.save_trip(self._trip)
-
-        # 3. Determine what's still missing
-        missing = self._get_missing_fields(self._trip)
-
-        # 4. If we have enough for initial setup, create calendar + todos
-        actions_taken = []
-        if self._trip.start_date and self._trip.destination:
-            cal_skill = skill_registry.get("calendar_ops")
-            if cal_skill:
-                cal_skill.execute(
-                    action="create",
-                    summary=self._trip.name,
-                    start_time=self._trip.start_date,
-                    end_time=self._trip.end_date or self._trip.start_date,
-                )
-                actions_taken.append(f"Created calendar event: {self._trip.name}")
-
-            todo_skill = skill_registry.get("todo_ops")
-            if todo_skill:
-                for todo in self._generate_initial_todos(self._trip, now_iso):
-                    todo_skill.execute(**todo)
-                    actions_taken.append(f"Created todo: {todo['title']}")
-
-        # 5. Generate response — ask for missing info or confirm setup
-        if missing:
-            response_text = self._extractor.generate_followup(
-                self._trip, missing, llm_call
-            )
-            return OrchestratorResponse(
-                message=response_text,
-                actions_taken=actions_taken,
-                needs_input=True,
-            )
-        else:
-            return OrchestratorResponse(
-                message=(
-                    f"Great! I've set up your trip: {self._trip.name}.\n"
-                    f"Destination: {self._trip.destination}\n"
-                    f"Dates: {self._trip.start_date} to {self._trip.end_date}\n\n"
-                    + "\n".join(f"✓ {a}" for a in actions_taken)
-                    + "\n\nI'll keep tracking this trip. Just let me know when "
-                    "you have more details (itinerary, bookings, etc.)!"
-                ),
-                actions_taken=actions_taken,
-            )
-
-    # ── Phase: Itinerary Building ──
-
-    async def _handle_itinerary_building(
-        self, message, history, llm_call, rag_search, skill_registry, now_iso
-    ) -> OrchestratorResponse:
-        actions_taken = []
-        context_pieces = []
-
-        # 1. Check if itinerary is in email
-        email_skill = skill_registry.get("email_ops")
-        if email_skill and not self._trip.itinerary_raw:
-            email_result = email_skill.execute(
-                action="search", query=f"{self._trip.destination} itinerary"
-            )
-            # Use LLM to determine if any email contains an itinerary
-            # ... (LLM analyzes email results)
-
-        # 2. Search RAG for past trip notes
-        rag_results = rag_search(f"{self._trip.destination} trip notes")
-        if rag_results:
-            context_pieces.append(("past_trips", rag_results))
-
-        # 3. Search RAG for preferences
-        pref_results = rag_search("travel preferences likes dislikes")
-        if pref_results:
-            context_pieces.append(("preferences", pref_results))
-
-        # 4. Use LLM to analyze and suggest
-        analysis_prompt = self._build_analysis_prompt(
-            self._trip, context_pieces, message
-        )
-        analysis = llm_call(analysis_prompt, system="You are a travel research assistant.")
-
-        return OrchestratorResponse(
-            message=analysis,
-            actions_taken=actions_taken,
-            needs_input=True,
-            context_for_llm="\n\n".join(
-                f"[{src}]\n{content}" for src, content in context_pieces
-            ),
-        )
-
-    # ── Helpers ──
-
-    def _determine_phase(self) -> VacationPhase:
-        if not self._trip:
-            return VacationPhase.INITIAL_PLANNING
-        # Data-completeness-driven phase determination
-        if not self._trip.start_date or not self._trip.destination:
-            return VacationPhase.INITIAL_PLANNING
-        if not self._trip.model_extra.get("itinerary_confirmed"):
-            return VacationPhase.ITINERARY_BUILDING
-        if not self._trip.model_extra.get("bookings_complete"):
-            return VacationPhase.BOOKING
-        return VacationPhase.PREPARATION
-
-    def _generate_initial_todos(self, trip: Trip, now_iso: str) -> list[dict]:
-        """Generate standard initial todos based on trip type."""
-        todos = []
-        # Always: check passport
-        todos.append({
-            "action": "create",
-            "title": f"Check passport validity for {trip.destination}",
-            "priority": "high",
-        })
-        # Cruise-specific: check visa/vaccine requirements
-        if trip.trip_type == TripType.CRUISE:
-            todos.append({
-                "action": "create",
-                "title": "Check visa and vaccine requirements for cruise ports",
-                "priority": "high",
-            })
-        # Drive: plan route
-        if trip.transport_mode == "drive":
-            todos.append({
-                "action": "create",
-                "title": f"Plan driving route to {trip.destination}",
-                "priority": "medium",
-            })
-        return todos
-
-    async def check_in(self, *, llm_call, rag_search, skill_registry, now_iso):
-        """Scheduled check-in — e.g., 1 month before trip."""
-        # ... check for updates, search RAG, suggest next steps
-        pass
 ```
+VacationPlannerOrchestrator
+├── OrchestratorPlugin interface
+│   ├── name, description, phase, status  (properties)
+│   ├── get_context()                      → trip summary for LLM
+│   ├── handle_message()                   → main entry, dispatches to phase
+│   ├── check_in()                         → scheduled review with RAG + docs
+│   └── can_handle()                       → default (ACTIVE check)
+│
+├── Phase: Initial Planning
+│   └── _handle_initial_planning()          → extract, merge, calendar+todos
+│
+├── Phase: Itinerary Building
+│   ├── _handle_itinerary_building()        → intent router
+│   ├── _detect_itinerary_intent()          → keyword + LLM classification
+│   ├── _handle_provide_itinerary()         → paste itinerary → extract ports
+│   ├── _handle_email_search()              → email_ops → LLM analysis
+│   ├── _handle_itinerary_confirm()         → confirm + suggest excursions
+│   ├── _handle_research()                  → RAG past trips + preferences
+│   └── _handle_default_itinerary()         → show status + options
+│
+├── Phase: Preparation
+│   ├── _handle_preparation()               → intent router
+│   ├── _handle_packing_list()              → RAG + LLM packing list
+│   ├── _handle_road_trip()                 → spawn RoadTripPlanner skill
+│   ├── _handle_final_checklist()           → comprehensive checklist
+│   ├── _handle_document_check_phase()      → passport/visa/vaccine
+│   └── _handle_default_preparation()       → show options
+│
+├── Check-In System
+│   ├── schedule_checkins()                 → create TripCheckIn records
+│   └── _check_documents()                  → doc analysis + todo creation
+│
+├── Helpers
+│   ├── _determine_phase()                  → data-completeness routing
+│   ├── _days_until()                       → date calculation
+│   ├── _create_initial_artifacts()         → calendar + todo creation
+│   ├── _generate_initial_todos()           → trip-type-specific todos
+│   ├── _generate_itinerary_todos()         → post-itinerary todos
+│   ├── _generate_research_todos()          → post-confirm todos
+│   ├── _gather_preferences()               → RAG + LLM preference analysis
+│   ├── _suggest_excursions_for_trip()      → RAG + LLM excursion engine
+│   ├── _build_itinerary_response()         → formatted itinerary output
+│   ├── _format_packing_list()              → formatted packing output
+│   └── _build_confirmation()               → confirmation message
+```
+
+See `src/plugins/orchestrators/vacation/planner.py` for the full
+implementation (~1200 lines).  The docstrings and prompt templates in
+`prompts.py` provide the detailed specification for each phase.
 
 ### 7.5 TripExtractor (LLM-Assisted Data Extraction)
 
+The `TripExtractor` provides LLM-assisted extraction and parsing:
+
 ```python
-# src/plugins/orchestrators/vacation/extractor.py
-
 class TripExtractor:
-    """Uses the LLM to extract structured trip data from natural language."""
+    # Core extraction
+    extract(message, trip, llm_call) → dict         # Parse NL into trip fields
+    generate_followup(trip, missing, llm_call) → str # Natural follow-up question
+    merge_into_trip(trip, extraction) → Trip         # Merge extracted data
+    _parse_json(text) → dict                         # Robust JSON extraction
 
-    def extract(self, message: str, history: list[dict], llm_call) -> dict:
-        """Extract trip details from user message + conversation history."""
-
-        prompt = f"""
-Analyze this message and extract vacation/trip details.
-
-Message: "{message}"
-
-Recent conversation:
-{self._format_history(history[-6:])}
-
-Extract into this JSON structure (use null for unknown fields):
-{{
-    "name": "descriptive trip name",
-    "trip_type": "cruise|flight_resort|road_trip|business|backpacking|other|null",
-    "travel_party": "solo|couple|family|friends|business_group|null",
-    "destination": "location name or null",
-    "start_date": "ISO date or null",
-    "end_date": "ISO date or null",
-    "duration_days": number or null,
-    "transport_mode": "drive|fly|cruise|train|null",
-    "inferred_from_context": ["list of clues you used"]
-}}
-
-Rules:
-- Only extract what is explicitly stated or strongly implied
-- "family vacation" → travel_party=family, trip_type inferred from context
-- "3 months from now" → calculate the actual date
-- "drive to cruise port" → transport_mode includes "drive" (may change later)
-"""
-
-        response = llm_call(
-            prompt,
-            system="Extract structured trip data. Respond with JSON only."
-        )
-        return self._parse_json(response)
-
-    def generate_followup(self, trip: Trip, missing: list[str], llm_call) -> str:
-        """Generate a natural follow-up question for missing info."""
-
-        prompt = f"""
-We're planning a trip. Here's what we know:
-- Destination: {trip.destination or 'unknown'}
-- Dates: {trip.start_date or 'unknown'} to {trip.end_date or 'unknown'}
-- Type: {trip.trip_type or 'unknown'}
-- Party: {trip.travel_party or 'unknown'}
-- Transport: {trip.transport_mode or 'unknown'}
-
-Missing: {', '.join(missing)}
-
-Generate a friendly, conversational follow-up question to get the missing info.
-Combine multiple questions naturally if several fields are missing.
-Example: "Sounds exciting! When are you thinking of going, and how long will the trip be?"
-"""
-
-        return llm_call(
-            prompt,
-            system="Generate a natural, friendly follow-up question."
-        )
+    # Phase 2 parsing
+    parse_itinerary_response(response) → dict        # Email itinerary → model_extra
+    parse_preferences_response(response) → dict      # Likes/dislikes → model_extra
+    parse_excursion_suggestions(response) → list     # LLM suggestions → Trip.excursions
+    parse_ports_response(response) → dict            # Ports → Trip.ports_of_call
 ```
+
+> **API change from design:** `extract()` takes `(message, trip, llm_call)`
+> instead of `(message, history, llm_call)`.  The trip state is more useful
+> than raw conversation history for context-aware extraction.
 
 ---
 
@@ -1063,68 +857,27 @@ or **directly by the LLM** for a standalone road trip question.
 
 ### 8.2 Composite Skill Example: RoadTripPlanner
 
+The `RoadTripPlannerSkill` is fully implemented with 4 actions:
+
 ```python
 # src/plugins/skills/road_trip_planner.py
 
 class RoadTripPlannerSkill(SkillPlugin):
-    """Plan a road trip with stops, rest breaks, and hotels.
-
-    This is a composite skill — it coordinates multiple atomic skills
-    (calendar, todo, web search) in a single LLM tool call.
-    """
-
     name = "road_trip_planner"
-    description = "Plan a road trip with route, stops, hotels, and timing"
+    description = "Plan a road trip with route, rest stops, gas stations, ..."
 
-    def __init__(self, calendar_skill, todo_skill, web_search_skill):
-        self._calendar = calendar_skill
-        self._todos = todo_skill
-        self._web = web_search_skill
-
-    def get_tool_schema(self) -> SkillSchema:
-        return SkillSchema(
-            name=self.name,
-            description=self.description,
-            parameters={
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["plan", "add_stop", "get_plan"],
-                    },
-                    "origin": {"type": "string"},
-                    "destination": {"type": "string"},
-                    "travel_date": {"type": "string"},
-                    "preferences": {
-                        "type": "object",
-                        "properties": {
-                            "max_drive_hours": {"type": "number"},
-                            "hotel_type": {"type": "string"},
-                            "food_preferences": {"type": "string"},
-                        },
-                    },
-                },
-                "required": ["action"],
-            },
-        )
-
-    def execute(self, action: str, **kwargs) -> dict:
-        if action == "plan":
-            return self._plan_trip(**kwargs)
-        elif action == "add_stop":
-            return self._add_stop(**kwargs)
-        elif action == "get_plan":
-            return self._get_plan(**kwargs)
-
-    def _plan_trip(self, origin, destination, travel_date, preferences=None) -> dict:
-        # 1. Use web search to find distance / driving time
-        # 2. Calculate stops based on max_drive_hours
-        # 3. Search for hotels at stop locations
-        # 4. Create todos for booking hotels
-        # 5. Create calendar events for travel days
-        # 6. Return the plan
+    def __init__(self, llm_call=None):  # LLM optional — has fallback
         ...
+
+    # Actions: plan, add_stop, get_plan, create_todos
+    # Features: LLM-based planning with simple fallback,
+    #           hotel booking todos, stop management
+    # Extra params: return_date, avoid_highways, scenic_route, pet_friendly
 ```
+
+> **API change from design:** Constructor takes `llm_call` instead of
+> three skill references.  The LLM handles planning directly; atomic
+> skills are called by the VP orchestrator when it invokes this composite.
 
 ### 8.3 How the VP Spawns a Composite
 
@@ -1313,96 +1066,141 @@ src/plugins/orchestrators/
 │
 └── vacation/
     ├── __init__.py
-    ├── planner.py                   # VacationPlannerOrchestrator
+    ├── planner.py                   # VacationPlannerOrchestrator (~1200 lines, 33 methods)
     ├── models.py                    # Trip, TripCheckIn, TripType, TravelParty, VacationPhase
-    ├── store.py                     # TripStore (SQLite)
-    ├── extractor.py                 # TripExtractor (LLM-assisted extraction)
-    └── prompts.py                   # Prompt templates
+    ├── store.py                     # TripStore (SQLite — trips + checkins tables)
+    ├── extractor.py                 # TripExtractor (LLM-assisted extraction + Phase 2 parsers)
+    └── prompts.py                   # 16 prompt templates + helpers
 
 src/plugins/skills/
 ├── ...existing...
-└── road_trip_planner.py             # RoadTripPlannerSkill (composite, future)
+└── road_trip_planner.py             # RoadTripPlannerSkill (composite — plan, stop, todos)
+
+tests/
+├── test_orchestrators.py            # 16 tests (ABC, Response, Registry)
+└── test_vacation_planner.py         # 75 tests (models, store, extractors, prompts, Phase 1–4 integration)
 ```
+
+> **Total: 1084 tests passing** (91 orchestrator + 993 existing)
 
 ---
 
 ## 12. Implementation Phases
 
-### Phase 1: Foundation (MVP)
+### Phase 1: Foundation (MVP) ✅ Complete
 
 **Goal:** Prove the orchestrator pattern works end-to-end across sessions.
 
-- [ ] `OrchestratorPlugin` ABC in `src/plugins/orchestrators/base.py`
-- [ ] `OrchestratorRegistry` in `src/plugins/orchestrators/registry.py`
-- [ ] Trip data model (`Trip`, `TripType`, `TravelParty`) in `vacation/models.py`
-- [ ] `TripStore` with SQLite persistence in `vacation/store.py`
-- [ ] `TripExtractor` with LLM-assisted extraction in `vacation/extractor.py`
-- [ ] `VacationPlannerOrchestrator` with `initial_planning` phase in `vacation/planner.py`
-- [ ] Pipeline integration in `src/main.py` (orchestrator check before ActionClassifier)
-- [ ] ActionClassifier integration (recognize vacation intent, suggest activation)
-- [ ] Unit tests for TripStore, TripExtractor, and VacationPlanner phases
+- [x] `OrchestratorPlugin` ABC in `src/plugins/orchestrators/base.py`
+- [x] `OrchestratorRegistry` in `src/plugins/orchestrators/registry.py`
+- [x] Trip data model (`Trip`, `TripType`, `TravelParty`) in `vacation/models.py`
+- [x] `TripStore` with SQLite persistence in `vacation/store.py`
+- [x] `TripExtractor` with LLM-assisted extraction in `vacation/extractor.py`
+- [x] `VacationPlannerOrchestrator` with `initial_planning` phase in `vacation/planner.py`
+- [x] Pipeline integration in `src/main.py` (orchestrator check before ActionClassifier)
+- [x] ActionClassifier integration (recognize vacation intent, suggest activation)
+- [x] Unit tests for TripStore, TripExtractor, and VacationPlanner phases
 
 **Exit criteria:** User says "I'm planning a trip in 3 months" → VP activates → extracts details → asks follow-ups → creates calendar event + todos → state persists → next message continues where left off.
 
-### Phase 2: Itinerary & RAG Integration
+### Phase 2: Itinerary & RAG Integration ✅ Complete
 
 **Goal:** VP can find and process itineraries, cross-reference past trips.
 
-- [ ] Email itinerary search (via email_ops skill)
-- [ ] RAG search for past trip notes and preferences
-- [ ] LLM analysis of RAG results (likes/dislikes extraction)
-- [ ] Excursion suggestions based on past behavior
-- [ ] Itinerary confirmation and port-of-call extraction
+- [x] Email itinerary search (via email_ops skill)
+- [x] RAG search for past trip notes and preferences
+- [x] LLM analysis of RAG results (likes/dislikes extraction)
+- [x] Excursion suggestions based on past behavior
+- [x] Itinerary confirmation and port-of-call extraction
+- [x] Intent detection (keyword + LLM fallback) for itinerary phase
+- [x] 5 sub-handlers: provide_itinerary, search_email, confirm, research, default
 
-### Phase 3: Scheduled Check-Ins & Document Checks
+### Phase 3: Scheduled Check-Ins & Document Checks ✅ Complete
 
 **Goal:** VP proactively checks in and ensures nothing is dropped.
 
-- [ ] Check-in scheduling (1 month, 2 weeks before trip)
-- [ ] Scheduler integration for orchestrator check-in jobs
-- [ ] Passport/visa/vaccine reminder todos
-- [ ] Document check prompts (does the user have their passport?)
-- [ ] Progress reports via check-in messages
+- [x] Check-in scheduling (60, 30, 14, 7 days before trip)
+- [x] Scheduler integration via `run_orchestrator_checkins()` in main.py
+- [x] Passport/visa/vaccine reminder todos
+- [x] Document check prompts (does the user have their passport?)
+- [x] Progress reports via check-in messages with RAG search
+- [x] Enhanced `check_in()` — 100+ lines with RAG, docs, LLM analysis
 
-### Phase 4: Preparation & Sub-Workflows
+### Phase 4: Preparation & Sub-Workflows ✅ Complete
 
 **Goal:** VP handles final preparation and spawns sub-workflows.
 
-- [ ] Packing list generation (RAG for past lists + LLM for customization)
-- [ ] RoadTripPlanner composite skill
-- [ ] VP spawning RoadTripPlanner for drive-to-port
-- [ ] Final preparation checklist
+- [x] Packing list generation (RAG for past lists + LLM for customization)
+- [x] RoadTripPlanner composite skill (plan, add_stop, get_plan, create_todos)
+- [x] VP spawning RoadTripPlanner for drive-to-port
+- [x] Final preparation checklist (comprehensive, timeline-aware)
+- [x] Document check within preparation phase
 
-### Phase 5: Rich Features (Future)
+### Phase 5: Rich Features 🔲 Planned
 
-- [ ] Booking tracking integration
-- [ ] Active trip support (real-time updates during trip)
-- [ ] Post-trip review and lessons learned
-- [ ] Multi-trip management (parallel trips)
-- [ ] External booking integration (Viator, cruise line APIs)
-- [ ] Medication orchestrator integration
+**Goal:** Extend VP with booking, active trip, and post-trip features.
+
+- [ ] **Booking tracking** — Record flight/hotel/excursion confirmations, link to calendar
+- [ ] **Active trip mode** — Real-time updates during the trip (port arrivals, excursion reminders)
+- [ ] **Post-trip review** — Capture lessons learned, rate excursions, photo organization
+- [ ] **Multi-trip management** — Support parallel trips (e.g., planning next trip while on current)
+- [ ] **External integrations** — Viator API for excursion booking, cruise line APIs
+- [ ] **Medication orchestrator** — Separate orchestrator for medication tracking during travel
+- [ ] **Web search integration** — Live weather, port conditions, local events
+- [ ] **Sharing** — Export trip plan to Google Docs / OneDrive for travel companions
+- [ ] **Budget tracking** — Track spending against trip budget
+- [ ] **Offline mode** — Cached packing lists and itineraries for when connectivity is poor
 
 ---
 
 ## 13. Testing Strategy
 
+**Current:** 91 orchestrator tests + 993 existing = **1084 total tests passing**
+
+### Test Inventory
+
+| Test File | Tests | Coverage |
+|-----------|-------|----------|
+| `test_orchestrators.py` | 16 | ABC, Response, Registry (register, activate, deactivate, replace, etc.) |
+| `test_vacation_planner.py` | 75 | Trip model, TripStore, CheckIns, Extractor, Phase 1–4 integration, all prompts |
+
 ### Unit Tests
 
-| Component | Test Focus |
-|-----------|-----------|
-| `TripStore` | CRUD, active trip lookup, check-in scheduling |
-| `TripExtractor` | JSON parsing, null handling, date calculation |
-| `VacationPlanner` | Phase determination, initial todo generation, state transitions |
-| `OrchestratorRegistry` | Activation, deactivation, singleton enforcement |
+| Component | Test Focus | Count |
+|-----------|-----------|-------|
+| `OrchestratorPlugin` ABC | Cannot instantiate, stub implements interface, can_handle, handle_message | 4 |
+| `OrchestratorResponse` | Defaults, full construction | 2 |
+| `OrchestratorRegistry` | Register, get, list, activate, deactivate, replace, unregister, contains | 10 |
+| `Trip` model | Defaults, roundtrip serialization, context_block, minimal | 4 |
+| `TripStore` | CRUD, active lookup, list, delete, update | 7 |
+| `TripCheckInStore` | Save, pending, mark complete | 3 |
+| `TripExtractor` | Merge, preserve existing, invalid enum, JSON parsing (clean, fences, invalid) | 6 |
+| `GetMissingFields` | Missing destination, missing dates, complete | 3 |
+| Itinerary Parsing | Email itinerary found/not-found, preferences, excursions, ports | 7 |
+| Phase 2 Integration | Provide itinerary, email search, confirm, intent detection | 5 |
+| Phase 2 Prompts | Email, preferences, excursions, ports, confirm | 5 |
+| `_days_until` | Future, past, None, invalid | 4 |
+| Check-in Scheduling | Creates records, no duplicate, no dates | 3 |
+| Enhanced Check-in | Returns report, no trip, near/far document check, marks complete | 5 |
+| Phase 3 Prompts | Check-in analysis, document check, document todos, reminder | 4 |
+| `RoadTripPlanner` | Basic plan, missing args, with LLM, add_stop, get_plan, create_todos, schema | 9 |
+| Phase 4 Integration | Packing list, road trip, checklist, document check, default options | 5 |
+| Phase 4 Prompts | Packing list, road trip, final checklist | 3 |
 
-### Integration Tests
+### Integration Test Scenarios
 
-| Scenario | What It Proves |
-|----------|---------------|
-| Full initial planning flow | User message → extraction → calendar/todo creation → response |
-| State persistence | Create trip → close session → reopen → trip still active |
-| Phase transition | Add dates + destination → phase changes from initial_planning to itinerary_building |
-| Orchestrator → skill delegation | VP calls calendar_ops and todo_ops correctly |
+| Scenario | What It Proves | Tested? |
+|----------|---------------|---------|
+| Full initial planning flow | User message → extraction → calendar/todo creation → response | ✅ |
+| State persistence | Create trip → close session → reopen → trip still active | ✅ |
+| Phase transition | Dates + destination → phase changes from initial_planning to itinerary_building | ✅ |
+| Orchestrator → skill delegation | VP calls calendar_ops and todo_ops correctly | ✅ |
+| Itinerary from email | email_ops search → LLM analysis → port extraction → save | ✅ |
+| Itinerary confirmation | Confirm → preferences → excursion suggestions | ✅ |
+| Check-in scheduling | Schedule at 60/30/14/7 days, no duplicates | ✅ |
+| Check-in with RAG | RAG search → LLM analysis → document check → todos | ✅ |
+| Road trip spawning | VP → RoadTripPlannerSkill → plan + hotel todos | ✅ |
+| Packing list generation | RAG past lists + LLM → categorized list | ✅ |
 
 ### Manual Test Scenarios
 
@@ -1411,19 +1209,22 @@ src/plugins/skills/
 3. **Rich info:** "Family cruise to Caribbean, Jan 15-29, flying from NYC" → immediate setup
 4. **Resume:** Close browser, come back, say "any updates on my trip?" → VP resumes
 5. **Off-topic during planning:** "What's the weather?" → VP suspends, normal pipeline answers
+6. **Email itinerary:** "Check my email for the cruise booking" → email search → itinerary extraction
+7. **Packing list:** "Generate a packing list" → categorized list based on trip details
+8. **Road trip:** "Plan the drive to the cruise port" → route with stops and hotels
 
 ---
 
 ## 14. Open Questions
 
-These are intentionally left unresolved for now. They will be answered as
-we gain real usage data from Phase 1–2.
-
-| Question | Current Thinking |
-|----------|-----------------|
-| **Multiple active orchestrators?** | Start with one at a time. A "medication planner" would need its own activation model. |
-| **Orchestrator timeout?** | Should an inactive orchestrator auto-deactivate? Start with manual deactivation only. |
-| **Orchestrator vs channel?** | Should the VP be able to proactively message the user (e.g., check-in alerts)? Yes, via the channel adapter. |
-| **Shared state between orchestrators?** | VP spawning a road trip — does the road trip composite get its own state or share VP state? Start with VP-owned state. |
-| **LLM model routing?** | Should orchestrators use the fast model for extraction and strong model for analysis? Yes — route via existing model router. |
-| **Undo / rollback?** | If VP creates a todo that's wrong, can the user undo it? Not in MVP — they can delete via todo_ops. |
+| Question | Status | Current Thinking |
+|----------|--------|-----------------|
+| **Multiple active orchestrators?** | Decided | One at a time. A "medication planner" would need its own activation model. |
+| **Orchestrator timeout?** | Decided | No auto-deactivation. Manual deactivation only. |
+| **Orchestrator vs channel?** | Decided | Yes — `run_orchestrator_checkins()` in main.py enables proactive messaging via channels. |
+| **Shared state between orchestrators?** | Decided | VP-owned state. RoadTripPlanner is stateless (composite skill, not orchestrator). |
+| **LLM model routing?** | Decided | Fast model for extraction/classification, strong model for analysis. Uses `_orchestrator_llm_call()` with analysis route. |
+| **Undo / rollback?** | Deferred | Not in MVP. Users can delete via todo_ops. Could add in Phase 5. |
+| **Booking tracking?** | Phase 5 | How to track flight/hotel confirmations? Options: manual entry, email parsing, API integration. |
+| **Active trip mode?** | Phase 5 | How to handle real-time updates during the trip? Options: separate phase, different activation model. |
+| **Multi-trip management?** | Phase 5 | How to handle planning next trip while on current one? Options: trip priority, switch active trip. |

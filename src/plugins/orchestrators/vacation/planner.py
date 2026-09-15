@@ -49,6 +49,9 @@ from src.plugins.orchestrators.vacation.prompts import (
     document_check_analysis,
     generate_document_todos,
     check_in_reminder_message,
+    generate_packing_list,
+    road_trip_plan,
+    final_preparation_checklist,
 )
 from src.plugins.orchestrators.vacation.store import TripStore
 
@@ -1044,19 +1047,365 @@ Respond with JSON only: {{"intent": "..."}}
         now_iso: str,
     ) -> OrchestratorResponse:
         """Handle preparation-phase actions: packing, docs, road trip."""
-        # MVP: Acknowledge the phase and ask what they need
+        actions_taken: list[str] = []
+        trip = self._trip
+        msg_lower = message.lower().strip()
+
+        # Detect intent within preparation phase
+        if any(kw in msg_lower for kw in ["pack", "packing list", "what to bring"]):
+            return self._handle_packing_list(
+                message, llm_call, rag_search, skill_registry, now_iso
+            )
+        elif any(kw in msg_lower for kw in ["drive", "road trip", "driving", "route"]):
+            return self._handle_road_trip(
+                message, llm_call, rag_search, skill_registry, now_iso
+            )
+        elif any(kw in msg_lower for kw in ["checklist", "what's left", "remaining", "final"]):
+            return self._handle_final_checklist(
+                message, llm_call, rag_search, skill_registry, now_iso
+            )
+        elif any(kw in msg_lower for kw in ["document", "passport", "visa", "vaccine"]):
+            return self._handle_document_check_phase(
+                message, llm_call, rag_search, skill_registry, now_iso
+            )
+        else:
+            # Default: show status and options
+            return self._handle_default_preparation(
+                message, llm_call, rag_search, skill_registry, now_iso
+            )
+
+    def _handle_packing_list(
+        self,
+        message: str,
+        llm_call: Callable[..., str],
+        rag_search: Callable[..., Any],
+        skill_registry: Any,
+        now_iso: str,
+    ) -> OrchestratorResponse:
+        """Generate a tailored packing list based on trip details and RAG."""
+        actions_taken: list[str] = []
+        trip = self._trip
+
+        # 1. Search RAG for past packing lists
+        past_lists = ""
+        try:
+            results = rag_search("packing list travel")
+            if results:
+                past_lists = "\n".join(
+                    getattr(r, "content", str(r)) for r in results
+                )
+        except Exception as exc:
+            logger.debug("RAG search for packing lists failed: %s", exc)
+
+        # 2. Search RAG for weather info
+        weather_info = ""
+        try:
+            results = rag_search(f"{trip.destination} weather forecast")
+            if results:
+                weather_info = "\n".join(
+                    getattr(r, "content", str(r)) for r in results
+                )
+        except Exception:
+            pass
+
+        # 3. Build activities list from excursions
+        activities = ""
+        if trip.excursions:
+            activities = "\n".join(
+                f"- {e.get('name', 'Unknown')} ({e.get('type', '')}) at {e.get('port', trip.destination)}"
+                for e in trip.excursions
+            )
+        if trip.ports_of_call:
+            activities += f"\n\nPorts of call: {', '.join(trip.ports_of_call)}"
+
+        # 4. Generate packing list with LLM
+        prompt = generate_packing_list(trip, past_lists, weather_info, activities)
+        response = llm_call(
+            prompt,
+            system="Generate a comprehensive packing list. JSON only.",
+        )
+        packing_data = self._extractor._parse_json(response)
+
+        # 5. Build human-readable packing list
+        response_text = self._format_packing_list(packing_data, trip)
+
+        # 6. Save packing list to trip
+        if packing_data:
+            trip.model_extra["packing_list"] = packing_data
+            self._store.save_trip(trip)
+            actions_taken.append("Generated packing list")
+
+        return OrchestratorResponse(
+            message=response_text,
+            actions_taken=actions_taken,
+            needs_input=True,
+        )
+
+    def _handle_road_trip(
+        self,
+        message: str,
+        llm_call: Callable[..., str],
+        rag_search: Callable[..., Any],
+        skill_registry: Any,
+        now_iso: str,
+    ) -> OrchestratorResponse:
+        """Plan the drive to the cruise port / destination."""
+        actions_taken: list[str] = []
+        trip = self._trip
+
+        # 1. Check if RoadTripPlanner skill is available
+        road_trip_skill = skill_registry.get("road_trip_planner") if skill_registry else None
+
+        if road_trip_skill:
+            # Use the composite skill
+            origin = trip.model_extra.get("home_city", "Home")
+            result = road_trip_skill.execute(
+                action="plan",
+                origin=origin,
+                destination=trip.destination or "TBD",
+                travel_date=trip.start_date or "TBD",
+                max_drive_hours_per_day=8,
+                hotel_type="mid-range",
+                food_preferences="family-friendly" if trip.travel_party == TravelParty.FAMILY else "",
+            )
+
+            if result.get("success"):
+                plan_data = result.get("data", {})
+                trip.model_extra["road_trip_plan"] = plan_data
+                trip.model_extra["road_trip_origin"] = origin
+                self._store.save_trip(trip)
+                actions_taken.append(f"Planned road trip: {origin} → {trip.destination}")
+
+                # Create todos for hotel bookings
+                todo_result = road_trip_skill.execute(action="create_todos")
+                if todo_result.get("success") and todo_result.get("data"):
+                    todo_skill = skill_registry.get("todo_ops") if skill_registry else None
+                    if todo_skill:
+                        for todo in todo_result["data"]:
+                            try:
+                                todo_skill.execute(**todo)
+                                actions_taken.append(f"Created todo: {todo.get('title', '')}")
+                            except Exception:
+                                pass
+
+                return OrchestratorResponse(
+                    message=result.get("output", "Road trip planned."),
+                    actions_taken=actions_taken,
+                    needs_input=True,
+                )
+
+        # 2. Fallback: use LLM directly
+        origin = trip.model_extra.get("home_city", "Home")
+        prompt = road_trip_plan(
+            origin=origin,
+            destination=trip.destination or "TBD",
+            travel_date=trip.start_date or "TBD",
+            trip_context=trip.to_context_block(),
+            preferences=f"Family trip, {trip.trip_type.value if trip.trip_type else 'general'}",
+        )
+        response = llm_call(
+            prompt,
+            system="Plan a road trip. JSON only.",
+        )
+        plan_data = self._extractor._parse_json(response)
+
+        if plan_data:
+            trip.model_extra["road_trip_plan"] = plan_data
+            self._store.save_trip(trip)
+            actions_taken.append("Generated road trip plan")
+
+        response_text = self._format_road_trip_plan(plan_data, trip)
+        return OrchestratorResponse(
+            message=response_text,
+            actions_taken=actions_taken,
+            needs_input=True,
+        )
+
+    def _handle_final_checklist(
+        self,
+        message: str,
+        llm_call: Callable[..., str],
+        rag_search: Callable[..., Any],
+        skill_registry: Any,
+        now_iso: str,
+    ) -> OrchestratorResponse:
+        """Generate a final preparation checklist."""
+        actions_taken: list[str] = []
+        trip = self._trip
+        days_until = self._days_until(trip.start_date) if trip.start_date else -1
+
+        # Gather completed and pending items from todos
+        completed_items: list[str] = []
+        pending_items: list[str] = []
+        todo_skill = skill_registry.get("todo_ops") if skill_registry else None
+        if todo_skill:
+            try:
+                result = todo_skill.execute(action="list", status="all")
+                if isinstance(result, dict) and "todos" in result:
+                    for t in result["todos"]:
+                        title = t.get("title", "")
+                        status = t.get("status", "open")
+                        if status in ("completed", "done"):
+                            completed_items.append(title)
+                        else:
+                            pending_items.append(title)
+            except Exception:
+                pass
+
+        # Generate checklist with LLM
+        prompt = final_preparation_checklist(
+            trip, days_until, completed_items, pending_items
+        )
+        response = llm_call(
+            prompt,
+            system="Generate a final preparation checklist.",
+        )
+
+        return OrchestratorResponse(
+            message=response,
+            actions_taken=actions_taken,
+            needs_input=True,
+        )
+
+    def _handle_document_check_phase(
+        self,
+        message: str,
+        llm_call: Callable[..., str],
+        rag_search: Callable[..., Any],
+        skill_registry: Any,
+        now_iso: str,
+    ) -> OrchestratorResponse:
+        """Check documents from within the preparation phase."""
+        doc_summary = self._check_documents(
+            self._trip, rag_search, llm_call, skill_registry
+        )
+        if doc_summary:
+            return OrchestratorResponse(
+                message=f"**Document Check:**\n\n{doc_summary}",
+                needs_input=True,
+            )
         return OrchestratorResponse(
             message=(
-                f"Your trip to **{self._trip.destination}** is coming up! "
-                "I can help with:\n"
-                "- Generating a packing list\n"
-                "- Planning the drive to the port/airport\n"
-                "- Checking passport and visa requirements\n"
-                "- Reviewing what's left to do\n\n"
-                "What would you like to tackle?"
+                "I checked your documents but couldn't find specific concerns. "
+                "Make sure your passport is valid for at least 6 months after "
+                "your return date, and check visa requirements for each port."
             ),
             needs_input=True,
         )
+
+    def _handle_default_preparation(
+        self,
+        message: str,
+        llm_call: Callable[..., str],
+        rag_search: Callable[..., Any],
+        skill_registry: Any,
+        now_iso: str,
+    ) -> OrchestratorResponse:
+        """Show preparation status and available options."""
+        trip = self._trip
+        days_until = self._days_until(trip.start_date) if trip.start_date else None
+
+        parts = [f"**{trip.name}** — preparation phase"]
+        if days_until is not None:
+            parts.append(f"📅 {days_until} days until trip\n")
+
+        parts.append("What would you like to do?")
+        parts.append("- **Packing list** — generate a tailored packing list")
+        parts.append("- **Road trip** — plan the drive to the port/airport")
+        parts.append("- **Checklist** — see what's left to do")
+        parts.append("- **Documents** — check passport, visa, vaccine status")
+
+        if trip.ports_of_call:
+            parts.append(f"\n**Ports:** {', '.join(trip.ports_of_call)}")
+        if trip.excursions:
+            parts.append(f"**Excursions:** {len(trip.excursions)} planned")
+
+        return OrchestratorResponse(
+            message="\n".join(parts),
+            needs_input=True,
+        )
+
+    # -- Packing list formatting -------------------------------------------
+
+    def _format_packing_list(
+        self, packing_data: dict[str, Any], trip: Trip
+    ) -> str:
+        """Format a packing data dict into a readable message."""
+        if not packing_data or "categories" not in packing_data:
+            return (
+                f"I'll help you pack for **{trip.destination}**! "
+                "Could you tell me more about what activities you have planned "
+                "so I can tailor the list?"
+            )
+
+        parts = [f"**Packing List for {trip.name}**\n"]
+        total_items = 0
+
+        for cat in packing_data["categories"]:
+            cat_name = cat.get("name", "Miscellaneous")
+            items = cat.get("items", [])
+            if not items:
+                continue
+            parts.append(f"**{cat_name}:**")
+            for item in items:
+                name = item.get("item", "?")
+                qty = item.get("quantity", 1)
+                notes = item.get("notes", "")
+                qty_str = f" ×{qty}" if qty > 1 else ""
+                note_str = f" ({notes})" if notes else ""
+                parts.append(f"  ○ {name}{qty_str}{note_str}")
+                total_items += 1
+            parts.append("")
+
+        parts.append(f"*{total_items} items total*")
+
+        tips = packing_data.get("general_tips", [])
+        if tips:
+            parts.append("\n**Tips:**")
+            for tip in tips:
+                parts.append(f"  💡 {tip}")
+
+        return "\n".join(parts)
+
+    def _format_road_trip_plan(
+        self, plan_data: dict[str, Any], trip: Trip
+    ) -> str:
+        """Format a road trip plan into a readable message."""
+        if not plan_data:
+            return (
+                f"Let me help plan the drive to **{trip.destination}**. "
+                "Where will you be starting from?"
+            )
+
+        parts = [f"**Road Trip: {plan_data.get('days', [{}])[0].get('start', '?')} → {trip.destination}**\n"]
+
+        total_miles = plan_data.get("total_distance_miles", 0)
+        total_hours = plan_data.get("total_driving_hours", 0)
+        if total_miles:
+            parts.append(f"Total: ~{total_miles} miles, ~{total_hours} hours driving\n")
+
+        for day in plan_data.get("days", []):
+            day_num = day.get("day", "?")
+            date = day.get("date", "")
+            start = day.get("start", "?")
+            end = day.get("end", "?")
+            hours = day.get("driving_hours", 0)
+            parts.append(f"**Day {day_num}** ({date}): {start} → {end} ({hours}h)")
+            for stop in day.get("stops", []):
+                stop_type = stop.get("type", "")
+                name = stop.get("name", "?")
+                loc = stop.get("location", "")
+                icon = {"hotel": "🏨", "food": "🍽️", "gas": "⛽", "rest": "🅿️", "attraction": "🎯"}.get(stop_type, "📍")
+                parts.append(f"  {icon} {name} ({loc})")
+            parts.append("")
+
+        hotels = plan_data.get("hotel_suggestions", [])
+        if hotels:
+            parts.append("**Hotel suggestions:**")
+            for h in hotels:
+                parts.append(f"  🏨 {h.get('name', '?')} — {h.get('type', '?')} (Night {h.get('night', '?')})")
+
+        return "\n".join(parts)
 
     # -- Helpers ------------------------------------------------------------
 
