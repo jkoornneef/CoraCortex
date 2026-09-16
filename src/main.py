@@ -581,7 +581,16 @@ class PersonalAssistant:
                 logger.info("Web search requested but disabled in config")
 
         # 5. Generate response
-        if action_plan.relevant_skills:
+        # Only route to tool-aware synthesis when the user wants to DO
+        # something (action/both).  For pure questions, always use the
+        # standard synthesis path — the code orchestrates searches, not
+        # the LLM.
+        from src.core.contracts import IntentType
+        needs_tools = (
+            action_plan.relevant_skills
+            and action_plan.intent in (IntentType.ACTION, IntentType.BOTH)
+        )
+        if needs_tools:
             # Tool-aware synthesis — LLM can invoke skills
             skill_schemas = self.registry.skill_registry.schemas_for(
                 list(action_plan.relevant_skills)

@@ -66,6 +66,16 @@ models:
     tools:
       enabled: false
 
+  # Tool-aware synthesis — used when the LLM needs to call skill tools
+  # during response generation (intent=action or both).  Defaults to the
+  # analysis model if not configured.
+  tools:
+    provider: "ollama"
+    model: "mistral"
+    tier: "standard"
+    tools:
+      enabled: true
+
   vision:
     provider: "google"
     model: "vision-api"

@@ -320,7 +320,10 @@ class ResponseGenerator:
         -------
         The final answer text from the LLM.
         """
-        llm = self._synthesis_model(execution_plan)
+        # Tool-aware synthesis uses the dedicated tools route
+        # (typically the analysis model which has tools enabled).
+        tools_route = self.model_router.get_tools_route()
+        llm = self.model_router._model(tools_route)
         context = self._format_context(search_results)
         conversation = self._format_history(history)
         tool_list = "\n".join(

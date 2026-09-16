@@ -500,6 +500,7 @@ class AppConfig:
             model_routes={
                 "analysis": route("analysis", "intent_detection"),
                 "synthesis": route("synthesis", "summarization", "entity_extraction"),
+                "tools": route("tools"),
                 "vision": route("vision", "ocr"),
                 "speech": route("speech"),
                 "video": route("video"),

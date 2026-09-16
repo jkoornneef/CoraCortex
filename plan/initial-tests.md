@@ -65,24 +65,29 @@ The source registry is persisted in `data/knowledge_sources.json` across restart
 
 2. Enter the following prompt:
    ```
-   When did we visit Aruba?
+   What are the key attractions in Aruba?
    ```
 
 3. Wait for the response.
 
 ### Verification
 
-- [ ] Response mentions Aruba vacation details from the travel-aruba.md file
-- [ ] Response includes cited sources (e.g., `[7:2]` or similar evidence IDs)
-- [ ] Terminal output shows "intent analysis" and "retrieved result counts"
+- [ ] Response mentions specific Aruba attractions from the document (Eagle Beach, Arikok National Park, Oranjestad, Flamingo Beach)
+- [ ] Response includes a citation marker (e.g., `[1:0]` or similar evidence ID)
+- [ ] Terminal shows `Found 1 documents and 0 wiki pages`
+- [ ] Terminal shows `ActionPlan: intent=question` (no tool errors)
 - [ ] No error messages in terminal
 
 ### Expected Response
 
 The response should reference information from `samples/travel-aruba.md`, such as:
-- Aruba is a Caribbean island
-- Key attractions (Eagle Beach, Arikok National Park, etc.)
-- Travel tips (best time to visit, currency, etc.)
+- Eagle Beach — rated among world's best beaches
+- Arikok National Park — covers 20% of the island
+- Oranjestad — Dutch colonial architecture
+- Flamingo Beach — famous resident flamingos
+- Travel tips: best time Dec–Apr, USD accepted, English widely spoken
+
+> **Note:** The classifier may choose `search=hybrid` (document + web). If the `duckduckgo-search` package is not installed, web search returns 0 results — this is harmless and the document answer still comes through. To suppress web search warnings, install the package: `pip install duckduckgo-search`.
 
 ---
 
