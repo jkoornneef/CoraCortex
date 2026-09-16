@@ -39,7 +39,8 @@ class ResponseGenerator:
     def generate(self, query: str, search_results: list,
                  search_type: str, history: list[dict[str, str]] | None = None,
                  execution_plan: ExecutionPlan | None = None,
-                 web_results: Optional[List] = None) -> str:
+                 web_results: Optional[List] = None,
+                 suggest_web_search: bool = False) -> str:
         """
         Route query based on search_type.
         Use STANDARD or SIMPLE model to reason over results.
@@ -49,7 +50,11 @@ class ResponseGenerator:
             return self._handle_web_search(query, web_results, history, execution_plan)
         
         elif search_type == "document_search":
-            return self._handle_document_search(query, search_results, history, execution_plan)
+            answer = self._handle_document_search(query, search_results, history, execution_plan)
+            # RAG-first: offer web search when personal results are light
+            if suggest_web_search and len(search_results) < 2:
+                answer += "\n\n*I can also search the web for more information if you'd like.*"
+            return answer
         
         elif search_type == "hybrid":
             return self._handle_hybrid_search(query, search_results, web_results=web_results, history=history, execution_plan=execution_plan)

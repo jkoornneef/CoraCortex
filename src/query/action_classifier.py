@@ -115,6 +115,7 @@ Determine:
 2. Which skills, if any, are relevant?
 3. Should the assistant search personal documents, the web, both, or neither?
 4. Which skills can provide context (read-only info) for this query?
+5. Could a web search enhance or extend the answer? (suggest_web_search)
 
 Respond with JSON only:
 {{
@@ -122,17 +123,42 @@ Respond with JSON only:
     "search_type": "document_search | web_search | hybrid | none",
     "relevant_skills": ["skill_name", ...],
     "context_sources": ["skill_name", ...],
+    "suggest_web_search": true | false,
     "reasoning": "brief explanation",
     "keywords_to_search": ["keyword1", ...]
 }}
 
-Rules:
-- "What do I have tomorrow?" → intent=question, context_sources=["calendar_ops", "todo_ops"], search_type=document_search
+SEARCH TYPE RULES (RAG-first approach):
+- ALWAYS default to document_search for personal questions.
+- Only use web_search for clearly public/current information (weather, news, stock prices).
+- Use hybrid ONLY when the query is about public knowledge AND personal context together.
+- The system will offer web search as a follow-up when RAG results are light.
+
+EXAMPLES — Personal questions (document_search ONLY):
+- "When did we visit Aruba?" → document_search (personal history is in RAG)
+- "What did we do in Aruba?" → document_search (personal experience)
+- "What did I buy at Costco?" → document_search (personal receipts/notes)
+- "What's in my notes about the kitchen renovation?" → document_search
+- "Summarize our meeting with Bob" → document_search
+- "What flights did I book?" → document_search
+
+EXAMPLES — Public/current information (web_search):
+- "What's the weather?" → web_search
+- "What's the capital of France?" → web_search
+- "What time does the store close?" → web_search
+- "Latest news about AI?" → web_search
+
+EXAMPLES — Hybrid (personal + public):
+- "What should I pack for Aruba?" → hybrid (personal trip info + weather/packing advice)
+- "Is my flight on time?" → hybrid (personal booking + airline status)
+
+EXAMPLES — Context providers:
+- "What do I have tomorrow?" → context_sources=["calendar_ops", "todo_ops"], search_type=document_search
 - "I have a haircut tomorrow at 2pm" → intent=action, relevant_skills=["calendar_ops"], search_type=none
 - "I need to get a haircut soon" → intent=action, relevant_skills=["todo_ops"], search_type=none
-- "What's the weather?" → intent=question, search_type=web_search
-- "When is my next dentist appointment and can you book a follow-up?" → intent=both, relevant_skills=["calendar_ops", "todo_ops"]
-- Always include context_sources for calendar_ops/todo_ops when the query relates to schedule, tasks, or time
+
+suggest_web_search: Set to true when web results could ENHANCE the answer but are not required.
+For example: "What can we do in Aruba?" → document_search (personal preferences), suggest_web_search=true (could suggest activities).
 """
         response = llm.generate(prompt)
 
@@ -200,6 +226,7 @@ Rules:
             search_type=search_type,
             relevant_skills=relevant,
             context_sources=context,
+            suggest_web_search=bool(result.get("suggest_web_search", False)),
             reasoning=reasoning,
             keywords_to_search=keywords,
             activate_orchestrator=activate_orch,

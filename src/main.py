@@ -560,25 +560,53 @@ class PersonalAssistant:
                         })
                     print(f"Context from {ctx_name}: {len(ctx_evidence)} items")
 
-        # 3. RAG / Wiki search
+        # 3. RAG / Wiki search (ALWAYS search personal sources first)
         search_results: list[dict] = list(all_evidence)
-        if action_plan.search_type in ("document_search", "hybrid"):
+        rag_count = 0
+        wiki_count = 0
+        if action_plan.search_type in ("document_search", "hybrid", "web_search"):
+            # Always search RAG/wiki for personal context, even for web queries
             evidence = self.rag_search.search_with_wiki(
                 query=query, top_k=10, wiki_store=self.wiki_store,
             )
             search_results += evidence.rag + evidence.wiki
-            print(f"Found {len(evidence.rag)} documents and {len(evidence.wiki)} wiki pages")
+            rag_count = len(evidence.rag)
+            wiki_count = len(evidence.wiki)
+            print(f"Found {rag_count} documents and {wiki_count} wiki pages")
 
-        # 4. Web search if needed
+        # 4. Determine if web search is needed
+        # RAG-first: search personal sources, then decide about web
         web_results = None
-        if action_plan.search_type in ("web_search", "hybrid"):
+        rag_is_light = (rag_count + wiki_count) < 2  # fewer than 2 results = light
+        aggressive_web = getattr(self.config, "web_search", None)
+        aggressive_web = getattr(aggressive_web, "aggressive", False) if aggressive_web else False
+
+        if action_plan.search_type == "web_search":
+            # Classifier determined this is a public info query — search web
             if self.web_search.enabled:
                 web_response = self.web_search.execute(query)
                 web_results = web_response.results
                 logger.info("Web search returned %d results", len(web_results))
                 print(f"Web search returned {len(web_results)} results")
+        elif action_plan.search_type == "hybrid":
+            # Hybrid: search both, web enhances personal
+            if self.web_search.enabled:
+                web_response = self.web_search.execute(query)
+                web_results = web_response.results
+                logger.info("Web search returned %d results", len(web_results))
+                print(f"Web search returned {len(web_results)} results")
+        elif rag_is_light and action_plan.suggest_web_search:
+            # RAG-first: personal results are light but web could help
+            if aggressive_web and self.web_search.enabled:
+                # Aggressive mode: auto-search web
+                print("RAG results light, searching web (aggressive mode)")
+                web_response = self.web_search.execute(query)
+                web_results = web_response.results
+                logger.info("Web search returned %d results", len(web_results))
+                print(f"Web search returned {len(web_results)} results")
             else:
-                logger.info("Web search requested but disabled in config")
+                # Conservative mode: note that web search is available
+                print("RAG results light; web search available as follow-up")
 
         # 5. Generate response
         # Only route to tool-aware synthesis when the user wants to DO
@@ -632,6 +660,7 @@ class PersonalAssistant:
                 history=history or [],
                 execution_plan=exec_plan,
                 web_results=web_results,
+                suggest_web_search=action_plan.suggest_web_search,
             )
 
         self.last_grounded_interaction = {

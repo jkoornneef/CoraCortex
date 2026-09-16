@@ -39,7 +39,7 @@ The source registry is persisted in `data/knowledge_sources.json` across restart
 
 ## Test 1: RAG Ingestion with Single File
 
-**Goal**: Verify that adding a single file to the knowledge base and querying it works correctly.
+**Goal**: Verify that adding a single file to the knowledge base and querying it works correctly. Uses the RAG-first approach — personal sources are always searched before web.
 
 ### Setup
 
@@ -76,6 +76,7 @@ The source registry is persisted in `data/knowledge_sources.json` across restart
 - [ ] Response includes a citation marker (e.g., `[1:0]` or similar evidence ID)
 - [ ] Terminal shows `Found 1 documents and 0 wiki pages`
 - [ ] Terminal shows `ActionPlan: intent=question` (no tool errors)
+- [ ] If RAG results are light, response includes: "*I can also search the web for more information if you'd like.*"
 - [ ] No error messages in terminal
 
 ### Expected Response
@@ -345,7 +346,7 @@ The response should reference information from `samples/travel-aruba.md`, such a
 
 ## Test 7: Web Search Integration
 
-**Goal**: Verify that web search is invoked when needed.
+**Goal**: Verify that web search is invoked when needed, and that the RAG-first approach works correctly.
 
 ### Test Actions
 
@@ -360,9 +361,25 @@ The response should reference information from `samples/travel-aruba.md`, such a
 
 ### Verification
 
-- [ ] Terminal shows web search tool invocation
+- [ ] Terminal shows `ActionPlan: intent=question search=web_search` (or `hybrid`)
+- [ ] Terminal shows web search results
 - [ ] Response includes current weather information
 - [ ] Response cites web search results if applicable
+
+### RAG-First Test
+
+1. Ask a personal question that might have light RAG results:
+   ```
+   What did we discuss about the kitchen renovation?
+   ```
+
+2. If RAG results are light, verify:
+   - [ ] Response includes: "*I can also search the web for more information if you'd like.*"
+   - [ ] Terminal shows `RAG results light; web search available as follow-up`
+
+3. If you have `aggressive: true` in config, verify:
+   - [ ] Terminal shows `RAG results light, searching web (aggressive mode)`
+   - [ ] Web search is automatically performed
 
 ---
 
@@ -827,6 +844,15 @@ The response should reference information from `samples/travel-aruba.md`, such a
    - Check port configuration in `config/app.yaml`
    - Verify no other service is using the port
    - Check firewall settings
+
+6. **Web search not working**:
+   - Verify `duckduckgo-search` is installed in the venv: `.venv\Scripts\pip.exe install duckduckgo-search`
+   - Check `skills.web_search.enabled: true` in config
+   - For aggressive mode: set `skills.web_search.aggressive: true` in config
+
+7. **RAG results light but no web search offer**:
+   - Verify `suggest_web_search: true` in the ActionPlan (check terminal logs)
+   - Check that the classifier is returning `suggest_web_search: true` for the query
 
 ### Log Files
 

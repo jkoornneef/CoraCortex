@@ -223,6 +223,7 @@ class ActionPlan:
     search_type: str                     # "document_search" | "web_search" | "hybrid" | "none"
     relevant_skills: tuple[str, ...] = ()    # skill names to pass as tools
     context_sources: tuple[str, ...] = ()    # context providers to query
+    suggest_web_search: bool = False      # True when web could enhance the answer
     reasoning: str = ""
     keywords_to_search: tuple[str, ...] = ()
     activate_orchestrator: str | None = None  # orchestrator name to activate

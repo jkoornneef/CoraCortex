@@ -150,6 +150,7 @@ class WebSearchConfig:
     locale_aware: bool = True
     max_results: int = 5
     timeout: int = 10
+    aggressive: bool = False    # True = auto-search web when RAG results are light
 
     def __post_init__(self):
         if self.engines is None:
@@ -512,6 +513,7 @@ class AppConfig:
                 locale_aware=web_search_data.get("locale_aware", True),
                 max_results=web_search_data.get("max_results", 5),
                 timeout=web_search_data.get("timeout", 10),
+                aggressive=web_search_data.get("aggressive", False),
             ),
             web_server=WebServerConfig(
                 host=web_server_data.get("host", "127.0.0.1"),
