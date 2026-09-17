@@ -6,10 +6,23 @@ This document provides a step-by-step manual testing guide for verifying all maj
 
 ## How the Knowledge Base Tab Works
 
-The `kb/` directory is **created automatically** on first run and **auto-registered** as a `mixed` source. It appears in the **Registered folders** table and **Managed folder** dropdown immediately.
+Directories are **not** auto-created or auto-registered. You register folders explicitly via the Knowledge Base tab.
 
-- **To index it:** select `kb` in the Managed folder dropdown and click **Refresh** (or **Force Refresh**).
-- **To add other directories:** type the path in the **Folder** textbox, pick a source type, and click **Add and Index**.
+- **To add a folder:** type the path in the **Folder** textbox, pick a **Source Type**, and click **Add and Index**.
+- **To re-index:** select the folder in the **Managed folder** dropdown and click **Refresh** or **Force Refresh**.
+- **Overlap rules:** You cannot add a sub-folder of an already-registered dir, or a parent of one. The add action will fail with an error.
+
+### Source Types
+
+| Type | Use for |
+|------|--------|
+| `mixed` | General documents (Markdown, HTML, PDF, text) |
+| `photo_album` | Photo directories — routes to Photo Album plugin (EXIF, companion .txt descriptions, context.md) |
+| `music_collection` | Audio directories — routes to Music plugin (ID3/FLAC tags, folder hierarchy) |
+| `onenote` | OneNote Markdown exports |
+| `obsidian` | Obsidian vault directories |
+| `google_docs` | Google Docs exports |
+| `pdf` | PDF-only directories |
 
 The source registry is persisted in `data/knowledge_sources.json` across restarts.
 
@@ -43,20 +56,20 @@ The source registry is persisted in `data/knowledge_sources.json` across restart
 
 ### Setup
 
-1. Copy a single test file to the `kb/` folder:
+1. Create a `kb/` folder and copy a test file into it:
    ```bash
+   mkdir kb
    copy samples\travel-aruba.md kb\
    ```
 
 2. Open the Gradio interface at `http://127.0.0.1:7860` and navigate to the **Knowledge Base** tab.
 
-3. The `kb` folder should already appear in the **Registered folders** table (auto-registered on startup as `mixed`).
+3. In the **Folder** textbox, type: `./kb`
+4. In the **Source Type** dropdown, select `mixed`
+5. Click **Add and Index**
 
-4. Select `kb` in the **Managed folder** dropdown and click **Force Refresh** to index the new file.
-
-5. Wait for ingestion to complete. Check terminal output for:
-   - "Processing..." messages
-   - "Ingestion complete" or similar success message
+6. Wait for ingestion to complete. Check terminal output for:
+   - `✓ Processed travel-aruba.md into N chunks`
    - No error messages
 
 ### Test Actions
@@ -88,36 +101,42 @@ The response should reference information from `samples/travel-aruba.md`, such a
 - Flamingo Beach — famous resident flamingos
 - Travel tips: best time Dec–Apr, USD accepted, English widely spoken
 
-> **Note:** The classifier may choose `search=hybrid` (document + web). If the `duckduckgo-search` package is not installed, web search returns 0 results — this is harmless and the document answer still comes through. To suppress web search warnings, install the package: `pip install duckduckgo-search`.
+> **Note:** With the RAG-first approach, personal questions like this should get `search_type=document_search`. If the classifier chooses `hybrid`, web search runs but won't affect the RAG answer. Web search uses the `ddgs` package (installed in the venv).
 
 ---
 
-## Test 2: Image Ingestion and Search
+## Test 2: Image Ingestion and Search (Photo Album Plugin)
 
-**Goal**: Verify that image files are ingested and searchable via the Photo Album plugin.
+**Goal**: Verify that image files are ingested via the Photo Album plugin with EXIF extraction, companion descriptions, and context files.
 
 ### Setup
 
-1. Create a test images directory:
+1. Use the sample photos directory (already has images + context + companion descriptions):
    ```bash
-   mkdir kb\test-photos
+   dir samples\test-photos
    ```
+   Should contain:
+   - `photo_butterfly.jpg` — butterfly photo
+   - `photo_landscape.jpg` — landscape photo
+   - `Sunset-Filter - P4214310.JPG` — sunset photo
+   - `Sunset-Filter - P4214310.txt` — companion description for the sunset
+   - `context.txt` — folder-level context ("Photos from summer and winter vacations")
 
-2. Copy sample images to the directory (you'll need to provide your own images):
-   - Copy 2-3 JPG/PNG images to `kb\test-photos\`
-   - Example: `photo_butterfly.jpg`, `photo_landscape.png`
-
-3. (Optional) Add context files:
-   ```bash
-   echo "Photos from summer vacation" > kb\test-photos\context.md
-   ```
-
-4. Register and ingest the directory via the **Knowledge Base** tab:
-   - In the **Folder** textbox, type: `./kb/test-photos`
-   - In the **Source Type** dropdown, select `local`
+2. Register via the **Knowledge Base** tab:
+   - In the **Folder** textbox, type: `./samples/test-photos`
+   - In the **Source Type** dropdown, select **`photo_album`**
    - Click **Add and Index**
 
-> **Note:** Only `kb/` itself is auto-registered. Subdirectories like `test-photos` must be added manually.
+3. Verify terminal output:
+   - `✓ Processed photo_butterfly.jpg (via photo_album)`
+   - `✓ Processed photo_landscape.jpg (via photo_album)`
+   - `✓ Processed Sunset-Filter - P4214310.JPG (via photo_album)`
+   - `✓ Processed context.txt` (generic extraction — falls through to mixed)
+   - `✓ Processed Sunset-Filter - P4214310.txt` (generic extraction)
+
+> **Note:** The Photo Album plugin only processes image files (jpg, png, tiff). Non-image files (context.txt, companion .txt) fall through to generic text extraction automatically.
+
+> **Companion .txt behavior:** If a companion description exists (e.g. `P4214310.txt`), the plugin uses it instead of calling the LLM vision model — even when `describe_images=true` in config.
 
 ### Test Actions
 
@@ -132,43 +151,42 @@ The response should reference information from `samples/travel-aruba.md`, such a
 
 ### Verification
 
-- [ ] Response describes the images in the folder
-- [ ] If images contain recognizable objects, the response mentions them
-- [ ] If context.md exists, the response incorporates that context
-- [ ] Terminal shows photo plugin processing messages
+- [ ] Response mentions images from the folder (butterfly, landscape, sunset)
+- [ ] Response mentions the folder context ("Photos from summer and winter vacations")
+- [ ] If companion .txt exists (sunset), its description appears in the response
+- [ ] Terminal shows `(via photo_album)` for image files
+- [ ] No error messages in terminal
 
 ### Alternative Test (if vision model configured)
 
-1. Ask a more specific question:
-   ```
-   Describe the butterfly image in the test-photos folder.
-   ```
-
-2. Verify the response includes visual description details.
+1. Remove the companion .txt for one photo, then Force Refresh
+2. Ask: `Describe the butterfly image in the test-photos folder.`
+3. Verify the LLM vision model generates a description (check terminal for vision call)
 
 ---
 
-## Test 3: Music Ingestion and Search
+## Test 3: Music Ingestion and Search (Music Collection Plugin)
 
-**Goal**: Verify that audio files are ingested and searchable via the Music plugin.
+**Goal**: Verify that audio files are ingested via the Music plugin with tag extraction and folder hierarchy metadata.
 
 ### Setup
 
-1. Create a test music directory:
+1. Create a test music directory and add audio files:
    ```bash
    mkdir kb\test-music
    ```
+   Copy 2-3 MP3/FLAC files with proper ID3 tags (title, artist, album).
 
-2. Copy sample audio files to the directory:
-   - Copy 2-3 MP3/FLAC files to `kb\test-music\`
-   - Ensure files have proper ID3 tags (title, artist, album)
-
-3. Register and ingest the directory via the **Knowledge Base** tab:
+2. Register via the **Knowledge Base** tab:
    - In the **Folder** textbox, type: `./kb/test-music`
-   - In the **Source Type** dropdown, select `local`
+   - In the **Source Type** dropdown, select **`music_collection`**
    - Click **Add and Index**
 
-> **Note:** Only `kb/` itself is auto-registered. Subdirectories like `test-music` must be added manually.
+3. Verify terminal output:
+   - `✓ Processed song.mp3 (via music)` for each audio file
+   - Music plugin extracts ID3 tags, path metadata, and detects tag/path mismatches
+
+> **Note:** The Music plugin only processes audio files (mp3, flac, m4a, aac, ogg, wma). Other files fall through to generic extraction.
 
 ### Test Actions
 
@@ -770,12 +788,15 @@ The response should reference information from `samples/travel-aruba.md`, such a
 
 ### Setup
 
-1. Ensure the Aruba travel file is in `kb/`:
+1. Create `kb/` and add the Aruba travel file:
    ```bash
+   mkdir kb
    copy samples\travel-aruba.md kb\
    ```
 
-2. Ingest the file.
+2. Register `kb/` in the Knowledge Base tab (source type: `mixed`) and click **Add and Index**.
+
+3. Verify ingestion: `✓ Processed travel-aruba.md into N chunks`
 
 ### Test Actions
 
@@ -831,9 +852,10 @@ The response should reference information from `samples/travel-aruba.md`, such a
    - Check terminal for error messages
 
 3. **Tool calls not working**:
-   - Verify `tools.enabled: true` in model config
+   - Verify `tools.enabled: true` in model config for the `tools` route
    - Check `plugins.json` for tool restrictions
    - Ensure skill plugins are registered
+   - Intent must be `action` or `both` for tools to be invoked (not `question`)
 
 4. **Wiki not updating**:
    - Verify `auto_wiki_write: true` or `wiki.auto_promote.enabled: true`
@@ -846,13 +868,23 @@ The response should reference information from `samples/travel-aruba.md`, such a
    - Check firewall settings
 
 6. **Web search not working**:
-   - Verify `duckduckgo-search` is installed in the venv: `.venv\Scripts\pip.exe install duckduckgo-search`
+   - Verify `ddgs` is installed in the venv: `.venv\Scripts\pip.exe install ddgs`
    - Check `skills.web_search.enabled: true` in config
    - For aggressive mode: set `skills.web_search.aggressive: true` in config
 
 7. **RAG results light but no web search offer**:
    - Verify `suggest_web_search: true` in the ActionPlan (check terminal logs)
    - Check that the classifier is returning `suggest_web_search: true` for the query
+
+8. **Cannot add folder — overlap error**:
+   - You cannot add a sub-folder of an already-registered dir (e.g. `kb/test-photos` when `kb` is registered)
+   - You cannot add a parent of an already-registered dir (e.g. `kb` when `kb/test-photos` is registered)
+   - Remove the conflicting entry first, then add the one you want
+
+9. **Photo/Music plugin not processing files**:
+   - Verify you selected the correct source type (`photo_album` or `music_collection`)
+   - Non-matching files (e.g. .txt in a photo directory) are processed via generic extraction — this is expected
+   - Check terminal for `(via photo_album)` or `(via music)` in the output
 
 ### Log Files
 

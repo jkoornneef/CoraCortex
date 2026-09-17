@@ -31,6 +31,13 @@ class GenericDocumentProcessor:
         self.doc_db = DocumentDB(config.metadata_db_path)
         self.vector_db = None  # Chroma, initialized separately
         self.plugin_registry = plugin_registry
+        # Mapping from KB source_type to plugin_id in the registry.
+        # When a source_type has a plugin, files are routed through
+        # the plugin's load_document() instead of generic text extraction.
+        self._source_type_plugins: dict[str, str] = {
+            "photo_album": "photo_album",
+            "music_collection": "music",
+        }
 
     def close(self) -> None:
         """Release resources owned by the processor."""
@@ -87,10 +94,13 @@ class GenericDocumentProcessor:
         force_refresh: bool = False,
     ) -> dict[str, list[str]]:
         """
-        Recursively process directory
-        
-        source_type: "onenote" | "obsidian" | "google_docs" | "pdf" | "mixed"
-        (stored as metadata for context)
+        Recursively process a directory.
+
+        source_type: "mixed" | "onenote" | "obsidian" | "google_docs" |
+                     "pdf" | "photo_album" | "music_collection"
+
+        Overlap validation is handled by the caller (add_knowledge_source)
+        so overlapping directories are never registered in the first place.
         """
         result = {"new": [], "changed": [], "unchanged": [], "deleted": [], "skipped": []}
         discovered: set[str] = set()
@@ -119,16 +129,34 @@ class GenericDocumentProcessor:
         return result
     
     def process_file(self, file_path: Path, source_type: str, force_refresh: bool = False):
-        """Process a single file"""
+        """Process a single file.
 
+        If a plugin is registered for *source_type*, the file is routed
+        through the plugin's ``load_document()`` which handles EXIF, tags,
+        companion descriptions, etc.  Otherwise generic text extraction is
+        used.
+        """
         if self.vector_db is None:
             raise RuntimeError("vector_db must be assigned before processing documents")
-        
+
+        # ── Plugin routing ──────────────────────────────────────────────
+        plugin_id = self._source_type_plugins.get(source_type)
+        if plugin_id and self.plugin_registry is not None:
+            plugin = self.plugin_registry.get_plugin(plugin_id)
+            if plugin is not None and plugin.validate_config():
+                return self._process_with_plugin(file_path, plugin, plugin_id, force_refresh)
+
+        return self._process_generic(file_path, source_type, force_refresh)
+
+    def _process_generic(self, file_path: Path, source_type: str, force_refresh: bool) -> str:
+        """Generic text extraction — fallback when no plugin handles the file."""
         # 1. Extract text based on file type
         raw_text = self._extract_text(file_path)
-        if not raw_text or len(raw_text.strip()) < 50:
+        # context.md/context.txt are small metadata files — always index them
+        is_context_file = file_path.name.lower() in ("context.md", "context.txt")
+        if not raw_text or (len(raw_text.strip()) < 50 and not is_context_file):
             print(f"Skipping (too short): {file_path}")
-            return
+            return "skipped"
         
         # 2. Basic cleaning (remove excessive whitespace, etc.)
         cleaned_text = self._clean_text(raw_text)
@@ -137,6 +165,10 @@ class GenericDocumentProcessor:
         detected_lang = self._detect_language(cleaned_text[:500])
         
         # 4. Generate file-level metadata
+        try:
+            rel_path = str(file_path.relative_to(self.config.kb_root))
+        except ValueError:
+            rel_path = str(file_path)
         doc_metadata = {
             "file_path": str(file_path),
             "file_name": file_path.name,
@@ -145,7 +177,7 @@ class GenericDocumentProcessor:
             "detected_language": detected_lang,
             "file_hash": hashlib.md5(cleaned_text.encode()).hexdigest(),
             "processed_at": datetime.now().isoformat(),
-            "relative_path": str(file_path.relative_to(self.config.kb_root))
+            "relative_path": rel_path,
         }
 
         existing = self.doc_db.get_document(str(file_path))
@@ -183,6 +215,47 @@ class GenericDocumentProcessor:
             doc_metadata=doc_metadata,
             plugin_metadata=plugin_document.plugin_metadata,
         )
+
+    def _process_with_plugin(
+        self,
+        file_path: Path,
+        plugin: "DocumentPlugin",
+        plugin_id: str,
+        force_refresh: bool,
+    ) -> str:
+        """Process a file through a plugin and store the result.
+
+        Only routes files the plugin actually handles (e.g. images for
+        photo_album, audio for music).  Other files (context.txt, etc.)
+        fall through to generic text extraction.
+        """
+        # Check if the plugin handles this file type
+        if plugin_id == "photo_album":
+            from src.ingestion.photo_metadata import is_image_file
+            if not is_image_file(file_path):
+                return self._process_generic(file_path, "mixed", force_refresh)
+        elif plugin_id == "music":
+            from src.ingestion.audio_tags import get_audio_extension
+            if get_audio_extension(file_path) is None:
+                return self._process_generic(file_path, "mixed", force_refresh)
+
+        plugin_doc = plugin.load_document(file_path)
+
+        # Unchanged check — compare hash
+        file_hash = hashlib.md5(plugin_doc.content.encode()).hexdigest()
+        existing = self.doc_db.get_document(str(file_path))
+        if (
+            not force_refresh
+            and existing
+            and existing["file_hash"] == file_hash
+            and existing.get("plugin_id") == plugin_id
+            and self._has_vector_document(existing["id"])
+        ):
+            return "unchanged"
+
+        self._process_plugin_document(plugin_doc, plugin_id)
+        print(f"✓ Processed {file_path.name} (via {plugin_id})")
+        return "changed" if existing else "new"
 
     def _store_document(self, content: str, doc_metadata: dict, plugin_metadata: dict):
         """Replace a document's prior index entries and write its current chunks."""

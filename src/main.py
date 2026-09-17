@@ -66,14 +66,6 @@ class PersonalAssistant:
         self.knowledge_sources = KnowledgeSourceStore(
             config.data_root / "knowledge_sources.json"
         )
-
-        # Auto-register kb_root so it appears in the Knowledge Base tab
-        # without requiring the user to type the path manually.
-        kb_resolved = str(config.kb_root.resolve())
-        if not any(
-            s.directory == kb_resolved for s in self.knowledge_sources.list_sources()
-        ):
-            self.knowledge_sources.add(config.kb_root, "mixed")
         
         # Initialize vector DB
         self.chroma_client = chromadb.PersistentClient(
@@ -887,6 +879,24 @@ class PersonalAssistant:
         if not source_dir.is_dir():
             raise ValueError(f"Directory not found: {directory}")
 
+        # Overlap validation — prevent adding sub-folders or parents of
+        # already-registered directories.
+        existing = self.knowledge_sources.list_sources()
+        for src in existing:
+            other = Path(src.directory).resolve()
+            if source_dir == other:
+                continue  # same directory is fine (re-add / update)
+            if other in source_dir.parents:
+                raise ValueError(
+                    f"Cannot add {source_dir}: it is inside already-registered "
+                    f"folder {other}."
+                )
+            if source_dir in other.parents:
+                raise ValueError(
+                    f"Cannot add {source_dir}: it contains already-registered "
+                    f"folder {other}. Remove {other} first."
+                )
+
         self.knowledge_sources.add(source_dir, source_type)
         result = self.doc_processor.process_directory(
             source_dir,
@@ -907,8 +917,9 @@ class PersonalAssistant:
         if source is None:
             raise ValueError("Select a managed source first.")
 
+        source_dir = Path(source.directory).resolve()
         return self.doc_processor.process_directory(
-            Path(source.directory),
+            source_dir,
             source.source_type,
             force_refresh=force_refresh,
         )
@@ -930,7 +941,7 @@ assistant = PersonalAssistant(config)
 # Process OneNote exports (one-time or batch)
 # assistant.process_kb_directory("./kb/onenote", "onenote")
 
-SOURCE_TYPES = ["onenote", "obsidian", "google_docs", "pdf", "mixed"]
+SOURCE_TYPES = ["mixed", "onenote", "obsidian", "google_docs", "pdf", "photo_album", "music_collection"]
 
 # Source type explanations shown in the Knowledge Base tab.
 SOURCE_TYPE_HELP = {
@@ -956,6 +967,17 @@ SOURCE_TYPE_HELP = {
     "mixed": (
         "**Mixed:** Select a directory containing a combination of supported "
         "document types."
+    ),
+    "photo_album": (
+        "**Photo Album:** Select a directory containing photos (JPG, PNG, TIFF). "
+        "Each photo may have a companion `.txt` description file (e.g. `sunset.jpg` + `sunset.txt`). "
+        "Each directory may include a `context.md` or `context.txt` for folder-level context. "
+        "Uses the Photo Album plugin for EXIF extraction and optional LLM image description."
+    ),
+    "music_collection": (
+        "**Music Collection:** Select a directory containing audio files (MP3, FLAC, AAC, Ogg). "
+        "Extracts ID3/FLAC tags and folder hierarchy metadata. "
+        "Uses the Music plugin with tag extraction and mismatch detection."
     ),
 }
 

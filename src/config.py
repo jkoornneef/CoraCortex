@@ -625,7 +625,6 @@ class AppConfig:
     def ensure_directories(self):
         """Create necessary directories"""
         self.data_root.mkdir(parents=True, exist_ok=True)
-        self.kb_root.mkdir(parents=True, exist_ok=True)
         self.wiki_root.mkdir(parents=True, exist_ok=True)
         self.task_root.mkdir(parents=True, exist_ok=True)
         Path("./config").mkdir(parents=True, exist_ok=True)
