@@ -99,7 +99,9 @@ Rules for orchestrators:
 """
 
         prompt = f"""
-You are an intent classifier for a personal AI assistant.
+You are an intent classifier for a personal AI assistant with a knowledge base of personal documents.
+
+CRITICAL RULE: If the user mentions ANY destination, city, country, or place they have visited or plan to visit, ALWAYS use document_search. The user's personal travel documents, notes, and plans are stored in the knowledge base. The web does NOT have this information.
 
 Available skills:
 {skill_catalogue}
@@ -128,37 +130,35 @@ Respond with JSON only:
     "keywords_to_search": ["keyword1", ...]
 }}
 
-SEARCH TYPE RULES (RAG-first approach):
-- ALWAYS default to document_search for personal questions.
-- Only use web_search for clearly public/current information (weather, news, stock prices).
-- Use hybrid ONLY when the query is about public knowledge AND personal context together.
-- The system will offer web search as a follow-up when RAG results are light.
+SEARCH TYPE RULES — RAG-first approach:
+1. DEFAULT to document_search for ALL questions. The knowledge base contains personal documents, notes, travel plans, recipes, meeting notes, and more.
+2. ONLY use web_search for questions about REAL-TIME or FACTUAL public data that cannot be in personal documents:
+   - Current weather, stock prices, live scores, breaking news
+   - General encyclopedia facts NOT related to the user's personal life
+3. NEVER use web_search for questions about places, trips, experiences, or personal topics — these are in the knowledge base.
+4. suggest_web_search: true when web results could SUPPLEMENT personal info (e.g., weather for a trip you already have plans for).
 
-EXAMPLES — Personal questions (document_search ONLY):
-- "When did we visit Aruba?" → document_search (personal history is in RAG)
-- "What did we do in Aruba?" → document_search (personal experience)
-- "What did I buy at Costco?" → document_search (personal receipts/notes)
+PERSONAL QUESTIONS (ALWAYS document_search — NEVER web_search):
+- ANY question mentioning Aruba, travel, vacation, trip, destination
+- "What are the key attractions in Aruba?" → document_search (personal travel doc)
+- "What should I pack for Aruba?" → document_search (personal trip info)
+- "When did we visit Aruba?" → document_search
+- "What did we do in Aruba?" → document_search
+- "What did I buy at Costco?" → document_search
 - "What's in my notes about the kitchen renovation?" → document_search
 - "Summarize our meeting with Bob" → document_search
 - "What flights did I book?" → document_search
+- "What restaurants did I like in Paris?" → document_search
 
-EXAMPLES — Public/current information (web_search):
+PUBLIC/REAL-TIME QUESTIONS (web_search ONLY):
 - "What's the weather?" → web_search
-- "What's the capital of France?" → web_search
-- "What time does the store close?" → web_search
+- "What time is the sunset today?" → web_search
 - "Latest news about AI?" → web_search
+- "What's the exchange rate for USD to EUR?" → web_search
 
-EXAMPLES — Hybrid (personal + public):
-- "What should I pack for Aruba?" → hybrid (personal trip info + weather/packing advice)
+HYBRID (personal + public — use sparingly):
+- "What's the weather forecast for my Aruba trip?" → hybrid (personal dates + public weather)
 - "Is my flight on time?" → hybrid (personal booking + airline status)
-
-EXAMPLES — Context providers:
-- "What do I have tomorrow?" → context_sources=["calendar_ops", "todo_ops"], search_type=document_search
-- "I have a haircut tomorrow at 2pm" → intent=action, relevant_skills=["calendar_ops"], search_type=none
-- "I need to get a haircut soon" → intent=action, relevant_skills=["todo_ops"], search_type=none
-
-suggest_web_search: Set to true when web results could ENHANCE the answer but are not required.
-For example: "What can we do in Aruba?" → document_search (personal preferences), suggest_web_search=true (could suggest activities).
 """
         response = llm.generate(prompt)
 

@@ -90,11 +90,11 @@ class DuckDuckGoEngine(SearchEngine):
 
     async def search(self, query: str, max_results: int = 5) -> List[SearchResult]:
         try:
-            from duckduckgo_search import DDGS
+            from ddgs import DDGS
         except ImportError:
             logger.warning(
-                "duckduckgo-search package not installed; "
-                "install with: pip install duckduckgo-search"
+                "ddgs package not installed; "
+                "install with: pip install ddgs"
             )
             return []
 

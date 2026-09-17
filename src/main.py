@@ -581,31 +581,31 @@ class PersonalAssistant:
         aggressive_web = getattr(self.config, "web_search", None)
         aggressive_web = getattr(aggressive_web, "aggressive", False) if aggressive_web else False
 
+        def _safe_web_search(query: str):
+            """Execute web search with error handling — never crash the request."""
+            try:
+                if not self.web_search.enabled:
+                    return None
+                web_response = self.web_search.execute(query)
+                results = web_response.results
+                logger.info("Web search returned %d results", len(results))
+                print(f"Web search returned {len(results)} results")
+                return results
+            except Exception as exc:
+                logger.warning("Web search failed: %s", exc)
+                print(f"Web search failed: {exc}")
+                return None
+
         if action_plan.search_type == "web_search":
-            # Classifier determined this is a public info query — search web
-            if self.web_search.enabled:
-                web_response = self.web_search.execute(query)
-                web_results = web_response.results
-                logger.info("Web search returned %d results", len(web_results))
-                print(f"Web search returned {len(web_results)} results")
+            web_results = _safe_web_search(query)
         elif action_plan.search_type == "hybrid":
-            # Hybrid: search both, web enhances personal
-            if self.web_search.enabled:
-                web_response = self.web_search.execute(query)
-                web_results = web_response.results
-                logger.info("Web search returned %d results", len(web_results))
-                print(f"Web search returned {len(web_results)} results")
+            web_results = _safe_web_search(query)
         elif rag_is_light and action_plan.suggest_web_search:
             # RAG-first: personal results are light but web could help
-            if aggressive_web and self.web_search.enabled:
-                # Aggressive mode: auto-search web
+            if aggressive_web:
                 print("RAG results light, searching web (aggressive mode)")
-                web_response = self.web_search.execute(query)
-                web_results = web_response.results
-                logger.info("Web search returned %d results", len(web_results))
-                print(f"Web search returned {len(web_results)} results")
+                web_results = _safe_web_search(query)
             else:
-                # Conservative mode: note that web search is available
                 print("RAG results light; web search available as follow-up")
 
         # 5. Generate response
