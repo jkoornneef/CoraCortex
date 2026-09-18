@@ -157,6 +157,12 @@ class WebSearchConfig:
             self.engines = {"duckduckgo": {}}
 
 @dataclass
+class SearchConfig:
+    """Configuration for RAG vector search."""
+    top_k: int = 10
+    min_score: float = 0.5  # ChromaDB cosine distance threshold
+
+@dataclass
 class WebServerConfig:
     """Configuration for the HTTP web server."""
     host: str = "127.0.0.1"
@@ -336,6 +342,7 @@ class AppConfig:
     locale: LocaleConfig = None
     model_routes: dict[str, ModelRoute] = None
     web_search: WebSearchConfig = None
+    search: SearchConfig = None
     web_server: WebServerConfig = None
     data_retention: DataRetentionConfig = None
     email: EmailConfig = None
@@ -362,6 +369,8 @@ class AppConfig:
             }
         if self.web_search is None:
             self.web_search = WebSearchConfig()
+        if self.search is None:
+            self.search = SearchConfig()
         if self.web_server is None:
             self.web_server = WebServerConfig()
         if self.data_retention is None:
@@ -514,6 +523,10 @@ class AppConfig:
                 max_results=web_search_data.get("max_results", 5),
                 timeout=web_search_data.get("timeout", 10),
                 aggressive=web_search_data.get("aggressive", False),
+            ),
+            search=SearchConfig(
+                top_k=data.get("search", {}).get("top_k", 10),
+                min_score=data.get("search", {}).get("min_score", 0.5),
             ),
             web_server=WebServerConfig(
                 host=web_server_data.get("host", "127.0.0.1"),

@@ -90,8 +90,12 @@ class PersonalAssistant:
         )
         self.doc_processor.vector_db = self.vector_collection
         
+        # Pass min_score from search config to RAGSearch
+        search_config = getattr(config, "search", None)
+        min_score = getattr(search_config, "min_score", 0.3) if search_config else 0.3
         self.rag_search = RAGSearch(self.vector_collection, 
-                                    self.doc_processor.doc_db)
+                                    self.doc_processor.doc_db,
+                                    min_score=min_score)
         self.action_classifier = ActionClassifier(
             self.model_router,
             orchestrator_registry=self.registry.orchestrator_registry,

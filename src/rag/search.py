@@ -1,8 +1,11 @@
 # src/rag/search.py (updated)
 
+import logging
 from dataclasses import dataclass
 from typing import Optional, List
 from src.database.schema import DocumentDB
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -17,9 +20,10 @@ class RAGSearch:
     Hybrid search with plugin metadata support.
     """
     
-    def __init__(self, vector_db, metadata_db: DocumentDB):
+    def __init__(self, vector_db, metadata_db: DocumentDB, min_score: float = 0.5):
         self.vector_db = vector_db  # Chroma
         self.metadata_db = metadata_db
+        self._min_score = min_score  # max distance threshold from config
 
     def search_with_wiki(self, query: str, top_k: int = 10, wiki_store=None,
                          source_dir: str = "", file_type: str = "") -> EvidenceBundle:
@@ -57,7 +61,8 @@ class RAGSearch:
     def search(self, query: str, top_k: int = 10, 
                source_type: Optional[str] = None,
                plugin_id: Optional[str] = None,
-               filters: Optional[dict] = None) -> List[dict]:
+               filters: Optional[dict] = None,
+               min_score: Optional[float] = None) -> List[dict]:
         """
         Search documents with optional filtering.
         
@@ -66,6 +71,10 @@ class RAGSearch:
             "section": "Expenses",
             ...
         }
+        
+        min_score: Minimum similarity score (0-1) to include a result.
+            Lower scores = more relevant for ChromaDB cosine distance.
+            If None, uses the configured default.
         """
         
         # Build where filter for Chroma
@@ -90,29 +99,58 @@ class RAGSearch:
         else:
             where_filter = {"$and": conditions}
         
+        # Fetch extra candidates to allow for score filtering and
+        # per-document limiting.  We request 3x the final top_k so
+        # we have room to discard low-score and duplicate-doc results.
+        fetch_k = min(top_k * 3, 50)
+        
         # Vector search with optional filtering
         if where_filter:
             vector_results = self.vector_db.query(
                 query_texts=[query],
-                n_results=top_k,
+                n_results=fetch_k,
                 where=where_filter
             )
         else:
             vector_results = self.vector_db.query(
                 query_texts=[query],
-                n_results=top_k
+                n_results=fetch_k
             )
         
-        # Format results
+        # ── Apply score and diversity filters ──────────────────────────
+        # ChromaDB cosine distance: 0 = identical, 2 = opposite.
+        # Lower distance = more relevant.  The configured min_score is
+        # a MAXIMUM distance threshold (higher = less relevant).
+        if min_score is None:
+            min_score = self._min_score  # from config, default 0.3
+        
+        MAX_CHUNKS_PER_DOC = 2  # diversity: max chunks from one document
+        
         results = []
+        doc_counts: dict[str, int] = {}  # track chunks per source file
         
         if vector_results and vector_results['documents']:
             for i, doc in enumerate(vector_results['documents'][0]):
                 metadata = vector_results['metadatas'][0][i] if vector_results['metadatas'] else {}
+                score = vector_results['distances'][0][i] if vector_results['distances'] else 0
+                
+                # Skip low-relevance results
+                if score > min_score:
+                    print(f"  RAG filter: SKIP score={score:.3f} > min={min_score:.3f} file={metadata.get('file_name', '?')}")
+                    continue
+                
+                # Per-document diversity limit
+                source_file = metadata.get("file_path", "")
+                doc_counts[source_file] = doc_counts.get(source_file, 0) + 1
+                if doc_counts[source_file] > MAX_CHUNKS_PER_DOC:
+                    print(f"  RAG filter: SKIP doc_limit file={source_file}")
+                    continue
+                
+                print(f"  RAG filter: KEEP score={score:.3f} file={metadata.get('file_name', '?')}")
                 
                 results.append({
                     "content": doc,
-                    "score": vector_results['distances'][0][i] if vector_results['distances'] else 0,
+                    "score": score,
                     "file_name": metadata.get("file_name"),
                     "source_path": metadata.get("file_path"),
                     "source_type": metadata.get("source_type"),
@@ -127,7 +165,10 @@ class RAGSearch:
                     }
                 })
         
-        return results
+        # Trim to final top_k
+        final = results[:top_k]
+        print(f"  RAG search: {len(final)} results from {fetch_k} candidates (min_score={min_score:.3f})")
+        return final
     
     def search_by_metadata(self, key: str, value: str) -> List[dict]:
         """
