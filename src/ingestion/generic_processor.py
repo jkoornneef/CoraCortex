@@ -61,13 +61,11 @@ class GenericDocumentProcessor:
         self.doc_db = DocumentDB(config.metadata_db_path)
         self.vector_db = None  # Chroma, initialized separately
         self.plugin_registry = plugin_registry
-        # Mapping from KB source_type to plugin_id in the registry.
+        # Source types that have a matching plugin in the registry.
         # When a source_type has a plugin, files are routed through
         # the plugin's load_document() instead of generic text extraction.
-        self._source_type_plugins: dict[str, str] = {
-            "photo_album": "photo_album",
-            "music_collection": "music",
-        }
+        # plugin_type in plugins.json = source_type in the KB dropdown.
+        self._plugin_backed_types: set[str] = {"photo_album", "music_collection"}
 
     def close(self) -> None:
         """Release resources owned by the processor."""
@@ -171,15 +169,11 @@ class GenericDocumentProcessor:
             raise RuntimeError("vector_db must be assigned before processing documents")
 
         # ── Plugin routing ──────────────────────────────────────────────
-        plugin_id = self._source_type_plugins.get(source_type)
-        logger.info("process_file: %s source_type=%s plugin_id=%s", file_path.name, source_type, plugin_id)
-        if plugin_id and self.plugin_registry is not None:
-            plugin = self.plugin_registry.get_plugin(plugin_id)
-            logger.info("process_file: plugin=%s validate=%s", plugin, plugin.validate_config() if plugin else "N/A")
+        # plugin_type in plugins.json = source_type in the KB dropdown
+        if source_type in self._plugin_backed_types and self.plugin_registry is not None:
+            plugin = self.plugin_registry.get_plugin(source_type)
             if plugin is not None and plugin.validate_config():
-                return self._process_with_plugin(file_path, plugin, plugin_id, force_refresh, source_dir)
-            else:
-                logger.info("process_file: plugin %s not available, falling to generic", plugin_id)
+                return self._process_with_plugin(file_path, plugin, source_type, force_refresh, source_dir)
 
         return self._process_generic(file_path, source_type, force_refresh, source_dir)
 
@@ -288,7 +282,7 @@ class GenericDocumentProcessor:
                             print(f"  ↳ Skipping companion file: {file_path.name} (image: {companion.name})")
                             return "skipped"  # companion — already in image entry
                 return self._process_generic(file_path, "mixed", force_refresh, source_dir)
-        elif plugin_id == "music":
+        elif plugin_id == "music_collection":
             from src.ingestion.audio_tags import get_audio_extension
             if get_audio_extension(file_path) is None:
                 return self._process_generic(file_path, "mixed", force_refresh, source_dir)

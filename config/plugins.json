@@ -17,8 +17,8 @@
         }
     },
     "music_collection": {
-        "plugin_type": "music",
-        "enabled": false,
+        "plugin_type": "music_collection",
+        "enabled": true,
         "config": {
             "source_type": "music"
         },

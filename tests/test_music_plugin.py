@@ -444,7 +444,7 @@ class TestMusicPlugin:
 class TestMusicPluginRegistry:
     def test_music_in_built_in_plugins(self):
         from src.plugins.registry import PluginRegistry
-        assert "music" in PluginRegistry.BUILT_IN_PLUGINS
+        assert "music_collection" in PluginRegistry.BUILT_IN_PLUGINS
 
     def test_register_music_plugin(self, tmp_path):
         from src.plugins.registry import PluginRegistry
@@ -455,7 +455,7 @@ class TestMusicPluginRegistry:
         registry.tool_policies = {}
 
         registry.register_plugin_config("my_music", {
-            "plugin_type": "music",
+            "plugin_type": "music_collection",
             "enabled": True,
             "config": {"root_path": str(tmp_path)},
         })

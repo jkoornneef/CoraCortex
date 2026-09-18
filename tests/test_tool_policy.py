@@ -107,7 +107,7 @@ class TestFromConfig:
     def test_full_config(self):
         """Full plugins.json entry with both blocks."""
         policy = PluginToolPolicy.from_config({
-            "plugin_type": "music",
+            "plugin_type": "music_collection",
             "enabled": True,
             "config": {"root_path": "/music"},
             "tools": {
@@ -329,7 +329,7 @@ class TestRegistryToolPolicy:
         """Enabled plugin gets its policy from plugins.json."""
         registry = self._make_registry({
             "music_collection": {
-                "plugin_type": "music",
+                "plugin_type": "music_collection",
                 "enabled": True,
                 "config": {
                     "root_path": str(music_root),
@@ -354,7 +354,7 @@ class TestRegistryToolPolicy:
         """Disabled plugin is not loaded, policy is default."""
         registry = self._make_registry({
             "music_collection": {
-                "plugin_type": "music",
+                "plugin_type": "music_collection",
                 "enabled": False,
                 "config": {"root_path": "/nonexistent"},
                 "tools": {"disallowed": ["write_file"]},
@@ -370,7 +370,7 @@ class TestRegistryToolPolicy:
         """Plugin instance receives its tool_policy."""
         registry = self._make_registry({
             "music_collection": {
-                "plugin_type": "music",
+                "plugin_type": "music_collection",
                 "enabled": True,
                 "config": {
                     "root_path": str(music_root),
@@ -521,3 +521,4 @@ class TestCascadingFilter:
         after_plugin = policy.filter_tools(requested)
         assert after_plugin == []
         # Step 4-5: no further checks needed, file_write is disabled
+

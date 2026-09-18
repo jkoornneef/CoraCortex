@@ -69,6 +69,7 @@ class PersonalAssistant:
         plugin_config_path = Path("./config/plugins.json")
         self.plugin_registry = PluginRegistry(plugin_config_path)
         self.doc_processor.plugin_registry = self.plugin_registry
+        self.registry.plugins = self.plugin_registry  # wire into AppRegistry
         logger.info("Loaded %d plugins from %s", len(self.plugin_registry.plugins), plugin_config_path)
 
         # Inject resource lock into plugins that need LLM access
@@ -931,13 +932,11 @@ class PersonalAssistant:
         # If the source type has a plugin, update its root_path so it
         # processes files from the registered directory (not the
         # placeholder path in plugins.json).
-        plugin_map = {"photo_album": "photo_album", "music_collection": "music"}
-        plugin_id = plugin_map.get(source_type)
-        if plugin_id:
-            plugin = self.doc_processor.plugin_registry.get_plugin(plugin_id) if self.doc_processor.plugin_registry else None
-            if plugin is not None:
-                plugin.root_path = source_dir
-                logger.info("Updated %s root_path to %s", plugin_id, source_dir)
+        plugin_id = source_type  # plugin_type in plugins.json = source_type
+        plugin = self.doc_processor.plugin_registry.get_plugin(plugin_id) if self.doc_processor.plugin_registry else None
+        if plugin is not None:
+            plugin.root_path = source_dir
+            logger.info("Updated %s root_path to %s", plugin_id, source_dir)
 
         result = self.doc_processor.process_directory(
             source_dir,
@@ -961,12 +960,10 @@ class PersonalAssistant:
         source_dir = Path(source.directory).resolve()
 
         # Update plugin root_path for the registered directory
-        plugin_map = {"photo_album": "photo_album", "music_collection": "music"}
-        plugin_id = plugin_map.get(source.source_type)
-        if plugin_id:
-            plugin = self.doc_processor.plugin_registry.get_plugin(plugin_id) if self.doc_processor.plugin_registry else None
-            if plugin is not None:
-                plugin.root_path = source_dir
+        plugin_id = source.source_type  # plugin_type = source_type
+        plugin = self.doc_processor.plugin_registry.get_plugin(plugin_id) if self.doc_processor.plugin_registry else None
+        if plugin is not None:
+            plugin.root_path = source_dir
 
         return self.doc_processor.process_directory(
             source_dir,
@@ -1043,24 +1040,27 @@ _ALL_SOURCE_TYPES = ["mixed", "onenote", "obsidian", "google_docs", "pdf",
                      "photo_album", "music_collection"]
 
 def _build_source_types() -> list[str]:
-    """Return source types filtered by which plugins are actually enabled."""
-    plugin_map = {
-        "photo_album": "photo_album",
-        "music_collection": "music",
-    }
+    """Return source types filtered by which plugins are actually enabled.
+
+    Since plugin_type in plugins.json now matches the source_type
+    directly, no mapping is needed — just check if the plugin is
+    registered for each source type that has a plugin.
+    """
+    # Source types that require a matching plugin to be registered
+    plugin_backed = {"photo_album", "music_collection"}
+
     types = ["mixed"]  # always available
     for st in _ALL_SOURCE_TYPES[1:]:  # skip "mixed"
-        plugin_id = plugin_map.get(st)
-        if plugin_id is None:
+        if st not in plugin_backed:
             types.append(st)
         else:
             try:
-                plugin = assistant.registry.plugins.get_plugin(plugin_id)
-                if plugin is not None and plugin.validate_config():
+                plugin = assistant.registry.plugins.get_plugin(st)
+                if plugin is not None:
                     types.append(st)
             except Exception:
                 # assistant not yet initialized (e.g. during test imports)
-                types.append(st)
+                pass
     return types
 
 SOURCE_TYPES = _build_source_types()

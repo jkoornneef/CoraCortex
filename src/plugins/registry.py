@@ -51,7 +51,7 @@ class PluginRegistry:
     BUILT_IN_PLUGINS = {
         "onenote": OneNotePlugin,
         "email": EmailPlugin,
-        "music": MusicPlugin,
+        "music_collection": MusicPlugin,
         "photo_album": PhotoAlbumPlugin,
         "gmail": GmailIngestionPlugin,
         "google_drive": GoogleDrivePlugin,
