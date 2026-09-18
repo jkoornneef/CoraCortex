@@ -159,6 +159,16 @@ PUBLIC/REAL-TIME QUESTIONS (web_search ONLY):
 HYBRID (personal + public — use sparingly):
 - "What's the weather forecast for my Aruba trip?" → hybrid (personal dates + public weather)
 - "Is my flight on time?" → hybrid (personal booking + airline status)
+
+SKILL RULES — only include skills when the user wants to DO something:
+- For pure QUESTIONS (asking for information), relevant_skills MUST be empty [].
+- flight_planner: ONLY when user wants to SEARCH/BOOK flights, not when asking about destinations.
+- road_trip_planner: ONLY when user wants to PLAN a drive, not when asking about road conditions.
+- calendar_ops: ONLY when user wants to CREATE/UPDATE/DELETE/List calendar events.
+- todo_ops: ONLY when user wants to CREATE/UPDATE/DELETE/List todo items.
+- "What are the attractions in Aruba?" → relevant_skills=[] (pure question, no action needed)
+- "Book me a flight to Aruba" → relevant_skills=["flight_planner"] (user wants to take action)
+- "Create a meeting for tomorrow" → relevant_skills=["calendar_ops"] (user wants to create)
 """
         response = llm.generate(prompt)
 

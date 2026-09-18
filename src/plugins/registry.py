@@ -134,7 +134,12 @@ class PluginRegistry:
             plugin.tool_policy = policy
         
         if not plugin.validate_config():
-            raise ValueError(f"Invalid config for {plugin_id}")
+            # Expected — root_path is set dynamically when the user
+            # registers a directory via the KB tab.
+            logger.debug(
+                "Plugin %s: root_path not yet set (will be updated by KB tab)",
+                plugin_id,
+            )
         
         self.plugins[plugin_id] = plugin
         print(f"✓ Registered plugin: {plugin_id} ({plugin_type})")
@@ -152,7 +157,12 @@ class PluginRegistry:
     
     def get_plugin(self, plugin_id: str) -> Optional[DocumentPlugin]:
         """Get a specific plugin by ID"""
-        return self.plugins.get(plugin_id)
+        plugin = self.plugins.get(plugin_id)
+        if plugin is None:
+            logger.info("get_plugin(%s) -> None (registered plugins: %s)", plugin_id, list(self.plugins.keys()))
+        else:
+            logger.info("get_plugin(%s) -> %s", plugin_id, type(plugin).__name__)
+        return plugin
     
     def get_all_plugins(self) -> Dict[str, DocumentPlugin]:
         """Get all registered plugins"""

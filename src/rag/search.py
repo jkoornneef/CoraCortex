@@ -21,9 +21,21 @@ class RAGSearch:
         self.vector_db = vector_db  # Chroma
         self.metadata_db = metadata_db
 
-    def search_with_wiki(self, query: str, top_k: int = 10, wiki_store=None) -> EvidenceBundle:
-        """Search RAG and wiki independently without collapsing provenance."""
-        rag_results = self.search(query, top_k=top_k)
+    def search_with_wiki(self, query: str, top_k: int = 10, wiki_store=None,
+                         source_dir: str = "", file_type: str = "") -> EvidenceBundle:
+        """Search RAG and wiki independently without collapsing provenance.
+
+        When *source_dir* is provided, only documents originating from that
+        registered folder are returned — preventing cross-folder bleed.
+        When *file_type* is provided, only documents of that content
+        category are returned (e.g. "image", "music", "pdf").
+        """
+        filters = {}
+        if source_dir:
+            filters["source_dir"] = source_dir
+        if file_type:
+            filters["file_type"] = file_type
+        rag_results = self.search(query, top_k=top_k, filters=filters or None)
         wiki_results = []
         if wiki_store is not None:
             wiki_results = [
@@ -57,18 +69,26 @@ class RAGSearch:
         """
         
         # Build where filter for Chroma
-        where_filter = {}
-        
+        conditions = []
+
         if source_type:
-            where_filter["source_type"] = source_type
+            conditions.append({"source_type": source_type})
         
         if plugin_id:
-            where_filter["plugin_id"] = plugin_id
+            conditions.append({"plugin_id": plugin_id})
 
         if filters:
             for key, value in filters.items():
                 if isinstance(value, (str, int, float, bool)) or value is None:
-                    where_filter[key] = value
+                    conditions.append({key: value})
+        
+        # ChromaDB requires a single top-level operator
+        if len(conditions) == 0:
+            where_filter = None
+        elif len(conditions) == 1:
+            where_filter = conditions[0]
+        else:
+            where_filter = {"$and": conditions}
         
         # Vector search with optional filtering
         if where_filter:

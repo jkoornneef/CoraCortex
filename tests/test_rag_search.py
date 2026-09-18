@@ -3,7 +3,8 @@ from src.rag.search import RAGSearch
 
 class FakeVectorStore:
     def query(self, **kwargs):
-        assert kwargs["where"] == {"source_type": "local", "section": "travel"}
+        # Multiple conditions should be combined with $and
+        assert kwargs["where"] == {"$and": [{"source_type": "local"}, {"section": "travel"}]}
         return {
             "documents": [["Aruba travel evidence"]],
             "metadatas": [[{

@@ -339,9 +339,10 @@ class TestAudioTagsToMarkdown:
 # ---------------------------------------------------------------------------
 
 class TestMusicPlugin:
-    def test_init_requires_root_path(self):
-        with pytest.raises(ValueError, match="root_path"):
-            MusicPlugin({})
+    def test_init_without_root_path(self):
+        # root_path is optional — set dynamically by the KB tab
+        plugin = MusicPlugin({})
+        assert plugin.validate_config() is False
 
     def test_validate_config_false_when_missing(self):
         plugin = MusicPlugin({"root_path": "/nonexistent/path/xyz"})

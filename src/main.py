@@ -35,6 +35,7 @@ from src.ingestion.conversion import register_defaults as register_conversions
 from src.llm.resource_lock import ResourceLock, ResourceLockConfig
 from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
 from src.plugins.orchestrators.vacation.store import TripStore
+from src.plugins.registry import PluginRegistry
 import chromadb
 
 logger = logging.getLogger(__name__)
@@ -63,6 +64,18 @@ class PersonalAssistant:
         self.model_router.set_capability_resolver(self.capability_resolver)
 
         self.doc_processor = GenericDocumentProcessor(config)
+        
+        # Load document plugins (photo_album, music, etc.) from plugins.json
+        plugin_config_path = Path("./config/plugins.json")
+        self.plugin_registry = PluginRegistry(plugin_config_path)
+        self.doc_processor.plugin_registry = self.plugin_registry
+        logger.info("Loaded %d plugins from %s", len(self.plugin_registry.plugins), plugin_config_path)
+
+        # Inject resource lock into plugins that need LLM access
+        photo_plugin = self.plugin_registry.get_plugin("photo_album")
+        if photo_plugin and hasattr(photo_plugin, "set_resource_lock"):
+            photo_plugin.set_resource_lock(self.llm_lock)
+
         self.knowledge_sources = KnowledgeSourceStore(
             config.data_root / "knowledge_sources.json"
         )
@@ -557,14 +570,27 @@ class PersonalAssistant:
         rag_count = 0
         wiki_count = 0
         if action_plan.search_type in ("document_search", "hybrid", "web_search"):
-            # Always search RAG/wiki for personal context, even for web queries
+            # Scope search to a specific folder if the query mentions one
+            # (prevents cross-folder bleed when multiple folders are registered)
+            scope_dir = self._detect_folder_scope(query)
+            # Scope to a content type if the query mentions one
+            # (e.g. "What photos do I have?" → only image files)
+            content_type = self._detect_content_type(query)
             evidence = self.rag_search.search_with_wiki(
                 query=query, top_k=10, wiki_store=self.wiki_store,
+                source_dir=scope_dir,
+                file_type=content_type,
             )
             search_results += evidence.rag + evidence.wiki
             rag_count = len(evidence.rag)
             wiki_count = len(evidence.wiki)
-            print(f"Found {rag_count} documents and {wiki_count} wiki pages")
+            scope_parts = []
+            if scope_dir:
+                scope_parts.append(f"folder={Path(scope_dir).name}")
+            if content_type:
+                scope_parts.append(f"type={content_type}")
+            scope_msg = f" ({', '.join(scope_parts)})" if scope_parts else ""
+            print(f"Found {rag_count} documents and {wiki_count} wiki pages{scope_msg}")
 
         # 4. Determine if web search is needed
         # RAG-first: search personal sources, then decide about web
@@ -860,7 +886,6 @@ class PersonalAssistant:
             indexed = len(
                 self.doc_processor.doc_db.list_documents_under(
                     source.directory,
-                    source.source_type,
                 )
             )
             rows.append([source.directory, source.source_type, indexed])
@@ -898,6 +923,18 @@ class PersonalAssistant:
                 )
 
         self.knowledge_sources.add(source_dir, source_type)
+
+        # If the source type has a plugin, update its root_path so it
+        # processes files from the registered directory (not the
+        # placeholder path in plugins.json).
+        plugin_map = {"photo_album": "photo_album", "music_collection": "music"}
+        plugin_id = plugin_map.get(source_type)
+        if plugin_id:
+            plugin = self.doc_processor.plugin_registry.get_plugin(plugin_id) if self.doc_processor.plugin_registry else None
+            if plugin is not None:
+                plugin.root_path = source_dir
+                logger.info("Updated %s root_path to %s", plugin_id, source_dir)
+
         result = self.doc_processor.process_directory(
             source_dir,
             source_type,
@@ -918,6 +955,15 @@ class PersonalAssistant:
             raise ValueError("Select a managed source first.")
 
         source_dir = Path(source.directory).resolve()
+
+        # Update plugin root_path for the registered directory
+        plugin_map = {"photo_album": "photo_album", "music_collection": "music"}
+        plugin_id = plugin_map.get(source.source_type)
+        if plugin_id:
+            plugin = self.doc_processor.plugin_registry.get_plugin(plugin_id) if self.doc_processor.plugin_registry else None
+            if plugin is not None:
+                plugin.root_path = source_dir
+
         return self.doc_processor.process_directory(
             source_dir,
             source.source_type,
@@ -930,6 +976,53 @@ class PersonalAssistant:
             raise ValueError("Select a managed source first.")
         return self.doc_processor.remove_directory(source_dir)
 
+    def _detect_folder_scope(self, query: str) -> str:
+        """Check if the query mentions a registered folder name.
+
+        Returns the resolved directory path if a folder is detected,
+        or empty string to search all folders.  This prevents cross-folder
+        bleed when multiple folders are registered (e.g. ``kb/`` and
+        ``test-photos/``).
+        """
+        query_lower = query.lower()
+        best_match = ""
+        best_len = 0
+        for source in self.knowledge_sources.list_sources():
+            folder_name = Path(source.directory).name.lower()
+            # Match the folder name as a word in the query
+            if folder_name in query_lower and len(folder_name) > best_len:
+                best_match = source.directory
+                best_len = len(folder_name)
+        return best_match
+
+    def _detect_content_type(self, query: str) -> str:
+        """Detect if the query is specifically about a content type.
+
+        Returns a ``file_type`` category (e.g. "image", "music", "pdf",
+        "spreadsheet") to filter RAG results, or empty string to search
+        all types.
+        """
+        q = query.lower()
+        _MAP: list[tuple[set[str], str]] = [
+            ({"photo", "photos", "picture", "pictures", "image", "images",
+              "jpeg", "jpg", "png", "tiff", "selfie", "snapshot",
+              "gif", "webp", "heic"}, "image"),
+            ({"song", "songs", "music", "track", "tracks", "album", "albums",
+              "mp3", "flac", "playlist", "artist", "band", "m4a", "aac",
+              "ogg", "opus", "wma", "wav"}, "music"),
+            ({"pdf"}, "pdf"),
+            ({"spreadsheet", "spreadsheet", "excel", "xlsx", "xls",
+              "csv", "tsv", "google sheets"}, "spreadsheet"),
+            ({"word", "docx", "doc", "powerpoint", "pptx", "ppt",
+              "presentation"}, "document"),
+            ({"email", "emails", "eml"}, "email"),
+            ({"video", "videos", "mp4", "mkv", "avi", "mov"}, "video"),
+        ]
+        for words, ftype in _MAP:
+            if any(w in q for w in words):
+                return ftype
+        return ""
+
 # Initialize
 config = AppConfig.from_file()
 config.ensure_directories()
@@ -941,7 +1034,32 @@ assistant = PersonalAssistant(config)
 # Process OneNote exports (one-time or batch)
 # assistant.process_kb_directory("./kb/onenote", "onenote")
 
-SOURCE_TYPES = ["mixed", "onenote", "obsidian", "google_docs", "pdf", "photo_album", "music_collection"]
+# ── Dynamic source types — only show types whose plugins are enabled ────
+_ALL_SOURCE_TYPES = ["mixed", "onenote", "obsidian", "google_docs", "pdf",
+                     "photo_album", "music_collection"]
+
+def _build_source_types() -> list[str]:
+    """Return source types filtered by which plugins are actually enabled."""
+    plugin_map = {
+        "photo_album": "photo_album",
+        "music_collection": "music",
+    }
+    types = ["mixed"]  # always available
+    for st in _ALL_SOURCE_TYPES[1:]:  # skip "mixed"
+        plugin_id = plugin_map.get(st)
+        if plugin_id is None:
+            types.append(st)
+        else:
+            try:
+                plugin = assistant.registry.plugins.get_plugin(plugin_id)
+                if plugin is not None and plugin.validate_config():
+                    types.append(st)
+            except Exception:
+                # assistant not yet initialized (e.g. during test imports)
+                types.append(st)
+    return types
+
+SOURCE_TYPES = _build_source_types()
 
 # Source type explanations shown in the Knowledge Base tab.
 SOURCE_TYPE_HELP = {

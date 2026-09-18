@@ -191,9 +191,10 @@ class TestPhotoToMarkdown:
 # ---------------------------------------------------------------------------
 
 class TestPhotoAlbumPlugin:
-    def test_init_requires_root_path(self):
-        with pytest.raises(ValueError, match="root_path"):
-            PhotoAlbumPlugin({})
+    def test_init_without_root_path(self):
+        # root_path is optional — set dynamically by the KB tab
+        plugin = PhotoAlbumPlugin({})
+        assert plugin.validate_config() is False
 
     def test_validate_config_false_when_missing(self):
         plugin = PhotoAlbumPlugin({"root_path": "/nonexistent/xyz"})

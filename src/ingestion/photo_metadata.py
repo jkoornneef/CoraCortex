@@ -79,6 +79,10 @@ def extract_path_metadata(file_path: Path, root_path: Path) -> dict[str, Any]:
 - Year patterns in directory names
 - Date patterns (YYYY-MM-DD)
 - Descriptive folder names (trip names, events)
+
+    Also produces ``path_tags`` — a list of folder names between the root
+    and the image file, used as searchable tags in the RAG.
+    E.g. ``/photos/travel/2028/June/photo1.jpg`` → ``["travel", "2028", "June"]``
     """
     try:
         rel = file_path.relative_to(root_path)
@@ -86,9 +90,14 @@ def extract_path_metadata(file_path: Path, root_path: Path) -> dict[str, Any]:
         rel = file_path
 
     parts = list(rel.parent.parts)
+
+    # path_tags: every directory between root and file, used as keywords
+    path_tags = [p for p in parts if p and p != "."]
+
     metadata: dict[str, Any] = {
         "path_relative": str(rel),
         "path_directories": parts,
+        "path_tags": path_tags,
     }
 
     for part in parts:
@@ -175,6 +184,11 @@ def photo_to_markdown(
         dirs = path_metadata.get("path_directories", [])
         if dirs:
             sections.append(f"- **Directory hierarchy:** {' / '.join(dirs)}")
+
+        # Path-based tags (folder names as searchable keywords)
+        path_tags = path_metadata.get("path_tags", [])
+        if path_tags:
+            sections.append(f"- **Path Tags:** {', '.join(path_tags)}")
 
     # Directory context
     if context_text:

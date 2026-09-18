@@ -20,7 +20,6 @@
         "plugin_type": "music",
         "enabled": false,
         "config": {
-            "root_path": "/path/to/music",
             "source_type": "music"
         },
         "tools": {
@@ -34,16 +33,14 @@
     },
     "photo_album": {
         "plugin_type": "photo_album",
-        "enabled": false,
+        "enabled": true,
         "config": {
-            "root_path": "/path/to/photos",
             "source_type": "photo",
-            "describe_images": false,
-            "vision_model": "llava"
+            "describe_images": true,
+            "vision_model": "llava:13b"
         },
         "tools": {
-            "enabled": true,
-            "disallowed": ["write_file"]
+            "enabled": false
         },
         "model_requirements": {
             "vision": true,

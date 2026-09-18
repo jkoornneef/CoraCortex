@@ -94,7 +94,7 @@ The source registry is persisted in `data/knowledge_sources.json` across restart
 
 ### Expected Response
 
-The response should reference information from `samples/travel-aruba.md`, such as:
+The response should reference information from `.\test-data\kb`, such as:
 - Eagle Beach — rated among world's best beaches
 - Arikok National Park — covers 20% of the island
 - Oranjestad — Dutch colonial architecture
@@ -123,20 +123,24 @@ The response should reference information from `samples/travel-aruba.md`, such a
    - `context.txt` — folder-level context ("Photos from summer and winter vacations")
 
 2. Register via the **Knowledge Base** tab:
-   - In the **Folder** textbox, type: `./samples/test-photos`
+   - In the **Folder** textbox, type: `.\test-data\test-photos`
    - In the **Source Type** dropdown, select **`photo_album`**
    - Click **Add and Index**
 
 3. Verify terminal output:
-   - `✓ Processed photo_butterfly.jpg (via photo_album)`
-   - `✓ Processed photo_landscape.jpg (via photo_album)`
-   - `✓ Processed Sunset-Filter - P4214310.JPG (via photo_album)`
+   - `✓ Processed photo_butterfly.jpg (via photo_album)` — LLM description generated
+   - `✓ Processed photo_landscape.jpg (via photo_album)` — LLM description generated
+   - `✓ Processed Sunset-Filter - P4214310.JPG (via photo_album)` — companion .txt used
    - `✓ Processed context.txt` (generic extraction — falls through to mixed)
-   - `✓ Processed Sunset-Filter - P4214310.txt` (generic extraction)
+   - `↳ Skipping companion file: Sunset-Filter - P4214310.txt` (already embedded in image)
 
-> **Note:** The Photo Album plugin only processes image files (jpg, png, tiff). Non-image files (context.txt, companion .txt) fall through to generic text extraction automatically.
+> **Indexed Files should be 4** (3 images + context.txt). The companion `.txt` is NOT a separate entry — its content is already embedded in the sunset image's markdown via `find_companion_description()`.
 
-> **Companion .txt behavior:** If a companion description exists (e.g. `P4214310.txt`), the plugin uses it instead of calling the LLM vision model — even when `describe_images=true` in config.
+> **Note:** The Photo Album plugin only processes image files (jpg, png, tiff). Non-image files (context.txt) fall through to generic text extraction and ARE kept as separate entries for directory-level queries.
+
+> **Companion .txt behavior:** If a companion description exists (e.g. `P4214310.txt`), the plugin uses it instead of calling the LLM vision model — even when `describe_images=true` in config. The companion file itself is skipped during indexing to avoid duplicate RAG entries.
+
+> **LLM vision:** When `describe_images=true` and no companion .txt exists, the LLM vision model is called. Look for `LLMImageDesc:` lines in the console output.
 
 ### Test Actions
 
@@ -151,17 +155,20 @@ The response should reference information from `samples/travel-aruba.md`, such a
 
 ### Verification
 
+- [ ] **Indexed Files = 4** in the Registered folders table (3 images + context.txt)
 - [ ] Response mentions images from the folder (butterfly, landscape, sunset)
 - [ ] Response mentions the folder context ("Photos from summer and winter vacations")
 - [ ] If companion .txt exists (sunset), its description appears in the response
 - [ ] Terminal shows `(via photo_album)` for image files
+- [ ] Terminal shows `LLMImageDesc:` lines for images without companion .txt
+- [ ] Terminal shows `↳ Skipping companion file:` for Sunset-Filter .txt
 - [ ] No error messages in terminal
 
 ### Alternative Test (if vision model configured)
 
 1. Remove the companion .txt for one photo, then Force Refresh
 2. Ask: `Describe the butterfly image in the test-photos folder.`
-3. Verify the LLM vision model generates a description (check terminal for vision call)
+3. Verify the LLM vision model generates a description (check terminal for `LLMImageDesc:` line)
 
 ---
 

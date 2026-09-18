@@ -66,23 +66,16 @@ class MusicPlugin(DocumentPlugin):
     def __init__(self, config: dict, tool_policy: PluginToolPolicy | None = None):
         super().__init__(config, tool_policy=tool_policy)
 
+        # root_path is set dynamically by main.py when the user registers
+        # a directory via the KB tab — not from plugins.json.
         root = config.get("root_path") or config.get("music_path")
-        if not root:
-            raise ValueError("music plugin requires 'root_path' config")
-
-        self.root_path = Path(root)
+        self.root_path = Path(root) if root else Path("__unset__")
         self.source_type = config.get("source_type", "music")
-
-        if not self.root_path.exists():
-            logger.warning(
-                "Music root path does not exist: %s. "
-                "Create it or configure a valid path.",
-                self.root_path,
-            )
 
     def validate_config(self) -> bool:
         if not self.root_path.exists():
-            logger.error("Music root path not found: %s", self.root_path)
+            # Expected during startup — set when user registers a directory
+            logger.debug("Music root path not yet set: %s", self.root_path)
             return False
         return True
 

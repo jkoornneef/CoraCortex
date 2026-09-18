@@ -13,6 +13,36 @@ from src.plugins.base import PluginDocument
 
 logger = logging.getLogger(__name__)
 
+# ── File type classification ────────────────────────────────────────────
+# Maps file extensions to human-readable categories used for search
+# filtering.  A single document's ``file_type`` metadata is set from
+# its extension, so users can ask "What images do I have?" and get
+# results scoped to image files regardless of which folder they're in.
+_EXTENSION_TO_TYPE: dict[str, str] = {}
+_TYPE_MAP: dict[str, list[str]] = {
+    "image":      [".jpg", ".jpeg", ".png", ".gif", ".webp", ".tiff", ".tif",
+                   ".heic", ".bmp", ".svg"],
+    "music":      [".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma",
+                   ".wav"],
+    "pdf":        [".pdf"],
+    "spreadsheet":[".xlsx", ".xls", ".csv", ".tsv"],
+    "document":   [".docx", ".doc", ".pptx", ".ppt"],
+    "text":       [".md", ".txt", ".html", ".htm", ".rst"],
+    "email":      [".eml", ".msg"],
+    "video":      [".mp4", ".mkv", ".avi", ".mov", ".webm"],
+}
+for _type, _exts in _TYPE_MAP.items():
+    for _ext in _exts:
+        _EXTENSION_TO_TYPE[_ext] = _type
+
+
+def classify_file_type(file_path: Path) -> str:
+    """Return a content category for a file based on its extension.
+
+    Unknown extensions return ``"other"`` so the field is always present.
+    """
+    return _EXTENSION_TO_TYPE.get(file_path.suffix.lower(), "other")
+
 class GenericDocumentProcessor:
     """
     Process ANY document type uniformly:
@@ -104,10 +134,11 @@ class GenericDocumentProcessor:
         """
         result = {"new": [], "changed": [], "unchanged": [], "deleted": [], "skipped": []}
         discovered: set[str] = set()
+        source_dir_str = str(source_dir.resolve())
         for file_path in source_dir.rglob("*"):
             if file_path.is_file() and self._should_process(file_path):
                 discovered.add(str(file_path))
-                status = self.process_file(file_path, source_type, force_refresh)
+                status = self.process_file(file_path, source_type, force_refresh, source_dir=source_dir_str)
                 if status in result:
                     result[status].append(str(file_path))
                 else:
@@ -128,7 +159,7 @@ class GenericDocumentProcessor:
             result["deleted"].append(document["file_path"])
         return result
     
-    def process_file(self, file_path: Path, source_type: str, force_refresh: bool = False):
+    def process_file(self, file_path: Path, source_type: str, force_refresh: bool = False, source_dir: str = ""):
         """Process a single file.
 
         If a plugin is registered for *source_type*, the file is routed
@@ -141,14 +172,18 @@ class GenericDocumentProcessor:
 
         # ── Plugin routing ──────────────────────────────────────────────
         plugin_id = self._source_type_plugins.get(source_type)
+        logger.info("process_file: %s source_type=%s plugin_id=%s", file_path.name, source_type, plugin_id)
         if plugin_id and self.plugin_registry is not None:
             plugin = self.plugin_registry.get_plugin(plugin_id)
+            logger.info("process_file: plugin=%s validate=%s", plugin, plugin.validate_config() if plugin else "N/A")
             if plugin is not None and plugin.validate_config():
-                return self._process_with_plugin(file_path, plugin, plugin_id, force_refresh)
+                return self._process_with_plugin(file_path, plugin, plugin_id, force_refresh, source_dir)
+            else:
+                logger.info("process_file: plugin %s not available, falling to generic", plugin_id)
 
-        return self._process_generic(file_path, source_type, force_refresh)
+        return self._process_generic(file_path, source_type, force_refresh, source_dir)
 
-    def _process_generic(self, file_path: Path, source_type: str, force_refresh: bool) -> str:
+    def _process_generic(self, file_path: Path, source_type: str, force_refresh: bool, source_dir: str = "") -> str:
         """Generic text extraction — fallback when no plugin handles the file."""
         # 1. Extract text based on file type
         raw_text = self._extract_text(file_path)
@@ -174,6 +209,8 @@ class GenericDocumentProcessor:
             "file_name": file_path.name,
             "file_size_bytes": file_path.stat().st_size,
             "source_type": source_type,
+            "source_dir": source_dir,
+            "file_type": classify_file_type(file_path),
             "detected_language": detected_lang,
             "file_hash": hashlib.md5(cleaned_text.encode()).hexdigest(),
             "processed_at": datetime.now().isoformat(),
@@ -199,11 +236,13 @@ class GenericDocumentProcessor:
         print(f"✓ Processed {file_path.name}")
         return "changed" if existing else "new"
 
-    def _process_plugin_document(self, plugin_document: PluginDocument, plugin_id: str):
+    def _process_plugin_document(self, plugin_document: PluginDocument, plugin_id: str, source_dir: str = ""):
         doc_metadata = {
             "file_path": str(plugin_document.file_path),
             "file_name": plugin_document.file_name,
             "source_type": plugin_document.source_type,
+            "source_dir": source_dir,
+            "file_type": classify_file_type(plugin_document.file_path),
             "plugin_id": plugin_id,
             "file_size_bytes": plugin_document.file_size_bytes,
             "detected_language": plugin_document.detected_language,
@@ -222,6 +261,7 @@ class GenericDocumentProcessor:
         plugin: "DocumentPlugin",
         plugin_id: str,
         force_refresh: bool,
+        source_dir: str = "",
     ) -> str:
         """Process a file through a plugin and store the result.
 
@@ -231,13 +271,27 @@ class GenericDocumentProcessor:
         """
         # Check if the plugin handles this file type
         if plugin_id == "photo_album":
-            from src.ingestion.photo_metadata import is_image_file
+            from src.ingestion.photo_metadata import is_image_file, find_companion_description
             if not is_image_file(file_path):
-                return self._process_generic(file_path, "mixed", force_refresh)
+                # Companion .txt files are already embedded in the image's
+                # markdown via find_companion_description() — skip them
+                # to avoid duplicate RAG entries.  context.txt/md files
+                # ARE kept as separate entries for directory-level queries.
+                is_context = file_path.name.lower() in ("context.md", "context.txt")
+                if not is_context:
+                    # Check if this .txt has a matching image companion
+                    image_exts = {".jpg", ".jpeg", ".png", ".gif", ".webp",
+                                  ".tiff", ".tif", ".heic", ".bmp"}
+                    for ext in image_exts:
+                        companion = file_path.with_suffix(ext)
+                        if companion.exists():
+                            print(f"  ↳ Skipping companion file: {file_path.name} (image: {companion.name})")
+                            return "skipped"  # companion — already in image entry
+                return self._process_generic(file_path, "mixed", force_refresh, source_dir)
         elif plugin_id == "music":
             from src.ingestion.audio_tags import get_audio_extension
             if get_audio_extension(file_path) is None:
-                return self._process_generic(file_path, "mixed", force_refresh)
+                return self._process_generic(file_path, "mixed", force_refresh, source_dir)
 
         plugin_doc = plugin.load_document(file_path)
 
@@ -253,7 +307,7 @@ class GenericDocumentProcessor:
         ):
             return "unchanged"
 
-        self._process_plugin_document(plugin_doc, plugin_id)
+        self._process_plugin_document(plugin_doc, plugin_id, source_dir)
         print(f"✓ Processed {file_path.name} (via {plugin_id})")
         return "changed" if existing else "new"
 

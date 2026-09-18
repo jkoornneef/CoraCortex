@@ -182,9 +182,9 @@ class TestWebSearchSkillExecute:
 
 class TestDuckDuckGoEngine:
     def test_returns_empty_when_package_missing(self):
-        """If duckduckgo-search is not installed, should return empty list."""
+        """If ddgs is not installed, should return empty list."""
         engine = DuckDuckGoEngine()
-        with patch.dict("sys.modules", {"duckduckgo_search": None}):
+        with patch.dict("sys.modules", {"ddgs": None}):
             results = asyncio.get_event_loop().run_until_complete(
                 engine.search("test", max_results=3)
             )

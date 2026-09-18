@@ -101,11 +101,10 @@ class PhotoAlbumPlugin(DocumentPlugin):
     def __init__(self, config: dict, tool_policy: PluginToolPolicy | None = None):
         super().__init__(config, tool_policy=tool_policy)
 
+        # root_path is set dynamically by main.py when the user registers
+        # a directory via the KB tab — not from plugins.json.
         root = config.get("root_path") or config.get("photo_path")
-        if not root:
-            raise ValueError("photo_album plugin requires 'root_path' config")
-
-        self.root_path = Path(root)
+        self.root_path = Path(root) if root else Path("__unset__")
         self.source_type = config.get("source_type", "photo")
         self.describe_images: bool = config.get("describe_images", False)
         self.vision_model: str = config.get("vision_model", "llava")
@@ -114,18 +113,16 @@ class PhotoAlbumPlugin(DocumentPlugin):
         # Lazily initialised LLM resource lock (injected by main.py)
         self._resource_lock = None
 
-        if not self.root_path.exists():
-            logger.warning(
-                "Photo root path does not exist: %s", self.root_path
-            )
-
     def set_resource_lock(self, lock) -> None:
         """Inject the LLM resource lock (called by main.py at startup)."""
         self._resource_lock = lock
 
     def validate_config(self) -> bool:
         if not self.root_path.exists():
-            logger.error("Photo root path not found: %s", self.root_path)
+            # This is expected during startup — root_path starts as a
+            # placeholder from plugins.json and gets updated to the real
+            # directory when the user registers it via the KB tab.
+            logger.debug("Photo root path not yet set: %s", self.root_path)
             return False
         return True
 
@@ -258,11 +255,15 @@ class PhotoAlbumPlugin(DocumentPlugin):
                     )
                     return None
                 try:
-                    return self._call_vision_llm(file_path, prompt)
+                    desc = self._call_vision_llm(file_path, prompt)
                 finally:
                     lock.release(task_id=f"photo:{file_path.name}")
             else:
-                return self._call_vision_llm(file_path, prompt)
+                desc = self._call_vision_llm(file_path, prompt)
+
+            if desc:
+                print(f"LLMImageDesc: {file_path.name}: {desc[:200]}")
+            return desc
 
         except Exception as e:
             logger.error("Failed to generate LLM description for %s: %s", file_path.name, e)
