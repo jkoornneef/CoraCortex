@@ -711,11 +711,9 @@ class PersonalAssistant:
                         f"(confidence={proposal.confidence:.2f})"
                     )
                 else:
-                    logger.debug(
-                        "Wiki proposal skipped: %s/%s (confidence=%.2f)",
-                        proposal.page_type,
-                        proposal.slug,
-                        proposal.confidence,
+                    logger.info(
+                        "Wiki proposal skipped (below threshold): %s/%s (confidence=%.2f)",
+                        proposal.page_type, proposal.slug, proposal.confidence,
                     )
             except (ValueError, TypeError, json.JSONDecodeError) as exc:
                 logger.info("Automatic wiki write skipped: %s", exc)

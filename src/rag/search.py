@@ -136,17 +136,13 @@ class RAGSearch:
                 
                 # Skip low-relevance results
                 if score > min_score:
-                    print(f"  RAG filter: SKIP score={score:.3f} > min={min_score:.3f} file={metadata.get('file_name', '?')}")
                     continue
                 
                 # Per-document diversity limit
                 source_file = metadata.get("file_path", "")
                 doc_counts[source_file] = doc_counts.get(source_file, 0) + 1
                 if doc_counts[source_file] > MAX_CHUNKS_PER_DOC:
-                    print(f"  RAG filter: SKIP doc_limit file={source_file}")
                     continue
-                
-                print(f"  RAG filter: KEEP score={score:.3f} file={metadata.get('file_name', '?')}")
                 
                 results.append({
                     "content": doc,
@@ -166,9 +162,7 @@ class RAGSearch:
                 })
         
         # Trim to final top_k
-        final = results[:top_k]
-        print(f"  RAG search: {len(final)} results from {fetch_k} candidates (min_score={min_score:.3f})")
-        return final
+        return results[:top_k]
     
     def search_by_metadata(self, key: str, value: str) -> List[dict]:
         """

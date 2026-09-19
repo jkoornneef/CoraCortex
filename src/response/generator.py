@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import json
 import logging
+import re
 from typing import Any, Callable, List, Optional
 
 from src.llm.model_router import ModelRouter
@@ -249,7 +250,12 @@ class ResponseGenerator:
             raise ValueError("LLM returned invalid wiki proposal JSON") from exc
 
         sources = tuple(payload.get("sources", []))
+        # Ensure sources are strings, not dicts
+        sources = tuple(s if isinstance(s, str) else str(s) for s in sources)
         confidence = payload.get("confidence")
+        # Ensure tags are strings, not dicts
+        raw_tags = payload.get("tags", [])
+        tags = tuple(t if isinstance(t, str) else str(t) for t in raw_tags)
         required = ("page_type", "slug", "title", "content")
         if any(not isinstance(payload.get(key), str) or not payload[key].strip() for key in required):
             raise ValueError("Wiki proposal is missing required text fields")
@@ -259,14 +265,23 @@ class ResponseGenerator:
             raise ValueError("Wiki proposal confidence must be between 0 and 1")
 
         return WikiWriteProposal(
-            page_type=payload["page_type"],
-            slug=payload["slug"],
+            page_type=self._sanitize_slug(payload["page_type"]),
+            slug=self._sanitize_slug(payload["slug"]),
             title=payload["title"],
             content=payload["content"],
             sources=sources,
             confidence=float(confidence),
-            tags=tuple(payload.get("tags", [])),
+            tags=tags,
         )
+
+    @staticmethod
+    def _sanitize_slug(val: str) -> str:
+        """Convert LLM output to a valid wiki slug (lowercase, hyphens)."""
+        val = val.strip().lower()
+        val = re.sub(r"[^a-z0-9\s-]", "", val)   # remove special chars
+        val = re.sub(r"[\s_]+", "-", val)          # spaces/underscores → hyphens
+        val = re.sub(r"-{2,}", "-", val)           # collapse multiple hyphens
+        return val.strip("-") or "untitled"
 
     @staticmethod
     def persist_wiki_proposal(wiki_store, proposal: WikiWriteProposal):
