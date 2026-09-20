@@ -76,7 +76,7 @@ class AppRegistry:
         added to the legacy dict for backward compatibility.
         """
         self.skills[name] = skill
-        logger.debug("Registered skill: %s", name)
+        logger.info("Registered skill: %s", name)
 
         # Also register in the structured registry if it's a SkillPlugin
         try:

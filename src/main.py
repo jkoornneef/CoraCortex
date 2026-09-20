@@ -40,6 +40,41 @@ import chromadb
 
 logger = logging.getLogger(__name__)
 
+
+def should_auto_promote(config, proposal) -> bool:
+    """Decide whether a wiki proposal should be auto-promoted.
+
+    Checks the ``WikiAutoPromoteConfig`` for:
+    1. Confidence threshold — proposal must meet ``min_confidence``.
+    2. Page-type filter — if configured, proposal page_type must be in the list.
+    3. Tag filter — if configured, proposal must have at least one matching tag.
+
+    The legacy ``auto_wiki_write`` flag (backward compat) skips these
+    filters and promotes unconditionally (any confidence).
+    """
+    # Legacy flag: unconditional promotion (backward compat)
+    if config.auto_wiki_write and not config.wiki_auto_promote.enabled:
+        return True
+
+    cfg = config.wiki_auto_promote
+    if not cfg.enabled:
+        return False
+
+    # Confidence gate
+    if proposal.confidence < cfg.min_confidence:
+        return False
+
+    # Page-type filter (empty list = allow all)
+    if cfg.page_types and proposal.page_type not in cfg.page_types:
+        return False
+
+    # Tag filter (empty list = allow all)
+    if cfg.tags and not set(proposal.tags) & set(cfg.tags):
+        return False
+
+    return True
+
+
 class PersonalAssistant:
     def __init__(self, config: AppConfig):
         self.config = config
@@ -642,12 +677,10 @@ class PersonalAssistant:
             and action_plan.intent in (IntentType.ACTION, IntentType.BOTH)
         )
         if needs_tools:
-            # Tool-aware synthesis — LLM can invoke skills
-            skill_schemas = self.registry.skill_registry.schemas_for(
-                list(action_plan.relevant_skills)
-            )
-            handlers = self.registry.skill_registry.get_handlers()
-            # Build an ExecutionPlan for model routing
+            # ── Plugin-first execution ──────────────────────────────────
+            # Skills execute deterministically via code, not LLM tool calls.
+            # Tier 1 (action_params from classifier): skill.execute(**params)
+            # Tier 2 (no params): skill.execute_from_query(query, context)
             from src.llm.modality import ExecutionPlan, InteractionMode, InputModality, ProcessingTier
             exec_plan = ExecutionPlan(
                 interaction_mode=InteractionMode.CHAT,
@@ -657,13 +690,46 @@ class PersonalAssistant:
                 search_type=action_plan.search_type,
                 keywords_to_search=action_plan.keywords_to_search,
             )
-            response = self.response_generator.generate_with_tools(
+            skill_results: list[dict] = []
+            # Tier 1 skills: classifier extracts params (one LLM call)
+            # Tier 2 skills: skill extracts params internally (two LLM calls)
+            _TIER_1_SKILLS = {"todo_ops"}
+            for skill_name in action_plan.relevant_skills:
+                skill = self.registry.skill_registry.get(skill_name)
+                if skill is None:
+                    continue
+                try:
+                    if skill_name in _TIER_1_SKILLS and action_plan.action_params and skill_name in action_plan.action_params:
+                        # Tier 1: classifier extracted params
+                        params = action_plan.action_params[skill_name]
+                        result = skill.execute(**params)
+                        print(f"✓ {skill_name}: executed with classifier params (Tier 1)")
+                    else:
+                        # Tier 2: skill extracts params from query
+                        result = skill.execute_from_query(
+                            query, context=search_results
+                        )
+                        print(f"✓ {skill_name}: executed from query (Tier 2)")
+                    skill_results.append({
+                        "evidence_id": f"skill:{skill_name}",
+                        "content": json.dumps(result) if isinstance(result, dict) else str(result),
+                        "source_path": "skill",
+                        "source_title": skill_name,
+                    })
+                except Exception as exc:
+                    logger.error("Skill %s failed: %s", skill_name, exc)
+                    print(f"✗ {skill_name}: {exc}")
+            # Merge skill results into search results for synthesis
+            search_results = skill_results + search_results
+            # Standard synthesis — LLM formats the response using evidence
+            response = self.response_generator.generate(
                 query=query,
                 search_results=search_results,
-                skill_schemas=skill_schemas,
-                handlers=handlers,
+                search_type=action_plan.search_type,
                 history=history or [],
                 execution_plan=exec_plan,
+                web_results=web_results,
+                suggest_web_search=action_plan.suggest_web_search,
             )
         else:
             # Standard synthesis (no tool calls)
@@ -796,37 +862,8 @@ class PersonalAssistant:
             return f"Wiki save failed: {exc}"
 
     def _should_auto_promote(self, proposal) -> bool:
-        """Decide whether a wiki proposal should be auto-promoted.
-
-        Checks the ``WikiAutoPromoteConfig`` for:
-        1. Confidence threshold — proposal must meet ``min_confidence``.
-        2. Page-type filter — if configured, proposal page_type must be in the list.
-        3. Tag filter — if configured, proposal must have at least one matching tag.
-
-        The legacy ``auto_wiki_write`` flag (backward compat) skips these
-        filters and promotes unconditionally (any confidence).
-        """
-        # Legacy flag: unconditional promotion (backward compat)
-        if self.config.auto_wiki_write and not self.config.wiki_auto_promote.enabled:
-            return True
-
-        cfg = self.config.wiki_auto_promote
-        if not cfg.enabled:
-            return False
-
-        # Confidence gate
-        if proposal.confidence < cfg.min_confidence:
-            return False
-
-        # Page-type filter (empty list = allow all)
-        if cfg.page_types and proposal.page_type not in cfg.page_types:
-            return False
-
-        # Tag filter (empty list = allow all)
-        if cfg.tags and not set(proposal.tags) & set(cfg.tags):
-            return False
-
-        return True
+        """Decide whether a wiki proposal should be auto-promoted."""
+        return should_auto_promote(self.config, proposal)
 
     def close(self) -> None:
         self.email_idle.stop()
@@ -1348,6 +1385,28 @@ with gr.Blocks() as demo:
             short_refresh_btn = gr.Button("Refresh Short Term")
             short_refresh_btn.click(lambda: _load_short_term(), outputs=short_table)
 
+            # --- Auto-refresh: poll store versions every 5 seconds ---
+            _dash_versions = {"todo": 0, "calendar": 0}
+
+            def _check_dashboard():
+                """Return refreshed tables only if stores changed since last check."""
+                changed = False
+                new_todo_v = assistant.todo_store.version
+                new_cal_v = assistant.calendar_store.version
+                if new_todo_v != _dash_versions["todo"] or new_cal_v != _dash_versions["calendar"]:
+                    changed = True
+                    _dash_versions["todo"] = new_todo_v
+                    _dash_versions["calendar"] = new_cal_v
+                if changed:
+                    return _load_today(), _load_short_term()
+                return gr.update(), gr.update()
+
+            _dash_timer = gr.Timer(value=5)
+            _dash_timer.tick(
+                _check_dashboard,
+                outputs=[today_table, short_table],
+            )
+
             # --- Section C: PLANNING RUNWAY ---
             gr.Markdown("### 🚀 Planning Runway")
 
@@ -1465,6 +1524,19 @@ with gr.Blocks() as demo:
                 outputs=[cal_table, cal_status],
             )
 
+            # --- Auto-refresh: poll calendar store version every 5 seconds ---
+            _cal_version = {"v": 0}
+
+            def _check_calendar():
+                new_v = assistant.calendar_store.version
+                if new_v != _cal_version["v"]:
+                    _cal_version["v"] = new_v
+                    return _load_calendar_events()
+                return gr.update()
+
+            _cal_timer = gr.Timer(value=5)
+            _cal_timer.tick(_check_calendar, outputs=[cal_table])
+
         # ---- Tasks tab ----
         with gr.Tab("Tasks"):
             gr.Markdown("## Your Tasks")
@@ -1547,6 +1619,19 @@ with gr.Blocks() as demo:
                 inputs=[todo_delete_id],
                 outputs=[todo_table, todo_status],
             )
+
+            # --- Auto-refresh: poll todo store version every 5 seconds ---
+            _todo_version = {"v": 0}
+
+            def _check_todos():
+                new_v = assistant.todo_store.version
+                if new_v != _todo_version["v"]:
+                    _todo_version["v"] = new_v
+                    return _load_todos()
+                return gr.update()
+
+            _todo_timer = gr.Timer(value=5)
+            _todo_timer.tick(_check_todos, outputs=[todo_table])
 
         # ---- Goals tab ----
         with gr.Tab("Goals"):

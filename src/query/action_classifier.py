@@ -125,10 +125,14 @@ Respond with JSON only:
     "search_type": "document_search | web_search | hybrid | none",
     "relevant_skills": ["skill_name", ...],
     "context_sources": ["skill_name", ...],
+    "action_params": {{"skill_name": {{"param": "value", ...}}}} or null,
     "suggest_web_search": true | false,
     "reasoning": "brief explanation",
     "keywords_to_search": ["keyword1", ...]
 }}
+
+action_params: For Tier 1 skills (todo_ops), include extracted parameters.
+For Tier 2 skills (calendar_ops), set action_params to null.
 
 SEARCH TYPE RULES — RAG-first approach:
 1. DEFAULT to document_search for ALL questions. The knowledge base contains personal documents, notes, travel plans, recipes, meeting notes, and more.
@@ -169,6 +173,14 @@ SKILL RULES — only include skills when the user wants to DO something:
 - "What are the attractions in Aruba?" → relevant_skills=[] (pure question, no action needed)
 - "Book me a flight to Aruba" → relevant_skills=["flight_planner"] (user wants to take action)
 - "Create a meeting for tomorrow" → relevant_skills=["calendar_ops"] (user wants to create)
+
+TIER 1 SKILLS — extract structured params directly (code executes them):
+- todo_ops is Tier 1: when relevant, also extract action_params with the skill's parameters.
+  Example: "Add a todo: Buy groceries with high priority" →
+    relevant_skills=["todo_ops"],
+    action_params={{"action": "create", "title": "Buy groceries", "priority": "high"}}
+- calendar_ops is Tier 2: do NOT extract action_params, just list the skill name.
+  The skill will extract its own params internally.
 """
         response = llm.generate(prompt)
 
@@ -240,6 +252,7 @@ SKILL RULES — only include skills when the user wants to DO something:
             reasoning=reasoning,
             keywords_to_search=keywords,
             activate_orchestrator=activate_orch,
+            action_params=result.get("action_params"),
         )
         logger.debug("ActionPlan: %s", plan)
         return plan

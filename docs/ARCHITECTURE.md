@@ -57,7 +57,10 @@ User message → ChannelAdapter
         → RAG search (ChromaDB + wiki)
         → Web search (optional)
         → ResponseGenerator
-            → If skills relevant: generate_with_tools() → LLM calls skill handlers
+            → If skills relevant: plugin-first execution
+              → Tier 1 (todo): classifier extracts params → skill.execute(**params)
+              → Tier 2 (calendar): skill.execute_from_query(query) → skill extracts params
+              → Results merged into evidence → generate() with evidence context
             → If pure question: generate() with evidence context
         → Citation verification
     → Response to user

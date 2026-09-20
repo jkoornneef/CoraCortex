@@ -64,33 +64,83 @@ class ResponseGenerator:
                                 history: list[dict[str, str]] | None = None,
                                 execution_plan: ExecutionPlan | None = None) -> str:
         """
-        Given search results from personal docs,
+        Given search results from personal docs + skill results,
         use LLM to extract the answer.
         """
         
         llm = self._synthesis_model(execution_plan)
         
-        # Format search results for LLM
-        context = self._format_context(search_results)
+        # Separate skill action results from document evidence
+        skill_results = [r for r in search_results if r.get("source_path") == "skill"]
+        doc_results = [r for r in search_results if r.get("source_path") != "skill"]
+        
+        skill_block = ""
+        if skill_results:
+            skill_lines = []
+            for r in skill_results:
+                content = r.get("content", "")
+                # Try to parse JSON for cleaner display
+                try:
+                    import json
+                    data = json.loads(content)
+                    if data.get("success"):
+                        summary = ", ".join(f"{k}=\"{v}\"" for k, v in data.items() if k not in ("success", "event_id", "todo_id") and v)
+                        skill_lines.append(f"- {r['source_title']}: {summary}")
+                    else:
+                        skill_lines.append(f"- {r['source_title']}: {data.get('error', 'unknown error')}")
+                except (json.JSONDecodeError, TypeError):
+                    skill_lines.append(f"- {r['source_title']}: {content[:200]}")
+            skill_block = (
+                "\nThe following actions were JUST EXECUTED by the system. "
+                "Confirm them to the user with the details below:\n"
+                + "\n".join(skill_lines) + "\n"
+            )
+        
+        context = self._format_context(doc_results) if doc_results else ""
         conversation = self._format_history(history)
         
-        prompt = f"""
-        User Query: "{query}"
+        if skill_block and not context:
+            # Pure action — no documents to cite
+            prompt = f"""
+            User Query: "{query}"
 
-        Recent conversation:
-        {conversation}
-        
-        I searched your personal documents and found these relevant sections:
-        
-        {context}
-        
-        Based on the documents above, answer the user's question directly.
-        If the answer isn't in the documents, say "I couldn't find this information in your documents."
-        If multiple documents are relevant, synthesize the information.
-        Cite supporting evidence inline using its exact marker, such as [7:2].
-        
-        Answer:
-        """
+            Recent conversation:
+            {conversation}
+            {skill_block}
+            Confirm the action to the user. Be concise. Mention what was done.
+            """
+        elif skill_block and context:
+            # Action + document context
+            prompt = f"""
+            User Query: "{query}"
+
+            Recent conversation:
+            {conversation}
+            {skill_block}
+            Additional context from personal documents:
+            {context}
+            Confirm the action and incorporate any relevant document context.
+            Cite supporting evidence inline using its exact marker, such as [7:2].
+            """
+        else:
+            # Pure document query — no actions
+            prompt = f"""
+            User Query: "{query}"
+
+            Recent conversation:
+            {conversation}
+            
+            I searched your personal documents and found these relevant sections:
+            
+            {context}
+            
+            Based on the documents above, answer the user's question directly.
+            If the answer isn't in the documents, say "I couldn't find this information in your documents."
+            If multiple documents are relevant, synthesize the information.
+            Cite supporting evidence inline using its exact marker, such as [7:2].
+            
+            Answer:
+            """
         
         response = llm.generate(prompt)
         return self._ensure_citations(response, search_results)
@@ -230,28 +280,67 @@ class ResponseGenerator:
         evidence: list[dict],
     ) -> WikiWriteProposal:
         """Ask the model for a structured wiki proposal and validate its provenance."""
+        import re as _re
         llm = self.model_router.get_model(TaskCategory.SUMMARIZATION)
+
+        # Strip the "Sources:" footer added by _ensure_citations — it
+        # confuses the wiki proposal LLM if left in the answer text.
+        clean_answer = _re.sub(r"\n\nSources:\s*\[.*?\]$", "", answer).strip()
+
         allowed_sources = {
             item.get("evidence_id") for item in evidence if item.get("evidence_id")
         }
         prompt = f"""
         Propose a durable wiki conclusion from this answer and its evidence.
-        Query: {query}
-        Answer: {answer}
-        Evidence IDs: {sorted(allowed_sources)}
 
-        Return JSON only with page_type, slug, title, content, sources, confidence, and tags.
-        sources must contain only evidence IDs listed above. Do not invent facts.
+        Query: {query}
+        Answer: {clean_answer}
+
+        Available evidence IDs (use ONLY these exact IDs in "sources"):
+        {json.dumps(sorted(allowed_sources))}
+
+        Return JSON ONLY (no markdown, no code fences) with these fields:
+        - page_type: short category slug (e.g. "travel", "music", "photo")
+        - slug: URL-safe title slug
+        - title: human-readable title
+        - content: the durable conclusion in markdown
+        - sources: list of evidence IDs — MUST be exact matches from the list above
+        - confidence: float 0.0–1.0
+        - tags: list of keyword strings
+
+        RULES:
+        - sources MUST be a list of strings from the available evidence IDs above
+        - Do NOT invent evidence IDs not in the list
+        - Do NOT include the "Sources:" footer text in your response
+        - Return ONLY the JSON object, nothing else
         """
         raw = llm.generate(prompt)
+        # Strip markdown code fences if present
+        raw = raw.strip()
+        if raw.startswith("```"):
+            raw = _re.sub(r"^```\w*\n?", "", raw)
+            raw = _re.sub(r"\n?```\s*$", "", raw)
+            raw = raw.strip()
+        logger.info("Wiki proposal raw LLM response: %s", raw[:500])
         try:
             payload = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise ValueError("LLM returned invalid wiki proposal JSON") from exc
+        except json.JSONDecodeError:
+            # Try to extract JSON object from surrounding text
+            match = _re.search(r"\{[^{}]*\}", raw, _re.DOTALL)
+            if match:
+                try:
+                    payload = json.loads(match.group())
+                except json.JSONDecodeError:
+                    raise ValueError("LLM returned invalid wiki proposal JSON")
+            else:
+                raise ValueError("LLM returned invalid wiki proposal JSON")
 
         sources = tuple(payload.get("sources", []))
-        # Ensure sources are strings, not dicts
-        sources = tuple(s if isinstance(s, str) else str(s) for s in sources)
+        # Ensure sources are strings, strip brackets/whitespace from IDs
+        sources = tuple(
+            str(s).strip().strip("[]")
+            for s in sources
+        )
         confidence = payload.get("confidence")
         # Ensure tags are strings, not dicts
         raw_tags = payload.get("tags", [])

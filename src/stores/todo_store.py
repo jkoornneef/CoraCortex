@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from src.core.contracts import TodoItem, TodoPriority, TodoStatus
+from src.core.store_events import ChangeTracked
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +26,7 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-class TodoStore:
+class TodoStore(ChangeTracked):
     """Persistent store for user-facing to-do items backed by SQLite.
 
     Parameters
@@ -151,6 +152,7 @@ class TodoStore:
             ),
         )
         self.conn.commit()
+        self._bump()
         logger.debug("Created todo: %s (%s)", item.title, todo_id)
         return item
 
@@ -193,6 +195,7 @@ class TodoStore:
             f"UPDATE todos SET {set_clause} WHERE todo_id = ?", values
         )
         self.conn.commit()
+        self._bump()
         return self.get(todo_id)
 
     def delete(self, todo_id: str) -> bool:
@@ -201,6 +204,7 @@ class TodoStore:
             "DELETE FROM todos WHERE todo_id = ?", (todo_id,)
         )
         self.conn.commit()
+        self._bump()
         return cursor.rowcount > 0
 
     def complete(self, todo_id: str) -> TodoItem | None:

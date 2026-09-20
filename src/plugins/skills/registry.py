@@ -52,13 +52,13 @@ class SkillRegistry:
                 type(skill).__name__,
             )
         self._skills[skill.name] = skill
-        logger.debug("Registered skill: %s (%s)", skill.name, type(skill).__name__)
+        logger.info("Registered skill: %s (%s)", skill.name, type(skill).__name__)
 
     def unregister(self, name: str) -> SkillPlugin | None:
         """Remove and return a skill by name, or ``None`` if not found."""
         skill = self._skills.pop(name, None)
         if skill is not None:
-            logger.debug("Unregistered skill: %s", name)
+            logger.info("Unregistered skill: %s", name)
         return skill
 
     # -- lookup -------------------------------------------------------------

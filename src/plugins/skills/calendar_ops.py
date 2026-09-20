@@ -194,6 +194,60 @@ class CalendarOpsSkill(SkillPlugin):
             context_description="Upcoming calendar events and appointments",
         )
 
+    # -- plugin-first execution (Tier 2) -----------------------------------
+
+    def execute_from_query(
+        self,
+        query: str,
+        context: list[dict] | None = None,
+    ) -> dict[str, Any]:
+        """Extract calendar parameters from a natural-language query.
+
+        Uses the analysis model with a calendar-specific prompt that
+        includes today's date so relative references like "tomorrow"
+        are resolved correctly.
+        """
+        from src.clock import now as _clock_now
+        today = _clock_now().strftime("%Y-%m-%d")
+
+        extraction_prompt = (
+            f"Today's date is {today}.\n\n"
+            f"Extract structured parameters from this user query for a calendar operation.\n\n"
+            f"User query: \"{query}\"\n\n"
+            f"Respond with JSON only. Required fields:\n"
+            f"- action: one of \"list\", \"search\", \"create\", \"update\", \"delete\"\n"
+            f"- summary: event title extracted from the query (for create/update)\n"
+            f"- start_time: ISO datetime like \"{today}T14:00:00\" (for create/update). "
+            f"Resolve relative dates using today's date.\n"
+            f"- end_time: ISO datetime (optional, defaults to 1 hour after start)\n"
+            f"- location: event location (optional)\n"
+            f"- all_day: true/false (optional, defaults to false)\n"
+            f"- description: event notes (optional)\n"
+            f"- date_range: \"today\", \"tomorrow\", \"week\", \"month\" (for list)\n\n"
+            f"Examples:\n"
+            f'User: "Create a meeting tomorrow at 2pm called Team Standup"\n'
+            f'{{"action": "create", "summary": "Team Standup", "start_time": "{today}T14:00:00"}}\n\n'
+            f'User: "What\'s on my calendar this week?"\n'
+            f'{{"action": "list", "date_range": "week"}}\n\n'
+            f'User: "Create a calendar event to clean the oven tomorrow at 2pm"\n'
+            f'{{"action": "create", "summary": "Clean Oven", "start_time": "{today}T14:00:00"}}\n\n'
+            f"Respond with JSON only:"
+        )
+
+        try:
+            from src.llm.llmrequest import ChatAgent
+            agent = ChatAgent(provider="ollama", model="mistral")
+            response, _ = agent.run(extraction_prompt, temperature=0.1)
+            import json
+            params = json.loads(response)
+            if isinstance(params, dict) and params.get("action"):
+                logger.info("CalendarOpsSkill: extracted params: %s", params)
+                return self.execute(**params)
+        except Exception as exc:
+            logger.warning("CalendarOpsSkill: extraction failed: %s", exc)
+
+        return self.execute(action="list")
+
     # -- action handlers ---------------------------------------------------
 
     def _handle_list(

@@ -77,6 +77,66 @@ class SkillPlugin(ABC):
         """
         ...
 
+    # -- plugin-first execution --------------------------------------------
+
+    def execute_from_query(
+        self,
+        query: str,
+        context: list[dict] | None = None,
+    ) -> dict[str, Any]:
+        """Execute a skill from a raw user query (plugin-first architecture).
+
+        The default implementation uses the analysis model to extract
+        structured parameters from the query, then delegates to
+        :meth:`execute`.  Subclasses may override for custom extraction.
+
+        Parameters
+        ----------
+        query:
+            The user's raw natural-language query.
+        context:
+            Optional evidence dicts from RAG/wiki search results.
+
+        Returns
+        -------
+        A JSON-serialisable dict (same shape as :meth:`execute`).
+        """
+        from src.llm.model_router import ModelRouter
+        from src.config import AppConfig
+
+        # Build extraction prompt
+        tool_schema = self.get_tool_schema()
+        params_desc = "\n".join(
+            f"  - {k}: {v.get('description', '')}"
+            for k, v in tool_schema.parameters.get("properties", {}).items()
+        )
+        required = tool_schema.parameters.get("required", [])
+
+        extraction_prompt = (
+            f"Extract structured parameters from this user query for the \"{self.name}\" skill.\n\n"
+            f"User query: \"{query}\"\n\n"
+            f"Available parameters:\n{params_desc}\n\n"
+            f"Required: {required}\n\n"
+            f"Respond with JSON only. Include 'action' and any relevant parameters.\n"
+            f"Example: {{\"action\": \"create\", \"title\": \"...\"}}"
+        )
+
+        # Use analysis model for extraction (lightweight, fast)
+        try:
+            from src.llm.llmrequest import ChatAgent
+            agent = ChatAgent(provider="ollama", model="mistral")
+            response, _ = agent.run(extraction_prompt, temperature=0.1)
+            import json
+            params = json.loads(response)
+            if isinstance(params, dict):
+                logger.info("%s: extracted params: %s", self.name, params)
+                return self.execute(**params)
+        except Exception as exc:
+            logger.warning("%s: extraction failed, defaulting to list: %s", self.name, exc)
+
+        # Fallback: list action
+        return self.execute(action="list")
+
     # -- optional overrides -------------------------------------------------
 
     def get_context(self, query: str) -> list[Evidence] | None:

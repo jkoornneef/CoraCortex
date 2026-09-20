@@ -227,6 +227,7 @@ class ActionPlan:
     reasoning: str = ""
     keywords_to_search: tuple[str, ...] = ()
     activate_orchestrator: str | None = None  # orchestrator name to activate
+    action_params: dict[str, Any] | None = None  # Tier 1: extracted params from classifier
 
     def __post_init__(self) -> None:
         if not isinstance(self.intent, IntentType):

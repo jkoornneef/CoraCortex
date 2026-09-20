@@ -294,7 +294,7 @@ The response should reference information from `.\test-data\kb`, such as:
          enabled: true
    ```
 
-2. Ensure calendar_ops skill is registered.
+2. Ensure calendar_ops skill is registered (it is always registered at startup; no specific console message appears at INFO level — this is a known gap, see below).
 
 ### Test Actions
 
@@ -314,7 +314,9 @@ The response should reference information from `.\test-data\kb`, such as:
 ### Verification
 
 - [ ] Response confirms the event was created
-- [ ] Terminal shows tool call to `calendar_ops` with action `create`
+- [ ] Terminal shows `ActionPlan: intent=action skills=['calendar_ops']`
+- [ ] Terminal shows `✓ calendar_ops: executed from query` (Tier 2 extraction)
+- [ ] Terminal shows `CalendarOpsSkill: extracted params: {...}`
 - [ ] API endpoint returns the new event
 - [ ] Event details match: summary="Test Meeting", time=tomorrow 2pm
 
@@ -351,7 +353,8 @@ The response should reference information from `.\test-data\kb`, such as:
 ### Verification
 
 - [ ] Response confirms the todo was created
-- [ ] Terminal shows tool call to `todo_ops` with action `create`
+- [ ] Terminal shows `ActionPlan: intent=action skills=['todo_ops']`
+- [ ] Terminal shows `✓ todo_ops: executed with classifier params` (Tier 1)
 - [ ] API endpoint returns the new todo
 - [ ] Todo details match: title="Buy groceries", priority=high
 

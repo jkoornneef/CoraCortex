@@ -3,6 +3,7 @@ from unittest.mock import MagicMock
 
 from src.config import AppConfig, WikiAutoPromoteConfig
 from src.response.generator import ResponseGenerator, WikiWriteProposal
+from src.main import should_auto_promote
 from src.wiki import WikiStore
 
 
@@ -130,25 +131,16 @@ class TestShouldAutoPromote:
     """Test the auto-promotion gating logic."""
 
     def _make_assistant(self, **promote_kwargs):
-        """Create a minimal assistant mock with _should_auto_promote."""
-        from src.main import PersonalAssistant
+        """Create a minimal config + proposal for _should_auto_promote."""
         from src.config import AppConfig, WikiAutoPromoteConfig
-        # We only need the config and the method, not a full assistant
         config = AppConfig(
             wiki_auto_promote=WikiAutoPromoteConfig(**promote_kwargs),
         )
-        # Create a minimal object that has the config and the method
-        class _MinAssistant:
-            pass
-        obj = _MinAssistant()
-        obj.config = config
-        obj._should_auto_promote = PersonalAssistant._should_auto_promote.__get__(obj)
-        return obj
+        return config
 
     def test_legacy_auto_wiki_write_unconditional(self):
         """Legacy auto_wiki_write flag promotes unconditionally."""
-        asst = self._make_assistant(enabled=False)
-        asst.config = AppConfig(
+        config = AppConfig(
             auto_wiki_write=True,
             wiki_auto_promote=WikiAutoPromoteConfig(enabled=False),
         )
@@ -156,91 +148,91 @@ class TestShouldAutoPromote:
             page_type="test", slug="t", title="T", content="C",
             sources=("s",), confidence=0.1,
         )
-        assert asst._should_auto_promote(proposal) is True
+        assert should_auto_promote(config, proposal) is True
 
     def test_disabled_config_rejects(self):
-        asst = self._make_assistant(enabled=False)
+        config = self._make_assistant(enabled=False)
         proposal = WikiWriteProposal(
             page_type="test", slug="t", title="T", content="C",
             sources=("s",), confidence=0.99,
         )
-        assert asst._should_auto_promote(proposal) is False
+        assert should_auto_promote(config, proposal) is False
 
     def test_enabled_below_confidence_rejects(self):
-        asst = self._make_assistant(enabled=True, min_confidence=0.7)
+        config = self._make_assistant(enabled=True, min_confidence=0.7)
         proposal = WikiWriteProposal(
             page_type="test", slug="t", title="T", content="C",
             sources=("s",), confidence=0.5,
         )
-        assert asst._should_auto_promote(proposal) is False
+        assert should_auto_promote(config, proposal) is False
 
     def test_enabled_above_confidence_accepts(self):
-        asst = self._make_assistant(enabled=True, min_confidence=0.7)
+        config = self._make_assistant(enabled=True, min_confidence=0.7)
         proposal = WikiWriteProposal(
             page_type="test", slug="t", title="T", content="C",
             sources=("s",), confidence=0.85,
         )
-        assert asst._should_auto_promote(proposal) is True
+        assert should_auto_promote(config, proposal) is True
 
     def test_exact_confidence_boundary_accepts(self):
-        asst = self._make_assistant(enabled=True, min_confidence=0.7)
+        config = self._make_assistant(enabled=True, min_confidence=0.7)
         proposal = WikiWriteProposal(
             page_type="test", slug="t", title="T", content="C",
             sources=("s",), confidence=0.7,
         )
-        assert asst._should_auto_promote(proposal) is True
+        assert should_auto_promote(config, proposal) is True
 
     def test_page_type_filter_allows_matching(self):
-        asst = self._make_assistant(enabled=True, page_types=["travel", "reference"])
+        config = self._make_assistant(enabled=True, page_types=["travel", "reference"])
         proposal = WikiWriteProposal(
             page_type="travel", slug="t", title="T", content="C",
             sources=("s",), confidence=0.9,
         )
-        assert asst._should_auto_promote(proposal) is True
+        assert should_auto_promote(config, proposal) is True
 
     def test_page_type_filter_rejects_non_matching(self):
-        asst = self._make_assistant(enabled=True, page_types=["travel"])
+        config = self._make_assistant(enabled=True, page_types=["travel"])
         proposal = WikiWriteProposal(
             page_type="recipe", slug="t", title="T", content="C",
             sources=("s",), confidence=0.9,
         )
-        assert asst._should_auto_promote(proposal) is False
+        assert should_auto_promote(config, proposal) is False
 
     def test_page_type_empty_list_allows_all(self):
-        asst = self._make_assistant(enabled=True, page_types=[])
+        config = self._make_assistant(enabled=True, page_types=[])
         proposal = WikiWriteProposal(
             page_type="anything", slug="t", title="T", content="C",
             sources=("s",), confidence=0.9,
         )
-        assert asst._should_auto_promote(proposal) is True
+        assert should_auto_promote(config, proposal) is True
 
     def test_tag_filter_allows_matching(self):
-        asst = self._make_assistant(enabled=True, tags=["verified", "important"])
+        config = self._make_assistant(enabled=True, tags=["verified", "important"])
         proposal = WikiWriteProposal(
             page_type="test", slug="t", title="T", content="C",
             sources=("s",), confidence=0.9, tags=("verified",),
         )
-        assert asst._should_auto_promote(proposal) is True
+        assert should_auto_promote(config, proposal) is True
 
     def test_tag_filter_rejects_non_matching(self):
-        asst = self._make_assistant(enabled=True, tags=["verified"])
+        config = self._make_assistant(enabled=True, tags=["verified"])
         proposal = WikiWriteProposal(
             page_type="test", slug="t", title="T", content="C",
             sources=("s",), confidence=0.9, tags=("unverified",),
         )
-        assert asst._should_auto_promote(proposal) is False
+        assert should_auto_promote(config, proposal) is False
 
     def test_tag_empty_list_allows_all(self):
-        asst = self._make_assistant(enabled=True, tags=[])
+        config = self._make_assistant(enabled=True, tags=[])
         proposal = WikiWriteProposal(
             page_type="test", slug="t", title="T", content="C",
             sources=("s",), confidence=0.9, tags=("anything",),
         )
-        assert asst._should_auto_promote(proposal) is True
+        assert should_auto_promote(config, proposal) is True
 
     def test_all_filters_combined(self):
         """All filters must pass for promotion."""
-        asst = self._make_assistant(
+        config = self._make_assistant(
             enabled=True,
             min_confidence=0.7,
             page_types=["travel"],
@@ -251,25 +243,25 @@ class TestShouldAutoPromote:
             page_type="travel", slug="t", title="T", content="C",
             sources=("s",), confidence=0.9, tags=("verified",),
         )
-        assert asst._should_auto_promote(good) is True
+        assert should_auto_promote(config, good) is True
 
         # Fails confidence
         low_conf = WikiWriteProposal(
             page_type="travel", slug="t", title="T", content="C",
             sources=("s",), confidence=0.3, tags=("verified",),
         )
-        assert asst._should_auto_promote(low_conf) is False
+        assert should_auto_promote(config, low_conf) is False
 
         # Fails page type
         wrong_type = WikiWriteProposal(
             page_type="recipe", slug="t", title="T", content="C",
             sources=("s",), confidence=0.9, tags=("verified",),
         )
-        assert asst._should_auto_promote(wrong_type) is False
+        assert should_auto_promote(config, wrong_type) is False
 
         # Fails tag
         wrong_tag = WikiWriteProposal(
             page_type="travel", slug="t", title="T", content="C",
             sources=("s",), confidence=0.9, tags=("unverified",),
         )
-        assert asst._should_auto_promote(wrong_tag) is False
+        assert should_auto_promote(config, wrong_tag) is False

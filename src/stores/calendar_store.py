@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from src.core.contracts import CalendarEvent, CalendarEventStatus
+from src.core.store_events import ChangeTracked
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +25,7 @@ logger = logging.getLogger(__name__)
 from src.clock import now as _clock_now, now_iso as _now_iso
 
 
-class CalendarStore:
+class CalendarStore(ChangeTracked):
     """Persistent store for calendar events backed by SQLite.
 
     Parameters
@@ -160,6 +161,7 @@ class CalendarStore:
             ),
         )
         self.conn.commit()
+        self._bump()
         logger.debug("Created calendar event: %s (%s)", event.summary, event_id)
         return event
 
@@ -201,6 +203,7 @@ class CalendarStore:
             values,
         )
         self.conn.commit()
+        self._bump()
         return self.get(event_id)
 
     def delete(self, event_id: str) -> bool:
@@ -209,6 +212,7 @@ class CalendarStore:
             "DELETE FROM calendar_events WHERE event_id = ?", (event_id,)
         )
         self.conn.commit()
+        self._bump()
         return cursor.rowcount > 0
 
     # -- queries ------------------------------------------------------------
