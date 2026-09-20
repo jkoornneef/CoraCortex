@@ -1,0 +1,121 @@
+{
+    "onenote_default": {
+        "plugin_type": "onenote",
+        "enabled": false,
+        "config": {
+            "export_path": "/path/to/onenote/exports/md",
+            "clean_html": true,
+            "extract_path_metadata": true
+        },
+        "tools": {
+            "enabled": true,
+            "disallowed": ["write_file"]
+        },
+        "model_requirements": {
+            "vision": false,
+            "tools": false
+        }
+    },
+    "music_collection": {
+        "plugin_type": "music_collection",
+        "enabled": true,
+        "config": {
+            "source_type": "music"
+        },
+        "tools": {
+            "enabled": true,
+            "disallowed": ["write_file", "clipboard"]
+        },
+        "model_requirements": {
+            "vision": false,
+            "tools": true
+        }
+    },
+    "photo_album": {
+        "plugin_type": "photo_album",
+        "enabled": true,
+        "config": {
+            "source_type": "photo",
+            "describe_images": true,
+            "vision_model": "llava:13b"
+        },
+        "tools": {
+            "enabled": false
+        },
+        "model_requirements": {
+            "vision": true,
+            "tools": false
+        }
+    },
+    "google_gmail": {
+        "plugin_type": "gmail",
+        "enabled": false,
+        "config": {
+            "labels": ["INBOX"],
+            "max_results": 25,
+            "source_type": "gmail"
+        },
+        "tools": {
+            "enabled": true,
+            "disallowed": ["write_file"]
+        },
+        "model_requirements": {
+            "vision": false,
+            "tools": false
+        }
+    },
+    "google_drive": {
+        "plugin_type": "google_drive",
+        "enabled": false,
+        "config": {
+            "folder_ids": [],
+            "file_types": ["document", "spreadsheet", "presentation", "pdf"],
+            "max_file_size_mb": 25,
+            "source_type": "google_drive"
+        },
+        "tools": {
+            "enabled": true,
+            "disallowed": ["write_file"]
+        },
+        "model_requirements": {
+            "vision": false,
+            "tools": false
+        }
+    },
+    "outlook_mail": {
+        "plugin_type": "outlook_mail",
+        "enabled": false,
+        "config": {
+            "folder": "inbox",
+            "max_results": 25,
+            "source_type": "outlook_mail"
+        },
+        "tools": {
+            "enabled": true,
+            "disallowed": ["write_file"]
+        },
+        "model_requirements": {
+            "vision": false,
+            "tools": false
+        }
+    },
+    "onedrive": {
+        "plugin_type": "onedrive",
+        "enabled": false,
+        "config": {
+            "folder_path": "/",
+            "max_file_size_mb": 25,
+            "file_extensions": [],
+            "source_type": "onedrive"
+        },
+        "tools": {
+            "enabled": true,
+            "disallowed": ["write_file"]
+        },
+        "model_requirements": {
+            "vision": false,
+            "tools": false
+        }
+    }
+}
+

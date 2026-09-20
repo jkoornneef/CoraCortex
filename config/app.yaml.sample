@@ -1,0 +1,361 @@
+# config/app.yaml
+
+app:
+  name: "Personal Knowledge Assistant"
+  version: "0.1.0"
+  logging_level: "INFO"  # DEBUG | INFO | WARNING | ERROR | CRITICAL
+
+storage:
+  vector_db_path: "./data/chroma.db"
+  metadata_db_path: "./data/metadata.db"
+  conversation_db_path: "./data/conversations.db"
+  task_root: "./tasks"
+  kb_root: "./kb"
+  wiki_root: "./wiki"
+  data_root: "./data"
+  auto_wiki_write: false
+
+  # If auto_wiki_write AND auto_promote is NOT enabled → user must manually save (legacy mode)
+  # If auto_wiki_write=true AND auto_promote is NOT enabled → save everything (legacy mode)
+  # If auto_promote.enabled=true → apply confidence/type/tag filters
+  # If both are true → auto_promote takes precedence (filtered saves)
+
+# ── LLM Providers ─────────────────────────────────────────────────────────
+# Built-in providers (ollama, openai, google) are pre-configured.
+# Override any field here, or add custom providers (openrouter, mimo, etc.).
+# API keys can be set here or via environment variables (api_key_env).
+# Set enabled: false to remove a built-in provider.
+providers:
+  ollama:
+    base_url: "http://localhost:11434/v1"
+    default_model: "llama3.1"
+    api_key_env: "OLLAMA_API_KEY"
+
+  openai:
+    base_url: ""                          # uses OpenAI default
+    default_model: "gpt-4o"
+    api_key_env: "OPENAI_API_KEY"
+
+  google:
+    base_url: ""                          # uses Google default
+    default_model: "gemini-2.0-flash"
+    api_key_env: "GOOGLE_API_KEY"
+
+  # ── Custom provider examples (uncomment and configure) ──
+  # openrouter:
+  #   base_url: "https://openrouter.ai/api/v1"
+  #   api_key: ""
+  #   api_key_env: "OPENROUTER_API_KEY"
+  #   default_model: "mistralai/mixtral-8x7b-instruct"
+  #
+  # mimo:
+  #   base_url: "https://api.mimo.xiaomi.com/v1"
+  #   api_key: ""
+  #   api_key_env: "MIMO_API_KEY"
+  #   default_model: "mimo-7b"
+
+models:
+  analysis:
+    provider: "ollama"
+    model: "mistral"
+    tier: "fast"
+    vision: true
+    tools:
+      enabled: true
+      disallowed: ["file_write", "clipboard"]
+
+  synthesis:
+    provider: "ollama"
+    model: "neural-chat"
+    tier: "standard"
+    tools:
+      enabled: false
+
+  # Tool-aware synthesis — used when the LLM needs to call skill tools
+  # during response generation (intent=action or both).  Defaults to the
+  # analysis model if not configured.
+  tools:
+    provider: "ollama"
+    model: "mistral"
+    tier: "standard"
+    tools:
+      enabled: true
+
+  vision:
+    provider: "google"
+    model: "vision-api"
+    tier: "complex"
+    vision: true
+
+  speech:
+    provider: "ollama"
+    model: "neural-chat"
+    tier: "complex"
+
+  video:
+    provider: "google"
+    model: "video-api"
+    tier: "complex"
+
+  intent_detection:
+    provider: "ollama"
+    model: "mistral"
+    tier: "simple"
+    tools:
+      enabled: false
+  
+  summarization:
+    provider: "ollama"
+    model: "neural-chat"
+    tier: "standard"
+    tools:
+      enabled: false
+  
+  ocr:
+    provider: "google"
+    model: "vision-api"
+    tier: "complex"
+    vision: true
+
+locale:
+  country: "CA"
+  province: "ON"
+  language: "en"
+  currency: "CAD"
+
+search:
+  top_k: 10
+  min_score: 0.5  # ChromaDB cosine distance: 0=identical, 1=orthogonal, 2=opposite
+
+# ── Skills ──────────────────────────────────────────────────────────────────
+skills:
+  web_search:
+    enabled: true
+    locale_aware: true            # append city/province/country to queries
+    max_results: 5
+    timeout: 10
+    aggressive: false             # true = auto-search web when RAG results are light
+
+    # Failover order — providers are tried in this sequence until one succeeds.
+    # Remove or comment out providers you don't want in the chain.
+    failover_order:
+      - ddgs
+      - tavily
+      - exa
+      - brave
+
+    # Provider configs — set enabled: true and provide an API key to activate.
+    providers:
+      ddgs:
+        enabled: true
+        backend: "auto"           # auto | brave | duckduckgo | google | mojeek | startpage | wikipedia | yahoo
+        # Note: DDGS is free but DNS-unreliable on some networks.
+        #       'auto' tries all backends and picks the first that works.
+        #       bing backend was removed in ddgs 7.x — do not use.
+
+      tavily:
+        enabled: true
+        api_key: ""               # tvly-dev-...  (1000 free searches/month)
+
+      exa:
+        enabled: true
+        api_key: ""               # exa API key  (1000 free searches/month)
+
+      brave:
+        enabled: false
+        api_key: ""               # Brave Search API key  (2000 free queries/month)
+
+# ── Google Workspace ─────────────────────────────────────────────────────────
+# Unified Google OAuth2 integration for Gmail, Calendar, Tasks, Drive.
+# Set credentials_path to your OAuth2 client secrets JSON from Google Cloud.
+# Individual services can be enabled/disabled independently.
+google_workspace:
+  enabled: false
+  credentials_path: "config/google_credentials.json"   # OAuth2 client secrets
+  token_path: "data/google_tokens.json"                # auto-managed token store
+  scopes: ["gmail", "calendar", "tasks", "drive"]    # services to request
+  # Gmail — alternative channel and/or ingestion source
+  gmail:
+    enabled: false
+    channel_enabled: false          # true = use as communication channel
+    ingestion_enabled: false        # true = use as RAG ingestion source
+    labels: ["INBOX"]              # Gmail label IDs to monitor
+    max_results: 25                 # per-fetch limit (rate-limited)
+    sync_interval_minutes: 5
+  # Calendar — bidirectional sync with local CalendarStore
+  calendar:
+    enabled: false
+    sync_enabled: true
+    sync_interval_minutes: 15
+    calendar_id: "primary"          # Google Calendar ID
+  # Tasks — bidirectional sync with local TodoStore
+  tasks:
+    enabled: false
+    sync_enabled: true
+    sync_interval_minutes: 15
+    task_list_id: "@default"        # Google Tasks list ID
+  # Drive — ingestion source for Docs/Sheets/Slides/PDFs
+  drive:
+    enabled: false
+    folder_ids: []                  # empty = entire Drive
+    file_types: ["document", "spreadsheet", "presentation", "pdf"]
+    max_file_size_mb: 25
+    sync_interval_minutes: 60
+
+# ── Microsoft Graph API ──────────────────────────────────────────────────────
+# Unified Microsoft Graph integration for Outlook Mail, Calendar, To-Do, OneDrive.
+# Uses MSAL (Microsoft Authentication Library) for OAuth2.
+# Works with personal Microsoft accounts (outlook.com, hotmail.com, live.com).
+# Register an app at https://entra.microsoft.com → App registrations
+microsoft_graph:
+  enabled: false
+  client_id: ""                      # Azure AD app (client) ID
+  token_path: "data/microsoft_tokens.json"  # auto-managed token store
+  authority: "consumers"              # consumers | organizations
+  scopes: ["mail", "calendar", "tasks", "files"]
+  # Outlook Mail — alternative channel and/or ingestion source
+  mail:
+    enabled: false
+    channel_enabled: false            # true = use as communication channel
+    ingestion_enabled: false          # true = use as RAG ingestion source
+    folder: "inbox"
+    max_results: 25
+    sync_interval_minutes: 5
+  # Outlook Calendar — bidirectional sync with local CalendarStore
+  calendar:
+    enabled: false
+    sync_enabled: true
+    sync_interval_minutes: 15
+    calendar_id: "default"            # "default" = user's primary calendar
+  # Microsoft To-Do — bidirectional sync with local TodoStore
+  tasks:
+    enabled: false
+    sync_enabled: true
+    sync_interval_minutes: 15
+    task_list_id: ""                  # empty = default list
+  # OneDrive — ingestion source (off by default; local sync covers Windows)
+  onedrive:
+    enabled: false
+    folder_path: "/"                  # OneDrive folder to sync
+    max_file_size_mb: 25
+    file_extensions: []               # empty = all readable files
+
+# ── Web Server ──────────────────────────────────────────────────────────────
+web_server:
+  host: "127.0.0.1"
+  port: 8765
+  api_key: ""                    # set via env CORA_API_KEY or paste here; empty = no auth
+  max_body_bytes: 4194304        # 4 MB
+  rate_limit: 30                 # requests per window
+  rate_window: 60                # seconds
+
+# ── Data Retention ──────────────────────────────────────────────────────────
+data_retention:
+  conversation_days: 0           # 0 = keep forever
+  task_log_days: 90
+
+# ── Conversion Handlers ─────────────────────────────────────────────────────
+# Each entry maps an (input_type → output_type) pair to a handler.
+# Set `enabled: false` to disable a built-in handler without removing it.
+conversions:
+  html_to_md:
+    input: "html"
+    output: "markdown"
+    enabled: true
+  # Future examples:
+  # pdf_to_md:
+  #   input: "pdf"
+  #   output: "markdown"
+  #   enabled: true
+  # mp3_tags:
+  #   input: "audio"
+  #   output: "mp3_tags"
+  #   enabled: false
+
+# ── Plugins (source connectors & file-type handlers) ────────────────────────
+# Global plugin configuration.  Per-instance overrides live in plugins.json.
+plugins:
+  onenote:
+    clean_html: true
+    extract_path_metadata: true
+
+# ── Email Accounts ─────────────────────────────────────────────────────────
+# Two-instance architecture: separate ingest and chat accounts,
+# or single-account mode (omit chat to use ingest for both).
+email:
+  assistant_name: "Cora"            # subject trigger when single-account
+  account:
+    cache_path: "./data/email_cache"
+    mailbox: "INBOX"
+    source_type: "email"
+    # IMAP (receiving) — credentials via env vars or set here
+    imap_host: ""
+    imap_port: 993
+    imap_username: ""
+    imap_password: ""              # prefer env CORA_IMAP_PASSWORD
+    imap_use_ssl: true
+    imap_idle_timeout: 1740
+    # SMTP (sending) — used by chat adapter for replies
+    smtp_host: ""
+    smtp_port: 587
+    smtp_username: ""
+    smtp_password: ""              # prefer env CORA_SMTP_PASSWORD
+    smtp_use_tls: true
+
+  # Ingestion account — reads emails for RAG corpus.
+  # Inherits from account.; override fields here as needed.
+  ingest:
+    # All account fields inherit from account. above
+    # Override specific fields if ingest uses a different account:
+    # imap_host: "imap.gmail.com"
+    # imap_username: "you@example.com"
+
+  # Chat account (optional) — omit entirely to use ingest account for both.
+  # When present, ALL whitelisted senders route to chat (no subject trigger needed).
+  chat:
+    whitelist:
+      - "you@example.com"     # home
+      - "you@example.com"             # work
+      - "you@example.com"            # personal gmail
+    # Uncomment to override account settings for a separate chat mailbox:
+    # imap_host: "imap.gmail.com"
+    # imap_username: "you@example.com"
+    # smtp_host: "smtp.gmail.com"
+  # Future:
+  # obsidian:
+  #   vault_path: ""
+  # pdf:
+  #   ocr_enabled: false
+
+# ── Wiki ──────────────────────────────────────────────────────────────────
+wiki:
+  # Automatic wiki promotion: when enabled, high-confidence conclusions
+  # from grounded answers are automatically promoted to the wiki.
+  # Users can also always promote manually via the "Save to Wiki" button.
+  #   If auto_wiki_write AND auto_promote is NOT enabled → user must manually save (legacy mode)
+  #   If auto_wiki_write=true AND auto_promote is NOT enabled → save everything (legacy mode)
+  #   If auto_promote.enabled=true → apply confidence/type/tag filters
+  #   If both are true → auto_promote takes precedence (filtered saves)
+  auto_promote:
+    enabled: true                 # master switch (also via CORA_WIKI_AUTO_PROMOTE=true)
+    min_confidence: 0.7            # minimum proposal confidence (0.0–1.0)
+    page_types: []                 # empty = all types; e.g. ["travel", "reference"]
+    tags: []                       # empty = all tags; e.g. ["important", "verified"]
+
+# ── Resource Lock ────────────────────────────────────────────────────────
+# Serialises access to scarce single-instance resources (LLM, OCR, TTS).
+# When the user is chatting, background tasks pause and resume after idle.
+resource_lock:
+  enabled: true                   # master switch (also via CORA_RESOURCE_LOCK_ENABLED)
+  idle_timeout: 120               # seconds before background tasks resume (2 min)
+  resource_name: "llm"            # label for logging
+
+# ── Photo Album Plugin ──────────────────────────────────────────────────
+# Ingests photo folder trees with EXIF extraction and optional LLM
+# image descriptions.  Enable describe_images to use the vision model.
+photo_plugin:
+  enabled: false
+  root_path: ""                   # e.g. "D:/Photos"
+  describe_images: false          # requires vision model in models.vision
+  vision_model: "llava"           # model for image descriptions
+  vision_prompt: ""               # custom prompt (uses built-in when empty)

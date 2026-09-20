@@ -193,16 +193,33 @@ class SearchEngine(ABC):
 class DDGSEngine(SearchEngine):
     """DuckDuckGo via the ``ddgs`` package.
 
-    Supports multiple backends (bing, yahoo, google, duckduckgo, brave).
-    ``bing`` and ``brave`` are currently the most reliable; the
-    ``duckduckgo`` and ``google`` backends are frequently captcha-blocked.
+    Supports multiple backends.  Valid text backends (as of ddgs 7.x):
+    brave, duckduckgo, google, grokipedia, mojeek, startpage,
+    wikipedia, yahoo.
 
-    Config keys: ``backend`` (str, default ``"bing"``).
+    Using ``"auto"`` (the default) tries all backends in random order
+    and picks whichever returns results first — the recommended setting
+    for maximum reliability.
+
+    Config keys: ``backend`` (str, default ``"auto"``).
     """
+
+    # Backends known to exist in ddgs 7.x.  Used for validation.
+    KNOWN_BACKENDS: set[str] = {
+        "auto", "brave", "duckduckgo", "google",
+        "grokipedia", "mojeek", "startpage", "wikipedia", "yahoo",
+    }
 
     name = "ddgs"
 
-    def __init__(self, backend: str = "bing"):
+    def __init__(self, backend: str = "auto"):
+        if backend not in self.KNOWN_BACKENDS:
+            logger.warning(
+                "DDGS backend %r is not in known backends %s — "
+                "falling back to 'auto'.",
+                backend, sorted(self.KNOWN_BACKENDS - {"auto"}),
+            )
+            backend = "auto"
         self.backend = backend
 
     async def search(self, query: str, max_results: int = 5,
@@ -484,7 +501,7 @@ def create_engine(name: str, provider_cfg: dict) -> SearchEngine:
         )
 
     if name == "ddgs":
-        return cls(backend=provider_cfg.get("backend", "bing"))
+        return cls(backend=provider_cfg.get("backend", "auto"))
 
     if name == "google":
         api_key = provider_cfg.get("api_key", "")

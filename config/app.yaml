@@ -148,12 +148,13 @@ skills:
     providers:
       ddgs:
         enabled: true
-        backend: "bing"           # bing | yahoo | google | duckduckgo | brave
-        # Note: DDGS is free but unreliable — DDG/Google backends get captcha'd.
-        #       bing and brave backends are currently the most reliable.
+        backend: "auto"           # auto | brave | duckduckgo | google | mojeek | startpage | wikipedia | yahoo
+        # Note: DDGS is free but DNS-unreliable on some networks.
+        #       'auto' tries all backends and picks the first that works.
+        #       bing backend was removed in ddgs 7.x — do not use.
 
       tavily:
-        enabled: false
+        enabled: true
         api_key: ""               # tvly-dev-...  (1000 free searches/month)
 
       exa:
