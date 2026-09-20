@@ -229,18 +229,15 @@ The response should reference information from `.\test-data\kb`, such as:
 
 ### Setup
 
-1. Enable auto_wiki_write in config:
-   - Edit `config/app.yaml`
-   - Set `auto_wiki_write: true`
-   - Restart CoraCortex
-
-2. Alternatively, enable auto_promote:
+1. Auto-promote is enabled by default in `config/app.yaml`:
    ```yaml
    wiki:
      auto_promote:
        enabled: true
        min_confidence: 0.7
    ```
+
+2. If not enabled, edit `config/app.yaml` to set `auto_promote.enabled: true` and restart.
 
 ### Test Actions
 
@@ -268,7 +265,8 @@ The response should reference information from `.\test-data\kb`, such as:
 - [ ] `wiki/index.md` lists any new pages
 - [ ] `wiki/log.md` shows recent write operations with timestamps
 - [ ] New wiki page contains summarized travel information
-- [ ] Terminal shows wiki write/promote messages
+- [ ] Terminal shows `Wiki proposal raw LLM response: {...}` (raw JSON from LLM)
+- [ ] Terminal shows `Wiki auto-promoted: <type>/<slug> (confidence=X.XX)`
 
 ### Manual Wiki Save Test
 
@@ -868,9 +866,11 @@ The response should reference information from `.\test-data\kb`, such as:
    - Intent must be `action` or `both` for tools to be invoked (not `question`)
 
 4. **Wiki not updating**:
-   - Verify `auto_wiki_write: true` or `wiki.auto_promote.enabled: true`
-   - Check confidence threshold in config
-   - Look for wiki write errors in terminal
+   - Verify `wiki.auto_promote.enabled: true` in config
+   - Check confidence threshold (`min_confidence: 0.7`)
+   - Terminal shows `Wiki proposal raw LLM response:` — check if LLM returned valid JSON
+   - If "LLM returned invalid wiki proposal JSON" — the synthesis model may need tuning
+   - If "Wiki proposal must cite known evidence IDs" — LLM inventing IDs; check evidence in terminal
 
 5. **Web UI not accessible**:
    - Check port configuration in `config/app.yaml`

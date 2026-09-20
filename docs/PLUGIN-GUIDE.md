@@ -229,21 +229,29 @@ self.registry.register_skill("my_skill", self.my_skill)
 
 ### Skill Plugin Rules
 
-1. **Skills do NOT call the LLM.** The orchestrator calls the LLM with
-   the skill's schema, and the LLM decides when to invoke `execute()`.
+1. **Skills execute deterministically (plugin-first).** The classifier
+   routes to the right skill, and the code executes it directly — the
+   LLM does NOT make tool calls. For Tier 1 skills, the classifier
+   extracts parameters. For Tier 2 skills, `execute_from_query()` uses
+   a lightweight LLM call to extract parameters internally.
 
-2. **Skills do NOT carry tool policies.** The orchestrator controls which
+2. **`execute_from_query()` is the Tier 2 entry point.** Override it
+   for custom parameter extraction (e.g., calendar needs today's date
+   to resolve "tomorrow"). The base class provides a generic fallback.
+
+3. **`execute(**kwargs)` is the core action method.** Always implement
+   this — it receives structured parameters and returns a JSON-serialisable
+   dict.
+
+4. **Skills do NOT carry tool policies.** The orchestrator controls which
    skill schemas are sent to the LLM via the `ActionClassifier`.
 
-3. **`execute()` must return a JSON-serialisable dict.** The result is
-   fed back into the conversation as a tool result.
-
-4. **`get_context()` is optional.** If implemented, it provides read-only
+5. **`get_context()` is optional.** If implemented, it provides read-only
    evidence that the LLM can cite. The `ActionClassifier` decides when
    to call it.
 
-5. **Skills should be idempotent where possible.** The LLM may retry
-   tool calls on failure.
+6. **Skills should be idempotent where possible.** The system may retry
+   on failure.
 
 ---
 

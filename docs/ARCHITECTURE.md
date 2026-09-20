@@ -70,11 +70,25 @@ User message → ChannelAdapter
 
 ```
 ResponseGenerator.propose_wiki_write()
+    → Strip "Sources:" footer from answer
     → LLM generates structured proposal with sources
+    → Strip code fences, extract JSON fallback
+    → Normalize source IDs (strip brackets)
     → Validate source IDs exist in evidence
     → Validate confidence score
     → WikiStore.write_page() (explicit persistence)
 ```
+
+### 4. Store Change Tracking (auto-refresh)
+
+```
+Skill/Cron/Orchestrator → store.create() → _bump() → version++
+                                                          ↓
+gr.Timer(every=5) → checks store.version → if changed → refresh Dataframe
+```
+
+Stores inherit `ChangeTracked` mixin — thread-safe version counter bumped on
+every write. Gradio polls every 5 seconds; no callback wiring needed.
 
 ## Plugin Types
 
@@ -84,6 +98,10 @@ CoraCortex has two plugin families, serving different roles:
 |-------------|-----------|---------|----------|
 | **Document Plugin** | `DocumentPlugin` | Ingest sources → RAG corpus | `PluginRegistry` |
 | **Skill Plugin** | `SkillPlugin` | LLM-callable actions & context | `SkillRegistry` |
+
+Stores (`TodoStore`, `CalendarStore`) inherit `ChangeTracked` for automatic
+change detection — the Gradio UI polls `store.version` and refreshes when
+it increments.
 
 ### Document Plugins
 
