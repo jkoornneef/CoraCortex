@@ -44,6 +44,9 @@ def _google_to_calendar_event(google_event: dict) -> dict[str, Any]:
         start_time = start.get("dateTime", "")
         end_time = end.get("dateTime", "")
 
+    # Capture the event's timezone (Google provides this alongside dateTime)
+    event_tz = start.get("timeZone", "UTC") or "UTC"
+
     # Map Google status to CalendarEventStatus
     status_map = {
         "confirmed": CalendarEventStatus.CONFIRMED,
@@ -73,6 +76,7 @@ def _google_to_calendar_event(google_event: dict) -> dict[str, Any]:
         "recurrence": recurrence,
         "status": status,
         "calendar_id": google_event.get("organizer", {}).get("email", "primary"),
+        "timezone": event_tz,
     }
 
 

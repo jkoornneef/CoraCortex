@@ -42,6 +42,7 @@ def _event_dict(evt: Any) -> dict:
         "calendar_id": evt.calendar_id,
         "tags": list(evt.tags),
         "created_at": evt.created_at,
+        "timezone": getattr(evt, "timezone", "UTC"),
     }
 
 
@@ -362,14 +363,19 @@ def create_web_server(
                     end_time = (dt + timedelta(hours=1)).isoformat()
                 except (ValueError, TypeError):
                     end_time = start_time
-            event = calendar_store.create(
-                summary=summary,
-                start_time=start_time,
-                end_time=end_time,
-                description=payload.get("description", ""),
-                location=payload.get("location", ""),
-                all_day=payload.get("all_day", False),
-            )
+            try:
+                event = calendar_store.create(
+                    summary=summary,
+                    start_time=start_time,
+                    end_time=end_time,
+                    description=payload.get("description", ""),
+                    location=payload.get("location", ""),
+                    all_day=payload.get("all_day", False),
+                    timezone=payload.get("timezone", "UTC"),
+                )
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
             self._send_json(201, _event_dict(event))
 
         def _handle_calendar_update(self, event_id: str, payload: dict):

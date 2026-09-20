@@ -2,6 +2,10 @@
 
 This document provides a step-by-step manual testing guide for verifying all major CoraCortex features. Each test section includes setup steps, actions to perform, and verification criteria.
 
+### Changelog
+
+- **2026-09-20**: Updated Tests 5 and 9 for timezone-aware calendar overhaul. All calendar events now store UTC with IANA timezone metadata. UI includes date/time pickers and timezone dropdowns. Auto-refresh fix for page reload (F5). Added timezone display verification.
+
 ---
 
 ## How the Knowledge Base Tab Works
@@ -317,6 +321,20 @@ The response should reference information from `.\test-data\kb`, such as:
 - [ ] Terminal shows `CalendarOpsSkill: extracted params: {...}`
 - [ ] API endpoint returns the new event
 - [ ] Event details match: summary="Test Meeting", time=tomorrow 2pm
+- [ ] Event `timezone` field is present (defaults to `"UTC"`)
+
+### Timezone-Aware Calendar Test
+
+1. Create an event with a specific timezone:
+   ```
+   Create a calendar event for next Friday at 10am Pacific time called "LAX Flight"
+   ```
+
+2. Verify the event is stored with:
+   - `timezone: "America/Los_Angeles"`
+   - `start_time` stored as UTC ISO (e.g., `2026-10-15T17:00:00+00:00` for 10am PDT)
+
+3. Verify display shows the event in the correct local time when viewed in the Calendar tab with different display timezones selected.
 
 ### Additional Calendar Tests
 
@@ -447,7 +465,7 @@ The response should reference information from `.\test-data\kb`, such as:
 
 ## Test 9: Web UI (Calendar & Tasks)
 
-**Goal**: Verify the web UI for calendar and tasks.
+**Goal**: Verify the web UI for calendar and tasks, including timezone support and auto-refresh.
 
 ### Setup
 
@@ -464,23 +482,54 @@ The response should reference information from `.\test-data\kb`, such as:
    - Click Save
 
 2. **Add a Calendar Event**:
-   - Click "Add Event" button
+   - Select an **Event timezone** (e.g., `America/Los_Angeles`)
    - Enter summary: "Web UI Test Event"
-   - Set date/time
+   - Set date/time using the datetime pickers
    - Click Save
 
 3. **Verify Persistence**:
-   - Refresh the page
-   - Verify todos and events still appear
+   - Refresh the page (F5)
+   - Verify todos and events still appear (auto-refresh populates within 5 seconds)
+
+4. **Timezone Display Test**:
+   - Change the **Display timezone** dropdown to a different timezone
+   - Verify event times update to reflect the selected display timezone
+   - Create an event in one timezone, verify it displays correctly when switching display tz
+
+5. **Cross-Timezone Event Test**:
+   - Create an event at `14:30` in `America/Los_Angeles` timezone
+   - Switch display to `Asia/Karachi` — should show `02:30` (next day)
+   - Switch display to `America/New_York` — should show `17:30`
 
 ### Verification
 
 - [ ] Todos can be created via UI
-- [ ] Calendar events can be created via UI
+- [ ] Calendar events can be created via UI with timezone selection
+- [ ] Events store timezone metadata (check via API: `GET /api/calendar` → `timezone` field)
 - [ ] Todos can be marked complete
 - [ ] Calendar events can be edited/deleted
-- [ ] Data persists after page refresh
+- [ ] **Data persists after page refresh** (no need to click Refresh manually)
+- [ ] **Display timezone dropdown** changes how event times are shown
+- [ ] **Event timezone dropdown** determines what timezone the entered time is in
+- [ ] **Browser timezone auto-detected** (Event timezone defaults to browser local)
 - [ ] UI is responsive and dark-themed
+
+### Auto-Refresh Verification
+
+1. Open browser DevTools (F12) → Network tab
+2. Refresh the page
+3. Verify the calendar/tasks tabs populate automatically within ~5 seconds
+4. Verify no stuck `queue/data` SSE connections (previous bug: empty responses from version-check timers)
+
+### Gradio UI Calendar Tab Test
+
+1. Open Gradio at `http://127.0.0.1:7860`
+2. Navigate to the **Calendar** tab
+3. Verify the **Display timezone** dropdown is present and defaults to local timezone
+4. Verify the **Event timezone** dropdown is present
+5. Verify the **Start** and **End** inputs are native date/time pickers (not plain text)
+6. Create an event and verify it appears in the table with correct timezone-adjusted times
+7. Switch the **Display timezone** dropdown and verify the table times update
 
 ---
 

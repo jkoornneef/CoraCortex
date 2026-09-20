@@ -40,6 +40,55 @@ import chromadb
 
 logger = logging.getLogger(__name__)
 
+# -- Timezone helpers for the UI -------------------------------------------
+
+from src.stores.calendar_store import utc_to_tz
+
+# Common IANA timezones offered in the UI dropdown.
+COMMON_TIMEZONES = [
+    "UTC",
+    "America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles",
+    "America/Anchorage", "Pacific/Honolulu",
+    "America/Toronto", "America/Vancouver", "America/Sao_Paulo", "America/Argentina/Buenos_Aires",
+    "Europe/London", "Europe/Paris", "Europe/Berlin", "Europe/Moscow", "Europe/Istanbul",
+    "Africa/Cairo", "Africa/Lagos", "Africa/Johannesburg",
+    "Asia/Dubai", "Asia/Karachi", "Asia/Kolkata", "Asia/Bangkok", "Asia/Shanghai",
+    "Asia/Tokyo", "Asia/Seoul", "Asia/Singapore",
+    "Australia/Sydney", "Pacific/Auckland",
+]
+
+
+def _detect_local_tz() -> str:
+    """Best-effort detection of the system's IANA timezone name."""
+    try:
+        from datetime import datetime as _dt
+        local_name = _dt.now().astimezone().tzinfo.tzname(_dt.now())
+        # Map common Windows tz names to IANA
+        _win_to_iana = {
+            "Eastern Standard Time": "America/New_York",
+            "Eastern Daylight Time": "America/New_York",
+            "Central Standard Time": "America/Chicago",
+            "Central Daylight Time": "America/Chicago",
+            "Mountain Standard Time": "America/Denver",
+            "Mountain Daylight Time": "America/Denver",
+            "Pacific Standard Time": "America/Los_Angeles",
+            "Pacific Daylight Time": "America/Los_Angeles",
+            "GMT Standard Time": "Europe/London",
+            "Greenwich Standard Time": "UTC",
+            "W. Europe Standard Time": "Europe/Berlin",
+            "Central European Standard Time": "Europe/Paris",
+            "Russia Standard Time": "Europe/Moscow",
+            "Tokyo Standard Time": "Asia/Tokyo",
+            "China Standard Time": "Asia/Shanghai",
+            "India Standard Time": "Asia/Kolkata",
+            "Arabian Standard Time": "Asia/Dubai",
+            "AUS Eastern Standard Time": "Australia/Sydney",
+            "New Zealand Standard Time": "Pacific/Auckland",
+        }
+        return _win_to_iana.get(local_name, "UTC")
+    except Exception:
+        return "UTC"
+
 
 def should_auto_promote(config, proposal) -> bool:
     """Decide whether a wiki proposal should be auto-promoted.
@@ -183,15 +232,18 @@ class PersonalAssistant:
         self.task_store.register_handler("rescan-directory", self._run_rescan_task)
         self.task_scheduler = TaskScheduler(self.task_store)
         
-        # Web search skill
+        # Web search skill (multi-provider failover)
         self.web_search = WebSearchSkill(
             config={
                 "enabled": config.web_search.enabled,
                 "engine": config.web_search.engine,
                 "engines": config.web_search.engines,
+                "providers": config.web_search.providers,
+                "failover_order": config.web_search.failover_order,
                 "locale_aware": config.web_search.locale_aware,
                 "max_results": config.web_search.max_results,
                 "timeout": config.web_search.timeout,
+                "data_dir": str(config.data_root),
             },
             locale={
                 "city": "",  # city not in LocaleConfig yet; use province/country
@@ -1277,7 +1329,7 @@ with gr.Blocks() as demo:
                 from datetime import datetime, timedelta, timezone
                 now = datetime.now(timezone.utc)
                 today_end = (now + timedelta(hours=24)).isoformat()
-                today_str = now.strftime("%Y-%m-%d")
+                _tz = _detect_local_tz()
 
                 rows = []
 
@@ -1287,7 +1339,7 @@ with gr.Blocks() as demo:
                         now.isoformat(), today_end
                     )
                     for e in events:
-                        time_str = e.start_time[11:16] if len(e.start_time) > 11 else ""
+                        time_str = utc_to_tz(e.start_time, _tz)[-8:] if e.start_time else ""
                         rows.append(["📅 Event", e.summary, time_str, e.location or ""])
                 except Exception:
                     pass
@@ -1334,6 +1386,7 @@ with gr.Blocks() as demo:
                 from datetime import datetime, timedelta, timezone
                 now = datetime.now(timezone.utc)
                 cutoff = (now + timedelta(days=30)).isoformat()
+                _tz = _detect_local_tz()
 
                 rows = []
 
@@ -1343,8 +1396,9 @@ with gr.Blocks() as demo:
                         now.isoformat(), cutoff
                     )
                     for e in events:
-                        date_str = e.start_time[:10] if e.start_time else ""
-                        time_str = e.start_time[11:16] if len(e.start_time) > 11 else ""
+                        disp = utc_to_tz(e.start_time, _tz) if e.start_time else ""
+                        date_str = disp[:10] if disp else ""
+                        time_str = disp[11:16] if len(disp) > 11 else ""
                         rows.append(["📅 Event", e.summary, date_str, time_str or e.location or ""])
                 except Exception:
                     pass
@@ -1386,24 +1440,9 @@ with gr.Blocks() as demo:
             short_refresh_btn.click(lambda: _load_short_term(), outputs=short_table)
 
             # --- Auto-refresh: poll store versions every 5 seconds ---
-            _dash_versions = {"todo": 0, "calendar": 0}
-
-            def _check_dashboard():
-                """Return refreshed tables only if stores changed since last check."""
-                changed = False
-                new_todo_v = assistant.todo_store.version
-                new_cal_v = assistant.calendar_store.version
-                if new_todo_v != _dash_versions["todo"] or new_cal_v != _dash_versions["calendar"]:
-                    changed = True
-                    _dash_versions["todo"] = new_todo_v
-                    _dash_versions["calendar"] = new_cal_v
-                if changed:
-                    return _load_today(), _load_short_term()
-                return gr.update(), gr.update()
-
             _dash_timer = gr.Timer(value=5)
             _dash_timer.tick(
-                _check_dashboard,
+                lambda: (_load_today(), _load_short_term()),
                 outputs=[today_table, short_table],
             )
 
@@ -1459,26 +1498,47 @@ with gr.Blocks() as demo:
         with gr.Tab("Calendar"):
             gr.Markdown("## Your Calendar")
 
-            def _load_calendar_events():
+            _local_tz = _detect_local_tz()
+
+            def _load_calendar_events(display_tz: str = "UTC"):
                 from datetime import datetime, timedelta, timezone
                 now = datetime.now(timezone.utc)
                 events = assistant.calendar_store.list_range(
                     now.isoformat(), (now + timedelta(days=30)).isoformat()
                 )
-                return [[e.event_id, e.summary, e.start_time, e.end_time, e.location or ""] for e in events]
+                rows = []
+                for e in events:
+                    start_disp = utc_to_tz(e.start_time, display_tz) if e.start_time else ""
+                    end_disp = utc_to_tz(e.end_time, display_tz) if e.end_time else ""
+                    rows.append([e.event_id, e.summary, start_disp, end_disp, e.location or ""])
+                return rows
+
+            # --- Display timezone selector ---
+            cal_display_tz = gr.Dropdown(
+                choices=COMMON_TIMEZONES,
+                value=_local_tz,
+                label="Display timezone",
+            )
 
             cal_table = gr.Dataframe(
                 headers=["ID", "Summary", "Start", "End", "Location"],
-                value=_load_calendar_events(),
+                value=_load_calendar_events(display_tz=_local_tz),
                 interactive=False,
                 label="Upcoming events (30 days)",
             )
 
             with gr.Row():
                 cal_summary = gr.Textbox(label="Event title", placeholder="Team standup")
-                cal_start = gr.Textbox(label="Start (ISO datetime)", placeholder="2026-09-12T10:00:00")
-                cal_end = gr.Textbox(label="End (ISO datetime)", placeholder="2026-09-12T11:00:00")
                 cal_location = gr.Textbox(label="Location (optional)", placeholder="Conference room")
+                cal_tz = gr.Dropdown(
+                    choices=COMMON_TIMEZONES,
+                    value=_local_tz,
+                    label="Event timezone",
+                )
+
+            with gr.Row():
+                cal_start = gr.DateTime(type="string", include_time=True, timezone=_local_tz, label="Start", interactive=True)
+                cal_end = gr.DateTime(type="string", include_time=True, timezone=_local_tz, label="End", interactive=True)
 
             with gr.Row():
                 cal_add_btn = gr.Button("Add Event", variant="primary")
@@ -1488,54 +1548,70 @@ with gr.Blocks() as demo:
 
             cal_status = gr.Textbox(label="Status", interactive=False)
 
-            def add_calendar_event(summary, start, end, location):
+            def add_calendar_event(summary, start, end, location, event_tz):
                 if not summary or not start:
-                    return _load_calendar_events(), "Title and start time are required."
-                end_time = end if end else ""
-                if not end_time:
+                    return _load_calendar_events(display_tz=cal_display_tz.value), "Title and start time are required."
+                # start/end come as strings like "2026-09-20 14:30:00" from gr.DateTime
+                # Convert to ISO format if needed
+                start_iso = str(start).replace(" ", "T") if start else ""
+                end_iso = str(end).replace(" ", "T") if end else ""
+                if not end_iso:
                     from datetime import datetime, timedelta
                     try:
-                        dt = datetime.fromisoformat(start)
-                        end_time = (dt + timedelta(hours=1)).isoformat()
+                        dt = datetime.fromisoformat(start_iso)
+                        end_iso = (dt + timedelta(hours=1)).isoformat()
                     except (ValueError, TypeError):
-                        end_time = start
-                evt = assistant.calendar_store.create(
-                    summary=summary, start_time=start, end_time=end_time, location=location or ""
-                )
-                return _load_calendar_events(), f"Created: {evt.summary} (ID: {evt.event_id})"
+                        end_iso = start_iso
+                try:
+                    evt = assistant.calendar_store.create(
+                        summary=summary,
+                        start_time=start_iso,
+                        end_time=end_iso,
+                        location=location or "",
+                        timezone=event_tz or "UTC",
+                    )
+                except ValueError as exc:
+                    return _load_calendar_events(display_tz=cal_display_tz.value), str(exc)
+                return _load_calendar_events(display_tz=cal_display_tz.value), f"Created: {evt.summary} (ID: {evt.event_id})"
 
             def delete_calendar_event(event_id):
                 if not event_id:
-                    return _load_calendar_events(), "Enter an event ID to delete."
+                    return _load_calendar_events(display_tz=cal_display_tz.value), "Enter an event ID to delete."
                 deleted = assistant.calendar_store.delete(event_id)
                 if deleted:
-                    return _load_calendar_events(), f"Deleted: {event_id}"
-                return _load_calendar_events(), f"Not found: {event_id}"
+                    return _load_calendar_events(display_tz=cal_display_tz.value), f"Deleted: {event_id}"
+                return _load_calendar_events(display_tz=cal_display_tz.value), f"Not found: {event_id}"
 
             cal_add_btn.click(
                 add_calendar_event,
-                inputs=[cal_summary, cal_start, cal_end, cal_location],
+                inputs=[cal_summary, cal_start, cal_end, cal_location, cal_tz],
                 outputs=[cal_table, cal_status],
             )
-            cal_refresh_btn.click(lambda: _load_calendar_events(), outputs=cal_table)
+            cal_refresh_btn.click(
+                lambda display_tz: _load_calendar_events(display_tz=display_tz),
+                inputs=[cal_display_tz],
+                outputs=[cal_table],
+            )
             cal_delete_btn.click(
                 delete_calendar_event,
                 inputs=[cal_delete_id],
                 outputs=[cal_table, cal_status],
             )
 
-            # --- Auto-refresh: poll calendar store version every 5 seconds ---
-            _cal_version = {"v": 0}
+            # Display timezone changes refresh the table
+            cal_display_tz.change(
+                lambda display_tz: _load_calendar_events(display_tz=display_tz),
+                inputs=[cal_display_tz],
+                outputs=[cal_table],
+            )
 
-            def _check_calendar():
-                new_v = assistant.calendar_store.version
-                if new_v != _cal_version["v"]:
-                    _cal_version["v"] = new_v
-                    return _load_calendar_events()
-                return gr.update()
-
+            # --- Auto-refresh: poll calendar store every 5 seconds ---
             _cal_timer = gr.Timer(value=5)
-            _cal_timer.tick(_check_calendar, outputs=[cal_table])
+            _cal_timer.tick(
+                lambda display_tz: _load_calendar_events(display_tz=display_tz),
+                inputs=[cal_display_tz],
+                outputs=[cal_table],
+            )
 
         # ---- Tasks tab ----
         with gr.Tab("Tasks"):
@@ -1555,7 +1631,7 @@ with gr.Blocks() as demo:
 
             with gr.Row():
                 todo_title = gr.Textbox(label="Task title", placeholder="Buy groceries")
-                todo_due = gr.Textbox(label="Due date (YYYY-MM-DD)", placeholder="2026-09-12")
+                todo_due = gr.DateTime(include_time=False, type="string", label="Due date", interactive=True)
                 todo_priority = gr.Dropdown(
                     choices=["low", "medium", "high", "urgent"],
                     value="medium",
@@ -1620,18 +1696,9 @@ with gr.Blocks() as demo:
                 outputs=[todo_table, todo_status],
             )
 
-            # --- Auto-refresh: poll todo store version every 5 seconds ---
-            _todo_version = {"v": 0}
-
-            def _check_todos():
-                new_v = assistant.todo_store.version
-                if new_v != _todo_version["v"]:
-                    _todo_version["v"] = new_v
-                    return _load_todos()
-                return gr.update()
-
+            # --- Auto-refresh: poll todo store every 5 seconds ---
             _todo_timer = gr.Timer(value=5)
-            _todo_timer.tick(_check_todos, outputs=[todo_table])
+            _todo_timer.tick(lambda: _load_todos(), outputs=[todo_table])
 
         # ---- Goals tab ----
         with gr.Tab("Goals"):
@@ -1653,7 +1720,7 @@ with gr.Blocks() as demo:
 
             with gr.Row():
                 goal_title = gr.Textbox(label="Goal title", placeholder="Trip to Japan")
-                goal_target = gr.Textbox(label="Target date (YYYY-MM-DD)", placeholder="2025-10-15")
+                goal_target = gr.DateTime(include_time=False, type="string", label="Target date", interactive=True)
                 goal_desc = gr.Textbox(label="Description (optional)", placeholder="Two-week vacation")
 
             with gr.Row():
@@ -1686,7 +1753,7 @@ with gr.Blocks() as demo:
             with gr.Row():
                 step_goal_id = gr.Textbox(label="Goal ID", placeholder="goal_...")
                 step_title = gr.Textbox(label="Step title", placeholder="Research visa requirements")
-                step_due = gr.Textbox(label="Due date (optional)", placeholder="2025-09-01")
+                step_due = gr.DateTime(include_time=False, type="string", label="Due date (optional)", interactive=True)
 
             with gr.Row():
                 step_add_btn = gr.Button("Add Step", variant="primary")
@@ -1757,6 +1824,10 @@ with gr.Blocks() as demo:
                 inputs=[step_goal_id],
                 outputs=[step_table],
             )
+
+            # --- Auto-refresh: poll goals store every 5 seconds ---
+            _goal_timer = gr.Timer(value=5)
+            _goal_timer.tick(lambda: _load_goals(), outputs=[goal_table])
 
 if __name__ == "__main__":
     import signal

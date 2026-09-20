@@ -82,8 +82,13 @@
         <input id="evt-start" type="datetime-local">
         <input id="evt-end" type="datetime-local">
         <input id="evt-location" placeholder="Location (optional)">
+        <select id="evt-tz"></select>
         <button class="btn btn-primary" onclick="addEvent()">Add</button>
       </div>
+    </div>
+    <div class="form-row">
+      <label style="font-size:12px;color:var(--muted);margin-right:6px">Display:</label>
+      <select id="display-tz" style="flex:0 0 auto;width:auto"></select>
     </div>
     <div id="calendar-events"></div>
   </div>
@@ -112,6 +117,46 @@
 <script>
 const API = '';
 
+// --- Timezone helpers ---
+const COMMON_TZ = [
+  'UTC','America/New_York','America/Chicago','America/Denver','America/Los_Angeles',
+  'America/Anchoring','Pacific/Honolulu','America/Toronto','America/Vancouver',
+  'America/Sao_Paulo','America/Argentina/Buenos_Aires',
+  'Europe/London','Europe/Paris','Europe/Berlin','Europe/Moscow','Europe/Istanbul',
+  'Africa/Cairo','Africa/Lagos','Africa/Johannesburg',
+  'Asia/Dubai','Asia/Karachi','Asia/Kolkata','Asia/Bangkok','Asia/Shanghai',
+  'Asia/Tokyo','Asia/Seoul','Asia/Singapore',
+  'Australia/Sydney','Pacific/Auckland',
+];
+let localTz = 'UTC';
+try { localTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch(e) {}
+const tzOptions = COMMON_TZ.includes(localTz) ? COMMON_TZ : [localTz, ...COMMON_TZ];
+
+function populateTzSelects() {
+  ['evt-tz', 'display-tz'].forEach(id => {
+    const sel = document.getElementById(id);
+    if (!sel) return;
+    sel.innerHTML = tzOptions.map(t => `<option value="${t}"${t===localTz?' selected':''}>${t}</option>`).join('');
+  });
+}
+
+function fmtTimeInTz(iso, tz) {
+  if (!iso) return '';
+  try {
+    const d = new Date(iso);
+    if (isNaN(d)) return iso;
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', timeZone: tz });
+  } catch(e) { return fmtTime(iso); }
+}
+function fmtDateInTz(iso, tz) {
+  if (!iso) return '';
+  try {
+    const d = new Date(iso);
+    if (isNaN(d)) return iso.slice(0, 10);
+    return d.toLocaleDateString([], { year: 'numeric', month: '2-digit', day: '2-digit', timeZone: tz });
+  } catch(e) { return iso.slice(0, 10); }
+}
+
 // --- Tab switching ---
 document.querySelectorAll('.tab').forEach(tab => {
   tab.addEventListener('click', () => {
@@ -132,15 +177,25 @@ async function api(method, path, body) {
 }
 
 // --- Render helpers ---
+function getDisplayTz() {
+  const sel = document.getElementById('display-tz');
+  return sel ? sel.value : localTz;
+}
 function fmtTime(iso) {
   if (!iso) return '';
-  const d = new Date(iso);
-  if (isNaN(d)) return iso;
-  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  try {
+    const d = new Date(iso);
+    if (isNaN(d)) return iso;
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', timeZone: getDisplayTz() });
+  } catch(e) { return iso; }
 }
 function fmtDate(iso) {
   if (!iso) return '';
-  return iso.slice(0, 10);
+  try {
+    const d = new Date(iso);
+    if (isNaN(d)) return iso.slice(0, 10);
+    return d.toLocaleDateString([], { year: 'numeric', month: '2-digit', day: '2-digit', timeZone: getDisplayTz() });
+  } catch(e) { return iso.slice(0, 10); }
 }
 
 function renderEvents(el, events) {
@@ -195,11 +250,17 @@ async function addEvent() {
   const start = document.getElementById('evt-start').value;
   const end = document.getElementById('evt-end').value;
   const location = document.getElementById('evt-location').value.trim();
+  const evtTz = document.getElementById('evt-tz').value;
   if (!summary || !start) { alert('Title and start time required'); return; }
+  // datetime-local gives "YYYY-MM-DDTHH:MM" — send as ISO with timezone
+  const startIso = new Date(start).toISOString();
+  const endIso = end ? new Date(end).toISOString() : new Date(new Date(start).getTime() + 3600000).toISOString();
   await api('POST', '/api/calendar', {
-    summary, start_time: new Date(start).toISOString(),
-    end_time: end ? new Date(end).toISOString() : new Date(new Date(start).getTime() + 3600000).toISOString(),
+    summary,
+    start_time: startIso,
+    end_time: endIso,
     location,
+    timezone: evtTz,
   });
   document.getElementById('evt-summary').value = '';
   document.getElementById('evt-location').value = '';
@@ -234,6 +295,8 @@ async function deleteEvent(id) {
 }
 
 // --- Init ---
+populateTzSelects();
+document.getElementById('display-tz').addEventListener('change', () => loadView('calendar'));
 loadView('today');
 </script>
 </body>

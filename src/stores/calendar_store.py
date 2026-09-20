@@ -24,6 +24,75 @@ logger = logging.getLogger(__name__)
 
 from src.clock import now as _clock_now, now_iso as _now_iso
 
+# ---------------------------------------------------------------------------
+# Timezone helpers
+# ---------------------------------------------------------------------------
+
+def _resolve_tz(tz_name: str) -> Any:
+    """Resolve an IANA timezone name to a ``zoneinfo.ZoneInfo`` object.
+
+    Falls back to UTC for unknown names.
+    """
+    if not tz_name or tz_name == "UTC":
+        return timezone.utc
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(tz_name)
+    except (ImportError, KeyError):
+        return timezone.utc
+
+
+def _to_utc_iso(dt_str: str, tz: str = "UTC") -> str:
+    """Normalize any ISO datetime string to UTC with ``+00:00`` suffix.
+
+    Parameters
+    ----------
+    dt_str:
+        An ISO datetime string (e.g. ``"2026-09-20T14:30:00"``).
+    tz:
+        IANA timezone name for *naive* inputs (e.g. ``"America/Los_Angeles"``).
+        Ignored when ``dt_str`` already has timezone info.
+
+    Handles:
+    - Naive strings + tz → localised to ``tz``, then converted to UTC.
+    - Naive strings + UTC → appended with ``+00:00`` (legacy behaviour).
+    - Timezone-aware strings → converted to UTC regardless of ``tz`` param.
+    - All-day dates (no ``T``) → returned unchanged.
+    """
+    if not dt_str or "T" not in dt_str:
+        return dt_str
+    try:
+        dt = datetime.fromisoformat(dt_str)
+    except (ValueError, TypeError):
+        return dt_str
+    if dt.tzinfo is None:
+        # Naive — localise to the provided timezone, then convert to UTC
+        local_tz = _resolve_tz(tz)
+        dt = dt.replace(tzinfo=local_tz).astimezone(timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.isoformat()
+
+
+def utc_to_tz(utc_iso: str, target_tz: str = "UTC") -> str:
+    """Convert a UTC ISO datetime string to the target timezone.
+
+    Returns a ``"%Y-%m-%d %H:%M:%S"`` formatted string in the target tz.
+    If ``target_tz`` is ``"UTC"`` or the input is a date-only string,
+    returns the input unchanged.
+    """
+    if not utc_iso or "T" not in utc_iso or target_tz == "UTC":
+        return utc_iso
+    try:
+        dt = datetime.fromisoformat(utc_iso)
+    except (ValueError, TypeError):
+        return utc_iso
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    local_tz = _resolve_tz(target_tz)
+    dt_local = dt.astimezone(local_tz)
+    return dt_local.strftime("%Y-%m-%d %H:%M:%S")
+
 
 class CalendarStore(ChangeTracked):
     """Persistent store for calendar events backed by SQLite.
@@ -80,7 +149,8 @@ class CalendarStore(ChangeTracked):
                 created_at     TEXT NOT NULL,
                 updated_at     TEXT NOT NULL,
                 external_id    TEXT,
-                external_source TEXT
+                external_source TEXT,
+                timezone       TEXT DEFAULT 'UTC'
             );
 
             CREATE INDEX IF NOT EXISTS idx_events_start
@@ -92,6 +162,14 @@ class CalendarStore(ChangeTracked):
             """
         )
         self.conn.commit()
+        # Migrate existing databases: add timezone column if missing
+        try:
+            self.conn.execute(
+                "ALTER TABLE calendar_events ADD COLUMN timezone TEXT DEFAULT 'UTC'"
+            )
+            self.conn.commit()
+        except sqlite3.OperationalError:
+            pass  # column already exists
 
     # -- CRUD ---------------------------------------------------------------
 
@@ -110,11 +188,26 @@ class CalendarStore(ChangeTracked):
         tags: tuple[str, ...] = (),
         external_id: str | None = None,
         external_source: str | None = None,
+        timezone: str = "UTC",
     ) -> CalendarEvent:
         """Create and persist a new calendar event.
 
         Returns the created :class:`CalendarEvent`.
+
+        Raises
+        ------
+        ValueError
+            If ``end_time`` is before ``start_time`` for non-all-day events.
         """
+        # Normalize to UTC-aware ISO so string comparisons in queries stay correct.
+        if not all_day:
+            start_time = _to_utc_iso(start_time, tz=timezone)
+            end_time = _to_utc_iso(end_time, tz=timezone)
+            # Validate end >= start
+            if end_time < start_time:
+                raise ValueError(
+                    f"End time ({end_time}) must not be before start time ({start_time})"
+                )
         now = _now_iso()
         event_id = f"evt_{uuid.uuid4().hex[:12]}"
         event = CalendarEvent(
@@ -133,14 +226,15 @@ class CalendarStore(ChangeTracked):
             updated_at=now,
             external_id=external_id,
             external_source=external_source,
+            timezone=timezone,
         )
         self.conn.execute(
             """
             INSERT INTO calendar_events
                 (event_id, summary, description, location, start_time, end_time,
                  all_day, recurrence, status, calendar_id, tags, created_at,
-                 updated_at, external_id, external_source)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 updated_at, external_id, external_source, timezone)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 event.event_id,
@@ -158,6 +252,7 @@ class CalendarStore(ChangeTracked):
                 event.updated_at,
                 event.external_id,
                 event.external_source,
+                event.timezone,
             ),
         )
         self.conn.commit()
@@ -180,7 +275,7 @@ class CalendarStore(ChangeTracked):
         allowed = {
             "summary", "description", "location", "start_time", "end_time",
             "all_day", "recurrence", "status", "calendar_id", "tags",
-            "external_id", "external_source",
+            "external_id", "external_source", "timezone",
         }
         updates = {k: v for k, v in fields.items() if k in allowed}
         if not updates:
@@ -193,6 +288,20 @@ class CalendarStore(ChangeTracked):
             updates["all_day"] = int(updates["all_day"])
         if "status" in updates and isinstance(updates["status"], CalendarEventStatus):
             updates["status"] = updates["status"].value
+        # Normalize datetime fields to UTC-aware ISO (using event's timezone)
+        evt_tz = updates.get("timezone") or "UTC"
+        for dt_key in ("start_time", "end_time"):
+            if dt_key in updates and isinstance(updates[dt_key], str):
+                updates[dt_key] = _to_utc_iso(updates[dt_key], tz=evt_tz)
+
+        # Validate end >= start after normalization
+        evt = self.get(event_id)
+        final_start = updates.get("start_time", evt.start_time if evt else "")
+        final_end = updates.get("end_time", evt.end_time if evt else "")
+        if final_start and final_end and final_end < final_start:
+            raise ValueError(
+                f"End time ({final_end}) must not be before start time ({final_start})"
+            )
 
         updates["updated_at"] = _now_iso()
         set_clause = ", ".join(f"{k} = ?" for k in updates)
@@ -232,13 +341,14 @@ class CalendarStore(ChangeTracked):
         ----------
         start, end:
             ISO datetime strings used for ``start_time`` comparison.
+            Normalized to UTC for consistent string comparison.
         calendar_id:
             Optional filter by calendar.
         status:
             Optional filter by event status.
         """
         clauses = ["start_time >= ?", "start_time <= ?"]
-        params: list[Any] = [start, end]
+        params: list[Any] = [_to_utc_iso(start), _to_utc_iso(end)]
 
         if calendar_id:
             clauses.append("calendar_id = ?")
@@ -380,4 +490,5 @@ class CalendarStore(ChangeTracked):
             updated_at=row["updated_at"],
             external_id=row["external_id"],
             external_source=row["external_source"],
+            timezone=row["timezone"] if "timezone" in row.keys() else "UTC",
         )

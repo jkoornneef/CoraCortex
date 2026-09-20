@@ -104,6 +104,13 @@ class CalendarOpsSkill(SkillPlugin):
                         "type": "string",
                         "description": "Event description/notes (for create/update)",
                     },
+                    "timezone": {
+                        "type": "string",
+                        "description": (
+                            "IANA timezone name for the event (for create/update). "
+                            "Defaults to 'UTC'. Examples: 'America/Los_Angeles', 'Asia/Karachi'"
+                        ),
+                    },
                     "event_id": {
                         "type": "string",
                         "description": "Event ID (required for update/delete)",
@@ -167,8 +174,11 @@ class CalendarOpsSkill(SkillPlugin):
             time_str = ""
             if not evt.all_day and evt.start_time:
                 try:
-                    dt = datetime.fromisoformat(evt.start_time)
-                    time_str = dt.strftime(" at %I:%M %p").lstrip("0")
+                    from src.stores.calendar_store import utc_to_tz
+                    disp = utc_to_tz(evt.start_time, evt.timezone or "UTC")
+                    # Extract just the time portion
+                    if " " in disp:
+                        time_str = " at " + disp.split(" ")[1][:5]
                 except (ValueError, TypeError):
                     pass
 
@@ -287,6 +297,7 @@ class CalendarOpsSkill(SkillPlugin):
         location: str = "",
         description: str = "",
         all_day: bool = False,
+        timezone: str = "UTC",
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Create a new calendar event."""
@@ -305,6 +316,7 @@ class CalendarOpsSkill(SkillPlugin):
             location=location,
             description=description,
             all_day=all_day,
+            timezone=timezone,
         )
         return {
             "success": True,
@@ -312,6 +324,7 @@ class CalendarOpsSkill(SkillPlugin):
             "summary": event.summary,
             "start_time": event.start_time,
             "end_time": event.end_time,
+            "timezone": event.timezone,
         }
 
     def _handle_update(self, event_id: str = "", **kwargs: Any) -> dict[str, Any]:

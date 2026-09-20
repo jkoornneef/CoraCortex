@@ -35,6 +35,28 @@ def _graph_event_to_calendar(event: dict) -> dict[str, Any]:
     start_time = start.get("dateTime", "")
     end_time = end.get("dateTime", "")
 
+    # Capture the event's timezone from Graph API
+    event_tz = start.get("timeZone", "UTC") or "UTC"
+    # Map Windows timezone names to IANA
+    _win_to_iana = {
+        "UTC": "UTC",
+        "Eastern Standard Time": "America/New_York",
+        "Central Standard Time": "America/Chicago",
+        "Mountain Standard Time": "America/Denver",
+        "Pacific Standard Time": "America/Los_Angeles",
+        "GMT Standard Time": "Europe/London",
+        "W. Europe Standard Time": "Europe/Berlin",
+        "Central European Standard Time": "Europe/Paris",
+        "Russia Standard Time": "Europe/Moscow",
+        "Tokyo Standard Time": "Asia/Tokyo",
+        "China Standard Time": "Asia/Shanghai",
+        "India Standard Time": "Asia/Kolkata",
+        "Arabian Standard Time": "Asia/Dubai",
+        "AUS Eastern Standard Time": "Australia/Sydney",
+        "New Zealand Standard Time": "Pacific/Auckland",
+    }
+    event_tz = _win_to_iana.get(event_tz, event_tz)
+
     # Map Graph status
     is_cancelled = event.get("isCancelled", False)
     if is_cancelled:
@@ -64,6 +86,7 @@ def _graph_event_to_calendar(event: dict) -> dict[str, Any]:
         "recurrence": recurrence,
         "status": status,
         "calendar_id": event.get("calendar", {}).get("id", "default"),
+        "timezone": event_tz,
     }
 
 

@@ -102,7 +102,7 @@ class TestCalendarOpsSkillActions:
             start_time="2026-09-12T14:00:00",
         )
         assert result["success"] is True
-        assert result["end_time"] == "2026-09-12T15:00:00"
+        assert result["end_time"].startswith("2026-09-12T15:00:00")
 
     def test_create_missing_summary(self, cal_skill: CalendarOpsSkill):
         result = cal_skill.execute(action="create", start_time="2026-09-12T14:00:00")

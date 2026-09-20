@@ -23,24 +23,27 @@ Most AI assistants are LLM-first: the model orchestrates, calls tools, and hopes
 
 ### Requirements
 
-- **Python 3.11+** (3.12 or 3.13 recommended)
+- **Python 3.11+** (3.12 or 3.12 recommended)
 - **Ollama** (local LLM) or an API key for OpenAI/Google
 
 ### Windows Setup
 
 ```bat
-py -3.13 -m venv .venv
+py -3.12 -m venv .venv
 .venv\Scripts\python.exe -m pip install --upgrade pip
 .venv\Scripts\python.exe -m pip install -r requirements.txt
+cd .venv\Scripts\activate.bat
+playwright install
 ```
 
 ### Linux / macOS Setup
 
 ```bash
-python3 -m venv .venv
+python3 -3.12 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
 pip install -r requirements.txt
+playwright install
 ```
 
 ### Run Tests

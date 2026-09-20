@@ -367,6 +367,7 @@ class CalendarEvent:
     updated_at: str = ""
     external_id: str | None = None
     external_source: str | None = None   # "google", "outlook", "internal"
+    timezone: str = "UTC"                  # IANA tz name (e.g. "America/Los_Angeles")
 
     def __post_init__(self) -> None:
         now = datetime.now(timezone.utc).isoformat()

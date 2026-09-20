@@ -143,18 +143,33 @@ class LocaleConfig:
 
 @dataclass
 class WebSearchConfig:
-    """Configuration for the web search skill."""
+    """Configuration for the web search skill.
+
+    Supports multi-provider failover.  Providers are tried in the order
+    listed in ``failover_order`` until one succeeds.  Each provider
+    entry must have ``enabled`` (bool) and provider-specific fields
+    (e.g. ``api_key`` for paid providers, ``backend`` for DDGS).
+
+    Legacy fields ``engine`` / ``engines`` are kept for backward
+    compatibility but ignored when ``failover_order`` is set.
+    """
     enabled: bool = True
-    engine: str = "duckduckgo"
-    engines: dict = None
+    engine: str = "duckduckgo"          # legacy: single-engine mode
+    engines: dict = None                # legacy: per-engine config
+    providers: dict = None              # new: per-provider config
+    failover_order: list = None         # new: ordered list of provider names
     locale_aware: bool = True
     max_results: int = 5
     timeout: int = 10
-    aggressive: bool = False    # True = auto-search web when RAG results are light
+    aggressive: bool = False
 
     def __post_init__(self):
         if self.engines is None:
             self.engines = {"duckduckgo": {}}
+        if self.providers is None:
+            self.providers = {}
+        if self.failover_order is None:
+            self.failover_order = []
 
 @dataclass
 class SearchConfig:
@@ -519,6 +534,8 @@ class AppConfig:
                 enabled=web_search_data.get("enabled", True),
                 engine=web_search_data.get("engine", "duckduckgo"),
                 engines=web_search_data.get("engines", {"duckduckgo": {}}),
+                providers=web_search_data.get("providers", {}),
+                failover_order=web_search_data.get("failover_order", []),
                 locale_aware=web_search_data.get("locale_aware", True),
                 max_results=web_search_data.get("max_results", 5),
                 timeout=web_search_data.get("timeout", 10),

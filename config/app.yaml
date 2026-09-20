@@ -131,18 +131,38 @@ search:
 skills:
   web_search:
     enabled: true
-    engine: "duckduckgo"          # duckduckgo | google | bing
-    engines:
-      duckduckgo: {}              # no config needed
-      google:
-        api_key: ""               # set via env or paste here
-        cx: ""                    # Custom Search Engine ID
-      bing:
-        api_key: ""               # Azure Bing Search v7 key
     locale_aware: true            # append city/province/country to queries
     max_results: 5
     timeout: 10
     aggressive: false             # true = auto-search web when RAG results are light
+
+    # Failover order — providers are tried in this sequence until one succeeds.
+    # Remove or comment out providers you don't want in the chain.
+    failover_order:
+      - ddgs
+      - tavily
+      - exa
+      - brave
+
+    # Provider configs — set enabled: true and provide an API key to activate.
+    providers:
+      ddgs:
+        enabled: true
+        backend: "bing"           # bing | yahoo | google | duckduckgo | brave
+        # Note: DDGS is free but unreliable — DDG/Google backends get captcha'd.
+        #       bing and brave backends are currently the most reliable.
+
+      tavily:
+        enabled: false
+        api_key: ""               # tvly-dev-...  (1000 free searches/month)
+
+      exa:
+        enabled: true
+        api_key: ""               # exa API key  (1000 free searches/month)
+
+      brave:
+        enabled: false
+        api_key: ""               # Brave Search API key  (2000 free queries/month)
 
 # ── Google Workspace ─────────────────────────────────────────────────────────
 # Unified Google OAuth2 integration for Gmail, Calendar, Tasks, Drive.

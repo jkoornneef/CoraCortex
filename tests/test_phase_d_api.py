@@ -206,7 +206,7 @@ class TestCalendarAPI:
             "start_time": "2026-09-12T14:00:00",
         })
         assert status == 201
-        assert evt["end_time"] == "2026-09-12T15:00:00"
+        assert evt["end_time"].startswith("2026-09-12T15:00:00")
 
     def test_create_missing_summary(self, server):
         _, port = server
