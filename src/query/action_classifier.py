@@ -113,7 +113,7 @@ Classify this user query:
 "{query}"
 
 Determine:
-1. Is this a question (needs information), an action (wants to create/modify/delete something), or both?
+1. Is this a question (needs information), an action (wants to create/modify/delete something), a statement (sharing a personal fact/preference), or both?
 2. Which skills, if any, are relevant?
 3. Should the assistant search personal documents, the web, both, or neither?
 4. Which skills can provide context (read-only info) for this query?
@@ -121,7 +121,7 @@ Determine:
 
 Respond with JSON only:
 {{
-    "intent": "question | action | both",
+    "intent": "question | action | both | statement",
     "search_type": "document_search | web_search | hybrid | none",
     "relevant_skills": ["skill_name", ...],
     "context_sources": ["skill_name", ...],
@@ -163,6 +163,27 @@ PUBLIC/REAL-TIME QUESTIONS (web_search ONLY):
 HYBRID (personal + public — use sparingly):
 - "What's the weather forecast for my Aruba trip?" → hybrid (personal dates + public weather)
 - "Is my flight on time?" → hybrid (personal booking + airline status)
+
+PERSONAL STATEMENTS (ALWAYS statement / search_type=none — NO search):
+When the user shares a personal fact, preference, opinion, or says "remember that..." — use intent=statement, search_type=none.
+Do NOT search documents or the web for these. Just acknowledge.
+- "I like blue" → statement
+- "My favorite color is blue" → statement
+- "Remember that my cat's name is Whiskers" → statement
+- "I hate spicy food" → statement
+- "I prefer window seats on planes" → statement
+- "My birthday is March 15" → statement
+- "I don't drink coffee" → statement
+- "Remember I'm allergic to peanuts" → statement
+- "I love hiking in the mountains" → statement
+- "My home address is 123 Main St" → statement
+
+CRITICAL: If the query starts with a question word (what, how, when, where, who, why, which, whose) or contains a question mark (?), it is a QUESTION — NEVER classify it as a statement, even if it mentions personal topics.
+- "What color do I like?" → question / document_search (NOT statement)
+- "What's my cat's name?" → question / document_search (NOT statement)
+- "When is my birthday?" → question / document_search (NOT statement)
+- "Do I like spicy food?" → question / document_search (NOT statement)
+- "Where do I live?" → question / document_search (NOT statement)
 
 SKILL RULES — only include skills when the user wants to DO something:
 - For pure QUESTIONS (asking for information), relevant_skills MUST be empty [].
@@ -215,6 +236,10 @@ TIER 1 SKILLS — extract structured params directly (code executes them):
             intent = IntentType(intent_str)
         except ValueError:
             intent = IntentType.QUESTION
+
+        # Personal statements should never search — just acknowledge
+        if intent == IntentType.STATEMENT:
+            search_type = "none"
 
         # Normalise search_type
         search_type = result.get("search_type", "document_search")

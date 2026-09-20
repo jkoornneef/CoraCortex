@@ -684,6 +684,31 @@ class PersonalAssistant:
             scope_msg = f" ({', '.join(scope_parts)})" if scope_parts else ""
             print(f"Found {rag_count} documents and {wiki_count} wiki pages{scope_msg}")
 
+        # 3b. Personal statements — no search needed, just acknowledge + persist
+        if action_plan.search_type == "none":
+            from src.llm.modality import ExecutionPlan, InteractionMode, InputModality, ProcessingTier
+            exec_plan = ExecutionPlan(
+                interaction_mode=InteractionMode.CHAT,
+                input_modality=InputModality.TEXT,
+                processing_tier=ProcessingTier.STANDARD,
+                model_route=self.model_router.get_synthesis_route(),
+                search_type="none",
+                keywords_to_search=action_plan.keywords_to_search,
+            )
+            response = self.response_generator.generate(
+                query=query,
+                search_results=[],
+                search_type="none",
+                history=history or [],
+                execution_plan=exec_plan,
+            )
+            # Persist the personal fact to wiki under "preferences" page type
+            try:
+                self._persist_personal_statement(query, response)
+            except Exception as exc:
+                logger.debug("Wiki persist for statement failed: %s", exc)
+            return response
+
         # 4. Determine if web search is needed
         # RAG-first: search personal sources, then decide about web
         web_results = None
@@ -897,6 +922,49 @@ class PersonalAssistant:
         except Exception as exc:
             logger.error("Orchestrator check-in failed: %s", exc)
             return f"Check-in failed: {exc}"
+
+    def _persist_personal_statement(self, user_says: str, response: str) -> None:
+        """Persist a personal fact/preference to the wiki.
+
+        Called when the classifier detects a personal statement
+        (e.g. \"I like blue\", \"My cat is named Whiskers\").  Writes a
+        small wiki page under the ``preferences`` page type so the
+        fact is searchable in future RAG queries.
+
+        Stores BOTH the user's original statement AND the assistant's
+        acknowledgment as the page content — the LLM response often
+        contains richer vocabulary (e.g. \"color\", \"favourite\") that
+        helps future searches match the page.
+        """
+        import re as _re
+        from datetime import date
+
+        # Derive a slug from the statement (strip stop words for cleaner slugs)
+        _SLUG_STOP = frozenset({
+            "i", "my", "me", "the", "a", "an", "is", "are", "was",
+            "do", "does", "did", "have", "has", "had", "that", "this",
+            "remember", "tell", "know", "and", "or", "but", "not",
+        })
+        words = [
+            w for w in _re.sub(r"[^a-z0-9\s]", "", user_says.lower()).split()
+            if w not in _SLUG_STOP and len(w) > 1
+        ]
+        slug = "-".join(words[:8]) or f"statement-{date.today().isoformat()}"
+
+        # Content includes both statement and acknowledgment for richer search
+        content = f"{user_says}\n\n{response}".strip()
+
+        self.wiki_store.write_page(
+            page_type="preferences",
+            slug=slug,
+            title=user_says[:120],
+            content=content,
+            sources=["conversation"],
+            tags=["personal-fact", "statement"],
+            metadata={"confidence": 1.0},
+            refresh_index=False,
+        )
+        logger.info("Persisted personal statement to wiki: preferences/%s", slug)
 
     def promote_last_to_wiki(self) -> str:
         """Save the latest grounded answer as a validated wiki page."""

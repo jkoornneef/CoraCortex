@@ -118,17 +118,46 @@ class WikiStore:
                 logger.error(f"Error reading {path}: {e}")
 
     def search(self, query: str, limit: int = 10) -> list[WikiPage]:
-        """Search across metadata and content."""
-        terms = [t.casefold() for t in query.split() if t]
-        if not terms: return []
-        
-        matches = []
+        """Search across metadata and content.
+
+        Uses OR matching: a page matches if ANY non-stopword term appears
+        in its title, tags, or content.  Results are ranked by the number
+        of matching terms (more matches = higher rank).
+        """
+        # Common English stop words — too short or generic to be useful
+        # for matching personal facts.
+        _STOP_WORDS = frozenset({
+            "a", "an", "the", "is", "are", "was", "were", "be", "been",
+            "being", "have", "has", "had", "do", "does", "did", "will",
+            "would", "could", "should", "may", "might", "shall", "can",
+            "i", "me", "my", "mine", "we", "our", "ours", "you", "your",
+            "yours", "he", "him", "his", "she", "her", "hers", "it",
+            "its", "they", "them", "their", "theirs", "what", "which",
+            "who", "whom", "whose", "that", "this", "these", "those",
+            "am", "in", "on", "at", "to", "for", "of", "with", "by",
+            "from", "as", "into", "about", "like", "how", "when", "where",
+            "why", "not", "no", "nor", "and", "or", "but", "if", "so",
+            "than", "too", "very", "just", "also", "now", "then",
+            "remember", "tell", "know", "think",
+        })
+        terms = [
+            t.casefold()
+            for t in query.split()
+            if t and t.casefold() not in _STOP_WORDS and len(t) > 1
+        ]
+        if not terms:
+            return []
+
+        scored: list[tuple[int, WikiPage]] = []
         for page in self.list_all_pages():
             haystack = f"{page.title} {' '.join(page.metadata.get('tags', []))} {page.content}".casefold()
-            if all(term in haystack for term in terms):
-                matches.append(page)
-                if len(matches) >= limit: break
-        return matches
+            hits = sum(1 for term in terms if term in haystack)
+            if hits > 0:
+                scored.append((hits, page))
+
+        # Rank by most matching terms, then alphabetically
+        scored.sort(key=lambda x: (-x[0], x[1].title))
+        return [page for _, page in scored[:limit]]
 
     def get_backlinks(self, target_slug: str) -> list[str]:
         """Find all pages that link to the given slug."""

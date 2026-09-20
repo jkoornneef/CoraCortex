@@ -110,7 +110,7 @@ class ExecutionPlan(Mapping[str, Any]):
             object.__setattr__(self, "input_modality", InputModality(self.input_modality))
         if not isinstance(self.processing_tier, ProcessingTier):
             object.__setattr__(self, "processing_tier", ProcessingTier(self.processing_tier))
-        if self.search_type not in {"document_search", "web_search", "hybrid"}:
+        if self.search_type not in {"document_search", "web_search", "hybrid", "none"}:
             raise ValueError(f"Unsupported search type: {self.search_type}")
         if not isinstance(self.keywords_to_search, tuple):
             object.__setattr__(self, "keywords_to_search", tuple(self.keywords_to_search))

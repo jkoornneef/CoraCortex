@@ -210,6 +210,7 @@ class IntentType(str, Enum):
     QUESTION = "question"    # User wants information
     ACTION = "action"        # User wants to perform a task
     BOTH = "both"            # Question with an implicit or explicit action
+    STATEMENT = "statement"  # User shares a personal fact/preference (no search)
 
 
 @dataclass(frozen=True)

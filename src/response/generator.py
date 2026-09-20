@@ -59,7 +59,41 @@ class ResponseGenerator:
         
         elif search_type == "hybrid":
             return self._handle_hybrid_search(query, search_results, web_results=web_results, history=history, execution_plan=execution_plan)
+
+        elif search_type == "none":
+            return self._handle_statement(query, history, execution_plan)
+
+        # Fallback — unknown search type
+        return self._handle_document_search(query, search_results, history, execution_plan)
     
+    def _handle_statement(self, query: str,
+                           history: list[dict[str, str]] | None = None,
+                           execution_plan: ExecutionPlan | None = None) -> str:
+        """Handle personal statements — acknowledge and remember.
+
+        Used when the user shares a preference or personal fact
+        (e.g. "I like blue", "My cat is named Whiskers").
+        The LLM should acknowledge naturally, then the caller
+        persists the fact to the wiki.
+        """
+        llm = self._synthesis_model(execution_plan)
+        conversation = self._format_history(history)
+
+        prompt = f"""
+        The user just told you a personal fact or preference.
+        Acknowledge it warmly and naturally in ONE short sentence.
+        Do NOT search for anything. Do NOT say you will remember it.
+        Do NOT mention documents or knowledge base.
+
+        Recent conversation:
+        {conversation}
+
+        User said: "{query}"
+
+        Response:
+        """
+        return llm.generate(prompt)
+
     def _handle_document_search(self, query: str, search_results: list,
                                 history: list[dict[str, str]] | None = None,
                                 execution_plan: ExecutionPlan | None = None) -> str:
