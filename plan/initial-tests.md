@@ -573,15 +573,15 @@ The response should reference information from `.\test-data\kb`, such as:
 
 ### Setup
 
-1. Check the scheduler configuration in `config/app.yaml`.
-
-2. Ensure rescans are enabled.
+1. Confirm the app has a scheduled rescan task in the tasks folder.
+2. Verify the task is enabled and has a valid cron schedule.
+3. Confirm the handler is `rescan-directory` and the parameters point to the correct knowledge-base directory.
 
 ### Test Actions
 
-1. Add a file to the `kb/` folder:
+1. Add a file to the `test-data/kb` folder:
    ```bash
-   copy samples\recipe-pasta.md kb\
+   copy samples\recipe-pasta.md test-data\kb\
    ```
 
 2. Wait for the scheduled rescan interval (check config for timing).

@@ -75,12 +75,24 @@ class TaskStore:
         self._lock = _TaskLock(self.root / ".locks")
 
     def initialize(self) -> None:
-        """Create the task directory and the log file."""
+        """Create the task directory, log file, and default KB rescan task."""
         if self._initialized:
             return
         self.root.mkdir(parents=True, exist_ok=True)
         (self.root / "log.jsonl").touch(exist_ok=True)
         self._initialized = True
+
+        if not any(self.root.glob("*.json")):
+            default_task = TaskDefinition(
+                task_id="sample-rescan",
+                title="Sample Knowledge Base Rescan",
+                handler="rescan-directory",
+                parameters={"directory": "./kb", "source_type": "mixed"},
+                schedule="*/15 * * * *",
+                enabled=False,
+                description="Periodic (15 min) rescan of the knowledge base directory to pick up new or changed files.",
+            )
+            self.write_task(default_task)
 
     def handler(self, name: str) -> Callable[[T], T]:
         """Decorator to register a task handler."""

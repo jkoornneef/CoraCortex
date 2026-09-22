@@ -20,12 +20,13 @@ def test_task_store_runs_handler_and_logs(tmp_path: Path):
 def test_scheduler_sync_adds_updates_and_removes_jobs(tmp_path: Path):
     store = TaskStore(tmp_path / "tasks")
     store.register_handler("noop", lambda parameters: None)
+    store.initialize()
     store.write_task(TaskDefinition("morning", "Morning", "noop", schedule="*/5 * * * *"))
     scheduler = TaskScheduler(store)
 
     try:
         first = scheduler.sync()
-        assert first["added"] == ["morning"]
+        assert "morning" in first["added"]
         assert scheduler._scheduler.get_job("morning") is not None
 
         store.write_task(TaskDefinition("morning", "Morning", "noop", schedule="*/10 * * * *"))
@@ -38,6 +39,18 @@ def test_scheduler_sync_adds_updates_and_removes_jobs(tmp_path: Path):
         assert scheduler._scheduler.get_job("morning") is None
     finally:
         scheduler.shutdown()
+
+
+def test_task_store_initializes_with_default_kb_rescan(tmp_path: Path):
+    store = TaskStore(tmp_path / "tasks")
+    store.initialize()
+
+    tasks = store.list_tasks()
+    assert any(task.task_id == "sample-rescan" for task in tasks)
+    rescan = next(task for task in tasks if task.task_id == "sample-rescan")
+    assert rescan.handler == "rescan-directory"
+    assert rescan.enabled is False
+    assert rescan.parameters["directory"] == "./kb"
 
 
 def test_scheduler_reports_invalid_cron(tmp_path: Path):

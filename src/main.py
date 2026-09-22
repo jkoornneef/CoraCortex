@@ -127,6 +127,7 @@ def should_auto_promote(config, proposal) -> bool:
 class PersonalAssistant:
     def __init__(self, config: AppConfig):
         self.config = config
+        self._closed = False
         print_startup_banner()
         # Central registry for all extension points
         self.registry = AppRegistry()
@@ -993,6 +994,11 @@ class PersonalAssistant:
         return should_auto_promote(self.config, proposal)
 
     def close(self) -> None:
+        """Shutdown all services. Safe to call multiple times."""
+        if self._closed:
+            return
+        self._closed = True
+
         self.email_idle.stop()
         if self.email_chat_idle:
             self.email_chat_idle.stop()
@@ -1193,6 +1199,7 @@ config.ensure_directories()
 setup_logging(level=config.logging_level)
 
 assistant = PersonalAssistant(config)
+assistant.start_scheduler()
 
 # Process OneNote exports (one-time or batch)
 # assistant.process_kb_directory("./kb/onenote", "onenote")
