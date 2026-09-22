@@ -154,11 +154,11 @@ skills:
         #       bing backend was removed in ddgs 7.x — do not use.
 
       tavily:
-        enabled: true
+        enabled: false
         api_key: ""               # tvly-dev-...  (1000 free searches/month)
 
       exa:
-        enabled: true
+        enabled: false
         api_key: ""               # exa API key  (1000 free searches/month)
 
       brave:
@@ -295,6 +295,8 @@ email:
     imap_password: ""              # prefer env CORA_IMAP_PASSWORD
     imap_use_ssl: true
     imap_idle_timeout: 1740
+    # Throttle: max messages per catch-up cycle (important for first run or restart)
+    max_fetch_per_cycle: 25
     # SMTP (sending) — used by chat adapter for replies
     smtp_host: ""
     smtp_port: 587

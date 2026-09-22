@@ -150,7 +150,12 @@ class TaskStore:
     def run_task(self, task_id: str) -> Any:
         task = self.read_task(task_id)
         if not task.enabled:
-            raise RuntimeError(f"Task '{task_id}' is disabled.")
+            # Task files may be edited while the app is running. Treat a
+            # disabled task as a graceful skip (like a duplicate run) instead
+            # of raising, so a stale scheduled trigger cannot crash the job.
+            logger.info("Task '%s' is disabled — skipping run", task_id)
+            self._append_log(task, "skipped", reason="disabled")
+            return None
 
         handler = self.handlers.get(task.handler)
         if not handler:

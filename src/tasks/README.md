@@ -20,7 +20,10 @@ store.write_task(TaskDefinition(
 
 `run_task("refresh-caribbean-forts")` reloads the JSON file just before calling
 the registered handler. This lets a person, an LLM approval workflow, or a
-future UI change parameters without restarting the application.
+future UI change parameters without restarting the application. If the task has
+been disabled on disk in the meantime, `run_task` skips gracefully (logs a
+`skipped` event with `reason: "disabled"` and returns `None`) rather than
+raising, so editing a task file while the app is running is safe.
 
 Handler names are an allowlist: a task file cannot import or execute arbitrary
 Python functions. Completed and failed executions are recorded in `log.jsonl`.

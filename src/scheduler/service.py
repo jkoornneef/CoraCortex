@@ -1,6 +1,6 @@
 from __future__ import annotations
 import logging
-from typing import TypedDict
+from typing import Any, TypedDict
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -47,7 +47,7 @@ class TaskScheduler:
                     if str(existing_jobs[task.task_id].trigger) != str(trigger):
                         self._remove_jobs(task.task_id)
                         self._scheduler.add_job(
-                            self.task_store.run_task,
+                            self._run_job,
                             trigger=trigger,
                             args=[task.task_id],
                             id=task.task_id,
@@ -58,7 +58,7 @@ class TaskScheduler:
                         result["updated"].append(task.task_id)
                 else:
                     self._scheduler.add_job(
-                        self.task_store.run_task,
+                        self._run_job,
                         trigger=trigger,
                         args=[task.task_id],
                         id=task.task_id,
@@ -82,6 +82,28 @@ class TaskScheduler:
                     pass
 
         return result
+
+    def _run_job(self, task_id: str) -> Any:
+        """Execute a scheduled task, dropping the job if it was disabled.
+
+        Task files can be edited while the application is running (e.g. by
+        hand or by a UI). Re-check the definition at trigger time so a task
+        disabled since the last `sync()` is skipped once and its stale job
+        is removed instead of firing on every tick.
+        """
+        try:
+            task = self.task_store.read_task(task_id)
+        except (KeyError, ValueError) as e:
+            logger.warning("Removing scheduled job for unreadable task %s: %s", task_id, e)
+            self._remove_jobs(task_id)
+            return None
+
+        if not task.enabled or not task.schedule:
+            logger.info("Task '%s' was disabled — removing scheduled job", task_id)
+            self._remove_jobs(task_id)
+            return None
+
+        return self.task_store.run_task(task_id)
 
     def _remove_jobs(self, task_id: str) -> None:
         """Remove all jobs with an ID, including pending pre-start duplicates."""
