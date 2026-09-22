@@ -154,14 +154,15 @@ class TestEmailIdleServiceMessage:
             imap_host="imap.test.com",
             imap_username="user@test.com",
             cache_path=str(tmp_path / "email_cache"),
+            assistant_name="Cora",
         )
         service = EmailIdleService(config)
         service._running = True
         service._manager = mock_manager_class.return_value
 
-        # Mock fetch_unseen to return a test message
+        # Mock fetch_unseen to return a test message addressed to the assistant
         parsed = _make_parsed_email(
-            subject="Test Message",
+            subject="Cora: Test Message",
             message_id="<test-msg@test.com>",
         )
         mock_manager_class.return_value.fetch_unseen.return_value = [
@@ -173,6 +174,7 @@ class TestEmailIdleServiceMessage:
             }
         ]
         mock_manager_class.return_value.is_connected = True
+        mock_manager_class.return_value.mark_seen.return_value = True
 
         # Trigger callback
         service._on_new_message(uid=1)
@@ -182,6 +184,8 @@ class TestEmailIdleServiceMessage:
         eml_files = list(cache_dir.glob("*.eml"))
         assert len(eml_files) == 1
         assert eml_files[0].read_bytes() == b"raw email bytes"
+        # Should be marked as seen (addressed to Cora)
+        mock_manager_class.return_value.mark_seen.assert_called_once_with(1)
 
     @patch("src.channels.email_idle.IMAPClientManager")
     def test_on_new_message_custom_callback(self, mock_manager_class):
@@ -189,14 +193,18 @@ class TestEmailIdleServiceMessage:
         config = EmailConfig(
             imap_host="imap.test.com",
             imap_username="user@test.com",
+            assistant_name="Cora",
         )
         callback = MagicMock()
         service = EmailIdleService(config, on_message=callback)
         service._running = True
         service._manager = mock_manager_class.return_value
 
-        # Mock fetch_unseen
-        parsed = _make_parsed_email(message_id="<msg@test.com>")
+        # Mock fetch_unseen — message addressed to Cora
+        parsed = _make_parsed_email(
+            message_id="<msg@test.com>",
+            subject="Cora: Hello",
+        )
         mock_manager_class.return_value.fetch_unseen.return_value = [
             {
                 "uid": 1,
@@ -206,10 +214,13 @@ class TestEmailIdleServiceMessage:
             }
         ]
         mock_manager_class.return_value.is_connected = True
+        mock_manager_class.return_value.mark_seen.return_value = True
 
         service._on_new_message(uid=1)
 
         callback.assert_called_once_with(parsed, b"raw")
+        # Should be marked as seen
+        mock_manager_class.return_value.mark_seen.assert_called_once_with(1)
 
 
 # ---------------------------------------------------------------------------
@@ -221,15 +232,18 @@ class TestFetchAndProcess:
 
     @patch("src.channels.email_idle.IMAPClientManager")
     def test_fetch_and_process(self, mock_manager_class, tmp_path):
-        """Test manual fetch processes unseen messages."""
+        """Test manual fetch processes all messages on first run."""
         config = EmailConfig(
             imap_host="imap.test.com",
             imap_username="user@test.com",
             cache_path=str(tmp_path / "email_cache"),
         )
-        service = EmailIdleService(config)
+        service = EmailIdleService(
+            config,
+            state_path=str(tmp_path / "email_state.json"),
+        )
 
-        # Mock fetch_unseen to return messages
+        # First run → fetch_by_uid_range returns all messages
         parsed1 = _make_parsed_email(
             subject="Message 1",
             message_id="<msg1@test.com>",
@@ -238,7 +252,7 @@ class TestFetchAndProcess:
             subject="Message 2",
             message_id="<msg2@test.com>",
         )
-        mock_manager_class.return_value.fetch_unseen.return_value = [
+        mock_manager_class.return_value.fetch_by_uid_range.return_value = [
             {"uid": 1, "message_id": "<msg1@test.com>", "parsed": parsed1, "raw": b"raw1"},
             {"uid": 2, "message_id": "<msg2@test.com>", "parsed": parsed2, "raw": b"raw2"},
         ]
@@ -409,26 +423,29 @@ class TestMessageRouting:
             imap_host="imap.test.com",
             imap_username="user@test.com",
             cache_path=str(tmp_path / "email_cache"),
+            assistant_name="Cora",
         )
         service = EmailIdleService(config)
         service._running = True
         service._manager = mock_manager_class.return_value
 
-        # One chat message, one ingestion message
+        # One chat message (addressed to Cora), one ingestion message (not addressed to Cora)
         chat_msg = _make_parsed_email(sender="alice@test.com", subject="Cora search", message_id="<chat@test.com>")
         ingest_msg = _make_parsed_email(sender="bob@test.com", subject="Newsletter", message_id="<ingest@test.com>")
 
-        mock_manager_class.return_value.fetch_unseen.return_value = [
+        # No state file exists -> first run -> fetch_by_uid_range path
+        mock_manager_class.return_value.fetch_by_uid_range.return_value = [
             {"uid": 1, "message_id": "<chat@test.com>", "parsed": chat_msg, "raw": b"chat_raw"},
             {"uid": 2, "message_id": "<ingest@test.com>", "parsed": ingest_msg, "raw": b"ingest_raw"},
         ]
         mock_manager_class.return_value.is_connected = True
+        mock_manager_class.return_value.mark_seen.return_value = True
 
-        count = service._catchup_unseen()
+        count = service._catchup_since_last_read()
 
         assert count == 2
-        # Both should be marked as seen
-        assert mock_manager_class.return_value.mark_seen.call_count == 2
+        # Only the chat message (addressed to Cora) should be marked as seen
+        mock_manager_class.return_value.mark_seen.assert_called_once_with(1)
 
 
 # ---------------------------------------------------------------------------
@@ -439,26 +456,36 @@ class TestStartupCatchup:
     """Test startup catch-up behavior."""
 
     @patch("src.channels.email_idle.IMAPClientManager")
-    def test_start_performs_catchup(self, mock_manager_class):
-        """start() fetches unseen messages before entering IDLE."""
+    def test_start_performs_catchup(self, mock_manager_class, tmp_path):
+        """start() fetches new messages before entering IDLE."""
         config = EmailConfig(
             imap_host="imap.test.com",
             imap_username="user@test.com",
+            assistant_name="Cora",
+            cache_path=str(tmp_path / "email_cache"),
         )
-        service = EmailIdleService(config)
+        service = EmailIdleService(
+            config,
+            state_path=str(tmp_path / "email_state.json"),
+        )
 
-        # Mock fetch_unseen to return messages during catch-up
-        mock_manager_class.return_value.fetch_unseen.return_value = [
+        # First run → fetch_by_uid_range(min_uid=None) returns all messages
+        mock_manager_class.return_value.fetch_by_uid_range.return_value = [
             {"uid": 1, "message_id": "<msg1@test.com>",
-             "parsed": _make_parsed_email(message_id="<msg1@test.com>"),
+             "parsed": _make_parsed_email(
+                 message_id="<msg1@test.com>", subject="Cora: Hello",
+             ),
              "raw": b"raw1"},
         ]
         mock_manager_class.return_value.is_connected = True
+        mock_manager_class.return_value.mark_seen.return_value = True
 
         service.start()
 
-        # Verify catch-up happened (fetch_unseen called before start_idle)
-        mock_manager_class.return_value.fetch_unseen.assert_called()
+        # Verify catch-up happened (fetch_by_uid_range called before start_idle)
+        mock_manager_class.return_value.fetch_by_uid_range.assert_called_once_with(
+            min_uid=None, limit=25,
+        )
         mock_manager_class.return_value.start_idle.assert_called_once()
         assert service.is_running is True
 
@@ -475,3 +502,117 @@ class TestIdleServiceProperty:
         config = EmailConfig()
         service = EmailIdleService(config)
         assert service.is_running is False
+
+
+class TestIsAddressedToAssistant:
+    """Test assistant-name mark-as-read filter."""
+
+    def test_no_assistant_name_always_returns_true(self):
+        """When assistant_name is empty, always mark as read (legacy)."""
+        config = EmailConfig()
+        service = EmailIdleService(config)
+        parsed = _make_parsed_email(subject="Random email")
+        assert service._is_addressed_to_assistant(parsed) is True
+
+    def test_assistant_name_in_subject(self):
+        """Assistant name in subject -> addressed."""
+        config = EmailConfig(assistant_name="Cora")
+        service = EmailIdleService(config)
+        parsed = _make_parsed_email(subject="Cora: What's up?")
+        assert service._is_addressed_to_assistant(parsed) is True
+
+    def test_assistant_name_in_to(self):
+        """Assistant name in To header -> addressed."""
+        config = EmailConfig(assistant_name="Cora")
+        service = EmailIdleService(config)
+        parsed = _make_parsed_email(subject="Hello")
+        parsed.recipients_to = ["cora@goldencrater.com"]
+        assert service._is_addressed_to_assistant(parsed) is True
+
+    def test_assistant_name_in_cc(self):
+        """Assistant name in Cc header -> addressed."""
+        config = EmailConfig(assistant_name="Cora")
+        service = EmailIdleService(config)
+        parsed = _make_parsed_email(subject="Hello")
+        parsed.recipients_cc = ["cora@goldencrater.com"]
+        assert service._is_addressed_to_assistant(parsed) is True
+
+    def test_not_addressed_to_assistant(self):
+        """No assistant name match -> not addressed."""
+        config = EmailConfig(assistant_name="Cora")
+        service = EmailIdleService(config)
+        parsed = _make_parsed_email(
+            subject="Newsletter",
+            sender="bob@test.com",
+        )
+        parsed.recipients_to = ["bob@test.com"]
+        assert service._is_addressed_to_assistant(parsed) is False
+
+    def test_case_insensitive_match(self):
+        """Assistant name matching is case-insensitive."""
+        config = EmailConfig(assistant_name="Cora")
+        service = EmailIdleService(config)
+        parsed = _make_parsed_email(subject="CORA: Hello")
+        assert service._is_addressed_to_assistant(parsed) is True
+
+
+class TestMarkSeenFiltering:
+    """Test that mark_seen is only called for assistant-addressed emails."""
+
+    @patch("src.channels.email_idle.IMAPClientManager")
+    def test_not_marked_when_not_addressed(self, mock_manager_class, tmp_path):
+        """Email not addressed to assistant should NOT be marked as read."""
+        config = EmailConfig(
+            imap_host="imap.test.com",
+            imap_username="user@test.com",
+            cache_path=str(tmp_path / "email_cache"),
+            assistant_name="Cora",
+        )
+        service = EmailIdleService(config)
+        service._running = True
+        service._manager = mock_manager_class.return_value
+
+        # Message NOT addressed to Cora
+        parsed = _make_parsed_email(
+            subject="Newsletter",
+            message_id="<news@test.com>",
+        )
+        parsed.recipients_to = ["bob@test.com"]
+        mock_manager_class.return_value.fetch_unseen.return_value = [
+            {"uid": 1, "message_id": "<news@test.com>", "parsed": parsed, "raw": b"raw"}
+        ]
+        mock_manager_class.return_value.is_connected = True
+
+        service._on_new_message(uid=1)
+
+        # Should NOT be marked as seen
+        mock_manager_class.return_value.mark_seen.assert_not_called()
+
+    @patch("src.channels.email_idle.IMAPClientManager")
+    def test_marked_when_addressed(self, mock_manager_class, tmp_path):
+        """Email addressed to assistant should be marked as read."""
+        config = EmailConfig(
+            imap_host="imap.test.com",
+            imap_username="user@test.com",
+            cache_path=str(tmp_path / "email_cache"),
+            assistant_name="Cora",
+        )
+        service = EmailIdleService(config)
+        service._running = True
+        service._manager = mock_manager_class.return_value
+
+        # Message addressed to Cora
+        parsed = _make_parsed_email(
+            subject="Cora: Hello",
+            message_id="<hello@test.com>",
+        )
+        mock_manager_class.return_value.fetch_unseen.return_value = [
+            {"uid": 1, "message_id": "<hello@test.com>", "parsed": parsed, "raw": b"raw"}
+        ]
+        mock_manager_class.return_value.is_connected = True
+        mock_manager_class.return_value.mark_seen.return_value = True
+
+        service._on_new_message(uid=1)
+
+        # Should be marked as seen
+        mock_manager_class.return_value.mark_seen.assert_called_once_with(1)

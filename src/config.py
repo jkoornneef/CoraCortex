@@ -1,5 +1,6 @@
 # src/config.py (updated)
 
+import logging
 from dataclasses import dataclass, field
 from enum import Enum
 import os
@@ -7,6 +8,8 @@ from pathlib import Path
 from typing import Dict, Literal
 import yaml
 from src.llm.modality import ModelRoute, ProcessingTier
+
+logger = logging.getLogger(__name__)
 
 
 class TaskCategory(str, Enum):
@@ -219,6 +222,8 @@ class EmailConfig:
     sync_interval: int = 300                   # seconds between email syncs
     max_message_size: int = 5242880            # 5 MB max message size
     auto_sync: bool = False                    # enable automatic email sync
+    assistant_name: str = ""                   # assistant name for mark-as-read filter (e.g. "Cora")
+    max_fetch_per_cycle: int = 25              # throttle: max messages per fetch cycle
     # Chat routing
     whitelist: list[str] = field(default_factory=list)  # allowed chat senders
     trigger_pattern: str = ""                  # subject must contain this (case-insensitive) to route to chat
@@ -731,6 +736,8 @@ def _get_account_config(data: dict) -> EmailConfig:
         smtp_username=data.get("smtp_username", ""),
         smtp_password=_env_or(data, "smtp_password", "CORA_SMTP_PASSWORD", ""),
         smtp_use_tls=bool(data.get("smtp_use_tls", True)),
+        assistant_name=data.get("assistant_name", ""),
+        max_fetch_per_cycle=int(data.get("max_fetch_per_cycle", 25)),
         whitelist=data.get("whitelist", []),
         trigger_pattern=data.get("trigger_pattern", ""),
     )
@@ -753,11 +760,28 @@ def _resolve_dual_email(data: dict) -> DualEmailConfig:
     # Merge account + section overrides
     merged_ingest = {**base_data, **ingest_data}
     ingest_config = _get_account_config(merged_ingest)
+    # Propagate assistant_name into EmailConfig (used for mark-as-read filter)
+    if not ingest_config.assistant_name:
+        ingest_config.assistant_name = assistant_name
 
     chat_config = None
     if chat_data is not None and isinstance(chat_data, dict):
         merged_chat = {**base_data, **chat_data}
         chat_config = _get_account_config(merged_chat)
+        if not chat_config.assistant_name:
+            chat_config.assistant_name = assistant_name
+
+    # In single-account mode (no separate chat IMAP), the ingest config
+    # must inherit the chat section's whitelist and trigger_pattern so that
+    # _is_chat_message() can route messages to the chat handler.
+    if chat_config and chat_config.imap_host == ingest_config.imap_host:
+        # Same IMAP host = single-account mode
+        if chat_config.whitelist and not ingest_config.whitelist:
+            ingest_config.whitelist = chat_config.whitelist
+            logger.info("Single-account mode: merged chat whitelist into ingest config (%d senders)",
+                        len(chat_config.whitelist))
+        if chat_config.trigger_pattern and not ingest_config.trigger_pattern:
+            ingest_config.trigger_pattern = chat_config.trigger_pattern
 
     return DualEmailConfig(
         assistant_name=assistant_name,

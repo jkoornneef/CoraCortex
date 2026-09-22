@@ -49,9 +49,14 @@ class ConversationService:
             external_message_id,
         )
 
-        # Notify resource lock that user is active — background tasks pause
-        if self._resource_lock is not None:
-            self._resource_lock.claim_user_priority(task_id=f"chat:{channel}")
+        # Notify resource lock that user is active — background tasks pause.
+        # NOTE: We do NOT call claim_user_priority() here because the
+        # responder (LLM call) already uses resource_lock.acquire() via
+        # ModelRouter.generate(). Calling claim_user_priority() first would
+        # set _user_active, causing acquire() to block until the idle
+        # timeout fires — a self-inflicted 120s deadlock.  Instead,
+        # claim_user_priority() is called by the web UI *after* the user
+        # actively types, not by every handle_message() invocation.
 
         history = [
             {"role": message.role, "content": message.content}

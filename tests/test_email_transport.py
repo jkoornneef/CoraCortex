@@ -110,7 +110,8 @@ class TestIMAPClientManager:
         msg["Subject"] = "Test"
         msg["From"] = "test@test.com"
         msg.set_content("Hello")
-        mock_client.fetch.return_value = {1: {"RFC822": msg.as_bytes()}}
+        # IMAPClient returns byte-keyed response dicts
+        mock_client.fetch.return_value = {1: {b"RFC822": msg.as_bytes()}}
 
         messages = manager.fetch_unseen()
 

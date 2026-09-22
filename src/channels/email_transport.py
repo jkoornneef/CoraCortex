@@ -128,37 +128,22 @@ class IMAPClientManager:
         Returns
         -------
         list[dict]
-            List of dicts with keys: uid, message_id, parsed (ParsedEmail)
+            List of dicts with keys: uid, message_id, parsed (ParsedEmail), raw
         """
         if not self.is_connected:
             self.connect()
+        logger.info("Starting fetch for unseen messages")
 
         try:
             unseen_uids = self._client.search(["UNSEEN"])
 
             if not unseen_uids:
+                logger.info("No unseen messages found")
                 return []
 
-            messages = []
-            for uid in unseen_uids:
-                try:
-                    raw_data = self._client.fetch([uid], ["RFC822"])
-
-                    if uid in raw_data and "RFC822" in raw_data[uid]:
-                        raw_email = raw_data[uid]["RFC822"]
-                        parsed = parse_email(raw_email)
-
-                        messages.append(
-                            {
-                                "uid": uid,
-                                "message_id": parsed.message_id,
-                                "parsed": parsed,
-                                "raw": raw_email,
-                            }
-                        )
-                except Exception as e:
-                    logger.warning("Failed to fetch message %d: %s", uid, e)
-
+            logger.info("Found %d unseen messages", len(unseen_uids))
+            messages = self._fetch_parsed_messages(unseen_uids)
+            logger.info("Finished fetching unseen messages, total processed: %d", len(messages))
             return messages
 
         except Exception as e:
@@ -166,15 +151,177 @@ class IMAPClientManager:
             self._connected = False
             raise
 
-    def mark_seen(self, uid: int) -> None:
-        """Mark a message as seen (adds SEEN flag)."""
+        except Exception as e:
+            logger.error("Failed to search for unseen messages: %s", e)
+            self._connected = False
+            raise
+
+    def fetch_since_date(self, since_date: str, limit: int = 25) -> list[dict]:
+        """Fetch messages received since a given date.
+
+        Parameters
+        ----------
+        since_date:
+            IMAP date string, e.g. "01-Sep-2026" (day-month-year).
+            Uses IMAP SINCE search (inclusive of the date).
+        limit:
+            Maximum number of messages to return (throttle).
+
+        Returns
+        -------
+        list[dict]
+            List of dicts with keys: uid, message_id, parsed (ParsedEmail), raw
+        """
         if not self.is_connected:
-            return
+            self.connect()
+
+        logger.info("Fetching messages since %s (limit=%d)", since_date, limit)
 
         try:
-            self._client.set_flags(uid, [b"\\Seen"])
+            uids = self._client.search(["SINCE", since_date])
+            if not uids:
+                logger.info("No messages found since %s", since_date)
+                return []
+
+            # Apply throttle limit
+            if len(uids) > limit:
+                logger.info(
+                    "Throttling: %d messages found, limiting to %d",
+                    len(uids), limit,
+                )
+                # Take the most recent (highest UIDs)
+                uids = sorted(uids)[-limit:]
+
+            logger.info("Found %d messages since %s", len(uids), since_date)
+            return self._fetch_parsed_messages(uids)
+
         except Exception as e:
-            logger.warning("Failed to mark message %d as seen: %s", uid, e)
+            logger.error("Failed to search for messages since %s: %s", since_date, e)
+            raise
+
+    def fetch_by_uid_range(self, min_uid: int | None = None, limit: int = 25) -> list[dict]:
+        """Fetch messages with UIDs greater than min_uid.
+
+        Parameters
+        ----------
+        min_uid:
+            Only fetch messages with UID > min_uid. None = fetch all.
+        limit:
+            Maximum number of messages to return (throttle).
+
+        Returns
+        -------
+        list[dict]
+            List of dicts with keys: uid, message_id, parsed (ParsedEmail), raw
+        """
+        if not self.is_connected:
+            self.connect()
+
+        try:
+            if min_uid is not None:
+                # IMAP UID search: fetch all, then filter client-side
+                all_uids = self._client.search()
+                uids = [u for u in all_uids if u > min_uid]
+            else:
+                uids = self._client.search()
+
+            if not uids:
+                logger.info("No messages found (min_uid=%s)", min_uid)
+                return []
+
+            # Apply throttle limit
+            if len(uids) > limit:
+                logger.info(
+                    "Throttling: %d messages found, limiting to %d",
+                    len(uids), limit,
+                )
+                uids = sorted(uids)[-limit:]
+
+            logger.info("Found %d new messages (min_uid=%s)", len(uids), min_uid)
+            return self._fetch_parsed_messages(uids)
+
+        except Exception as e:
+            logger.error("Failed to search for messages (min_uid=%s): %s", min_uid, e)
+            raise
+
+    def _fetch_parsed_messages(self, uids: list[int]) -> list[dict]:
+        """Fetch and parse a list of message UIDs.
+
+        Parameters
+        ----------
+        uids:
+            List of IMAP UIDs to fetch.
+
+        Returns
+        -------
+        list[dict]
+            List of dicts with keys: uid, message_id, parsed (ParsedEmail), raw
+        """
+        logger.info("_fetch_parsed_messages: fetching %d UIDs: %s", len(uids), uids)
+        messages = []
+        for uid in uids:
+            try:
+                logger.info("_fetch_parsed_messages: fetching UID %d...", uid)
+                raw_data = self._client.fetch([uid], [b"RFC822"])
+                logger.info("_fetch_parsed_messages: raw_data keys for UID %d: %s",
+                            uid, list(raw_data.get(uid, {}).keys()) if uid in raw_data else "UID NOT in response")
+
+                if uid in raw_data and b"RFC822" in raw_data[uid]:
+                    raw_email = raw_data[uid][b"RFC822"]
+                    logger.info("_fetch_parsed_messages: UID %d RFC822 size=%d bytes", uid, len(raw_email))
+                    parsed = parse_email(raw_email)
+                    logger.info("_fetch_parsed_messages: UID %d parsed OK — Subject=%r, From=%r, Date=%r",
+                                uid, parsed.subject, parsed.sender, parsed.date)
+                    messages.append(
+                        {
+                            "uid": uid,
+                            "message_id": parsed.message_id,
+                            "parsed": parsed,
+                            "raw": raw_email,
+                        }
+                    )
+                else:
+                    logger.warning("_fetch_parsed_messages: UID %d — RFC822 part missing from response", uid)
+            except Exception as e:
+                logger.warning("_fetch_parsed_messages: UID %d fetch FAILED: %s", uid, e, exc_info=True)
+
+        logger.info("_fetch_parsed_messages: returning %d parsed messages", len(messages))
+        return messages
+
+    def mark_seen(self, uid: int) -> bool:
+        """Mark a message as seen (adds SEEN flag).
+
+        Temporarily re-selects the folder in read-write mode, sets the
+        flag, then switches back to read-only for safety.
+
+        Returns
+        -------
+        bool
+            True on success, False on failure.
+        """
+        if not self.is_connected:
+            logger.warning("mark_seen: not connected, cannot mark UID %d", uid)
+            return False
+
+        try:
+            # Re-select in read-write mode to allow flag changes
+            logger.info("mark_seen Step 1: selecting mailbox '%s' (readonly=False)...", self.config.mailbox)
+            self._client.select_folder(self.config.mailbox, readonly=False)
+            logger.info("mark_seen Step 2: setting \\Seen flag on UID %d...", uid)
+            self._client.set_flags(uid, [b"\\Seen"])
+            logger.info("mark_seen Step 3: re-selecting mailbox '%s' (readonly=True)...", self.config.mailbox)
+            # Switch back to read-only for safety
+            self._client.select_folder(self.config.mailbox, readonly=True)
+            logger.info("mark_seen: successfully marked UID %d as seen", uid)
+            return True
+        except Exception as e:
+            logger.warning("mark_seen: FAILED to mark UID %d as seen: %s", uid, e, exc_info=True)
+            # Try to restore read-only mode
+            try:
+                self._client.select_folder(self.config.mailbox, readonly=True)
+            except Exception:
+                pass
+            return False
 
     def select_folder(self, folder: str, readonly: bool = True) -> None:
         """Select a different IMAP folder.
@@ -315,6 +462,7 @@ class IMAPClientManager:
             Function to call with the UID when a new message arrives.
         """
         if not self.is_connected:
+            logger.info("start_idle: not connected, connecting first...")
             self.connect()
 
         with self._idle_lock:
@@ -330,7 +478,7 @@ class IMAPClientManager:
                 name="email-idle",
             )
             self._idle_thread.start()
-            logger.info("Started IMAP IDLE monitoring")
+            logger.info("Started IMAP IDLE monitoring (thread=%s)", self._idle_thread.name)
 
     def stop_idle(self) -> None:
         """Exit IDLE mode gracefully."""
@@ -351,41 +499,84 @@ class IMAPClientManager:
 
     def _idle_loop(self, callback: Callable[[int], None]) -> None:
         """Background loop that maintains IDLE mode with auto-reconnect."""
+        logger.info("IDLE loop starting")
         while not self._stop_event.is_set():
             try:
+                # Step 1: Ensure connected
                 if not self.is_connected:
+                    logger.info("IDLE Step 1: reconnecting...")
                     self.connect()
+                logger.info("IDLE Step 1: connected=%s", self._connected)
 
+                # Step 2: Enter IDLE mode
+                logger.info("IDLE Step 2: entering IDLE mode...")
                 with self._idle_lock:
                     self._client.idle()
+                logger.info("IDLE Step 2: IDLE mode active, waiting for server push...")
 
-                # Wait for response (max 29 min per IMAP spec)
+                # Step 3: Wait for server notification (max 29 min per IMAP spec)
                 idle_timeout = min(self.config.imap_idle_timeout or 1740, 1740)
+                logger.info("IDLE Step 3: idle_check(timeout=%d) blocking...", idle_timeout)
                 responses = self._client.idle_check(timeout=idle_timeout)
+                logger.info("IDLE Step 3: idle_check returned %d responses: %s",
+                            len(responses), responses if responses else "(empty/timeout)")
 
+                # Step 4: Exit IDLE mode
+                logger.info("IDLE Step 4: exiting IDLE mode (idle_done)...")
                 with self._idle_lock:
                     self._client.idle_done()
+                logger.info("IDLE Step 4: IDLE mode exited")
 
-                # Process responses
-                for response in responses:
-                    if response and response[0] == b"EXISTS":
-                        logger.info("New message notification received")
+                # Step 5: Process responses
+                if not responses:
+                    logger.info("IDLE Step 5: no responses (timeout), re-entering IDLE...")
+                    continue
+
+                for i, response in enumerate(responses):
+                    logger.info("IDLE Step 5: response[%d] = %s", i, response)
+                    # IMAPClient returns tuples in different orders depending on
+                    # server: some send (b'EXISTS', 3), others send (3, b'EXISTS').
+                    # Check both positions for the response type.
+                    resp_type = None
+                    if response and len(response) >= 2:
+                        if response[0] == b"EXISTS":
+                            resp_type = b"EXISTS"
+                        elif response[1] == b"EXISTS":
+                            resp_type = b"EXISTS"
+                        elif response[0] == b"RECENT":
+                            resp_type = b"RECENT"
+                        elif response[1] == b"RECENT":
+                            resp_type = b"RECENT"
+
+                    if resp_type == b"EXISTS":
+                        logger.info("IDLE Step 5: EXISTS notification detected — new message on server!")
 
                         try:
+                            logger.info("IDLE Step 5a: fetching unseen messages...")
                             messages = self.fetch_unseen()
+                            logger.info("IDLE Step 5a: fetch_unseen returned %d messages", len(messages))
                             for msg in messages:
+                                logger.info("IDLE Step 5b: calling callback for UID %d (Message-ID: %s)",
+                                            msg["uid"], msg.get("message_id", "?"))
                                 try:
                                     callback(msg["uid"])
+                                    logger.info("IDLE Step 5b: callback completed for UID %d", msg["uid"])
                                 except Exception as e:
-                                    logger.error("Error in IDLE callback: %s", e)
+                                    logger.error("IDLE Step 5b: callback FAILED for UID %d: %s", msg["uid"], e)
                         except Exception as e:
-                            logger.error("Error fetching new messages: %s", e)
+                            logger.error("IDLE Step 5a: fetch_unseen FAILED: %s", e)
+                    else:
+                        logger.info("IDLE Step 5: ignoring non-EXISTS response: %s", response)
 
             except Exception as e:
                 if not self._stop_event.is_set():
-                    logger.warning("IDLE error (will reconnect): %s", e)
+                    logger.warning("IDLE error (will reconnect in 5s): %s", e, exc_info=True)
                     self._connected = False
                     self._stop_event.wait(5)
+                else:
+                    logger.info("IDLE loop stopping (stop event set)")
+
+        logger.info("IDLE loop exited")
 
     def __enter__(self):
         """Context manager support."""
@@ -468,13 +659,21 @@ def send_email(
         msg.set_content(body)
 
     try:
-        if config.smtp_use_tls:
+        if port == 465 or (config.smtp_use_tls and port != 587):
+            # Port 465: implicit SSL/TLS (connect with SSL from the start)
+            context = ssl.create_default_context()
+            with smtplib.SMTP_SSL(host, port, context=context) as server:
+                server.login(username, password)
+                server.send_message(msg)
+        elif config.smtp_use_tls:
+            # Port 587: explicit STARTTLS (connect plain, then upgrade)
             context = ssl.create_default_context()
             with smtplib.SMTP(host, port) as server:
                 server.starttls(context=context)
                 server.login(username, password)
                 server.send_message(msg)
         else:
+            # No TLS (plaintext — not recommended)
             with smtplib.SMTP(host, port) as server:
                 server.login(username, password)
                 server.send_message(msg)

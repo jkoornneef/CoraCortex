@@ -283,6 +283,9 @@ plugins:
 # Two-instance architecture: separate ingest and chat accounts,
 # or single-account mode (omit chat to use ingest for both).
 email:
+  # Assistant name for mark-as-read filter (inherits from email.assistant_name)
+  # Only emails addressed to this name will be marked as read.
+  # Allows multiple assistants to share one mailbox.
   assistant_name: "Cora"            # subject trigger when single-account
   account:
     cache_path: "./data/email_cache"
@@ -295,6 +298,8 @@ email:
     imap_password: ""              # prefer env CORA_IMAP_PASSWORD
     imap_use_ssl: true
     imap_idle_timeout: 1740
+    # Throttle: max messages per catch-up cycle (important for first run or restart)
+    max_fetch_per_cycle: 25
     # SMTP (sending) — used by chat adapter for replies
     smtp_host: ""
     smtp_port: 587

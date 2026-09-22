@@ -189,7 +189,8 @@ class PersonalAssistant:
         self.conversation_store = ConversationStore(config.conversation_db_path)
         self.conversation_service = ConversationService(self.conversation_store, self._answer)
         self.conversation_service.set_resource_lock(self.llm_lock)
-        self.web_chat = WebChatAdapter(self.conversation_service, profile_id="owner")
+        self.web_chat = WebChatAdapter(self.conversation_service, profile_id="owner",
+                                        resource_lock=self.llm_lock)
         self.registry.register_channel("web", self.web_chat)
         
         # Email channel adapter — ingest account (always present)
@@ -212,18 +213,24 @@ class PersonalAssistant:
             self.email_chat_adapter = self.email_adapter  # same account
 
         # Email IDLE service — ingest account (real-time push with startup catch-up)
+        # trigger_override: assistant_name is used as the subject trigger for chat routing
+        # (e.g. subject contains "Cora" → routes to chat handler)
         self.email_idle = EmailIdleService(
             config=config.ingest_email,
             on_chat=lambda parsed, raw: self.email_chat_adapter.handle_inbound(parsed),
             cache_path=config.ingest_email.cache_path,
+            trigger_override=config.dual_email.assistant_name,
         )
 
-        # Email chat IDLE service — separate account only
+        # Email chat IDLE service — separate account only (chat_only=True:
+        # on first run, only fetch UNSEEN messages — old read messages are
+        # not relevant chat commands).
         if config.dual_email.is_dual_account:
             self.email_chat_idle = EmailIdleService(
                 config=config.chat_email,
                 on_chat=lambda parsed, raw: self.email_chat_adapter.handle_inbound(parsed),
                 cache_path=config.chat_email.cache_path,
+                chat_only=True,
             )
         else:
             self.email_chat_idle = None  # same account — chat is handled by ingest_idle
