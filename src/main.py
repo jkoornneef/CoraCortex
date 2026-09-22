@@ -217,25 +217,42 @@ class PersonalAssistant:
         else:
             self.email_chat_adapter = self.email_adapter  # same account
 
-        # Email IDLE service — ingest account (real-time push with startup catch-up)
+        # Email IDLE service — primary account (real-time push with startup catch-up)
         # trigger_override: assistant_name is used as the subject trigger for chat routing
         # (e.g. subject contains "Cora" → routes to chat handler)
+        # chat_only: set when the primary account has ingestion_enabled: false
+        # (channel-only: first run fetches UNSEEN instead of building the corpus).
         self.email_idle = EmailIdleService(
             config=config.ingest_email,
             on_chat=lambda parsed, raw: self.email_chat_adapter.handle_inbound(parsed),
             cache_path=config.ingest_email.cache_path,
             trigger_override=config.dual_email.assistant_name,
+            chat_only=not config.ingest_email.ingestion_enabled,
         )
 
-        # Email chat IDLE service — separate account only (chat_only=True:
+        # Additional ingestion-only accounts (smtp_imap.email.accounts with
+        # ingestion_enabled: true beyond the primary) — each gets its own
+        # IDLE service feeding the shared RAG cache.
+        self.email_extra_idles: list[EmailIdleService] = [
+            EmailIdleService(
+                config=acct,
+                on_chat=lambda parsed, raw: self.email_chat_adapter.handle_inbound(parsed),
+                cache_path=acct.cache_path,
+                trigger_override=config.dual_email.assistant_name,
+            )
+            for acct in config.dual_email.extra_ingest
+        ]
+
+        # Email chat IDLE service — separate account only (dual-account mode).
+        # chat_only=True when the chat account has ingestion_enabled: false:
         # on first run, only fetch UNSEEN messages — old read messages are
-        # not relevant chat commands).
+        # not relevant chat commands.
         if config.dual_email.is_dual_account:
             self.email_chat_idle = EmailIdleService(
                 config=config.chat_email,
                 on_chat=lambda parsed, raw: self.email_chat_adapter.handle_inbound(parsed),
                 cache_path=config.chat_email.cache_path,
-                chat_only=True,
+                chat_only=not config.chat_email.ingestion_enabled,
             )
         else:
             self.email_chat_idle = None  # same account — chat is handled by ingest_idle
@@ -1015,6 +1032,7 @@ class PersonalAssistant:
                 host=server_cfg.host,
                 port=server_cfg.port,
                 api_key=server_cfg.api_key,
+                allowed_origins=getattr(server_cfg, "allowed_origins", ["*"]),
                 max_body_bytes=server_cfg.max_body_bytes,
                 rate_limit=server_cfg.rate_limit,
                 rate_window=server_cfg.rate_window,
@@ -1060,6 +1078,8 @@ class PersonalAssistant:
 
         self.stop_web_api_server()
         self.email_idle.stop()
+        for idle in self.email_extra_idles:
+            idle.stop()
         if self.email_chat_idle:
             self.email_chat_idle.stop()
         self.task_scheduler.shutdown()
@@ -1087,6 +1107,16 @@ class PersonalAssistant:
                 logger.info("Email ingest IDLE service started")
             except Exception as e:
                 logger.warning("Email ingest IDLE failed to start: %s", e)
+
+        # Start additional ingestion-only account IDLEs
+        for idle, acct in zip(self.email_extra_idles, self.config.dual_email.extra_ingest):
+            if acct.imap_host:
+                try:
+                    idle.start()
+                    logger.info("Email ingest IDLE started for account %r", acct.name)
+                except Exception as e:
+                    logger.warning("Email ingest IDLE for account %r failed to start: %s",
+                                   acct.name, e)
 
         # Start chat IDLE (dual-account mode only)
         if self.email_chat_idle and self.config.chat_email and self.config.chat_email.imap_host:

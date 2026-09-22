@@ -186,6 +186,9 @@ class WebServerConfig:
     host: str = "127.0.0.1"
     port: int = 8765
     api_key: str = ""                          # empty = no auth required
+    allowed_origins: list[str] = field(
+        default_factory=lambda: ["*"]
+    )                                          # CORS allow-list; [] = CORS off
     max_body_bytes: int = 4 * 1024 * 1024      # 4 MB
     rate_limit: int = 30                       # requests per window
     rate_window: int = 60                      # seconds
@@ -201,10 +204,18 @@ class DataRetentionConfig:
 class EmailConfig:
     """Configuration for a single email account.
 
-    Same-account mode: set both ingestion and chat on the same IMAP account.
-    Chat messages are identified by sender whitelist + subject trigger pattern.
-    Messages not matching chat criteria are treated as ingestion data.
+    Role flags (symmetric with google_workspace.gmail and
+    microsoft_graph.mail):
+      - channel_enabled:   use this account as a communication channel
+      - ingestion_enabled: use this account as a RAG ingestion source
+
+    Same-account mode: one account with both flags set. Chat messages are
+    identified by sender whitelist + subject trigger pattern; everything
+    else is treated as ingestion data.
     """
+    name: str = ""                          # account name (smtp_imap.email.accounts.<name>)
+    channel_enabled: bool = False           # true = use as communication channel
+    ingestion_enabled: bool = True          # true = use as RAG ingestion source
     cache_path: str = "./data/email_cache"     # path to cached .eml files
     mailbox: str = "INBOX"                     # mailbox to monitor
     source_type: str = "email"                 # source type label
@@ -231,24 +242,53 @@ class EmailConfig:
 
 @dataclass
 class DualEmailConfig:
-    """Configuration for the dual-instance email architecture.
+    """Configuration for the multi-account email architecture.
 
-    Two-instance mode: separate ingest and chat accounts on different
-    IMAP servers. When chat is None, ingest handles both ingestion and
-    chat. When chat is present, ingest handles only ingestion and chat
-    handles chat messages from whitelisted senders.
+    Resolved from ``smtp_imap.email.accounts`` (named accounts with
+    channel_enabled/ingestion_enabled flags) or the legacy
+    ``email.account/ingest/chat`` format.
 
-    Same-account mode: only ingest is populated, with whitelist for
-    chat routing (triggered by assistant_name in subject).
+    - ``ingest``: primary ingestion account (first account with
+      ingestion_enabled: true)
+    - ``chat``: the channel account (channel_enabled: true). When it is
+      the *same object* as ``ingest`` (single/combined account mode),
+      one IDLE service handles both roles via whitelist + trigger
+      routing. When it is a distinct object, chat runs on its own
+      connection (dual-account mode).
+    - ``extra_ingest``: additional ingestion-only accounts beyond the
+      primary - each gets its own IDLE service feeding the RAG corpus.
     """
     assistant_name: str = "Cora"
     ingest: EmailConfig = field(default_factory=EmailConfig)
     chat: EmailConfig | None = None
+    extra_ingest: list[EmailConfig] = field(default_factory=list)
 
     @property
     def is_dual_account(self) -> bool:
-        """True when chat runs on a separate IMAP account."""
-        return self.chat is not None and self.chat.imap_host != self.ingest.imap_host
+        """True when chat runs on a separate account (distinct config).
+
+        Identity-based, not host-based: two mailboxes on the same IMAP
+        server (e.g. two Gmail accounts) are still two accounts.
+        """
+        return self.chat is not None and self.chat is not self.ingest
+
+    @property
+    def ingestion_accounts(self) -> list[EmailConfig]:
+        """All accounts that feed the RAG corpus (primary + extra)."""
+        result: list[EmailConfig] = []
+        for acct in [self.ingest, *self.extra_ingest]:
+            if acct.ingestion_enabled and not any(acct is c for c in result):
+                result.append(acct)
+        return result
+
+    @property
+    def all_accounts(self) -> list[EmailConfig]:
+        """Every distinct configured account (for cache dir creation, etc.)."""
+        result: list[EmailConfig] = []
+        for acct in [self.ingest, self.chat, *self.extra_ingest]:
+            if acct is not None and not any(acct is c for c in result):
+                result.append(acct)
+        return result
 
 
 @dataclass
@@ -457,7 +497,16 @@ class AppConfig:
         retention_data = data.get("data_retention", {})
         conversions_data = data.get("conversions", {})
         plugins_data = data.get("plugins", {})
-        email_data = data.get("email", {}) or plugins_data.get("email", {})
+        # Preferred: smtp_imap.email (symmetric with google_workspace:gmail
+        # and microsoft_graph:mail). Falls back to legacy top-level email:,
+        # then plugins.email:.
+        smtp_imap_data = data.get("smtp_imap") or {}
+        email_data = (
+            smtp_imap_data.get("email")
+            or data.get("email")
+            or plugins_data.get("email")
+            or {}
+        )
         dual_email = _resolve_dual_email(email_data)
         providers_data = data.get("providers", {})
         wiki_data = data.get("wiki", {})
@@ -554,6 +603,11 @@ class AppConfig:
                 host=web_server_data.get("host", "127.0.0.1"),
                 port=web_server_data.get("port", 8765),
                 api_key=_env_or(web_server_data, "api_key", "CORA_API_KEY", ""),
+                allowed_origins=(
+                    web_server_data["allowed_origins"]
+                    if web_server_data.get("allowed_origins") is not None
+                    else ["*"]
+                ),
                 max_body_bytes=web_server_data.get("max_body_bytes", 4 * 1024 * 1024),
                 rate_limit=web_server_data.get("rate_limit", 30),
                 rate_window=web_server_data.get("rate_window", 60),
@@ -664,11 +718,10 @@ class AppConfig:
         self.wiki_root.mkdir(parents=True, exist_ok=True)
         self.task_root.mkdir(parents=True, exist_ok=True)
         Path("./config").mkdir(parents=True, exist_ok=True)
-        # Ensure email cache directories
+        # Ensure email cache directories (one per distinct account)
         if self.dual_email:
-            Path(self.dual_email.ingest.cache_path).mkdir(parents=True, exist_ok=True)
-            if self.dual_email.chat:
-                Path(self.dual_email.chat.cache_path).mkdir(parents=True, exist_ok=True)
+            for acct in self.dual_email.all_accounts:
+                Path(acct.cache_path).mkdir(parents=True, exist_ok=True)
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -719,10 +772,14 @@ def _env_or(data: dict, key: str, env_name: str, default: str) -> str:
 def _get_account_config(data: dict) -> EmailConfig:
     """Build an EmailConfig from a YAML sub-section.
 
-    Handles both nested (``account:``, ``ingest:``, ``chat:``) and flat
+    Handles the named-account (``smtp_imap.email.accounts.<name>``),
+    nested (``account:``, ``ingest:``, ``chat:``) and flat
     (``plugins.email:``) config formats.
     """
     return EmailConfig(
+        name=str(data.get("name", "")),
+        channel_enabled=bool(data.get("channel_enabled", False)),
+        ingestion_enabled=bool(data.get("ingestion_enabled", True)),
         cache_path=data.get("cache_path", "./data/email_cache"),
         mailbox=data.get("mailbox", "INBOX"),
         source_type=data.get("source_type", "email"),
@@ -747,10 +804,15 @@ def _get_account_config(data: dict) -> EmailConfig:
 def _resolve_dual_email(data: dict) -> DualEmailConfig:
     """Resolve email config from YAML data.
 
-    Supports two formats:
-    1. Top-level ``email:`` with ``account:``, ``ingest:``, ``chat:``
-    2. Legacy ``plugins.email:`` (flat format)
+    Supports three formats:
+    1. Preferred ``smtp_imap.email:`` with named ``accounts:`` and
+       per-account ``channel_enabled`` / ``ingestion_enabled`` flags
+    2. Legacy top-level ``email:`` with ``account:``, ``ingest:``, ``chat:``
+    3. Legacy flat ``plugins.email:`` format
     """
+    if "accounts" in data:
+        return _resolve_accounts_email(data)
+
     assistant_name = data.get("assistant_name", "Cora")
 
     # Nested format: email.account / email.ingest / email.chat
@@ -772,22 +834,126 @@ def _resolve_dual_email(data: dict) -> DualEmailConfig:
         if not chat_config.assistant_name:
             chat_config.assistant_name = assistant_name
 
-    # In single-account mode (no separate chat IMAP), the ingest config
-    # must inherit the chat section's whitelist and trigger_pattern so that
-    # _is_chat_message() can route messages to the chat handler.
-    if chat_config and chat_config.imap_host == ingest_config.imap_host:
-        # Same IMAP host = single-account mode
+    if chat_config is None:
+        # No chat section: the ingest account also serves chat
+        # (whitelist + assistant_name subject trigger routing).
+        ingest_config.channel_enabled = True
+        ingest_config.ingestion_enabled = True
+    elif (chat_config.imap_host == ingest_config.imap_host
+          and chat_config.imap_username == ingest_config.imap_username):
+        # Same mailbox = single-account mode: merge the chat section's
+        # routing rules into the ingest config so _is_chat_message() can
+        # route messages to the chat handler, and treat chat/ingest as
+        # ONE account (same object -> not dual).
         if chat_config.whitelist and not ingest_config.whitelist:
             ingest_config.whitelist = chat_config.whitelist
             logger.info("Single-account mode: merged chat whitelist into ingest config (%d senders)",
                         len(chat_config.whitelist))
         if chat_config.trigger_pattern and not ingest_config.trigger_pattern:
             ingest_config.trigger_pattern = chat_config.trigger_pattern
+        ingest_config.channel_enabled = True
+        ingest_config.ingestion_enabled = True
+        chat_config = ingest_config
+    else:
+        # Distinct mailboxes = dual-account mode.
+        ingest_config.channel_enabled = False
+        ingest_config.ingestion_enabled = True
+        chat_config.channel_enabled = True
+        chat_config.ingestion_enabled = False
 
     return DualEmailConfig(
         assistant_name=assistant_name,
         ingest=ingest_config,
         chat=chat_config,
+    )
+
+
+def _resolve_accounts_email(data: dict) -> DualEmailConfig:
+    """Resolve ``smtp_imap.email`` named-account format.
+
+    YAML shape (flags per account, symmetric with google_workspace:gmail
+    and microsoft_graph:mail)::
+
+        smtp_imap:
+          email:
+            assistant_name: "Cora"
+            whitelist: ["me@example.com"]   # chat senders (service-level)
+            accounts:
+              primary:
+                channel_enabled: true       # communication channel
+                ingestion_enabled: true     # RAG ingestion source
+                imap_host: "..."
+              archive:
+                channel_enabled: false
+                ingestion_enabled: true
+                imap_host: "..."
+
+    Rules:
+    - At most ONE account may set ``channel_enabled: true`` (validated).
+    - ``ingestion_enabled`` may be set on any number of accounts; each
+      gets its own IDLE service feeding the shared RAG corpus.
+    - Service-level ``whitelist`` / ``trigger_pattern`` apply to the
+      channel account (the one that routes chat); if no channel account
+      exists they fall back to the primary ingest account.
+    """
+    assistant_name = data.get("assistant_name", "Cora")
+    service_whitelist = data.get("whitelist") or []
+    service_trigger = str(data.get("trigger_pattern") or "")
+
+    accounts: list[EmailConfig] = []
+    for acc_name, acc_data in (data.get("accounts") or {}).items():
+        if not isinstance(acc_data, dict):
+            continue
+        acc = _get_account_config(acc_data)
+        acc.name = str(acc_name)
+        acc.channel_enabled = bool(acc_data.get("channel_enabled", False))
+        acc.ingestion_enabled = bool(acc_data.get("ingestion_enabled", True))
+        if not acc.assistant_name:
+            acc.assistant_name = assistant_name
+        accounts.append(acc)
+
+    if not accounts:
+        logger.warning("smtp_imap.email: no accounts configured")
+        return DualEmailConfig(assistant_name=assistant_name)
+
+    channel_accts = [a for a in accounts if a.channel_enabled]
+    if len(channel_accts) > 1:
+        raise ValueError(
+            "smtp_imap.email: only one account may set channel_enabled: true "
+            f"(found: {', '.join(a.name for a in channel_accts)})"
+        )
+    channel = channel_accts[0] if channel_accts else None
+    ingest_accts = [a for a in accounts if a.ingestion_enabled]
+
+    if ingest_accts:
+        primary = ingest_accts[0]
+    elif channel is not None:
+        # Channel-only config: reuse the channel account as the primary
+        # view (its idle runs chat_only since ingestion is disabled).
+        primary = channel
+    else:
+        primary = EmailConfig()
+        logger.warning(
+            "smtp_imap.email: no account has channel_enabled or ingestion_enabled"
+        )
+
+    # Chat routing lives on the channel account (or the primary fallback).
+    routing_target = channel if channel is not None else primary
+    if service_whitelist and not routing_target.whitelist:
+        routing_target.whitelist = list(service_whitelist)
+    if service_trigger and not routing_target.trigger_pattern:
+        routing_target.trigger_pattern = service_trigger
+
+    extra_ingest = [
+        a for a in ingest_accts
+        if a is not primary and a is not channel
+    ]
+
+    return DualEmailConfig(
+        assistant_name=assistant_name,
+        ingest=primary,
+        chat=channel if channel is not None else None,
+        extra_ingest=extra_ingest,
     )
 
 

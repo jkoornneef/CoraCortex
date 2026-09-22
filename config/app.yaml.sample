@@ -241,10 +241,13 @@ microsoft_graph:
     file_extensions: []               # empty = all readable files
 
 # ── Web Server ──────────────────────────────────────────────────────────────
+# JSON API: GET /health, POST /chat, /api/todos, /api/calendar, /api/dashboard
+# See docs/WEB-API.md for endpoints and front-end integration.
 web_server:
   host: "127.0.0.1"
   port: 8765
   api_key: ""                    # set via env CORA_API_KEY or paste here; empty = no auth
+  allowed_origins: ["*"]         # CORS allow-list, e.g. ["http://localhost:5173"]; [] = CORS off
   max_body_bytes: 4194304        # 4 MB
   rate_limit: 30                 # requests per window
   rate_window: 60                # seconds
@@ -279,58 +282,73 @@ plugins:
     clean_html: true
     extract_path_metadata: true
 
-# ── Email Accounts ─────────────────────────────────────────────────────────
-# Two-instance architecture: separate ingest and chat accounts,
-# or single-account mode (omit chat to use ingest for both).
-email:
-  # Assistant name for mark-as-read filter (inherits from email.assistant_name)
-  # Only emails addressed to this name will be marked as read.
-  # Allows multiple assistants to share one mailbox.
-  assistant_name: "Cora"            # subject trigger when single-account
-  account:
-    cache_path: "./data/email_cache"
-    mailbox: "INBOX"
-    source_type: "email"
-    # IMAP (receiving) — credentials via env vars or set here
-    imap_host: ""
-    imap_port: 993
-    imap_username: ""
-    imap_password: ""              # prefer env CORA_IMAP_PASSWORD
-    imap_use_ssl: true
-    imap_idle_timeout: 1740
-    # Throttle: max messages per catch-up cycle (important for first run or restart)
-    max_fetch_per_cycle: 25
-    # SMTP (sending) — used by chat adapter for replies
-    smtp_host: ""
-    smtp_port: 587
-    smtp_username: ""
-    smtp_password: ""              # prefer env CORA_SMTP_PASSWORD
-    smtp_use_tls: true
-
-  # Ingestion account — reads emails for RAG corpus.
-  # Inherits from account.; override fields here as needed.
-  ingest:
-    # All account fields inherit from account. above
-    # Override specific fields if ingest uses a different account:
-    # imap_host: "imap.gmail.com"
-    # imap_username: "you@example.com"
-
-  # Chat account (optional) — omit entirely to use ingest account for both.
-  # When present, ALL whitelisted senders route to chat (no subject trigger needed).
-  chat:
+# ── Email (SMTP/IMAP) ──────────────────────────────────────────────────────
+# Symmetric with google_workspace:gmail and microsoft_graph:mail:
+#   channel_enabled   = true → use as communication channel
+#   ingestion_enabled = true → use as RAG ingestion source
+# Accounts are a named map, so any number of mailboxes can be attached.
+# Both flags on ONE account   → single-account mode (whitelist + assistant-name
+#                               subject trigger route chat; rest is ingested)
+# Flags split across ACCOUNTS → dual-account mode (one chat, one ingest, ...)
+smtp_imap:
+  email:
+    # Assistant name for mark-as-read filter and single-account subject
+    # trigger. Only emails addressed to this name will be marked as read.
+    assistant_name: "Cora"
+    # Senders allowed to chat — service-level, applied to the
+    # channel_enabled account (single-account mode: the combined account)
     whitelist:
       - "you@example.com"     # home
       - "you@example.com"             # work
       - "you@example.com"            # personal gmail
-    # Uncomment to override account settings for a separate chat mailbox:
-    # imap_host: "imap.gmail.com"
-    # imap_username: "you@example.com"
-    # smtp_host: "smtp.gmail.com"
-  # Future:
-  # obsidian:
-  #   vault_path: ""
-  # pdf:
-  #   ocr_enabled: false
+
+    accounts:
+      primary:
+        channel_enabled: true       # true = use as communication channel
+        ingestion_enabled: true     # true = use as RAG ingestion source
+        cache_path: "./data/email_cache"
+        mailbox: "INBOX"
+        source_type: "email"
+        # IMAP (receiving) — credentials via env vars or set here
+        imap_host: ""
+        imap_port: 993
+        imap_username: ""
+        imap_password: ""              # prefer env CORA_IMAP_PASSWORD
+        imap_use_ssl: true
+        imap_idle_timeout: 1740
+        # Throttle: max messages per catch-up cycle (important for first run or restart)
+        max_fetch_per_cycle: 25
+        # SMTP (sending) — used by chat adapter for replies
+        smtp_host: ""
+        smtp_port: 587
+        smtp_username: ""
+        smtp_password: ""              # prefer env CORA_SMTP_PASSWORD
+        smtp_use_tls: true
+
+      # Example: separate chat account (dual-account mode). Move
+      # channel_enabled to this account and set primary's to false.
+      # Whitelisted senders route straight to chat — no subject trigger.
+      # chat:
+      #   channel_enabled: true
+      #   ingestion_enabled: false
+      #   cache_path: "./data/email_cache/chat"
+      #   imap_host: "imap.gmail.com"
+      #   imap_username: "you@example.com"
+      #   smtp_host: "smtp.gmail.com"
+
+      # Example: extra ingestion-only mailbox. Any number of these allowed.
+      # archive:
+      #   channel_enabled: false
+      #   ingestion_enabled: true
+      #   cache_path: "./data/email_cache/archive"
+      #   imap_host: "imap.oldhost.com"
+      #   imap_username: "you@example.com"
+
+# Future:
+# obsidian:
+#   vault_path: ""
+# pdf:
+#   ocr_enabled: false
 
 # ── Wiki ──────────────────────────────────────────────────────────────────
 wiki:

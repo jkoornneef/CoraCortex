@@ -616,3 +616,56 @@ class TestMarkSeenFiltering:
 
         # Should be marked as seen
         mock_manager_class.return_value.mark_seen.assert_called_once_with(1)
+
+
+# ---------------------------------------------------------------------------
+# Tests: ingestion_enabled flag and per-account state files
+# ---------------------------------------------------------------------------
+
+class TestIngestionFlag:
+    """Account role flags from smtp_imap.email.accounts."""
+
+    def test_route_ingestion_skipped_when_disabled(self, tmp_path):
+        """Channel-only account: non-chat mail is dropped, not cached."""
+        config = EmailConfig(
+            imap_host="imap.test.com",
+            cache_path=str(tmp_path / "cache"),
+            ingestion_enabled=False,
+        )
+        service = EmailIdleService(config, state_path=tmp_path / "state.json")
+        parsed = _make_parsed_email(message_id="<drop@test.com>")
+
+        service._route_ingestion(parsed, b"raw-bytes")
+
+        cache_dir = tmp_path / "cache"
+        assert not cache_dir.exists() or list(cache_dir.glob("*.eml")) == []
+
+    def test_route_ingestion_runs_when_enabled(self, tmp_path):
+        """Default/ingestion-enabled account caches .eml files."""
+        config = EmailConfig(
+            imap_host="imap.test.com",
+            cache_path=str(tmp_path / "cache"),
+            ingestion_enabled=True,
+        )
+        service = EmailIdleService(config, state_path=tmp_path / "state.json")
+        parsed = _make_parsed_email(message_id="<keep@test.com>")
+
+        service._route_ingestion(parsed, b"raw-bytes")
+
+        assert list((tmp_path / "cache").glob("*.eml"))
+
+    def test_named_account_state_path(self, tmp_path):
+        """Named accounts get a per-account state file (no clobbering)."""
+        config = EmailConfig(
+            name="archive",
+            cache_path=str(tmp_path / "email_cache"),
+        )
+        service = EmailIdleService(config)
+        # State file sits next to the cache dir (cache.parent), named per account
+        assert service._state_path == tmp_path / "email_state_archive.json"
+
+    def test_unnamed_account_state_path_legacy(self, tmp_path):
+        """Legacy (unnamed) accounts keep the original state path."""
+        config = EmailConfig(cache_path=str(tmp_path / "email_cache"))
+        service = EmailIdleService(config)
+        assert service._state_path == tmp_path / "email_state.json"

@@ -70,6 +70,7 @@ def create_web_server(
     port: int = 8765,
     *,
     api_key: str = "",
+    allowed_origins: Any = ("*",),
     max_body_bytes: int = 4 * 1024 * 1024,
     rate_limit: int = 30,
     rate_window: int = 60,
@@ -87,17 +88,45 @@ def create_web_server(
     api_key:
         When non-empty, ``POST /chat`` requires a matching ``Authorization: Bearer <key>``
         header.  ``GET /health`` is always unauthenticated.
+    allowed_origins:
+        CORS allow-list for browser clients (e.g. a React dev server).
+        ``["*"]`` (default) allows any origin; a list of origins such as
+        ``["http://localhost:5173"]`` restricts to those origins only;
+        an empty list disables CORS headers entirely.
     """
     use_auth = bool(api_key)
 
+    # Normalise CORS origin config: single string, list/tuple, or empty.
+    if isinstance(allowed_origins, str):
+        allowed_origins = [allowed_origins]
+    origins: list[str] = list(allowed_origins) if allowed_origins else []
+
     class Handler(BaseHTTPRequestHandler):
         # ---- helpers ----
+
+        def _cors_headers(self) -> list[tuple[str, str]]:
+            """CORS response headers, honouring the origin allow-list."""
+            origin = self.headers.get("Origin", "")
+            if not origins or not origin:
+                return []          # not a CORS request, or CORS disabled
+            if "*" not in origins and origin not in origins:
+                return []          # origin not allowed — browser will block
+            allow = "*" if "*" in origins else origin
+            return [
+                ("Access-Control-Allow-Origin", allow),
+                ("Vary", "Origin"),
+                ("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS"),
+                ("Access-Control-Allow-Headers", "Content-Type, Authorization"),
+                ("Access-Control-Max-Age", "600"),
+            ]
 
         def _send_json(self, status: int, payload: dict):
             body = json.dumps(payload).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            for name, value in self._cors_headers():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
 
@@ -106,6 +135,8 @@ def create_web_server(
             self.send_response(status)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            for name, value in self._cors_headers():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
 
@@ -170,6 +201,14 @@ def create_web_server(
 
             else:
                 self._send_json(404, {"error": "not found"})
+
+        def do_OPTIONS(self):
+            """Answer CORS preflight requests (no auth required)."""
+            self.send_response(204)
+            for name, value in self._cors_headers():
+                self.send_header(name, value)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def do_POST(self):
             path = self.path.split("?")[0]

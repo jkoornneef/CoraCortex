@@ -116,8 +116,15 @@ class EmailIdleService:
     # ── State persistence ────────────────────────────────────────────────────
 
     def _resolve_default_state_path(self) -> str:
-        """Derive default state file path from cache path."""
+        """Derive default state file path from cache path.
+
+        Named accounts (smtp_imap.email.accounts.<name>) get a per-account
+        state file so multiple IDLE services never clobber each other's
+        last-read tracking.
+        """
         cache = Path(self.config.cache_path)
+        if self.config.name:
+            return str(cache.parent / f"email_state_{self.config.name}.json")
         return str(cache.parent / "email_state.json")
 
     def _load_state(self) -> dict:
@@ -471,7 +478,17 @@ class EmailIdleService:
             self._ingest_message(parsed, raw, suffix="_chat")
 
     def _route_ingestion(self, parsed: ParsedEmail, raw: bytes) -> None:
-        """Route a message to the ingestion handler."""
+        """Route a message to the ingestion handler.
+
+        Skipped entirely when the account has ``ingestion_enabled: false``
+        (channel-only accounts: non-chat mail is dropped, not cached).
+        """
+        if not self.config.ingestion_enabled:
+            logger.info(
+                "_route_ingestion: ingestion disabled for account %r — dropping Subject=%r",
+                self.config.name or "(unnamed)", parsed.subject,
+            )
+            return
         logger.info("_route_ingestion: routing Subject=%r from %s to ingestion handler",
                     parsed.subject, parsed.sender)
         if self._on_message:

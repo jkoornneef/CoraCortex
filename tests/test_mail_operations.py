@@ -26,6 +26,10 @@ class TestEmailConfig:
         assert config.smtp_port == 587
         assert config.whitelist == []
         assert config.trigger_pattern == ""
+        # Role flags (symmetric with google/microsoft mail integrations)
+        assert config.name == ""
+        assert config.channel_enabled is False
+        assert config.ingestion_enabled is True
 
     def test_with_values(self):
         config = EmailConfig(
@@ -64,11 +68,21 @@ class TestDualEmailConfig:
         dc = DualEmailConfig(ingest=ingest, chat=chat)
         assert dc.is_dual_account is True
 
-    def test_same_host_not_dual(self):
+    def test_same_object_not_dual(self):
+        """chat is the SAME config object as ingest → single-account mode."""
         ingest = EmailConfig(imap_host="imap.test.com")
-        chat = EmailConfig(imap_host="imap.test.com")
-        dc = DualEmailConfig(ingest=ingest, chat=chat)
+        dc = DualEmailConfig(ingest=ingest, chat=ingest)
         assert dc.is_dual_account is False
+
+    def test_same_host_distinct_accounts_is_dual(self):
+        """Two distinct accounts on the SAME host are still two accounts.
+
+        (Identity-based, not host-based: e.g. two Gmail mailboxes.)
+        """
+        ingest = EmailConfig(imap_host="imap.test.com", imap_username="a@test.com")
+        chat = EmailConfig(imap_host="imap.test.com", imap_username="b@test.com")
+        dc = DualEmailConfig(ingest=ingest, chat=chat)
+        assert dc.is_dual_account is True
 
     def test_custom_assistant_name(self):
         dc = DualEmailConfig(assistant_name="Cora")
@@ -138,6 +152,160 @@ class TestConfigResolution:
         dc = _resolve_dual_email(data)
         assert dc.chat is None
         assert dc.ingest.imap_host == "imap.test.com"
+        # Legacy no-chat: the ingest account also serves chat
+        assert dc.ingest.channel_enabled is True
+        assert dc.ingest.ingestion_enabled is True
+
+
+# ---------------------------------------------------------------------------
+# Tests: smtp_imap.email named-account format
+# ---------------------------------------------------------------------------
+
+class TestNamedAccountsResolution:
+    """Test _resolve_dual_email with smtp_imap.email.accounts format."""
+
+    @staticmethod
+    def _single_account_data():
+        return {
+            "assistant_name": "Cora",
+            "whitelist": ["alice@test.com"],
+            "accounts": {
+                "primary": {
+                    "channel_enabled": True,
+                    "ingestion_enabled": True,
+                    "imap_host": "imap.test.com",
+                    "imap_username": "me@test.com",
+                },
+            },
+        }
+
+    def test_single_account_both_flags(self):
+        """One account with both flags → combined single-account mode."""
+        dc = _resolve_dual_email(self._single_account_data())
+        assert dc.ingest.name == "primary"
+        assert dc.ingest.channel_enabled is True
+        assert dc.ingest.ingestion_enabled is True
+        assert dc.chat is dc.ingest          # same object = combined
+        assert dc.is_dual_account is False
+        assert dc.extra_ingest == []
+        # Service-level whitelist applied to the channel (= primary) account
+        assert dc.ingest.whitelist == ["alice@test.com"]
+
+    def test_dual_accounts_split_flags(self):
+        """Channel on one account, ingestion on another → dual mode."""
+        data = {
+            "assistant_name": "Cora",
+            "whitelist": ["alice@test.com"],
+            "accounts": {
+                "chat": {
+                    "channel_enabled": True,
+                    "ingestion_enabled": False,
+                    "imap_host": "imap.gmail.com",
+                    "imap_username": "chat@gmail.com",
+                },
+                "archive": {
+                    "channel_enabled": False,
+                    "ingestion_enabled": True,
+                    "imap_host": "imap.oldhost.com",
+                },
+            },
+        }
+        dc = _resolve_dual_email(data)
+        assert dc.ingest.name == "archive"
+        assert dc.ingest.ingestion_enabled is True
+        assert dc.chat is not None
+        assert dc.chat.name == "chat"
+        assert dc.chat.channel_enabled is True
+        assert dc.chat.ingestion_enabled is False
+        assert dc.is_dual_account is True
+        # Whitelist follows the channel account, not the ingest account
+        assert dc.chat.whitelist == ["alice@test.com"]
+        assert dc.ingest.whitelist == []
+
+    def test_two_channel_accounts_rejected(self):
+        """Only one account may be the communication channel."""
+        data = {
+            "accounts": {
+                "a": {"channel_enabled": True, "imap_host": "imap.a.com"},
+                "b": {"channel_enabled": True, "imap_host": "imap.b.com"},
+            },
+        }
+        with pytest.raises(ValueError, match="channel_enabled"):
+            _resolve_dual_email(data)
+
+    def test_multiple_ingestion_accounts(self):
+        """Any number of ingestion accounts; extras land in extra_ingest."""
+        data = {
+            "assistant_name": "Cora",
+            "accounts": {
+                "primary": {
+                    "channel_enabled": True,
+                    "ingestion_enabled": True,
+                    "imap_host": "imap.primary.com",
+                },
+                "work": {
+                    "ingestion_enabled": True,
+                    "imap_host": "imap.work.com",
+                },
+                "archive": {
+                    "ingestion_enabled": True,
+                    "imap_host": "imap.archive.com",
+                },
+            },
+        }
+        dc = _resolve_dual_email(data)
+        assert dc.ingest.name == "primary"
+        assert dc.is_dual_account is False       # chat IS primary (same object)
+        assert [a.name for a in dc.extra_ingest] == ["work", "archive"]
+        assert [a.name for a in dc.ingestion_accounts] == [
+            "primary", "work", "archive",
+        ]
+        assert [a.name for a in dc.all_accounts] == [
+            "primary", "work", "archive",
+        ]
+
+    def test_channel_only_account(self):
+        """Channel flag without ingestion → primary reuses the channel account."""
+        data = {
+            "accounts": {
+                "chat": {
+                    "channel_enabled": True,
+                    "ingestion_enabled": False,
+                    "imap_host": "imap.gmail.com",
+                },
+            },
+        }
+        dc = _resolve_dual_email(data)
+        assert dc.ingest is dc.chat
+        assert dc.ingest.ingestion_enabled is False
+        assert dc.is_dual_account is False
+        assert dc.ingestion_accounts == []
+
+    def test_flags_default_when_omitted(self):
+        """Omitted flags default to ingestion on, channel off."""
+        data = {"accounts": {"notes": {"imap_host": "imap.test.com"}}}
+        dc = _resolve_dual_email(data)
+        assert dc.ingest.name == "notes"
+        assert dc.ingest.channel_enabled is False
+        assert dc.ingest.ingestion_enabled is True
+
+    def test_assistant_name_propagates_to_all_accounts(self):
+        data = {
+            "assistant_name": "Cora",
+            "accounts": {
+                "a": {"ingestion_enabled": True},
+                "b": {"ingestion_enabled": True},
+            },
+        }
+        dc = _resolve_dual_email(data)
+        for acct in dc.all_accounts:
+            assert acct.assistant_name == "Cora"
+
+    def test_empty_accounts(self):
+        dc = _resolve_dual_email({"accounts": {}})
+        assert dc.ingest.imap_host == ""
+        assert dc.chat is None
+        assert dc.is_dual_account is False
 
 
 # ---------------------------------------------------------------------------

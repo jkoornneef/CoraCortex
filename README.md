@@ -172,37 +172,44 @@ promotion still require additional implementation.
 CoraCortex supports email as both a **communication channel** (interactive chat)
 and a **datasource** (document ingestion), with shared MIME parsing utilities.
 
-The system uses a **dual-instance architecture** that supports two modes:
+The system uses a **multi-account architecture** that supports two modes
+(config flags per account, symmetric with `google_workspace:gmail` and
+`microsoft_graph:mail`):
 
-- **Single-account mode:** One IMAP connection handles both ingestion and chat.
-  Chat messages are identified by sender whitelist + assistant name in the subject.
-  Everything else is ingested into the RAG corpus.
-- **Dual-account mode:** Separate ingest and chat IMAP connections. The ingest
-  account processes all incoming email for RAG. The chat account routes
-  whitelisted senders directly to the conversation (no subject trigger needed).
+- **Single-account mode:** One IMAP connection with both
+  `channel_enabled: true` and `ingestion_enabled: true` handles ingestion
+  and chat. Chat messages are identified by sender whitelist + assistant
+  name in the subject. Everything else is ingested into the RAG corpus.
+- **Dual-account mode:** Flags split across accounts — the
+  `channel_enabled` account routes whitelisted senders directly to the
+  conversation (no subject trigger needed); `ingestion_enabled` accounts
+  process incoming email for RAG. Any number of ingestion accounts can be
+  attached (each gets its own IDLE connection and state file).
 
 ```
-                        ┌──────────────────────────┐
-                        │ app.yaml config          │
-                        │ email.account: (shared)  │
-                        │ email.ingest: (override) │
-                        │ email.chat: (override)   │
-                        └───────────┬──────────────┘
+                        ┌──────────────────────────────────┐
+                        │ app.yaml config                 │
+                        │ smtp_imap.email:                │
+                        │   assistant_name, whitelist     │
+                        │   accounts:                     │
+                        │     primary: (both flags)       │
+                        │     archive: (ingestion only)   │
+                        └───────────┬──────────────────────┘
                                     │
-               ┌────────────────────┴────────────────────┐
-               │                                         │
-        ┌──────▼───────┐                         ┌───────▼──────┐
-        │ Ingest IMAP  │                         │ Chat IMAP    │
-        │ IDLE Service │                         │ IDLE Service │
-        │ (always)     │                         │ (dual mode)  │
-        └──────┬───────┘                         └───────┬──────┘
-               │                                         │
-               ├─► Save to cache (.eml)                  ├─► Whitelist check
-               │                                         │
-               └─► EmailPlugin → RAG corpus              ├─► EmailAdapter → ConversationService
-                                                         │     → LLM response → smtplib reply
-                                                         │
-                                            (single mode: same IMAP, subject trigger)
+        ┌───────────────────────────┼───────────────────────────┐
+        │                           │                           │
+┌───────▼────────┐         ┌────────▼───────┐         ┌─────────▼──────┐
+│ Primary IMAP   │         │ Extra ingest   │         │ Chat IMAP      │
+│ IDLE Service   │         │ IDLE Services  │         │ IDLE Service   │
+│ (combined or   │         │ (one per       │         │ (dual mode:    │
+│  ingest-only)  │         │  account)      │         │  channel acct) │
+└───────┬────────┘         └────────┬───────┘         └─────────┬──────┘
+        │                           │                           │
+        ├─► Save to cache (.eml)    ├─► Save to cache (.eml)    ├─► Whitelist check
+        │                           │                           │
+        └─► EmailPlugin → RAG corpus┘                           ├─► EmailAdapter → ConversationService
+                                                                │     → LLM response → smtplib reply
+                                                (single mode: same IMAP, subject trigger)
 ```
 
 **Key modules:**
@@ -220,33 +227,43 @@ The system uses a **dual-instance architecture** that supports two modes:
 | `src/plugins/email/plugin.py` | `EmailPlugin(DocumentPlugin)` — ingest emails as RAG documents |
 | `src/plugins/skills/email_ops.py` | `EmailOpsSkill` — LLM tool for email read/send/reply/delete/move |
 
-**Email configuration** in `config/app.yaml`:
+**Email configuration** in `config/app.yaml` (named accounts with role
+flags — the same `channel_enabled` / `ingestion_enabled` shape used by
+`google_workspace:gmail` and `microsoft_graph:mail`):
 
 ```yaml
-email:
-  assistant_name: "Cora"            # subject trigger for single-account mode
-  account:                          # shared IMAP/SMTP defaults
-    cache_path: "./data/email_cache"
-    mailbox: "INBOX"
-    imap_host: ""                   # e.g. imap.gmail.com
-    imap_port: 993
-    imap_username: ""
-    imap_password: ""               # prefer env CORA_IMAP_PASSWORD
-    imap_use_ssl: true
-    smtp_host: ""                   # e.g. smtp.gmail.com
-    smtp_port: 587
-    smtp_username: ""
-    smtp_password: ""               # prefer env CORA_SMTP_PASSWORD
-    smtp_use_tls: true
-
-  ingest:                           # override fields for ingest account
-    # inherits from account.; set different imap_host for dual mode
-
-  chat:                             # omit = single-account mode
-    whitelist:                      # only these senders reach chat
+smtp_imap:
+  email:
+    assistant_name: "Cora"          # subject trigger + mark-as-read filter
+    whitelist:                      # senders allowed to chat
       - "you@example.com"
-    # set different imap_host for dual mode
+
+    accounts:
+      primary:
+        channel_enabled: true       # use as communication channel
+        ingestion_enabled: true     # use as RAG ingestion source
+        cache_path: "./data/email_cache"
+        mailbox: "INBOX"
+        imap_host: ""               # e.g. imap.gmail.com
+        imap_port: 993
+        imap_username: ""
+        imap_password: ""           # prefer env CORA_IMAP_PASSWORD
+        imap_use_ssl: true
+        smtp_host: ""               # e.g. smtp.gmail.com
+        smtp_port: 587
+        smtp_username: ""
+        smtp_password: ""           # prefer env CORA_SMTP_PASSWORD
+        smtp_use_tls: true
+
+      # archive:                    # any number of extra accounts
+      #   channel_enabled: false
+      #   ingestion_enabled: true
+      #   imap_host: "imap.oldhost.com"
+      #   imap_username: "you@oldhost.com"
 ```
+
+At most one account may set `channel_enabled: true`. The legacy
+`email.account/ingest/chat` format is still accepted.
 
 **LLM Tool Calling:**
 - Agentic tool calling can be enabled and disabled per model, and plugin.
