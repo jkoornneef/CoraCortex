@@ -3,7 +3,9 @@
 from pathlib import Path
 import json
 import logging
+import threading
 import gradio as gr
+from src.api.web import create_web_server
 from src.banner import print_startup_banner, print_shutdown_banner
 from src.config import AppConfig, LocaleConfig
 from src.logging_config import setup_logging
@@ -193,6 +195,8 @@ class PersonalAssistant:
         self.web_chat = WebChatAdapter(self.conversation_service, profile_id="owner",
                                         resource_lock=self.llm_lock)
         self.registry.register_channel("web", self.web_chat)
+        self.web_api_server = None
+        self._web_api_thread = None
         
         # Email channel adapter — ingest account (always present)
         self.email_adapter = EmailAdapter(
@@ -239,7 +243,7 @@ class PersonalAssistant:
         self.task_store = TaskStore(config.task_root)
         self.task_store.register_handler("rescan-directory", self._run_rescan_task)
         self.task_scheduler = TaskScheduler(self.task_store)
-        
+
         # Web search skill (multi-provider failover)
         self.web_search = WebSearchSkill(
             config={
@@ -301,6 +305,8 @@ class PersonalAssistant:
         logger.info("Registered orchestrator: vacation_planner")
 
         # ── Google Workspace integration ──────────────────────────────────
+        self.start_web_api_server()
+
         self.google_oauth = None
         self.google_client = None
         self.google_calendar_sync = None
@@ -993,12 +999,66 @@ class PersonalAssistant:
         """Decide whether a wiki proposal should be auto-promoted."""
         return should_auto_promote(self.config, proposal)
 
+    def start_web_api_server(self) -> None:
+        """Start the standalone JSON API/health server on the configured port."""
+        if self.web_api_server is not None:
+            return
+
+        try:
+            server_cfg = getattr(self.config, "web_server", None)
+            if server_cfg is None:
+                logger.warning("No web_server configuration found; skipping API server startup.")
+                return
+
+            self.web_api_server = create_web_server(
+                self.web_chat,
+                host=server_cfg.host,
+                port=server_cfg.port,
+                api_key=server_cfg.api_key,
+                max_body_bytes=server_cfg.max_body_bytes,
+                rate_limit=server_cfg.rate_limit,
+                rate_window=server_cfg.rate_window,
+                config=self.config,
+                chroma_client=getattr(self, "chroma_client", None),
+                scheduler=getattr(self, "task_scheduler", None),
+                todo_store=getattr(self, "todo_store", None),
+                calendar_store=getattr(self, "calendar_store", None),
+                web_root=str(getattr(self.config, "data_root", Path("."))),
+            )
+            self._web_api_thread = threading.Thread(
+                target=self.web_api_server.serve_forever,
+                name="web-api",
+                daemon=True,
+            )
+            self._web_api_thread.start()
+            logger.info("Web API server started on http://%s:%s", server_cfg.host, self.web_api_server.server_address[1])
+        except Exception as exc:
+            logger.warning("Web API server failed to start: %s", exc)
+            self.web_api_server = None
+            self._web_api_thread = None
+
+    def stop_web_api_server(self) -> None:
+        """Stop the standalone web API server if it is running."""
+        if self.web_api_server is None:
+            return
+        try:
+            self.web_api_server.shutdown()
+            self.web_api_server.server_close()
+        except Exception as exc:
+            logger.warning("Error stopping web API server: %s", exc)
+        finally:
+            self.web_api_server = None
+            if self._web_api_thread is not None and self._web_api_thread.is_alive():
+                self._web_api_thread.join(timeout=2)
+            self._web_api_thread = None
+
     def close(self) -> None:
         """Shutdown all services. Safe to call multiple times."""
         if self._closed:
             return
         self._closed = True
 
+        self.stop_web_api_server()
         self.email_idle.stop()
         if self.email_chat_idle:
             self.email_chat_idle.stop()
@@ -1926,6 +1986,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGINT, _shutdown_handler)
 
     try:
+        assistant.start_web_api_server()
         assistant.start_email_idle()
         demo.launch(share=False)
     except KeyboardInterrupt:

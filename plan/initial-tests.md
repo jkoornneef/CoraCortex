@@ -628,7 +628,7 @@ The response should reference information from `.\test-data\kb`, such as:
 
 ## Test 13: Health Check Endpoint
 
-**Goal**: Verify the health check endpoint is working.
+**Goal**: Verify the health check endpoint is working. This is running on a separate web server instance/port.
 
 ### Test Actions
 

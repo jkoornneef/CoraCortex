@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import threading
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -6,6 +7,8 @@ from urllib.request import Request, urlopen
 from src.api.web import create_web_server
 from src.channels.web import WebChatAdapter
 from src.conversation import ConversationService, ConversationStore
+from src.config import AppConfig, WebServerConfig
+from src.main import PersonalAssistant
 
 
 def test_web_http_endpoint_handles_chat_and_health(tmp_path: Path):
@@ -40,3 +43,42 @@ def test_web_http_endpoint_handles_chat_and_health(tmp_path: Path):
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+
+
+def test_personal_assistant_starts_web_health_server(tmp_path: Path):
+    config = AppConfig(
+        kb_root=tmp_path / "kb",
+        wiki_root=tmp_path / "wiki",
+        data_root=tmp_path / "data",
+        vector_db_path=tmp_path / "data" / "chroma.db",
+        metadata_db_path=tmp_path / "data" / "metadata.db",
+        conversation_db_path=tmp_path / "data" / "conversations.db",
+        task_root=tmp_path / "tasks",
+        web_server=WebServerConfig(host="127.0.0.1", port=0),
+    )
+    config.ensure_directories()
+    sqlite3.connect(config.metadata_db_path).close()
+
+    assistant = object.__new__(PersonalAssistant)
+    assistant.config = config
+    assistant.web_chat = WebChatAdapter(
+        ConversationService(ConversationStore(tmp_path / "conv.db"), lambda content, history: f"answer: {content}"),
+        "owner",
+    )
+    assistant.task_scheduler = type(
+        "StubScheduler",
+        (),
+        {"_running": True, "_scheduler": type("StubAPS", (), {"get_jobs": lambda self: []})()},
+    )()
+    assistant.web_api_server = None
+    assistant._web_api_thread = None
+
+    try:
+        assistant.start_web_api_server()
+        assert assistant.web_api_server is not None
+        base_url = f"http://127.0.0.1:{assistant.web_api_server.server_address[1]}"
+        with urlopen(f"{base_url}/health") as response:
+            health = json.loads(response.read())
+            assert health["status"] == "ok"
+    finally:
+        assistant.stop_web_api_server()
