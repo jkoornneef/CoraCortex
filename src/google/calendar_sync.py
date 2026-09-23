@@ -22,6 +22,7 @@ from typing import Any
 from googleapiclient.discovery import Resource
 
 from src.core.contracts import CalendarEvent, CalendarEventStatus
+from src.core.shutdown import is_shutdown_requested
 from src.stores.calendar_store import CalendarStore
 
 logger = logging.getLogger(__name__)
@@ -165,6 +166,12 @@ class GoogleCalendarSync:
 
         try:
             while True:
+                if is_shutdown_requested():
+                    # Stop at the page boundary.  The sync token is only
+                    # persisted after a clean full pass (below), so the
+                    # old token stays valid and nothing is skipped.
+                    logger.info("Google Calendar pull stopped — shutdown requested")
+                    break
                 kwargs: dict[str, Any] = {
                     "calendarId": self.calendar_id,
                     "singleEvents": True,  # expand recurring events

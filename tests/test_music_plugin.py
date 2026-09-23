@@ -396,6 +396,13 @@ class TestMusicPlugin:
         assert doc.plugin_metadata["artist"] == "Loaded Artist"
         assert doc.plugin_metadata["album"] == "Loaded Album"
 
+    def test_process_file_defers_non_audio(self, tmp_path):
+        text_file = tmp_path / "notes.txt"
+        text_file.write_text("generic notes")
+        plugin = MusicPlugin({"root_path": str(tmp_path)})
+
+        assert plugin.process_file(text_file) is None
+
     def test_load_document_includes_path_metadata(self, tmp_path):
         sub = tmp_path / "Jazz" / "Miles Davis" / "Kind of Blue"
         sub.mkdir(parents=True)

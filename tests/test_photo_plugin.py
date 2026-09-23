@@ -24,6 +24,7 @@ from src.ingestion.photo_metadata import (
     read_context_file,
 )
 from src.plugins.photos.plugin import PhotoAlbumPlugin
+from src.plugins.base import PluginSkip
 
 
 # ---------------------------------------------------------------------------
@@ -252,6 +253,26 @@ class TestPhotoAlbumPlugin:
         doc = plugin.load_document(img)
         assert "A sunset over the ocean." in doc.content
         assert doc.plugin_metadata["has_llm_description"] is True
+
+    def test_process_file_defers_non_photo_without_companion(self, tmp_path):
+        text_file = tmp_path / "notes.txt"
+        text_file.write_text("generic notes")
+
+        plugin = PhotoAlbumPlugin({"root_path": str(tmp_path)})
+
+        assert plugin.process_file(text_file) is None
+
+    def test_process_file_skips_companion_description(self, tmp_path):
+        image = _make_test_image(tmp_path, "photo.jpg")
+        companion = tmp_path / "photo.txt"
+        companion.write_text("already embedded")
+
+        plugin = PhotoAlbumPlugin({"root_path": str(tmp_path)})
+
+        result = plugin.process_file(companion)
+
+        assert isinstance(result, PluginSkip)
+        assert image.exists()
 
     def test_metadata_is_scalar(self, tmp_path):
         img = _make_test_image(tmp_path, "test.jpg")

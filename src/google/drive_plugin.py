@@ -10,7 +10,14 @@ Fetches files from Google Drive via the Drive API v3 and yields them as
 - PDFs in Drive → uses existing PDF converter
 - Any file with a readable MIME type → exported as plain text or HTML
 
-Parameters are configured via ``plugins.json``:
+Parameters come from two places:
+
+1. ``google_workspace.drive`` in ``app.yaml`` — the authoritative scope.
+   It is injected at activation time in ``main.py`` and overrides the
+   ``plugins.json`` defaults below (the same source as ``drive_enabled``
+   and ``sync_interval_minutes``).
+2. ``plugins.json`` — fallback defaults when ``app.yaml`` leaves a value
+   empty.
 
 .. code-block:: json
 
@@ -26,6 +33,9 @@ Parameters are configured via ``plugins.json``:
             }
         }
     }
+
+``folder_ids`` accepts Drive folder IDs *or* folder display names;
+names are resolved to IDs lazily on the first sync.
 """
 
 from __future__ import annotations
@@ -33,6 +43,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Generator
 
@@ -40,6 +51,7 @@ from googleapiclient.discovery import Resource
 
 from src.plugins.base import DocumentPlugin, PluginDocument
 from src.plugins.tool_policy import PluginToolPolicy
+from src.core.shutdown import is_shutdown_requested
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +92,16 @@ FILE_TYPE_FILTERS: dict[str, list[str]] = {
     ],
 }
 
+_FOLDER_MIME = "application/vnd.google-apps.folder"
+# Drive file IDs are 25+ chars of [A-Za-z0-9_-].  Used only as a caching
+# hint — see _resolve_folder_ref(), which always tries a name lookup first.
+_DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{25,}$")
+
+
+def _looks_like_drive_id(value: str) -> bool:
+    """Heuristic: *value* is probably a Drive file ID, not a folder name."""
+    return bool(_DRIVE_ID_RE.match(value))
+
 
 class GoogleDrivePlugin(DocumentPlugin):
     """Plugin for ingesting Google Drive files via the Drive API.
@@ -90,7 +112,9 @@ class GoogleDrivePlugin(DocumentPlugin):
         Plugin configuration dict:
 
         - ``drive_service``: Authenticated Drive API Resource (injected)
-        - ``folder_ids``: List of Drive folder IDs to sync (empty = all)
+        - ``folder_ids``: Drive folder IDs *or* folder names to sync
+          (empty = entire Drive).  Names are resolved to IDs on first
+          sync and cached.
         - ``file_types``: List of file type filters (default: all)
         - ``max_file_size_mb``: Skip files larger than this (default: 25)
         - ``query``: Additional Drive query string
@@ -112,6 +136,11 @@ class GoogleDrivePlugin(DocumentPlugin):
         self.max_file_size_bytes: int = config.get("max_file_size_mb", 25) * 1024 * 1024
         self.query: str = config.get("query", "")
         self.source_type: str = config.get("source_type", "google_drive")
+        # Resolution state.  ``folder_ids`` stays as configured (raw refs)
+        # so retries and get_sync_state() keep showing what the user wrote;
+        # the resolved ID list is what _build_query() actually filters on.
+        self._resolved_folder_ids: list[str] = []
+        self._folder_id_cache: dict[str, list[str]] = {}
 
     def validate_config(self) -> bool:
         if self._drive is None:
@@ -146,10 +175,13 @@ class GoogleDrivePlugin(DocumentPlugin):
         if mime_query:
             parts.append(mime_query)
 
-        # Folder filter
-        if self.folder_ids:
+        # Folder filter — prefer resolved IDs, fall back to the raw refs so
+        # a direct _build_query() (or an unresolved name) still scopes the
+        # query instead of widening it to the whole Drive.
+        folder_refs = self._resolved_folder_ids or self.folder_ids
+        if folder_refs:
             folder_conditions = " or ".join(
-                f"'{fid}' in parents" for fid in self.folder_ids
+                f"'{fid}' in parents" for fid in folder_refs
             )
             parts.append(f"({folder_conditions})")
 
@@ -159,6 +191,96 @@ class GoogleDrivePlugin(DocumentPlugin):
 
         return " and ".join(parts)
 
+    def resolve_folder_ids(self) -> list[str]:
+        """Resolve every ``folder_ids`` entry to Drive folder ID(s).
+
+        Idempotent: resolved references are cached, so repeat sync cycles
+        do not re-query the Drive API.  Called from
+        :meth:`discover_documents` before the query is built.
+        """
+        if not self.folder_ids or self._drive is None:
+            return self._resolved_folder_ids
+
+        resolved: list[str] = []
+        for ref in self.folder_ids:
+            resolved.extend(self._resolve_folder_ref(str(ref)))
+
+        seen: set[str] = set()
+        unique: list[str] = []
+        for fid in resolved:
+            if fid not in seen:
+                seen.add(fid)
+                unique.append(fid)
+
+        if unique != self._resolved_folder_ids:
+            if self._resolved_folder_ids:
+                logger.info(
+                    "Google Drive folder scope: %s -> %s",
+                    self._resolved_folder_ids, unique,
+                )
+            self._resolved_folder_ids = unique
+        return self._resolved_folder_ids
+
+    def _resolve_folder_ref(self, ref: str) -> list[str]:
+        """Resolve one configured folder reference to Drive folder ID(s).
+
+        ``folder_ids`` entries may be raw Drive folder IDs *or* folder
+        display names — app.yaml configs almost always use names 
+        (e.g., ``stock_portfolio``), while the API query needs IDs.  Every
+        reference is looked up by name first, so even a long spaceless
+        name that resembles an ID still resolves correctly; a miss simply
+        falls back to treating the value as an ID.
+
+        Failures deliberately keep the original value in the query: a
+        folder filter matching nothing ingests nothing (recoverable),
+        whereas dropping the filter would silently index the entire Drive.
+        """
+        cached = self._folder_id_cache.get(ref)
+        if cached is not None:
+            return cached
+        if self._drive is None:
+            return [ref]
+
+        escaped = ref.replace("\\", "\\\\").replace("'", "\\'")
+        query = (
+            f"name = '{escaped}' and mimeType = '{_FOLDER_MIME}' "
+            "and trashed = false"
+        )
+        try:
+            result = self._drive.files().list(
+                q=query,
+                fields="files(id, name)",
+                pageSize=10,
+                corpora="user",
+            ).execute()
+        except Exception as exc:
+            logger.warning("Could not resolve Drive folder %r: %s", ref, exc)
+            return [ref]
+
+        ids = [f["id"] for f in result.get("files", []) if f.get("id")]
+        if ids:
+            if len(ids) > 1:
+                logger.warning(
+                    "Drive folder name %r matches %d folders — syncing all: %s",
+                    ref, len(ids), ids,
+                )
+            self._folder_id_cache[ref] = ids
+            return ids
+
+        # No folder with that name: either an ID already, or stale config.
+        if _looks_like_drive_id(ref):
+            self._folder_id_cache[ref] = [ref]
+            logger.debug("Drive folder ref %r treated as a folder ID", ref)
+        else:
+            # Not cached — retried next cycle so a typo or a folder created
+            # later still gets picked up without a restart.
+            logger.warning(
+                "Drive folder %r not found — keeping it in the query so "
+                "nothing outside it is ingested (0 results until fixed).",
+                ref,
+            )
+        return [ref]
+
     def discover_documents(self) -> Generator[Path, None, None]:
         """Discover Google Drive files as virtual paths.
 
@@ -167,11 +289,24 @@ class GoogleDrivePlugin(DocumentPlugin):
         if self._drive is None:
             return
 
+        if not self.folder_ids:
+            logger.warning(
+                "Google Drive: folder_ids is empty — scanning the ENTIRE Drive. "
+                "Set google_workspace.drive.folder_ids in app.yaml to scope it."
+            )
+        else:
+            self.resolve_folder_ids()
+
         query = self._build_query()
         page_token = None
 
         try:
             while True:
+                if is_shutdown_requested():
+                    # Discovery persists no page cursor — dropping out here
+                    # just resumes next cycle from the first page.
+                    logger.info("Google Drive discovery stopped — shutdown requested")
+                    break
                 kwargs: dict = {
                     "q": query,
                     "fields": "nextPageToken, files(id, name, mimeType, size, modifiedTime)",
@@ -227,8 +362,10 @@ class GoogleDrivePlugin(DocumentPlugin):
         file_name = file_meta.get("name", "unknown")
         modified = file_meta.get("modifiedTime", "")
 
+        print(f"? Processing {file_name}...")
+
         # Export the file content based on type
-        content = self._export_file(file_id, mime_type)
+        content = self._export_file(file_id, mime_type, file_name)
 
         return PluginDocument(
             file_path=file_path,
@@ -247,7 +384,7 @@ class GoogleDrivePlugin(DocumentPlugin):
             detected_language="en",
         )
 
-    def _export_file(self, file_id: str, mime_type: str) -> str:
+    def _export_file(self, file_id: str, mime_type: str, file_name: str = "unknown") -> str:
         """Export a Google Drive file to readable text content."""
         # Google Workspace files need special export
         if mime_type == "application/vnd.google-apps.document":
@@ -256,8 +393,23 @@ class GoogleDrivePlugin(DocumentPlugin):
             return self._export_gsheet(file_id)
         elif mime_type == "application/vnd.google-apps.presentation":
             return self._export_gslide(file_id)
+        elif mime_type == "application/pdf":
+            try:
+                from src.ingestion.pdf_to_md import pdf_to_markdown
 
-        # For other files, try to download as text
+                content = pdf_to_markdown(self._download_bytes(file_id))
+            except Exception as exc:
+                logger.warning("Failed to extract text from PDF %s: %s", file_name, exc)
+                content = ""
+            if content.strip():
+                return content
+            return (
+                f"PDF file: {file_name}\n"
+                f"Google Drive file ID: {file_id}\n"
+                "No embedded text was extracted; OCR is deferred."
+            )
+
+        # For other files, download and decode text content.
         return self._download_as_text(file_id)
 
     def _export_gdoc(self, file_id: str) -> str:
@@ -308,20 +460,24 @@ class GoogleDrivePlugin(DocumentPlugin):
     def _download_as_text(self, file_id: str) -> str:
         """Download a file as text content."""
         try:
-            request = self._drive.files().get_media(fileId=file_id)
-            content = io.BytesIO()
-            downloader = _get_downloader(request, content)
-            downloader.next_chunk()
-            return content.getvalue().decode("utf-8", errors="replace")
+            return self._download_bytes(file_id).decode("utf-8", errors="replace")
         except Exception as exc:
             logger.warning("Failed to download file %s: %s", file_id, exc)
             return f"[Error downloading file: {exc}]"
+
+    def _download_bytes(self, file_id: str) -> bytes:
+        """Download a Drive file without converting binary content to text."""
+        request = self._drive.files().get_media(fileId=file_id)
+        content = io.BytesIO()
+        downloader = _get_downloader(request, content)
+        downloader.next_chunk()
+        return content.getvalue()
 
     def get_sync_state(self) -> dict:
         """Return current sync state for monitoring."""
         return {
             "plugin": self.name,
-            "folder_ids": self.folder_ids,
+            "folder_ids": self._resolved_folder_ids or self.folder_ids,
             "file_types": self.file_types,
             "max_file_size_mb": self.max_file_size_bytes // (1024 * 1024),
         }

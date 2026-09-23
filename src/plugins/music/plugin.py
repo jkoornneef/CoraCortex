@@ -147,6 +147,12 @@ class MusicPlugin(DocumentPlugin):
             detected_language="en",
         )
 
+    def process_file(self, file_path: Path) -> PluginDocument | None:
+        """Handle audio files and defer all other paths to generic ingestion."""
+        if file_path.suffix.lower() not in _AUDIO_SUFFIXES:
+            return None
+        return self.load_document(file_path)
+
     def _build_heading(self, tags: dict, path_meta: dict) -> str:
         """Create a descriptive heading for the Markdown document."""
         artist = tags.get("artist") or path_meta.get("path_artist") or ""

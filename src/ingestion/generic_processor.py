@@ -9,7 +9,8 @@ from src.config import AppConfig
 from src.llm.model_router import ModelRouter
 from src.database.schema import DocumentDB
 from src.ingestion.chunking import chunk_text, chunk_email_thread
-from src.plugins.base import PluginDocument
+from src.plugins.base import PluginDocument, PluginSkip, DocumentPlugin
+from src.core.shutdown import is_shutdown_requested
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +20,16 @@ logger = logging.getLogger(__name__)
 # its extension, so users can ask "What images do I have?" and get
 # results scoped to image files regardless of which folder they're in.
 _EXTENSION_TO_TYPE: dict[str, str] = {}
+_MIME_TO_TYPE: dict[str, str] = {
+    "application/pdf": "pdf",
+    "text/plain": "text",
+    "text/markdown": "text",
+    "text/html": "text",
+    "text/csv": "spreadsheet",
+    "application/vnd.google-apps.document": "document",
+    "application/vnd.google-apps.spreadsheet": "spreadsheet",
+    "application/vnd.google-apps.presentation": "document",
+}
 _TYPE_MAP: dict[str, list[str]] = {
     "image":      [".jpg", ".jpeg", ".png", ".gif", ".webp", ".tiff", ".tif",
                    ".heic", ".bmp", ".svg"],
@@ -36,12 +47,16 @@ for _type, _exts in _TYPE_MAP.items():
         _EXTENSION_TO_TYPE[_ext] = _type
 
 
-def classify_file_type(file_path: Path) -> str:
-    """Return a content category for a file based on its extension.
+def classify_file_type(file_path: Path, mime_type: str | None = None) -> str:
+    """Return a content category from the path, falling back to MIME type.
 
-    Unknown extensions return ``"other"`` so the field is always present.
+    Unknown extensions and MIME types return ``"other"`` so the field is
+    always present.  MIME fallback supports virtual plugin paths.
     """
-    return _EXTENSION_TO_TYPE.get(file_path.suffix.lower(), "other")
+    file_type = _EXTENSION_TO_TYPE.get(file_path.suffix.lower())
+    if file_type:
+        return file_type
+    return _MIME_TO_TYPE.get((mime_type or "").lower(), "other")
 
 class GenericDocumentProcessor:
     """
@@ -77,8 +92,17 @@ class GenericDocumentProcessor:
     def __exit__(self, exc_type, exc_value, traceback):
         self.close()
 
-    def process_plugin(self, plugin_id: str) -> int:
-        """Process all documents discovered by a configured source plugin."""
+    def process_plugin(self, plugin_id: str) -> dict[str, int]:
+        """Process all documents discovered by a configured source plugin.
+
+        Unchanged documents (same content hash, vector chunks present)
+        are skipped, so repeat cycles are cheap no-ops.  Returns counts
+        keyed by ``new`` / ``changed`` / ``unchanged``.
+
+        When the global shutdown flag is raised (SIGINT/SIGTERM), the
+        sweep finishes the file it is on and stops; deferred documents
+        are picked up by the next cycle after restart.
+        """
         if self.plugin_registry is None:
             raise RuntimeError("plugin_registry must be assigned before processing plugins")
 
@@ -86,12 +110,19 @@ class GenericDocumentProcessor:
         if plugin is None:
             raise ValueError(f"Plugin not found: {plugin_id}")
 
-        processed = 0
+        counts: dict[str, int] = {"new": 0, "changed": 0, "unchanged": 0}
         for file_path in plugin.discover_documents():
+            if is_shutdown_requested():
+                logger.info(
+                    "Shutdown requested — %s ingest stopped after %d document(s); "
+                    "remainder deferred to next cycle",
+                    plugin_id, sum(counts.values()),
+                )
+                break
             plugin_document = plugin.load_document(file_path)
-            self._process_plugin_document(plugin_document, plugin_id)
-            processed += 1
-        return processed
+            status = self._process_plugin_document(plugin_document, plugin_id)
+            counts[status] = counts.get(status, 0) + 1
+        return counts
 
     def reprocess_plugin_document(self, plugin_id: str, file_path: Path) -> None:
         """Reprocess a single document from a plugin, replacing old index entries."""
@@ -103,7 +134,11 @@ class GenericDocumentProcessor:
             raise ValueError(f"Plugin not found: {plugin_id}")
 
         plugin_document = plugin.load_document(file_path)
-        self._process_plugin_document(plugin_document, plugin_id)
+        # Explicit reprocess always rewrites — even when the hash is
+        # unchanged (e.g. chunking config changed since the last index).
+        self._process_plugin_document(
+            plugin_document, plugin_id, force_refresh=True
+        )
         logger.info("Reprocessed %s from plugin %s", file_path.name, plugin_id)
     
     def process_directory(
@@ -134,6 +169,15 @@ class GenericDocumentProcessor:
         discovered: set[str] = set()
         source_dir_str = str(source_dir.resolve())
         for file_path in source_dir.rglob("*"):
+            if is_shutdown_requested():
+                # Stop at the current file boundary.  Bail before the
+                # deletion sweep too — never remove index rows mid-shutdown.
+                logger.info(
+                    "Shutdown requested — directory sync stopped for %s "
+                    "after %d processed file(s)",
+                    source_dir, len(discovered),
+                )
+                return result
             if file_path.is_file() and self._should_process(file_path):
                 discovered.add(str(file_path))
                 status = self.process_file(file_path, source_type, force_refresh, source_dir=source_dir_str)
@@ -230,24 +274,54 @@ class GenericDocumentProcessor:
         print(f"✓ Processed {file_path.name}")
         return "changed" if existing else "new"
 
-    def _process_plugin_document(self, plugin_document: PluginDocument, plugin_id: str, source_dir: str = ""):
+    def _process_plugin_document(
+        self,
+        plugin_document: PluginDocument,
+        plugin_id: str,
+        source_dir: str = "",
+        force_refresh: bool = False,
+    ) -> str:
+        """Store a plugin document, skipping it when already indexed.
+
+        Content-hash dedupe: if SQLite already has this file with the
+        same hash and its vector chunks exist, do nothing.  Returns
+        ``"unchanged"``, ``"changed"`` or ``"new"`` so batch sweeps
+        (email cache sync, provider jobs) report real work instead of
+        re-embedding the whole corpus every cycle.  ``force_refresh``
+        bypasses the check for explicit reprocess requests.
+        """
+        file_hash = hashlib.md5(plugin_document.content.encode()).hexdigest()
         doc_metadata = {
             "file_path": str(plugin_document.file_path),
             "file_name": plugin_document.file_name,
             "source_type": plugin_document.source_type,
             "source_dir": source_dir,
-            "file_type": classify_file_type(plugin_document.file_path),
+            "file_type": classify_file_type(
+                plugin_document.file_path,
+                plugin_document.plugin_metadata.get("mime_type"),
+            ),
             "plugin_id": plugin_id,
             "file_size_bytes": plugin_document.file_size_bytes,
             "detected_language": plugin_document.detected_language,
-            "file_hash": hashlib.md5(plugin_document.content.encode()).hexdigest(),
+            "file_hash": file_hash,
             "processed_at": plugin_document.processed_at.isoformat(),
         }
+
+        existing = self.doc_db.get_document(str(plugin_document.file_path))
+        if (
+            not force_refresh
+            and existing
+            and existing["file_hash"] == file_hash
+            and self._has_vector_document(existing["id"])
+        ):
+            return "unchanged"
+
         self._store_document(
             content=plugin_document.content,
             doc_metadata=doc_metadata,
             plugin_metadata=plugin_document.plugin_metadata,
         )
+        return "changed" if existing else "new"
 
     def _process_with_plugin(
         self,
@@ -263,47 +337,23 @@ class GenericDocumentProcessor:
         photo_album, audio for music).  Other files (context.txt, etc.)
         fall through to generic text extraction.
         """
-        # Check if the plugin handles this file type
-        if plugin_id == "photo_album":
-            from src.ingestion.photo_metadata import is_image_file, find_companion_description
-            if not is_image_file(file_path):
-                # Companion .txt files are already embedded in the image's
-                # markdown via find_companion_description() — skip them
-                # to avoid duplicate RAG entries.  context.txt/md files
-                # ARE kept as separate entries for directory-level queries.
-                is_context = file_path.name.lower() in ("context.md", "context.txt")
-                if not is_context:
-                    # Check if this .txt has a matching image companion
-                    image_exts = {".jpg", ".jpeg", ".png", ".gif", ".webp",
-                                  ".tiff", ".tif", ".heic", ".bmp"}
-                    for ext in image_exts:
-                        companion = file_path.with_suffix(ext)
-                        if companion.exists():
-                            print(f"  ↳ Skipping companion file: {file_path.name} (image: {companion.name})")
-                            return "skipped"  # companion — already in image entry
-                return self._process_generic(file_path, "mixed", force_refresh, source_dir)
-        elif plugin_id == "music_collection":
-            from src.ingestion.audio_tags import get_audio_extension
-            if get_audio_extension(file_path) is None:
-                return self._process_generic(file_path, "mixed", force_refresh, source_dir)
+        plugin_result = plugin.process_file(file_path)
+        if plugin_result is None:
+            return self._process_generic(file_path, "mixed", force_refresh, source_dir)
+        if isinstance(plugin_result, PluginSkip):
+            if plugin_result.reason:
+                print(f"  ↳ Skipping {file_path.name}: {plugin_result.reason}")
+            return "skipped"
+        plugin_doc = plugin_result
 
-        plugin_doc = plugin.load_document(file_path)
-
-        # Unchanged check — compare hash
-        file_hash = hashlib.md5(plugin_doc.content.encode()).hexdigest()
-        existing = self.doc_db.get_document(str(file_path))
-        if (
-            not force_refresh
-            and existing
-            and existing["file_hash"] == file_hash
-            and existing.get("plugin_id") == plugin_id
-            and self._has_vector_document(existing["id"])
-        ):
-            return "unchanged"
-
-        self._process_plugin_document(plugin_doc, plugin_id, source_dir)
-        print(f"✓ Processed {file_path.name} (via {plugin_id})")
-        return "changed" if existing else "new"
+        # Unchanged check (hash + vector chunks) lives in
+        # _process_plugin_document so every ingest path dedupes the same way.
+        status = self._process_plugin_document(
+            plugin_doc, plugin_id, source_dir, force_refresh=force_refresh
+        )
+        if status != "unchanged":
+            print(f"✓ Processed {file_path.name} (via {plugin_id})")
+        return status
 
     def _store_document(self, content: str, doc_metadata: dict, plugin_metadata: dict):
         """Replace a document's prior index entries and write its current chunks."""

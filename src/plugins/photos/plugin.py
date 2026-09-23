@@ -37,7 +37,7 @@ from src.ingestion.photo_metadata import (
     photo_to_markdown,
     read_context_file,
 )
-from src.plugins.base import DocumentPlugin, PluginDocument
+from src.plugins.base import DocumentPlugin, PluginDocument, PluginSkip
 from src.plugins.tool_policy import PluginToolPolicy
 
 logger = logging.getLogger(__name__)
@@ -185,6 +185,26 @@ class PhotoAlbumPlugin(DocumentPlugin):
             file_size_bytes=file_path.stat().st_size,
             detected_language="en",
         )
+
+    def process_file(self, file_path: Path) -> PluginDocument | PluginSkip | None:
+        """Route images, context files, and companion descriptions locally."""
+        if is_image_file(file_path):
+            return self.load_document(file_path)
+
+        if file_path.name.lower() in ("context.md", "context.txt"):
+            return None
+
+        for extension in {".jpg", ".jpeg", ".png", ".gif", ".webp",
+                          ".tiff", ".tif", ".heic", ".bmp"}:
+            companion = file_path.with_suffix(extension)
+            if companion.exists():
+                print(
+                    f"  ↳ Skipping companion file: {file_path.name} "
+                    f"(image: {companion.name})"
+                )
+                return PluginSkip("already embedded in image entry")
+
+        return None
 
     def _build_heading(self, file_path: Path, path_meta: dict) -> str:
         """Create a descriptive heading."""

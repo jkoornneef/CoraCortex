@@ -19,6 +19,7 @@ from typing import Any
 from googleapiclient.discovery import Resource
 
 from src.core.contracts import TodoItem, TodoPriority, TodoStatus
+from src.core.shutdown import is_shutdown_requested
 from src.stores.todo_store import TodoStore
 
 logger = logging.getLogger(__name__)
@@ -154,6 +155,12 @@ class GoogleTasksSync:
 
         try:
             while True:
+                if is_shutdown_requested():
+                    # Return from inside `try` so the `else` clause (which
+                    # advances the updatedMin watermark) never runs — an
+                    # interrupted pull must be retried in full next cycle.
+                    logger.info("Google Tasks pull stopped — shutdown requested")
+                    return stats
                 kwargs: dict[str, Any] = {
                     "tasklist": self.task_list_id,
                     "maxResults": 100,

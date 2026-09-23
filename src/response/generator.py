@@ -14,6 +14,10 @@ from src.core.contracts import SkillSchema
 
 logger = logging.getLogger(__name__)
 
+_SAFE_WIKI_PAGE_TYPE = "reference"
+_MAX_WIKI_TITLE_LENGTH = 200
+_MAX_WIKI_CONTENT_LENGTH = 20_000
+
 
 @dataclass(frozen=True)
 class WikiWriteProposal:
@@ -322,7 +326,9 @@ class ResponseGenerator:
         clean_answer = _re.sub(r"\n\nSources:\s*\[.*?\]$", "", answer).strip()
 
         allowed_sources = {
-            item.get("evidence_id") for item in evidence if item.get("evidence_id")
+            self._normalize_source_id(item.get("evidence_id"))
+            for item in evidence
+            if item.get("evidence_id")
         }
         prompt = f"""
         Propose a durable wiki conclusion from this answer and its evidence.
@@ -369,33 +375,71 @@ class ResponseGenerator:
             else:
                 raise ValueError("LLM returned invalid wiki proposal JSON")
 
-        sources = tuple(payload.get("sources", []))
-        # Ensure sources are strings, strip brackets/whitespace from IDs
-        sources = tuple(
-            str(s).strip().strip("[]")
-            for s in sources
-        )
+        sources = self._normalize_sources(payload.get("sources", []))
         confidence = payload.get("confidence")
-        # Ensure tags are strings, not dicts
-        raw_tags = payload.get("tags", [])
-        tags = tuple(t if isinstance(t, str) else str(t) for t in raw_tags)
-        required = ("page_type", "slug", "title", "content")
-        if any(not isinstance(payload.get(key), str) or not payload[key].strip() for key in required):
+        tags = self._normalize_tags(payload.get("tags", []))
+        title = payload.get("title")
+        content = payload.get("content")
+        if not isinstance(title, str) or not title.strip():
             raise ValueError("Wiki proposal is missing required text fields")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("Wiki proposal is missing required text fields")
+        if len(title) > _MAX_WIKI_TITLE_LENGTH:
+            raise ValueError("Wiki proposal title exceeds maximum length")
+        if len(content) > _MAX_WIKI_CONTENT_LENGTH:
+            raise ValueError("Wiki proposal content exceeds maximum length")
         if not sources or any(source not in allowed_sources for source in sources):
             raise ValueError("Wiki proposal must cite known evidence IDs")
         if not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
             raise ValueError("Wiki proposal confidence must be between 0 and 1")
 
+        page_type = self._usable_slug(payload.get("page_type")) or _SAFE_WIKI_PAGE_TYPE
+        slug = self._usable_slug(payload.get("slug")) or self._sanitize_slug(title)
+
         return WikiWriteProposal(
-            page_type=self._sanitize_slug(payload["page_type"]),
-            slug=self._sanitize_slug(payload["slug"]),
-            title=payload["title"],
-            content=payload["content"],
+            page_type=page_type,
+            slug=slug,
+            title=title,
+            content=content,
             sources=sources,
             confidence=float(confidence),
             tags=tags,
         )
+
+    @staticmethod
+    def _normalize_source_id(value: Any) -> str:
+        return str(value).strip().strip("[]").strip()
+
+    @classmethod
+    def _normalize_sources(cls, value: Any) -> tuple[str, ...]:
+        if isinstance(value, str) or not isinstance(value, (list, tuple)):
+            raise ValueError("Wiki proposal sources must be a list")
+        normalized = []
+        for item in value:
+            source = cls._normalize_source_id(item)
+            if source and source not in normalized:
+                normalized.append(source)
+        return tuple(normalized)
+
+    @classmethod
+    def _normalize_tags(cls, value: Any) -> tuple[str, ...]:
+        if isinstance(value, str) or not isinstance(value, (list, tuple)):
+            raise ValueError("Wiki proposal tags must be a list")
+        normalized = []
+        for item in value:
+            tag = str(item).strip().strip("[]").strip().lower()
+            if tag and tag not in normalized:
+                normalized.append(tag)
+        return tuple(normalized)
+
+    @classmethod
+    def _usable_slug(cls, value: Any) -> str | None:
+        if not isinstance(value, str) or not value.strip():
+            return None
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _-]*", value.strip()):
+            return None
+        slug = cls._sanitize_slug(value)
+        return None if slug == "untitled" else slug
 
     @staticmethod
     def _sanitize_slug(val: str) -> str:

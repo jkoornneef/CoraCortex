@@ -2,7 +2,9 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
 from src.config import AppConfig
+from src.core.shutdown import request_shutdown, reset_shutdown
 from src.ingestion.generic_processor import GenericDocumentProcessor
+from src.plugins.base import PluginDocument
 
 
 class FakeVectorStore:
@@ -99,4 +101,124 @@ def test_sync_directory_repairs_document_without_vector_chunks(tmp_path):
         assert len(repaired["changed"]) == 1
         assert len(processor.vector_db.items) == 1
     finally:
+        processor.close()
+
+
+class _FakePlugin:
+    def __init__(self, path: Path, content: str):
+        self._path = path
+        self._content = content
+
+    def discover_documents(self):
+        yield self._path
+
+    def load_document(self, file_path: Path) -> PluginDocument:
+        return PluginDocument(
+            file_path=file_path,
+            content=self._content,
+            source_type="email",
+            plugin_metadata={},
+            file_name=file_path.name,
+            file_size_bytes=len(self._content),
+        )
+
+
+class _FakeRegistry:
+    def __init__(self, plugin):
+        self._plugin = plugin
+
+    def get_plugin(self, plugin_id: str):
+        return self._plugin
+
+
+def test_process_plugin_counts_new_changed_unchanged(tmp_path):
+    eml = tmp_path / "message.eml"
+    eml.write_bytes(b"raw eml on disk - content comes from the plugin")
+    plugin = _FakePlugin(eml, "Subject: hello\n\n" + "body " * 50)
+
+    config = AppConfig(
+        kb_root=tmp_path,
+        metadata_db_path=tmp_path / "metadata.db",
+    )
+    processor = GenericDocumentProcessor(
+        config, plugin_registry=_FakeRegistry(plugin)
+    )
+    processor.vector_db = FakeVectorStore()
+    try:
+        first = processor.process_plugin("email")
+        assert first == {"new": 1, "changed": 0, "unchanged": 0}
+        assert processor.doc_db.count_documents() == 1
+
+        # Same content again → cheap no-op, no duplicate rows or vectors
+        second = processor.process_plugin("email")
+        assert second == {"new": 0, "changed": 0, "unchanged": 1}
+        assert processor.doc_db.count_documents() == 1
+        assert len(processor.vector_db.items) == 1
+
+        # Content edit → re-indexed in place
+        plugin._content = "Subject: hello\n\n" + "updated " * 50
+        third = processor.process_plugin("email")
+        assert third == {"new": 0, "changed": 1, "unchanged": 0}
+        assert processor.doc_db.count_documents() == 1
+        assert len(processor.vector_db.items) == 1
+    finally:
+        processor.close()
+
+
+def test_sync_directory_stops_when_shutdown_requested(tmp_path):
+    source_dir = tmp_path / "notes"
+    source_dir.mkdir()
+    (source_dir / "note.md").write_text(
+        "Nothing should be indexed while a shutdown is pending.",
+        encoding="utf-8",
+    )
+
+    processor = make_processor(tmp_path)
+    reset_shutdown()
+    request_shutdown("test")
+    try:
+        result = processor.sync_directory(source_dir, "local")
+        assert result["new"] == []
+        assert processor.doc_db.count_documents() == 0
+    finally:
+        reset_shutdown()
+        processor.close()
+
+
+def test_process_plugin_stops_after_current_file_on_shutdown(tmp_path):
+    paths = []
+    for i in range(3):
+        path = tmp_path / f"message{i}.eml"
+        path.write_bytes(b"raw eml on disk - content comes from the plugin")
+        paths.append(path)
+
+    class _MultiFilePlugin(_FakePlugin):
+        def discover_documents(self):
+            yield from paths
+
+        def load_document(self, file_path):
+            doc = super().load_document(file_path)
+            # Simulate SIGINT landing while the first file is in flight:
+            # that file must still be indexed, then the sweep must stop.
+            request_shutdown("test")
+            return doc
+
+    config = AppConfig(
+        kb_root=tmp_path,
+        metadata_db_path=tmp_path / "metadata.db",
+    )
+    processor = GenericDocumentProcessor(
+        config,
+        plugin_registry=_FakeRegistry(
+            _MultiFilePlugin(paths[0], "Subject: hello\n\n" + "body " * 50)
+        ),
+    )
+    processor.vector_db = FakeVectorStore()
+    reset_shutdown()
+    try:
+        counts = processor.process_plugin("email")
+        assert counts == {"new": 1, "changed": 0, "unchanged": 0}
+        assert processor.doc_db.count_documents() == 1
+    finally:
+        reset_shutdown()
         processor.close()

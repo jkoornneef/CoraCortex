@@ -86,3 +86,76 @@ def test_wiki_proposal_rejects_unknown_sources():
 
     with pytest.raises(ValueError, match="known evidence IDs"):
         generator.propose_wiki_write("Question", "Answer", evidence())
+
+
+def test_wiki_proposal_normalizes_and_deduplicates_sources_and_tags():
+    model = FakeModel(json.dumps({
+        "page_type": "travel",
+        "slug": "aruba-visits",
+        "title": "Aruba visits",
+        "content": "We visited Aruba in 2024.",
+        "sources": [" [7:2] ", "7:2", "  "],
+        "confidence": 0.9,
+        "tags": [" Travel ", "travel", "[Aruba]", ""],
+    }))
+    generator = ResponseGenerator(FakeRouter(model), rag_search=None)
+
+    proposal = generator.propose_wiki_write("Question", "Answer", evidence())
+
+    assert proposal.sources == ("7:2",)
+    assert proposal.tags == ("travel", "aruba")
+
+
+@pytest.mark.parametrize("field", ["sources", "tags"])
+def test_wiki_proposal_rejects_scalar_collections(field):
+    payload = {
+        "page_type": "travel",
+        "slug": "aruba-visits",
+        "title": "Aruba visits",
+        "content": "We visited Aruba in 2024.",
+        "sources": ["7:2"],
+        "confidence": 0.9,
+        "tags": [],
+    }
+    payload[field] = "7:2" if field == "sources" else "travel"
+    generator = ResponseGenerator(FakeRouter(FakeModel(json.dumps(payload))), rag_search=None)
+
+    with pytest.raises(ValueError, match=f"{field} must be a list"):
+        generator.propose_wiki_write("Question", "Answer", evidence())
+
+
+def test_wiki_proposal_uses_safe_page_type_and_title_slug_fallbacks():
+    model = FakeModel(json.dumps({
+        "page_type": "../../unsafe category",
+        "slug": "!!!",
+        "title": "Aruba Travel Notes",
+        "content": "We visited Aruba in 2024.",
+        "sources": ["7:2"],
+        "confidence": 0.9,
+    }))
+    generator = ResponseGenerator(FakeRouter(model), rag_search=None)
+
+    proposal = generator.propose_wiki_write("Question", "Answer", evidence())
+
+    assert proposal.page_type == "reference"
+    assert proposal.slug == "aruba-travel-notes"
+
+
+@pytest.mark.parametrize("field, value, message", [
+    ("title", "x" * 201, "title exceeds maximum length"),
+    ("content", "x" * 20_001, "content exceeds maximum length"),
+])
+def test_wiki_proposal_rejects_oversized_text(field, value, message):
+    payload = {
+        "page_type": "travel",
+        "slug": "aruba-visits",
+        "title": "Aruba visits",
+        "content": "We visited Aruba in 2024.",
+        "sources": ["7:2"],
+        "confidence": 0.9,
+    }
+    payload[field] = value
+    generator = ResponseGenerator(FakeRouter(FakeModel(json.dumps(payload))), rag_search=None)
+
+    with pytest.raises(ValueError, match=message):
+        generator.propose_wiki_write("Question", "Answer", evidence())

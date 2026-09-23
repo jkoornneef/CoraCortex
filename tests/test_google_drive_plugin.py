@@ -70,6 +70,139 @@ class TestGoogleDrivePlugin:
         assert "folder_abc" in query
         assert "in parents" in query
 
+    def test_build_query_prefers_resolved_ids(self, mock_service) -> None:
+        """Resolved IDs must win over the raw (name) references."""
+        plugin = GoogleDrivePlugin(config={
+            "drive_service": mock_service,
+            "folder_ids": ["stock_portfolio"],
+            "file_types": ["document"],
+        })
+        plugin._resolved_folder_ids = ["1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"]
+        query = plugin._build_query()
+        assert "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789" in query
+        assert "stock_portfolio" not in query
+
+    def test_resolve_folder_name_to_id(self, mock_service) -> None:
+        """A folder *name* is looked up and replaced with its Drive ID."""
+        mock_service.files().list().execute.return_value = {
+            "files": [{"id": "folder_id_1", "name": "stock_portfolio"}],
+        }
+        plugin = GoogleDrivePlugin(config={
+            "drive_service": mock_service,
+            "folder_ids": ["stock_portfolio"],
+        })
+        resolved = plugin.resolve_folder_ids()
+        assert resolved == ["folder_id_1"]
+        # Raw refs are preserved so retries and state reporting still work.
+        assert plugin.folder_ids == ["stock_portfolio"]
+        assert "folder_id_1" in plugin._build_query()
+
+        # The lookup query must target folders by name.
+        q = mock_service.files().list.call_args.kwargs["q"]
+        assert "stock_portfolio" in q
+        assert "application/vnd.google-apps.folder" in q
+
+    def test_resolve_folder_is_cached(self, mock_service) -> None:
+        """Repeat cycles must not re-query the Drive API."""
+        mock_service.files().list().execute.return_value = {
+            "files": [{"id": "folder_id_1", "name": "some_folder"}],
+        }
+        plugin = GoogleDrivePlugin(config={
+            "drive_service": mock_service,
+            "folder_ids": ["some_folder"],
+        })
+        plugin.resolve_folder_ids()
+        calls = mock_service.files().list.call_count
+        plugin.resolve_folder_ids()
+        assert mock_service.files().list.call_count == calls
+
+    def test_resolve_prefers_name_match_over_id_heuristic(self, mock_service) -> None:
+        """A long spaceless name still resolves as a name, not an ID."""
+        mock_service.files().list().execute.return_value = {
+            "files": [{"id": "real_folder_id", "name": "abcdefghijkl"}],
+        }
+        plugin = GoogleDrivePlugin(config={
+            "drive_service": mock_service,
+            "folder_ids": ["abcdefghijkl"],
+        })
+        assert plugin.resolve_folder_ids() == ["real_folder_id"]
+
+    def test_resolve_keeps_ref_when_name_not_found(self, mock_service) -> None:
+        """An unknown ref stays in the query — never widens to all Drive."""
+        mock_service.files().list().execute.return_value = {"files": []}
+        plugin = GoogleDrivePlugin(config={
+            "drive_service": mock_service,
+            "folder_ids": ["no_such_folder"],
+        })
+        assert plugin.resolve_folder_ids() == ["no_such_folder"]
+        assert "no_such_folder" in plugin._build_query()
+
+    def test_resolve_treats_drive_id_as_id(self, mock_service) -> None:
+        """A real Drive ID with no name match is used verbatim and cached."""
+        drive_id = "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+        mock_service.files().list().execute.return_value = {"files": []}
+        plugin = GoogleDrivePlugin(config={
+            "drive_service": mock_service,
+            "folder_ids": [drive_id],
+        })
+        assert plugin.resolve_folder_ids() == [drive_id]
+        assert plugin._folder_id_cache[drive_id] == [drive_id]
+
+    def test_resolve_api_error_keeps_ref(self, mock_service) -> None:
+        """A lookup failure keeps the raw ref rather than dropping the filter."""
+        mock_service.files().list().execute.side_effect = Exception("API error")
+        plugin = GoogleDrivePlugin(config={
+            "drive_service": mock_service,
+            "folder_ids": ["some_folder"],
+        })
+        assert plugin.resolve_folder_ids() == ["some_folder"]
+        assert "some_folder" in plugin._build_query()
+
+    def test_resolve_deduplicates_ids(self, mock_service) -> None:
+        """Two refs resolving to the same folder yield one filter entry."""
+        def _execute(**kwargs):
+            return {"files": [{"id": "folder_id_1", "name": "x"}]}
+        mock_service.files().list().execute.side_effect = _execute
+        plugin = GoogleDrivePlugin(config={
+            "drive_service": mock_service,
+            "folder_ids": ["dup_a", "dup_b"],
+        })
+        assert plugin.resolve_folder_ids() == ["folder_id_1"]
+
+    def test_resolve_noop_without_service_or_folders(self, mock_service) -> None:
+        plugin = GoogleDrivePlugin(config={"folder_ids": []})
+        assert plugin.resolve_folder_ids() == []
+        mock_service.files().list.assert_not_called()
+
+    def test_discover_resolves_folders_before_query(self, mock_service) -> None:
+        """discover_documents() must filter on the resolved ID."""
+        responses = [
+            # 1) name resolution
+            {"files": [{"id": "folder_id_1", "name": "stock_portfolio"}]},
+            # 2) file listing
+            {"files": [{"id": "file_1", "name": "Doc1",
+                        "mimeType": "application/vnd.google-apps.document"}]},
+        ]
+        mock_service.files().list().execute.side_effect = responses
+        plugin = GoogleDrivePlugin(config={
+            "drive_service": mock_service,
+            "folder_ids": ["stock_portfolio"],
+            "file_types": ["document"],
+        })
+        paths = list(plugin.discover_documents())
+        assert [p.name for p in paths] == ["file_1"]
+        discovery_q = mock_service.files().list.call_args_list[-1].kwargs["q"]
+        assert "'folder_id_1' in parents" in discovery_q
+        assert "stock_portfolio" not in discovery_q
+
+    def test_discover_empty_folder_ids_scans_everything(self, mock_service) -> None:
+        """Empty folder_ids keeps the no-folder-filter behaviour (all Drive)."""
+        mock_service.files().list().execute.return_value = {"files": []}
+        plugin = GoogleDrivePlugin(config={"drive_service": mock_service})
+        list(plugin.discover_documents())
+        query = mock_service.files().list.call_args.kwargs["q"]
+        assert "in parents" not in query
+
     def test_discover_documents_yields_paths(self, plugin, mock_service) -> None:
         mock_service.files().list().execute.return_value = {
             "files": [
@@ -104,7 +237,7 @@ class TestGoogleDrivePlugin:
         paths = list(plugin.discover_documents())
         assert paths == []
 
-    def test_load_document_returns_plugin_document(self, plugin, mock_service) -> None:
+    def test_load_document_reports_processing_start(self, plugin, mock_service, capsys) -> None:
         mock_service.files().get().execute.return_value = {
             "id": "file_1",
             "name": "Test Doc",
@@ -132,9 +265,42 @@ class TestGoogleDrivePlugin:
 
                 doc = plugin.load_document(Path("gdrive://file_1"))
 
+            assert "? Processing Test Doc..." in capsys.readouterr().out
         assert doc.file_name == "Test Doc"
         assert doc.source_type == "google_drive"
         assert doc.plugin_metadata["file_id"] == "file_1"
+
+    def test_pdf_content_is_extracted_before_ingestion(self, plugin) -> None:
+        from unittest.mock import patch
+
+        with patch.object(plugin, "_download_bytes", return_value=b"pdf bytes") as download:
+            with patch(
+                "src.ingestion.pdf_to_md.pdf_to_markdown",
+                return_value="Extracted PDF text",
+            ) as extract:
+                content = plugin._export_file(
+                    "file_1", "application/pdf", "Test.pdf"
+                )
+
+        assert content == "Extracted PDF text"
+        download.assert_called_once_with("file_1")
+        extract.assert_called_once_with(b"pdf bytes")
+
+    def test_textless_pdf_retains_searchable_metadata(self, plugin) -> None:
+        from unittest.mock import patch
+
+        with patch.object(plugin, "_download_bytes", return_value=b"pdf bytes"):
+            with patch(
+                "src.ingestion.pdf_to_md.pdf_to_markdown",
+                return_value="",
+            ):
+                content = plugin._export_file(
+                    "file_1", "application/pdf", "Scanned.pdf"
+                )
+
+        assert "PDF file: Scanned.pdf" in content
+        assert "Google Drive file ID: file_1" in content
+        assert "OCR is deferred" in content
 
 
 class TestFileTypeFilters:

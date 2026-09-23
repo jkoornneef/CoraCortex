@@ -210,7 +210,7 @@ google_workspace:
   # Drive — ingestion source for Docs/Sheets/Slides/PDFs
   drive:
     enabled: false
-    folder_ids: []                  # empty = entire Drive
+    folder_ids: []                  # folder names or IDs; empty = entire Drive
     file_types: ["document", "spreadsheet", "presentation", "pdf"]
     max_file_size_mb: 25
     sync_interval_minutes: 60

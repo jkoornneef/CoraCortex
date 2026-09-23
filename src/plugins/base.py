@@ -25,6 +25,13 @@ class PluginDocument:
         if self.processed_at is None:
             self.processed_at = datetime.now()
 
+
+@dataclass(frozen=True)
+class PluginSkip:
+    """Explicitly skip a path without falling back to generic ingestion."""
+
+    reason: str = "plugin skipped file"
+
 class DocumentPlugin(ABC):
     """Abstract base for all document source plugins.
     
@@ -74,6 +81,14 @@ class DocumentPlugin(ABC):
         Return standardized PluginDocument.
         """
         pass
+
+    def process_file(self, file_path: Path) -> PluginDocument | PluginSkip | None:
+        """Return a document, explicit skip, or ``None`` for generic fallback.
+
+        Plugins with companion-file or file-type rules can override this
+        method while keeping ``load_document`` focused on handled files.
+        """
+        return self.load_document(file_path)
     
     def validate_config(self) -> bool:
         """Validate plugin configuration"""

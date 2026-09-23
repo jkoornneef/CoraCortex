@@ -89,7 +89,11 @@ def process(plugin_id, config_file, app_config):
     processor.vector_db = vector_collection
     
     try:
-        processor.process_plugin(plugin_id)
+        counts = processor.process_plugin(plugin_id)
+        click.echo(
+            f"{counts['new']} new, {counts['changed']} changed, "
+            f"{counts['unchanged']} unchanged"
+        )
     except Exception as e:
         click.echo(f"✗ Error: {e}", err=True)
 

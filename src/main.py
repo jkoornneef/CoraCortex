@@ -10,6 +10,7 @@ from src.banner import print_startup_banner, print_shutdown_banner
 from src.config import AppConfig, LocaleConfig
 from src.logging_config import setup_logging
 from src.core.registry import AppRegistry
+from src.core.shutdown import is_shutdown_requested, request_shutdown
 from src.ingestion.generic_processor import GenericDocumentProcessor
 from src.rag.search import RAGSearch
 from src.query.analyzer import QueryAnalyzer
@@ -366,8 +367,9 @@ class PersonalAssistant:
 
         # One ingest path for ALL email: EmailPlugin scans the cache root
         # (flat IMAP .eml files + provider-materialized gmail/outlook trees).
-        # Not immediate — the provider jobs already ingest their own new
-        # files at startup; this cycle covers IMAP + acts as a safety net.
+        # Runs immediately at startup ("fetch on restart") so .eml files
+        # cached by a previous run are indexed right away, then reverts to
+        # the sync_interval cadence as a safety net for new IDLE writes.
         if self.plugin_registry.get_plugin("email") is not None:
             mail_cfg = self.config.ingest_email or self.config.chat_email
             interval_s = int(getattr(mail_cfg, "sync_interval", 300) or 300)
@@ -375,6 +377,7 @@ class PersonalAssistant:
                 "email_cache_sync",
                 self._run_email_cache_ingest,
                 max(1, interval_s // 60),
+                run_immediately=True,
             )
 
         self._init_google_workspace()
@@ -583,6 +586,22 @@ class PersonalAssistant:
                     drive_plugin = self.registry.plugins.get_plugin("google_drive")
                     if drive_plugin:
                         drive_plugin._drive = drive_service
+                        # google_workspace.drive in app.yaml is the
+                        # authoritative scope (same source as drive_enabled
+                        # and the sync interval).  Without this the plugin
+                        # kept its plugins.json folder_ids=[] and silently
+                        # indexed the entire Drive.  plugins.json still
+                        # supplies defaults for values app.yaml leaves empty.
+                        if gws.drive_folder_ids:
+                            drive_plugin.folder_ids = list(gws.drive_folder_ids)
+                        if gws.drive_file_types:
+                            drive_plugin.file_types = list(gws.drive_file_types)
+                        if gws.drive_max_file_size_mb:
+                            drive_plugin.max_file_size_bytes = (
+                                gws.drive_max_file_size_mb * 1024 * 1024
+                            )
+                        scope = ", ".join(drive_plugin.folder_ids) or "ENTIRE DRIVE"
+                        logger.info("Google Drive sync scope: %s", scope)
                         print("✓ Google Drive ingestion plugin activated")
                         # Phase 1 catch-up — runs once at startup, then every
                         # drive_sync_interval_minutes (was previously parsed
@@ -649,8 +668,11 @@ class PersonalAssistant:
 
     def _run_gmail_ingestion(self) -> None:
         """Scheduled Gmail catch-up: historyId walk → RAG ingestion."""
+        if is_shutdown_requested():
+            logger.info("Gmail ingestion sync skipped — shutdown in progress")
+            return
         try:
-            processed = self.doc_processor.process_plugin("google_gmail")
+            counts = self.doc_processor.process_plugin("google_gmail")
             detail = ""
             plugin = self.registry.plugins.get_plugin("google_gmail")
             if plugin is not None:
@@ -660,8 +682,8 @@ class PersonalAssistant:
                     f", backlog={'pending' if state.get('backlog_pending') else 'drained'}"
                 )
             logger.info(
-                "Gmail ingestion sync complete: %d message(s) ingested%s",
-                processed, detail,
+                "Gmail ingestion sync complete: %d new, %d changed, %d unchanged%s",
+                counts["new"], counts["changed"], counts["unchanged"], detail,
             )
         except Exception as exc:
             logger.warning("Gmail ingestion sync failed: %s", exc)
@@ -674,6 +696,9 @@ class PersonalAssistant:
         routes chat-matching messages through the Outlook adapter using the
         same whitelist/trigger rules as IMAP and Gmail.
         """
+        if is_shutdown_requested():
+            logger.info("Outlook mail sync skipped — shutdown in progress")
+            return
         try:
             plugin = self.registry.plugins.get_plugin("outlook_mail")
             if plugin is None:
@@ -686,6 +711,12 @@ class PersonalAssistant:
             message_ids = [path.name for path in plugin.discover_documents()]
             ingested = 0
             for message_id in message_ids:
+                if is_shutdown_requested():
+                    logger.info(
+                        "Outlook ingest stopped by shutdown after %d message(s)",
+                        ingested,
+                    )
+                    break
                 try:
                     self.doc_processor.reprocess_plugin_document(
                         "outlook_mail", Path(f"outlook://{message_id}"),
@@ -715,6 +746,12 @@ class PersonalAssistant:
 
         routed = 0
         for message_id in message_ids:
+            if is_shutdown_requested():
+                logger.info(
+                    "Outlook chat routing stopped by shutdown after %d message(s)",
+                    routed,
+                )
+                break
             try:
                 msg = plugin.fetch_message(message_id)
                 if not msg:
@@ -757,19 +794,29 @@ class PersonalAssistant:
 
     def _run_email_cache_ingest(self) -> None:
         """Scheduled unified ingest: EmailPlugin over the whole cache root."""
+        if is_shutdown_requested():
+            logger.info("Email cache sync skipped — shutdown in progress")
+            return
         try:
-            processed = self.doc_processor.process_plugin("email")
+            counts = self.doc_processor.process_plugin("email")
             logger.info(
-                "Email cache sync complete: %d document(s) processed", processed
+                "Email cache sync complete: %d new, %d changed, %d unchanged",
+                counts["new"], counts["changed"], counts["unchanged"],
             )
         except Exception as exc:
             logger.warning("Email cache sync failed: %s", exc)
 
     def _run_drive_ingestion(self) -> None:
         """Scheduled Google Drive catch-up → RAG ingestion."""
+        if is_shutdown_requested():
+            logger.info("Google Drive sync skipped — shutdown in progress")
+            return
         try:
-            processed = self.doc_processor.process_plugin("google_drive")
-            logger.info("Google Drive ingestion sync complete: %d document(s) ingested", processed)
+            counts = self.doc_processor.process_plugin("google_drive")
+            logger.info(
+                "Google Drive ingestion sync complete: %d new, %d changed, %d unchanged",
+                counts["new"], counts["changed"], counts["unchanged"],
+            )
         except Exception as exc:
             logger.warning("Google Drive ingestion sync failed: %s", exc)
 
@@ -804,10 +851,15 @@ class PersonalAssistant:
         gws = self.config.google_workspace
         if not gws or not message_ids:
             return
+        if is_shutdown_requested():
+            return
 
         # 1) Ingestion → RAG corpus
         if gws.gmail_ingestion_enabled:
             for message_id in message_ids:
+                if is_shutdown_requested():
+                    logger.info("Gmail push ingest stopped by shutdown")
+                    break
                 try:
                     self.doc_processor.reprocess_plugin_document(
                         "google_gmail", Path(f"gmail://{message_id}"),
@@ -824,6 +876,9 @@ class PersonalAssistant:
             return
 
         for message_id in message_ids:
+            if is_shutdown_requested():
+                logger.info("Gmail push chat routing stopped by shutdown")
+                break
             try:
                 msg = (
                     gmail_service.users()
@@ -982,6 +1037,9 @@ class PersonalAssistant:
         from src.core.contracts import EvidenceType
         from src.clock import now_iso as _now_iso
 
+        if is_shutdown_requested():
+            return "CoraCortex is shutting down — this request was not processed."
+
         # 0. Check for active orchestrator — if one is active and wants
         #    to handle this message, it takes over the pipeline.
         active_orch = self.registry.orchestrator_registry.get_active()
@@ -999,6 +1057,8 @@ class PersonalAssistant:
                 return response.message
             except Exception as exc:
                 logger.error("Orchestrator %s failed: %s", active_orch.name, exc)
+                if is_shutdown_requested():
+                    return "CoraCortex is shutting down — this request was not processed."
                 # Fall through to normal pipeline on orchestrator failure
 
         # 1. Classify intent (question / action / both)
@@ -1034,6 +1094,8 @@ class PersonalAssistant:
                     return response.message
                 except Exception as exc:
                     logger.error("Orchestrator %s failed: %s", orch.name, exc)
+                    if is_shutdown_requested():
+                        return "CoraCortex is shutting down — this request was not processed."
                     # Fall through to normal pipeline
 
         # 2. Collect evidence from context providers
@@ -1265,6 +1327,10 @@ class PersonalAssistant:
         generation.  Orchestrators call this instead of touching the model
         router directly.
         """
+        if is_shutdown_requested():
+            # Abort multi-step orchestrator workflows at their next LLM
+            # boundary instead of starting another model call.
+            raise RuntimeError("Shutdown requested — aborting orchestrator LLM call")
         from src.llm.modality import (
             ExecutionPlan,
             InputModality,
@@ -1290,6 +1356,8 @@ class PersonalAssistant:
 
         Returns a summary of what was checked.
         """
+        if is_shutdown_requested():
+            return "Shutdown in progress — check-ins skipped."
         from src.clock import now_iso as _now_iso
 
         orch = self.registry.orchestrator_registry.get_active()
@@ -1439,6 +1507,10 @@ class PersonalAssistant:
         if self._closed:
             return
         self._closed = True
+        # Cover non-signal exit paths (KeyboardInterrupt, normal return):
+        # background jobs must stop at the current file boundary or the
+        # scheduler's wait=True below would block on a full sync cycle.
+        request_shutdown("close")
 
         self.stop_web_api_server()
         if getattr(self, "gmail_watch", None):
@@ -2374,6 +2446,9 @@ if __name__ == "__main__":
     def _shutdown_handler(signum, frame):
         signame = signal.Signals(signum).name
         logger.info("Received %s — initiating graceful shutdown", signame)
+        # Flag first: long-running ingest/plugin loops stop at their next
+        # file/page boundary while close() waits for services to wind down.
+        request_shutdown(signame)
         print_shutdown_banner()
         assistant.close()
         sys.exit(0)
