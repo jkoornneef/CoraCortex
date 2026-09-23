@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 
+from apscheduler.triggers.interval import IntervalTrigger
+
 from src.scheduler import TaskScheduler
 from src.tasks import TaskDefinition, TaskStore
 
@@ -124,5 +126,44 @@ def test_scheduler_drops_stale_job_when_task_file_deleted(tmp_path: Path):
 
         assert scheduler._run_job("vanish") is None
         assert scheduler._scheduler.get_job("vanish") is None
+    finally:
+        scheduler.shutdown()
+
+
+def test_scheduler_sync_preserves_foreign_jobs(tmp_path: Path):
+    """Provider sync jobs (e.g. google_gmail_sync) must survive sync().
+
+    sync() previously pruned EVERY job that wasn't a task-store job, so
+    all provider sync jobs were removed at startup and never ran.
+    """
+    store = TaskStore(tmp_path / "tasks")
+    store.register_handler("noop", lambda parameters: None)
+    store.initialize()
+    scheduler = TaskScheduler(store)
+
+    try:
+        # Foreign job, added the same way PersonalAssistant schedules it
+        # (before the scheduler starts).
+        scheduler._scheduler.add_job(
+            lambda: None,
+            trigger=IntervalTrigger(minutes=1),
+            id="google_gmail_sync",
+            replace_existing=True,
+            max_instances=1,
+        )
+
+        result = scheduler.sync()
+        assert "google_gmail_sync" not in result["removed"]
+        assert scheduler._scheduler.get_job("google_gmail_sync") is not None
+
+        # A stale TASK job is still pruned (the original intent).
+        store.write_task(TaskDefinition("temp", "Temp", "noop", schedule="*/5 * * * *"))
+        scheduler.sync()
+        assert scheduler._scheduler.get_job("temp") is not None
+
+        store.write_task(TaskDefinition("temp", "Temp", "noop", enabled=False))
+        result2 = scheduler.sync()
+        assert "temp" in result2["removed"]
+        assert scheduler._scheduler.get_job("google_gmail_sync") is not None
     finally:
         scheduler.shutdown()

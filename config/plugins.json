@@ -47,13 +47,31 @@
             "tools": false
         }
     },
+    "email": {
+        "plugin_type": "email",
+        "enabled": true,
+        "config": {
+            "cache_path": "./data/email_cache",
+            "mailbox": "INBOX",
+            "source_type": "email"
+        },
+        "tools": {
+            "enabled": true,
+            "disallowed": ["write_file"]
+        },
+        "model_requirements": {
+            "vision": false,
+            "tools": false
+        }
+    },
     "google_gmail": {
         "plugin_type": "gmail",
-        "enabled": false,
+        "enabled": true,
         "config": {
             "labels": ["INBOX"],
             "max_results": 25,
-            "source_type": "gmail"
+            "source_type": "gmail",
+            "cache_path": "./data/email_cache"
         },
         "tools": {
             "enabled": true,
@@ -66,7 +84,7 @@
     },
     "google_drive": {
         "plugin_type": "google_drive",
-        "enabled": false,
+        "enabled": true,
         "config": {
             "folder_ids": [],
             "file_types": ["document", "spreadsheet", "presentation", "pdf"],
@@ -84,11 +102,12 @@
     },
     "outlook_mail": {
         "plugin_type": "outlook_mail",
-        "enabled": false,
+        "enabled": true,
         "config": {
             "folder": "inbox",
             "max_results": 25,
-            "source_type": "outlook_mail"
+            "source_type": "outlook_mail",
+            "cache_path": "./data/email_cache"
         },
         "tools": {
             "enabled": true,

@@ -125,11 +125,16 @@ class GoogleCalendarSync:
         service: Resource,
         store: CalendarStore,
         calendar_id: str = "primary",
+        state: Any = None,
     ) -> None:
         self._gcal = service
         self._store = store
         self.calendar_id = calendar_id
-        self._sync_token: str | None = None
+        # Optional SyncStateStore — persists nextSyncToken across restarts
+        # so a restart resumes incrementally instead of a full window pull.
+        self._state = state
+        stored_token = state.get("google_calendar:sync_token") if state is not None else None
+        self._sync_token: str | None = stored_token or None
 
     # -- pull (Google → Local) ---------------------------------------------
 
@@ -162,17 +167,46 @@ class GoogleCalendarSync:
             while True:
                 kwargs: dict[str, Any] = {
                     "calendarId": self.calendar_id,
-                    "timeMin": time_min,
-                    "timeMax": time_max,
                     "singleEvents": True,  # expand recurring events
                     "maxResults": 250,
                 }
+                if self._sync_token:
+                    # Incremental round: the token encodes the original
+                    # window — syncToken alone returns everything changed
+                    # since it, so sliding timeMin/timeMax must not be sent.
+                    kwargs["syncToken"] = self._sync_token
+                else:
+                    kwargs["timeMin"] = time_min
+                    kwargs["timeMax"] = time_max
                 if page_token:
                     kwargs["pageToken"] = page_token
-                if self._sync_token:
-                    kwargs["syncToken"] = self._sync_token
 
-                result = self._gcal.events().list(**kwargs).execute()
+                try:
+                    result = self._gcal.events().list(**kwargs).execute()
+                except Exception as exc:
+                    status = None
+                    if self._sync_token:
+                        resp = getattr(exc, "resp", None)
+                        try:
+                            status = int(
+                                getattr(exc, "status_code", None)
+                                or getattr(resp, "status", None)
+                                or 0
+                            )
+                        except (TypeError, ValueError):
+                            status = None
+                        if status in (400, 410):
+                            # Expired/invalid sync token → drop it and do
+                            # one full-window resync from the top.
+                            logger.info(
+                                "Google Calendar sync token expired — full resync"
+                            )
+                            self._sync_token = None
+                            page_token = None
+                            if self._state is not None:
+                                self._state.delete("google_calendar:sync_token")
+                            continue
+                    raise
 
                 for google_event in result.get("items", []):
                     google_id = google_event.get("id")
@@ -217,8 +251,12 @@ class GoogleCalendarSync:
 
                 page_token = result.get("nextPageToken")
                 if not page_token:
-                    # Store sync token for next incremental sync
-                    self._sync_token = result.get("nextSyncToken")
+                    # Store sync token for next incremental sync — in
+                    # memory AND on disk so restarts resume incrementally.
+                    next_token = result.get("nextSyncToken")
+                    self._sync_token = next_token or None
+                    if next_token and self._state is not None:
+                        self._state.set("google_calendar:sync_token", next_token)
                     break
 
         except Exception as exc:

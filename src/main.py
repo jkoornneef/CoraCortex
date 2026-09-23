@@ -324,10 +324,59 @@ class PersonalAssistant:
         # ── Google Workspace integration ──────────────────────────────────
         self.start_web_api_server()
 
+        # Shared sync-state store (Graph deltaLinks, Google sync tokens,
+        # watermarks) — the API-level equivalent of data/email_state.json,
+        # so provider syncs catch up across restarts.
+        from src.stores.sync_state import SyncStateStore
+        self.sync_state = SyncStateStore(Path(self.config.data_root) / "sync_state.json")
+
         self.google_oauth = None
         self.google_client = None
         self.google_calendar_sync = None
         self.google_tasks_sync = None
+        self.gmail_watch = None
+        self._gmail_service = None
+
+        # ── Unified mail migration ────────────────────────────────────────
+        # Purge legacy virtual mail rows (gmail:\... , outlook:\...) from
+        # before fetchers materialized real .eml files, then reset provider
+        # cursors so that mail is re-discovered under cache paths.
+        try:
+            purged = self.doc_processor.purge_documents_with_prefix(
+                "gmail:", "outlook:"
+            )
+            if purged:
+                logger.info(
+                    "Purged %d legacy virtual mail document(s); resetting "
+                    "provider cursors for cache re-ingestion",
+                    purged,
+                )
+                gmail_plugin = self.plugin_registry.get_plugin("google_gmail")
+                history_path = getattr(gmail_plugin, "_history_path", None) or Path(
+                    "data/google_gmail_history.json"
+                )
+                try:
+                    Path(history_path).unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning("Could not reset Gmail cursor: %s", exc)
+                for key in ("ms_mail:link", "ms_mail:pending", "ms_mail:last_sync"):
+                    self.sync_state.delete(key)
+        except Exception as exc:
+            logger.warning("Legacy mail migration failed: %s", exc)
+
+        # One ingest path for ALL email: EmailPlugin scans the cache root
+        # (flat IMAP .eml files + provider-materialized gmail/outlook trees).
+        # Not immediate — the provider jobs already ingest their own new
+        # files at startup; this cycle covers IMAP + acts as a safety net.
+        if self.plugin_registry.get_plugin("email") is not None:
+            mail_cfg = self.config.ingest_email or self.config.chat_email
+            interval_s = int(getattr(mail_cfg, "sync_interval", 300) or 300)
+            self._schedule_google_sync(
+                "email_cache_sync",
+                self._run_email_cache_ingest,
+                max(1, interval_s // 60),
+            )
+
         self._init_google_workspace()
         
         self.microsoft_oauth = None
@@ -383,7 +432,7 @@ class PersonalAssistant:
             if not self.google_oauth.is_authenticated():
                 print(
                     "⚠ Google Workspace is configured but not authenticated. "
-                    f"Run `python -m src.google.oauth --authenticate` or set up "
+                    f"Run `python -m src.google.oauth --authenticate` from within the venv, or set up "
                     f"OAuth via the CLI.  Tokens will be stored at: {gws.token_path}"
                 )
                 return
@@ -397,6 +446,7 @@ class PersonalAssistant:
                 try:
                     from src.google.gmail_adapter import GmailAdapter
                     gmail_service = self.google_client.get_service("gmail")
+                    self._gmail_service = gmail_service
                     gmail_adapter = GmailAdapter(
                         conversation_service=self.conversation_service,
                         profile_id="owner",
@@ -411,14 +461,72 @@ class PersonalAssistant:
             if gws.gmail_enabled and gws.gmail_ingestion_enabled:
                 try:
                     gmail_service = self.google_client.get_service("gmail")
+                    self._gmail_service = gmail_service
                     # The plugin is loaded by PluginRegistry; we inject the service
                     # via the config dict.  The registry will use it.
                     gmail_plugin = self.registry.plugins.get_plugin("google_gmail")
                     if gmail_plugin:
                         gmail_plugin._gmail = gmail_service
                         print("✓ Gmail ingestion plugin activated")
+                        # Phase 1: scheduled historyId catch-up — runs once
+                        # at startup ("fetch on restart"), then every
+                        # sync_interval_minutes as a cheap delta + safety net.
+                        self._schedule_google_sync(
+                            "google_gmail_sync",
+                            self._run_gmail_ingestion,
+                            gws.gmail_sync_interval_minutes,
+                            run_immediately=True,
+                        )
+                    else:
+                        logger.warning(
+                            "Gmail ingestion is enabled in app.yaml but the "
+                            "'google_gmail' plugin is not registered — set "
+                            "\"enabled\": true for google_gmail in "
+                            "config/plugins.json. No Gmail sync will run."
+                        )
                 except Exception as exc:
                     logger.warning("Failed to activate Gmail ingestion: %s", exc)
+
+            # Gmail push watch (Phase 2) — Pub/Sub pull loop, the local
+            # IMAP-IDLE equivalent.  See docs/SYNC-PUSH.md for GCP setup.
+            if (
+                gws.gmail_push_enabled
+                and gws.gmail_push_project_id
+                and gws.gmail_push_topic
+            ):
+                try:
+                    from src.google.gmail_watch import GmailWatchService
+                    from src.stores.sync_state import SyncStateStore
+
+                    watch_gmail = self._gmail_service or self.google_client.get_service("gmail")
+                    self._gmail_service = watch_gmail
+                    # Share the plugin's history file so push catch-up and
+                    # scheduled ingestion advance the same cursor.
+                    gmail_plugin = self.registry.plugins.get_plugin("google_gmail")
+                    history_path = getattr(
+                        gmail_plugin, "_history_path", None
+                    ) or Path("data/google_gmail_history.json")
+                    subscription = gws.gmail_push_subscription or f"{gws.gmail_push_topic}-sub"
+                    is_service_account = gws.gmail_push_auth_mode == "service_account"
+                    self.gmail_watch = GmailWatchService(
+                        watch_gmail,
+                        state=SyncStateStore(history_path),
+                        project_id=gws.gmail_push_project_id,
+                        topic_name=gws.gmail_push_topic,
+                        subscription_name=subscription,
+                        token_fn=None if is_service_account else self._gmail_push_token,
+                        service_account_path=(
+                            gws.gmail_push_service_account_path if is_service_account else ""
+                        ),
+                        labels=gws.gmail_labels,
+                        poll_interval=gws.gmail_push_poll_interval,
+                        max_messages=gws.gmail_max_results,
+                        on_new_messages=self._on_gmail_new_messages,
+                    )
+                    self.gmail_watch.start()
+                    print("✓ Gmail push watch started")
+                except Exception as exc:
+                    logger.warning("Failed to start Gmail push watch: %s", exc)
 
             # Google Calendar sync
             if gws.calendar_enabled:
@@ -429,13 +537,16 @@ class PersonalAssistant:
                         service=cal_service,
                         store=self.calendar_store,
                         calendar_id=gws.calendar_id,
+                        state=self.sync_state,
                     )
-                    # Schedule periodic sync
+                    # Schedule periodic sync (first cycle runs at startup
+                    # — the "fetch on restart" catch-up)
                     if gws.calendar_sync_enabled:
                         self._schedule_google_sync(
                             "google_calendar_sync",
                             self.google_calendar_sync.sync,
                             gws.calendar_sync_interval_minutes,
+                            run_immediately=True,
                         )
                     print("✓ Google Calendar sync initialized")
                 except Exception as exc:
@@ -450,13 +561,16 @@ class PersonalAssistant:
                         service=tasks_service,
                         store=self.todo_store,
                         task_list_id=gws.tasks_list_id,
+                        state=self.sync_state,
                     )
-                    # Schedule periodic sync
+                    # Schedule periodic sync (immediate first cycle for
+                    # restart catch-up via the updatedMin watermark)
                     if gws.tasks_sync_enabled:
                         self._schedule_google_sync(
                             "google_tasks_sync",
                             self.google_tasks_sync.sync,
                             gws.tasks_sync_interval_minutes,
+                            run_immediately=True,
                         )
                     print("✓ Google Tasks sync initialized")
                 except Exception as exc:
@@ -470,6 +584,22 @@ class PersonalAssistant:
                     if drive_plugin:
                         drive_plugin._drive = drive_service
                         print("✓ Google Drive ingestion plugin activated")
+                        # Phase 1 catch-up — runs once at startup, then every
+                        # drive_sync_interval_minutes (was previously parsed
+                        # but never scheduled).
+                        self._schedule_google_sync(
+                            "google_drive_sync",
+                            self._run_drive_ingestion,
+                            gws.drive_sync_interval_minutes,
+                            run_immediately=True,
+                        )
+                    else:
+                        logger.warning(
+                            "Google Drive ingestion enabled in app.yaml but the "
+                            "'google_drive' plugin is not registered — set "
+                            "\"enabled\": true for google_drive in "
+                            "config/plugins.json. No Drive sync will run."
+                        )
                 except Exception as exc:
                     logger.warning("Failed to activate Google Drive: %s", exc)
 
@@ -483,11 +613,20 @@ class PersonalAssistant:
             logger.error("Failed to initialize Google Workspace: %s", exc)
 
     def _schedule_google_sync(
-        self, name: str, func, interval_minutes: int
+        self, name: str, func, interval_minutes: int, *, run_immediately: bool = False
     ) -> None:
-        """Schedule a periodic Google sync job via APScheduler."""
+        """Schedule a periodic Google/Graph sync job via APScheduler.
+
+        ``run_immediately=True`` performs the catch-up cycle right at
+        startup (the "fetch on restart" run), then reverts to the normal
+        interval cadence.
+        """
         try:
+            from datetime import datetime
             from apscheduler.triggers.interval import IntervalTrigger
+            kwargs: dict = {}
+            if run_immediately:
+                kwargs["next_run_time"] = datetime.now()
             self.task_scheduler._scheduler.add_job(
                 func,
                 trigger=IntervalTrigger(minutes=interval_minutes),
@@ -495,9 +634,220 @@ class PersonalAssistant:
                 name=name.replace("_", " ").title(),
                 replace_existing=True,
                 max_instances=1,
+                **kwargs,
+            )
+            logger.info(
+                "Scheduled %s (every %d min%s)",
+                name,
+                interval_minutes,
+                ", immediate catch-up run pending scheduler start" if run_immediately else "",
             )
         except Exception as exc:
             logger.warning("Failed to schedule %s: %s", name, exc)
+
+    # ── Provider sync helpers (Phase 1 catch-up + Phase 2 push) ──────────
+
+    def _run_gmail_ingestion(self) -> None:
+        """Scheduled Gmail catch-up: historyId walk → RAG ingestion."""
+        try:
+            processed = self.doc_processor.process_plugin("google_gmail")
+            detail = ""
+            plugin = self.registry.plugins.get_plugin("google_gmail")
+            if plugin is not None:
+                state = plugin.get_sync_state()
+                detail = (
+                    f" | cursor={state.get('history_id') or 'none'}"
+                    f", backlog={'pending' if state.get('backlog_pending') else 'drained'}"
+                )
+            logger.info(
+                "Gmail ingestion sync complete: %d message(s) ingested%s",
+                processed, detail,
+            )
+        except Exception as exc:
+            logger.warning("Gmail ingestion sync failed: %s", exc)
+
+    def _run_outlook_ingestion(self) -> None:
+        """Scheduled Outlook catch-up: delta → .eml materialize → shared ingest.
+
+        Discovers new/changed messages once (advancing the delta token),
+        materializes each into the shared email cache via the plugin, then
+        routes chat-matching messages through the Outlook adapter using the
+        same whitelist/trigger rules as IMAP and Gmail.
+        """
+        try:
+            plugin = self.registry.plugins.get_plugin("outlook_mail")
+            if plugin is None:
+                logger.warning(
+                    "Outlook mail sync skipped — 'outlook_mail' plugin not "
+                    "registered (enable it in config/plugins.json)"
+                )
+                return
+
+            message_ids = [path.name for path in plugin.discover_documents()]
+            ingested = 0
+            for message_id in message_ids:
+                try:
+                    self.doc_processor.reprocess_plugin_document(
+                        "outlook_mail", Path(f"outlook://{message_id}"),
+                    )
+                    ingested += 1
+                except Exception as exc:
+                    logger.warning(
+                        "Outlook ingest failed for %s: %s", message_id, exc
+                    )
+
+            routed = self._route_outlook_chat(plugin, message_ids)
+            logger.info(
+                "Outlook mail sync complete: %d ingested, %d chat-routed",
+                ingested, routed,
+            )
+        except Exception as exc:
+            logger.warning("Outlook mail ingestion sync failed: %s", exc)
+
+    def _route_outlook_chat(self, plugin, message_ids: list[str]) -> int:
+        """Route messages matching the chat rules to the Outlook adapter."""
+        ms = self.config.microsoft_graph
+        if not ms or not ms.mail_channel_enabled or not message_ids:
+            return 0
+        adapter = self.registry.channels.get("outlook")
+        if adapter is None:
+            return 0
+
+        routed = 0
+        for message_id in message_ids:
+            try:
+                msg = plugin.fetch_message(message_id)
+                if not msg:
+                    continue
+                sender_obj = msg.get("from", {}).get("emailAddress", {})
+                sender = sender_obj.get("address", "") if sender_obj else ""
+                subject = msg.get("subject", "") or ""
+                if not self._mail_chat_filter(sender, subject):
+                    continue
+                adapter.handle_inbound(msg)
+                routed += 1
+            except Exception as exc:
+                logger.warning(
+                    "Outlook chat routing failed for %s: %s", message_id, exc
+                )
+        return routed
+
+    def _mail_chat_filter(self, sender: str, subject: str) -> bool:
+        """IMAP-equivalent chat rule: whitelist sender + assistant trigger.
+
+        Shared by Gmail and Outlook routing.  With neither configured,
+        nothing routes to chat (everything ingests) — safe default.
+        """
+        chat_cfg = getattr(self.config, "chat_email", None) or getattr(
+            self.config, "ingest_email", None
+        )
+        whitelist = list(getattr(chat_cfg, "whitelist", []) or [])
+        trigger = ""
+        if chat_cfg is not None:
+            trigger = getattr(chat_cfg, "trigger_pattern", "") or getattr(
+                chat_cfg, "assistant_name", ""
+            )
+        if not whitelist and not trigger:
+            return False
+        if whitelist and not any(w.lower() in sender.lower() for w in whitelist):
+            return False
+        if trigger and trigger.lower() not in subject.lower():
+            return False
+        return True
+
+    def _run_email_cache_ingest(self) -> None:
+        """Scheduled unified ingest: EmailPlugin over the whole cache root."""
+        try:
+            processed = self.doc_processor.process_plugin("email")
+            logger.info(
+                "Email cache sync complete: %d document(s) processed", processed
+            )
+        except Exception as exc:
+            logger.warning("Email cache sync failed: %s", exc)
+
+    def _run_drive_ingestion(self) -> None:
+        """Scheduled Google Drive catch-up → RAG ingestion."""
+        try:
+            processed = self.doc_processor.process_plugin("google_drive")
+            logger.info("Google Drive ingestion sync complete: %d document(s) ingested", processed)
+        except Exception as exc:
+            logger.warning("Google Drive ingestion sync failed: %s", exc)
+
+    def _gmail_push_token(self, force_refresh: bool = False) -> str | None:
+        """OAuth access token for the Pub/Sub pull (refreshes if expired)."""
+        if self.google_oauth is None:
+            return None
+        creds = self.google_oauth.get_credentials()
+        if creds is None:
+            return None
+        try:
+            if (
+                force_refresh
+                or getattr(creds, "expired", False)
+                or not getattr(creds, "token", None)
+            ):
+                from google.auth.transport.requests import Request
+                creds.refresh(Request())
+            return creds.token
+        except Exception as exc:
+            logger.warning("Google token refresh failed: %s", exc)
+            return getattr(creds, "token", None)
+
+    def _on_gmail_new_messages(self, message_ids: list[str]) -> None:
+        """Push callback: ingest new Gmail messages and route chat ones.
+
+        Chat routing mirrors the IMAP rules (``EmailIdleService``): the
+        sender must be in the whitelist and the subject must contain the
+        assistant trigger.  With neither configured, nothing routes to
+        chat — everything goes to ingestion (safe default).
+        """
+        gws = self.config.google_workspace
+        if not gws or not message_ids:
+            return
+
+        # 1) Ingestion → RAG corpus
+        if gws.gmail_ingestion_enabled:
+            for message_id in message_ids:
+                try:
+                    self.doc_processor.reprocess_plugin_document(
+                        "google_gmail", Path(f"gmail://{message_id}"),
+                    )
+                except Exception as exc:
+                    logger.warning("Gmail ingest failed for %s: %s", message_id, exc)
+
+        # 2) Chat routing (whitelist + assistant trigger, same as IMAP)
+        if not gws.gmail_channel_enabled:
+            return
+        adapter = self.registry.channels.get("gmail")
+        gmail_service = self._gmail_service
+        if adapter is None or gmail_service is None:
+            return
+
+        for message_id in message_ids:
+            try:
+                msg = (
+                    gmail_service.users()
+                    .messages()
+                    .get(userId="me", id=message_id, format="full")
+                    .execute()
+                )
+                if not isinstance(msg, dict):
+                    continue
+                headers = {
+                    h.get("name", "").lower(): h.get("value", "")
+                    for h in msg.get("payload", {}).get("headers", [])
+                }
+                sender = headers.get("from", "")
+                subject = headers.get("subject", "")
+
+                if not self._mail_chat_filter(sender, subject):
+                    continue
+
+                adapter.handle_inbound(msg)
+            except Exception as exc:
+                logger.warning(
+                    "Gmail chat routing failed for %s: %s", message_id, exc
+                )
 
     def _init_microsoft_graph(self) -> None:
         """Initialize Microsoft Graph services if configured.
@@ -547,13 +897,23 @@ class PersonalAssistant:
                 except Exception as exc:
                     logger.warning("Failed to init Outlook channel: %s", exc)
 
-            # Outlook Mail ingestion plugin — inject client
+            # Outlook Mail ingestion plugin — inject client + delta state
             if ms.mail_enabled and ms.mail_ingestion_enabled:
                 try:
                     outlook_plugin = self.registry.plugins.get_plugin("outlook_mail")
                     if outlook_plugin:
                         outlook_plugin._graph = self.microsoft_client
+                        outlook_plugin._state = self.sync_state
                         print("✓ Outlook Mail ingestion plugin activated")
+                        # Phase 1: scheduled delta catch-up — runs once at
+                        # startup ("fetch on restart"), then every
+                        # sync_interval_minutes as a cheap delta + safety net.
+                        self._schedule_google_sync(
+                            "outlook_mail_sync",
+                            self._run_outlook_ingestion,
+                            ms.mail_sync_interval_minutes,
+                            run_immediately=True,
+                        )
                 except Exception as exc:
                     logger.warning("Failed to activate Outlook ingestion: %s", exc)
 
@@ -565,12 +925,14 @@ class PersonalAssistant:
                         client=self.microsoft_client,
                         store=self.calendar_store,
                         calendar_id=ms.calendar_id,
+                        state=self.sync_state,
                     )
                     if ms.calendar_sync_enabled:
                         self._schedule_google_sync(
                             "outlook_calendar_sync",
                             self.microsoft_calendar_sync.sync,
                             ms.calendar_sync_interval_minutes,
+                            run_immediately=True,
                         )
                     print("✓ Outlook Calendar sync initialized")
                 except Exception as exc:
@@ -584,12 +946,14 @@ class PersonalAssistant:
                         client=self.microsoft_client,
                         store=self.todo_store,
                         task_list_id=ms.tasks_list_id or None,
+                        state=self.sync_state,
                     )
                     if ms.tasks_sync_enabled:
                         self._schedule_google_sync(
                             "ms_todo_sync",
                             self.microsoft_tasks_sync.sync,
                             ms.tasks_sync_interval_minutes,
+                            run_immediately=True,
                         )
                     print("✓ Microsoft To-Do sync initialized")
                 except Exception as exc:
@@ -1077,6 +1441,8 @@ class PersonalAssistant:
         self._closed = True
 
         self.stop_web_api_server()
+        if getattr(self, "gmail_watch", None):
+            self.gmail_watch.stop()
         self.email_idle.stop()
         for idle in self.email_extra_idles:
             idle.stop()

@@ -351,6 +351,14 @@ class GoogleWorkspaceConfig:
     gmail_labels: list[str] = None  # default: ["INBOX"]
     gmail_max_results: int = 25
     gmail_sync_interval_minutes: int = 5
+    # Gmail push watch (Phase 2) — Pub/Sub pull, IMAP-IDLE equivalent
+    gmail_push_enabled: bool = False
+    gmail_push_project_id: str = ""
+    gmail_push_topic: str = "cora-gmail-push"
+    gmail_push_subscription: str = ""          # empty → "<topic>-sub"
+    gmail_push_auth_mode: str = "oauth"        # oauth | service_account
+    gmail_push_service_account_path: str = ""
+    gmail_push_poll_interval: int = 10         # seconds between pulls
     # Calendar
     calendar_enabled: bool = False
     calendar_sync_enabled: bool = True
@@ -670,6 +678,13 @@ class AppConfig:
                 gmail_labels=gws_data.get("gmail", {}).get("labels", ["INBOX"]),
                 gmail_max_results=gws_data.get("gmail", {}).get("max_results", 25),
                 gmail_sync_interval_minutes=gws_data.get("gmail", {}).get("sync_interval_minutes", 5),
+                gmail_push_enabled=(gws_data.get("gmail", {}).get("push") or {}).get("enabled", False),
+                gmail_push_project_id=(gws_data.get("gmail", {}).get("push") or {}).get("project_id", ""),
+                gmail_push_topic=(gws_data.get("gmail", {}).get("push") or {}).get("topic", "cora-gmail-push"),
+                gmail_push_subscription=(gws_data.get("gmail", {}).get("push") or {}).get("subscription", ""),
+                gmail_push_auth_mode=(gws_data.get("gmail", {}).get("push") or {}).get("auth_mode", "oauth"),
+                gmail_push_service_account_path=(gws_data.get("gmail", {}).get("push") or {}).get("service_account_path", ""),
+                gmail_push_poll_interval=int((gws_data.get("gmail", {}).get("push") or {}).get("poll_interval", 10)),
                 calendar_enabled=gws_data.get("calendar", {}).get("enabled", False),
                 calendar_sync_enabled=gws_data.get("calendar", {}).get("sync_enabled", True),
                 calendar_sync_interval_minutes=gws_data.get("calendar", {}).get("sync_interval_minutes", 15),

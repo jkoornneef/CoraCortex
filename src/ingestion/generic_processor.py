@@ -326,6 +326,23 @@ class GenericDocumentProcessor:
         self.vector_db.delete(where={"doc_id": {"$eq": doc_id}})
         self.doc_db.delete_document(doc_id)
 
+    def purge_documents_with_prefix(self, *prefixes: str) -> int:
+        r"""Remove documents (rows + vectors) whose file_path starts with a prefix.
+
+        Used to migrate legacy virtual mail paths (``gmail:\...``,
+        ``outlook:\...``) after mail fetchers began materializing real
+        ``.eml`` files in the shared cache.  Idempotent.
+        """
+        if self.vector_db is None:
+            raise RuntimeError("vector_db must be assigned before purging documents")
+        removed = 0
+        for prefix in prefixes:
+            for document in self.doc_db.list_documents_with_prefix(prefix):
+                logger.info("Purging legacy document: %s", document["file_path"])
+                self._delete_document(document["id"])
+                removed += 1
+        return removed
+
     def _has_vector_document(self, doc_id: int) -> bool:
         """Detect partially indexed documents so a failed write can self-heal."""
         if hasattr(self.vector_db, "get"):

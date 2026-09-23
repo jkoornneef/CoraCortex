@@ -168,6 +168,8 @@ skills:
 # ── Google Workspace ─────────────────────────────────────────────────────────
 # Unified Google OAuth2 integration for Gmail, Calendar, Tasks, Drive.
 # Set credentials_path to your OAuth2 client secrets JSON from Google Cloud.
+# run `python -m src.google.oauth --authenticate` from within the venv to authenticate.
+# enable google_mail plugin in config/plugins.json to use Gmail ingestion or channel
 # Individual services can be enabled/disabled independently.
 google_workspace:
   enabled: false
@@ -181,7 +183,18 @@ google_workspace:
     ingestion_enabled: false        # true = use as RAG ingestion source
     labels: ["INBOX"]              # Gmail label IDs to monitor
     max_results: 25                 # per-fetch limit (rate-limited)
-    sync_interval_minutes: 5
+    sync_interval_minutes: 5        # cheap historyId catch-up + safety net
+    # Push (Phase 2) — IMAP-IDLE-style Pub/Sub watch; no public endpoint needed.
+    # Setup: docs/SYNC-PUSH.md  (topic must live in the OAuth client's GCP project,
+    # and "pubsub" must be in google_workspace.scopes + re-authenticate).
+    push:
+      enabled: false
+      project_id: ""                # GCP project id (same as OAuth client's project)
+      topic: "cora-gmail-push"      # topic short name
+      subscription: ""              # pull subscription; empty = "<topic>-sub"
+      auth_mode: "oauth"            # oauth (pubsub scope) | service_account
+      service_account_path: ""      # for auth_mode: service_account
+      poll_interval: 10             # seconds between Pub/Sub pulls
   # Calendar — bidirectional sync with local CalendarStore
   calendar:
     enabled: false
@@ -206,6 +219,7 @@ google_workspace:
 # Unified Microsoft Graph integration for Outlook Mail, Calendar, To-Do, OneDrive.
 # Uses MSAL (Microsoft Authentication Library) for OAuth2.
 # Works with personal Microsoft accounts (outlook.com, hotmail.com, live.com).
+# enable outlook_mail plugin in config/plugins.json to use Outlook Mail ingestion or channel.
 # Register an app at https://entra.microsoft.com → App registrations
 microsoft_graph:
   enabled: false

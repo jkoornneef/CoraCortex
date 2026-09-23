@@ -1,0 +1,429 @@
+"""Phase 1 integration tests: delta/tokens/watermarks in the sync classes.
+
+Covers the "fetch on restart, then cheap delta polling" behaviour for:
+
+- Outlook Calendar (calendarView delta + @removed deletions)
+- Outlook To-Do (tasks delta)
+- Outlook mail ingestion plugin (folder delta discovery)
+- Google Calendar (persisted nextSyncToken + expired-token recovery)
+- Google Tasks (persisted updatedMin watermark)
+- Gmail push config parsing
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from src.microsoft.calendar_sync import OutlookCalendarSync
+from src.microsoft.tasks_sync import OutlookTasksSync
+from src.google.calendar_sync import GoogleCalendarSync
+from src.google.tasks_sync import GoogleTasksSync
+from src.microsoft.outlook_plugin import OutlookIngestionPlugin
+from src.stores.calendar_store import CalendarStore
+from src.stores.sync_state import SyncStateStore
+from src.stores.todo_store import TodoStore
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+GRAPH_EVENT = {
+    "id": "graph_ev1",
+    "subject": "Team Meeting",
+    "bodyPreview": "Weekly sync",
+    "location": {"displayName": "Room A"},
+    "start": {"dateTime": "2026-10-15T14:00:00Z", "timeZone": "UTC"},
+    "end": {"dateTime": "2026-10-15T15:00:00Z", "timeZone": "UTC"},
+    "isAllDay": False,
+    "isCancelled": False,
+}
+
+GRAPH_TASK = {
+    "id": "graph_task1",
+    "title": "Write report",
+    "isCompleted": False,
+    "createdDateTime": "2026-10-01T10:00:00Z",
+    "lastModifiedDateTime": "2026-10-02T10:00:00Z",
+}
+
+
+class FakeClient:
+    """Route-based fake for MicrosoftGraphClient."""
+
+    def __init__(self, delta_response=None, list_response=None):
+        self.delta_response = delta_response
+        self.list_response = list_response if list_response is not None else {"value": []}
+        self.get_calls: list[tuple[str, dict]] = []
+        self.get_all_pages_calls: list[tuple[str, dict]] = []
+
+    def get(self, path: str, **kwargs):
+        self.get_calls.append((path, kwargs))
+        if "/delta" in path:
+            return self.delta_response
+        return self.list_response
+
+    def get_all_pages(self, path: str, **kwargs):
+        self.get_all_pages_calls.append((path, kwargs))
+        if self.list_response is None:
+            return []
+        return self.list_response.get("value", []) if isinstance(self.list_response, dict) else self.list_response
+
+
+@pytest.fixture
+def cal_store(tmp_path) -> CalendarStore:
+    return CalendarStore(tmp_path / "calendar.db")
+
+
+@pytest.fixture
+def todo_store(tmp_path) -> TodoStore:
+    return TodoStore(tmp_path / "todo.db")
+
+
+@pytest.fixture
+def state(tmp_path) -> SyncStateStore:
+    return SyncStateStore(tmp_path / "sync_state.json")
+
+
+# ---------------------------------------------------------------------------
+# Outlook Calendar
+# ---------------------------------------------------------------------------
+
+class TestOutlookCalendarDelta:
+    def test_delta_round_upserts_and_saves_link(self, cal_store, state) -> None:
+        delta_link = "https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=CAL1"
+        client = FakeClient(delta_response={"value": [GRAPH_EVENT], "@odata.deltaLink": delta_link})
+        sync = OutlookCalendarSync(client=client, store=cal_store, state=state)
+
+        stats = sync.pull()
+        assert stats["added"] == 1 and stats["errors"] == 0
+        assert state.get("ms_calendar:link") == delta_link
+        # No window fallback used
+        assert client.get_all_pages_calls == []
+
+    def test_second_pull_uses_stored_deltalink(self, cal_store, state) -> None:
+        delta_link = "https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=CAL1"
+        state.set("ms_calendar:link", delta_link)
+        client = FakeClient(delta_response={"value": [], "@odata.deltaLink": delta_link})
+        sync = OutlookCalendarSync(client=client, store=cal_store, state=state)
+
+        sync.pull()
+        assert "deltatoken=CAL1" in client.get_calls[0][0]
+
+    def test_removed_event_deletes_local_copy(self, cal_store, state) -> None:
+        # Seed a local event that was synced before
+        seeded = cal_store.create(
+            external_id="graph_ev1",
+            external_source="outlook",
+            summary="Team Meeting",
+            start_time="2026-10-15T14:00:00Z",
+            end_time="2026-10-15T15:00:00Z",
+            all_day=False,
+        )
+        client = FakeClient(delta_response={
+            "value": [{"id": "graph_ev1", "@removed": {"reason": "deleted"}}],
+            "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=X",
+        })
+        sync = OutlookCalendarSync(client=client, store=cal_store, state=state)
+
+        stats = sync.pull()
+        assert stats["deleted"] == 1 and stats["added"] == 0
+        assert cal_store.get(seeded.event_id) is None
+
+    def test_delta_failure_falls_back_to_window_pull(self, cal_store, state) -> None:
+        client = FakeClient(delta_response=None, list_response={"value": [GRAPH_EVENT]})
+        sync = OutlookCalendarSync(client=client, store=cal_store, state=state)
+
+        stats = sync.pull()
+        assert stats["added"] == 1
+        assert len(client.get_all_pages_calls) == 1  # window path used
+        assert state.get("ms_calendar:link") is None  # nothing poisoned
+
+    def test_no_state_uses_window_pull(self, cal_store) -> None:
+        client = FakeClient(list_response={"value": [GRAPH_EVENT]})
+        sync = OutlookCalendarSync(client=client, store=cal_store, state=None)
+        stats = sync.pull()
+        assert stats["added"] == 1
+        assert client.get_calls == []  # delta never attempted
+
+
+# ---------------------------------------------------------------------------
+# Outlook To-Do
+# ---------------------------------------------------------------------------
+
+class TestOutlookTasksDelta:
+    def test_delta_round_upserts_and_saves_link(self, todo_store, state) -> None:
+        delta_link = "https://graph.microsoft.com/v1.0/me/todo/lists/L/tasks/delta?$deltatoken=T1"
+        client = FakeClient(delta_response={"value": [GRAPH_TASK], "@odata.deltaLink": delta_link})
+        # Avoid resolving the default list id over the network
+        client.list_response = {"value": [{"id": "list-1"}]}
+        sync = OutlookTasksSync(client=client, store=todo_store, task_list_id="list-1", state=state)
+
+        stats = sync.pull()
+        assert stats["added"] == 1 and stats["errors"] == 0
+        assert state.get("ms_tasks:link") == delta_link
+        assert "/tasks/delta" in client.get_calls[0][0]
+
+    def test_removed_task_deletes_local_copy(self, todo_store, state) -> None:
+        seeded = todo_store.create(
+            title="Old task",
+            external_id="graph_task1",
+            external_source="ms_todo",
+        )
+        client = FakeClient(delta_response={
+            "value": [{"id": "graph_task1", "@removed": {"reason": "deleted"}}],
+            "@odata.deltaLink": "https://graph.microsoft.com/v1.0/x?$deltatoken=Y",
+        })
+        sync = OutlookTasksSync(client=client, store=todo_store, task_list_id="list-1", state=state)
+
+        stats = sync.pull()
+        assert stats["deleted"] == 1
+        assert todo_store.get(seeded.todo_id) is None
+
+    def test_fallback_passes_last_modified_filter(self, todo_store) -> None:
+        client = FakeClient(delta_response=None, list_response={"value": []})
+        sync = OutlookTasksSync(client=client, store=todo_store, state=None)
+        sync.pull(last_modified="2026-09-01T00:00:00Z")
+
+        _, kwargs = client.get_all_pages_calls[0]
+        assert kwargs["params"]["$filter"] == "lastModifiedDateTime ge 2026-09-01T00:00:00Z"
+
+
+# ---------------------------------------------------------------------------
+# Outlook mail ingestion plugin
+# ---------------------------------------------------------------------------
+
+class TestOutlookPluginDeltaDiscovery:
+    def _plugin(self, state, client) -> OutlookIngestionPlugin:
+        plugin = OutlookIngestionPlugin({
+            "graph_client": client,
+            "folder": "inbox",
+            "max_results": 25,
+        })
+        plugin._state = state  # normally injected at startup
+        return plugin
+
+    def test_delta_discovery_yields_changed_ids(self, state) -> None:
+        delta_link = (
+            "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta"
+            "?$deltatoken=M1"
+        )
+        client = FakeClient(delta_response={
+            "value": [
+                {"id": "msg1", "isDeleted": False},
+                {"id": "msg2", "isDeleted": False},
+                {"id": "ghost", "isDeleted": True},
+            ],
+            "@odata.deltaLink": delta_link,
+        })
+        plugin = self._plugin(state, client)
+
+        paths = list(plugin.discover_documents())
+        assert [p.name for p in paths] == ["msg1", "msg2"]
+        assert state.get("ms_mail:link") == delta_link
+        assert "/messages/delta" in client.get_calls[0][0]
+
+    def test_delta_failure_falls_back_to_folder_list(self, state) -> None:
+        client = FakeClient(delta_response=None, list_response={"value": [{"id": "listed"}]})
+        plugin = self._plugin(state, client)
+
+        paths = list(plugin.discover_documents())
+        assert [p.name for p in paths] == ["listed"]
+        assert state.get("ms_mail:link") is None
+
+    def test_no_state_never_touches_delta(self) -> None:
+        client = FakeClient(list_response={"value": [{"id": "listed"}]})
+        plugin = OutlookIngestionPlugin({
+            "graph_client": client,
+            "folder": "inbox",
+            "max_results": 25,
+        })
+        paths = list(plugin.discover_documents())
+        assert [p.name for p in paths] == ["listed"]
+        # The delta endpoint is never attempted without injected state
+        # (the folder list itself legitimately uses .get).
+        assert all("/delta" not in path for path, _ in client.get_calls)
+
+
+# ---------------------------------------------------------------------------
+# Google Calendar sync token
+# ---------------------------------------------------------------------------
+
+class _FakeHttpError(Exception):
+    def __init__(self, status: int) -> None:
+        super().__init__(f"HTTP {status}")
+        self.status = status
+        self.resp = SimpleNamespace(status=status)
+
+
+class TestGoogleCalendarSyncToken:
+    def _sync(self, store, state) -> tuple[GoogleCalendarSync, object]:
+        from unittest.mock import MagicMock
+        gcal = MagicMock()
+        sync = GoogleCalendarSync(service=gcal, store=store, calendar_id="primary", state=state)
+        return sync, gcal
+
+    def test_successful_pull_persists_sync_token(self, cal_store, state) -> None:
+        sync, gcal = self._sync(cal_store, state)
+        gcal.events.return_value.list.return_value.execute.return_value = {
+            "items": [],
+            "nextSyncToken": "ST-123",
+        }
+
+        stats = sync.pull()
+        assert stats["errors"] == 0
+        assert state.get("google_calendar:sync_token") == "ST-123"
+        # Full-window first round sends timeMin/timeMax, not syncToken
+        kwargs = gcal.events.return_value.list.call_args.kwargs
+        assert "timeMin" in kwargs and "syncToken" not in kwargs
+
+    def test_restart_resumes_from_persisted_token_without_window(self, cal_store, state) -> None:
+        state.set("google_calendar:sync_token", "ST-123")
+        sync, gcal = self._sync(cal_store, state)
+        assert sync._sync_token == "ST-123"  # loaded in the constructor
+
+        gcal.events.return_value.list.return_value.execute.return_value = {
+            "items": [],
+            "nextSyncToken": "ST-124",
+        }
+        sync.pull()
+        kwargs = gcal.events.return_value.list.call_args.kwargs
+        assert kwargs["syncToken"] == "ST-123"
+        assert "timeMin" not in kwargs and "timeMax" not in kwargs
+        assert state.get("google_calendar:sync_token") == "ST-124"
+
+    def test_expired_token_clears_state_and_full_resyncs(self, cal_store, state) -> None:
+        state.set("google_calendar:sync_token", "ST-OLD")
+        sync, gcal = self._sync(cal_store, state)
+
+        execute = gcal.events.return_value.list.return_value.execute
+        execute.side_effect = [
+            _FakeHttpError(410),  # expired sync token
+            {"items": [], "nextSyncToken": "ST-NEW"},
+        ]
+
+        stats = sync.pull()
+        assert stats["errors"] == 0
+        assert state.get("google_calendar:sync_token") == "ST-NEW"
+        assert gcal.events.return_value.list.call_count == 2
+        # Second attempt dropped the token and restored the window
+        second_kwargs = gcal.events.return_value.list.call_args_list[1].kwargs
+        assert "syncToken" not in second_kwargs
+        assert "timeMin" in second_kwargs
+
+    def test_unrelated_error_still_counts_as_error(self, cal_store, state) -> None:
+        sync, gcal = self._sync(cal_store, state)
+        gcal.events.return_value.list.return_value.execute.side_effect = RuntimeError("boom")
+        stats = sync.pull()
+        assert stats["errors"] == 1
+        assert state.get("google_calendar:sync_token") is None
+
+    def test_no_state_keeps_in_memory_behaviour(self, cal_store) -> None:
+        sync, gcal = self._sync(cal_store, None)
+        gcal.events.return_value.list.return_value.execute.return_value = {
+            "items": [],
+            "nextSyncToken": "ST",
+        }
+        sync.pull()
+        assert sync._sync_token == "ST"
+
+
+# ---------------------------------------------------------------------------
+# Google Tasks watermark
+# ---------------------------------------------------------------------------
+
+class TestGoogleTasksWatermark:
+    def _sync(self, store, state) -> tuple[GoogleTasksSync, object]:
+        from unittest.mock import MagicMock
+        gtasks = MagicMock()
+        sync = GoogleTasksSync(service=gtasks, store=store, state=state)
+        return sync, gtasks
+
+    def test_stored_watermark_is_used_then_advanced(self, todo_store, state) -> None:
+        state.set("google_tasks:updated_min", "2026-09-01T00:00:00Z")
+        sync, gtasks = self._sync(todo_store, state)
+        gtasks.tasks.return_value.list.return_value.execute.return_value = {"items": []}
+
+        sync.pull()
+        kwargs = gtasks.tasks.return_value.list.call_args.kwargs
+        assert kwargs["updatedMin"] == "2026-09-01T00:00:00Z"
+        assert kwargs["showDeleted"] is True
+
+        advanced = state.get("google_tasks:updated_min")
+        assert advanced is not None and advanced != "2026-09-01T00:00:00Z"
+        assert advanced.startswith("20")
+
+    def test_failed_pull_does_not_advance_watermark(self, todo_store, state) -> None:
+        state.set("google_tasks:updated_min", "2026-09-01T00:00:00Z")
+        sync, gtasks = self._sync(todo_store, state)
+        gtasks.tasks.return_value.list.return_value.execute.side_effect = RuntimeError("boom")
+
+        stats = sync.pull()
+        assert stats["errors"] == 1
+        assert state.get("google_tasks:updated_min") == "2026-09-01T00:00:00Z"
+
+    def test_no_state_no_watermark_behaviour(self, todo_store) -> None:
+        sync, gtasks = self._sync(todo_store, None)
+        gtasks.tasks.return_value.list.return_value.execute.return_value = {"items": []}
+        sync.pull()
+        kwargs = gtasks.tasks.return_value.list.call_args.kwargs
+        assert "updatedMin" not in kwargs  # full listing, unchanged behaviour
+
+
+# ---------------------------------------------------------------------------
+# Config parsing for Gmail push
+# ---------------------------------------------------------------------------
+
+class TestGmailPushConfig:
+    def test_push_block_parsed(self, tmp_path) -> None:
+        from src.config import AppConfig
+        cfg_file = tmp_path / "app.yaml"
+        cfg_file.write_text(
+            """
+google_workspace:
+  enabled: true
+  gmail:
+    enabled: true
+    ingestion_enabled: true
+    push:
+      enabled: true
+      project_id: "proj-123"
+      topic: "my-topic"
+      subscription: "my-sub"
+      auth_mode: "service_account"
+      service_account_path: "config/sa.json"
+      poll_interval: 5
+""",
+            encoding="utf-8",
+        )
+        app = AppConfig.from_file(str(cfg_file))
+        gws = app.google_workspace
+        assert gws.gmail_push_enabled is True
+        assert gws.gmail_push_project_id == "proj-123"
+        assert gws.gmail_push_topic == "my-topic"
+        assert gws.gmail_push_subscription == "my-sub"
+        assert gws.gmail_push_auth_mode == "service_account"
+        assert gws.gmail_push_service_account_path == "config/sa.json"
+        assert gws.gmail_push_poll_interval == 5
+
+    def test_push_defaults_when_absent(self, tmp_path) -> None:
+        from src.config import AppConfig
+        cfg_file = tmp_path / "app.yaml"
+        cfg_file.write_text(
+            """
+google_workspace:
+  enabled: false
+""",
+            encoding="utf-8",
+        )
+        app = AppConfig.from_file(str(cfg_file))
+        gws = app.google_workspace
+        assert gws.gmail_push_enabled is False
+        assert gws.gmail_push_project_id == ""
+        assert gws.gmail_push_topic == "cora-gmail-push"
+        assert gws.gmail_push_subscription == ""
+        assert gws.gmail_push_auth_mode == "oauth"
+        assert gws.gmail_push_poll_interval == 10

@@ -15,6 +15,8 @@ Most AI assistants are LLM-first: the model orchestrates, calls tools, and hopes
 ## Documentation
 
 - **[Architecture](docs/ARCHITECTURE.md)** — System overview, data flow, LLM call hierarchy, tool permission pipeline
+- **[Web API](docs/WEB-API.md)** — JSON endpoints (`/health`, `/chat`, todos/calendar) for building your own front-end
+- **[Sync & Push](docs/SYNC-PUSH.md)** — Gmail/Graph incremental sync, restart catch-up, Gmail Pub/Sub push setup
 - **[Plugin Guide](docs/PLUGIN-GUIDE.md)** — How to build Document Plugins and Skill Plugins
 - **[Security](SECURITY.md)** — Threat model, credential handling, skill risks
 - **[Contributing](CONTRIBUTING.md)** — Development setup, code style, PR process

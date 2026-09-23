@@ -72,14 +72,25 @@ class TaskScheduler:
                 logger.error(f"Invalid schedule for task {task.task_id}: {e}")
                 result["errors"].append(task.task_id)
 
-        # Remove jobs that are no longer in the store or were disabled
-        for job_id in existing_jobs:
-            if job_id not in desired_task_ids:
-                try:
-                    self._remove_jobs(job_id)
-                    result["removed"].append(job_id)
-                except JobLookupError:
-                    pass
+        # Remove stale TASK jobs only (disabled or deleted task files).
+        # Other components share this scheduler (provider sync jobs such as
+        # google_gmail_sync) — those are not task-store managed, and
+        # pruning them here wiped them on every startup.
+        for job_id, job in existing_jobs.items():
+            if job_id in desired_task_ids:
+                continue
+            if getattr(job, "func", None) != self._run_job:
+                continue  # foreign job — owned by another component
+            try:
+                self._remove_jobs(job_id)
+                result["removed"].append(job_id)
+            except JobLookupError:
+                pass
+        if result["removed"]:
+            logger.info(
+                "Task sync removed stale task job(s): %s",
+                ", ".join(result["removed"]),
+            )
 
         return result
 

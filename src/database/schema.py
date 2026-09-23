@@ -142,6 +142,15 @@ class DocumentDB:
             return None
         return {"id": row[0], "file_hash": row[1], "source_type": row[2]}
 
+    def list_documents_with_prefix(self, prefix: str) -> list[dict]:
+        r"""Documents whose file_path starts with ``prefix`` (e.g. legacy
+        virtual mail paths ``gmail:\...`` / ``outlook:\...``)."""
+        self.cursor.execute(
+            "SELECT id, file_path FROM documents WHERE file_path LIKE ?",
+            (prefix + "%",),
+        )
+        return [{"id": row[0], "file_path": row[1]} for row in self.cursor.fetchall()]
+
     def list_documents_under(self, root_path: str, source_type: str | None = None) -> list[dict]:
         query = "SELECT id, file_path, file_hash FROM documents"
         parameters = ()

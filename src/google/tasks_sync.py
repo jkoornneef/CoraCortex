@@ -118,10 +118,14 @@ class GoogleTasksSync:
         service: Resource,
         store: TodoStore,
         task_list_id: str = "@default",
+        state: Any = None,
     ) -> None:
         self._gtasks = service
         self._store = store
         self.task_list_id = task_list_id
+        # Optional SyncStateStore — persists the updatedMin watermark so
+        # restarts only fetch tasks changed since the last clean pull.
+        self._state = state
 
     # -- pull (Google → Local) ---------------------------------------------
 
@@ -141,6 +145,13 @@ class GoogleTasksSync:
         stats = {"added": 0, "updated": 0, "deleted": 0, "errors": 0}
         page_token = None
 
+        # Phase 1 watermark: resume after the last clean pull so restarts
+        # only fetch what changed.  Captured BEFORE the pull so updates
+        # landing while we fetch are picked up next cycle.
+        if updated_min is None and self._state is not None:
+            updated_min = self._state.get("google_tasks:updated_min")
+        watermark = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
         try:
             while True:
                 kwargs: dict[str, Any] = {
@@ -148,6 +159,7 @@ class GoogleTasksSync:
                     "maxResults": 100,
                     "showCompleted": True,
                     "showHidden": True,
+                    "showDeleted": True,  # surface deletions for local cleanup
                 }
                 if page_token:
                     kwargs["pageToken"] = page_token
@@ -207,6 +219,11 @@ class GoogleTasksSync:
         except Exception as exc:
             logger.error("Google Tasks pull failed: %s", exc)
             stats["errors"] += 1
+        else:
+            # Only advance the watermark after a clean pull — a failed
+            # cycle is retried in full next time.
+            if self._state is not None:
+                self._state.set("google_tasks:updated_min", watermark)
 
         logger.info(
             "Google Tasks pull: +%d ~%d -%d !%d",

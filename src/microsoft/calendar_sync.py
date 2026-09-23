@@ -135,10 +135,14 @@ class OutlookCalendarSync:
         client: MicrosoftGraphClient,
         store: CalendarStore,
         calendar_id: str = "default",
+        state: Any = None,
     ) -> None:
         self._graph = client
         self._store = store
         self.calendar_id = calendar_id
+        # Optional SyncStateStore — persisted calendarView deltaLink for
+        # Phase 1 catch-up (None = window-pull fallback, e.g. in tests).
+        self._state = state
 
     # -- pull (Graph → Local) -----------------------------------------------
 
@@ -148,6 +152,12 @@ class OutlookCalendarSync:
         time_max: str | None = None,
     ) -> dict[str, int]:
         """Fetch events from Outlook Calendar and upsert into local store.
+
+        Phase 1 (catch-up / cheap polling) tiers:
+
+        1. Stored ``calendarView/delta`` link → only events changed since
+           the last cycle, including ``@removed`` deletions.
+        2. No state / delta unavailable → the regular window pull below.
 
         Parameters
         ----------
@@ -169,16 +179,24 @@ class OutlookCalendarSync:
         stats = {"added": 0, "updated": 0, "deleted": 0, "errors": 0}
 
         try:
-            params = {
-                "$top": 100,
-                "$orderby": "start/dateTime desc",
-                "$select": "id,subject,bodyPreview,location,start,end,isAllDay,isCancelled,recurrence,calendar",
-                "$filter": f"start/dateTime ge '{time_min}' and start/dateTime le '{time_max}'",
-            }
+            events, removed_ids = self._fetch_events(time_min, time_max)
 
-            events = self._graph.get_all_pages(
-                "/me/events", params=params
-            )
+            # Apply deletions first so an item that is both changed and
+            # removed in one round ends up removed.
+            for graph_id in removed_ids:
+                try:
+                    existing = self._store.find_by_external_id(
+                        graph_id, EXTERNAL_SOURCE
+                    )
+                    if existing:
+                        self._store.delete(existing.event_id)
+                        stats["deleted"] += 1
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to apply removal of Outlook event %s: %s",
+                        graph_id, exc,
+                    )
+                    stats["errors"] += 1
 
             for graph_event in events:
                 graph_id = graph_event.get("id")
@@ -227,6 +245,37 @@ class OutlookCalendarSync:
             stats["added"], stats["updated"], stats["deleted"], stats["errors"],
         )
         return stats
+
+    def _fetch_events(
+        self, time_min: str, time_max: str
+    ) -> tuple[list[dict], list[str]]:
+        """Tier 1: Graph calendarView delta.  Tier 2: window pull."""
+        if self._state is not None:
+            from src.microsoft.delta import GraphDeltaPuller
+
+            batch = GraphDeltaPuller(
+                self._graph,
+                self._state,
+                key="ms_calendar",
+                initial_path="/me/calendarView/delta",
+                initial_params={
+                    "startDateTime": time_min,
+                    "endDateTime": time_max,
+                },
+                page_size=100,
+                max_pages=5,
+            ).fetch()
+            if batch is not None:
+                return batch.items, batch.removed
+
+        params = {
+            "$top": 100,
+            "$orderby": "start/dateTime desc",
+            "$select": "id,subject,bodyPreview,location,start,end,isAllDay,isCancelled,recurrence,calendar",
+            "$filter": f"start/dateTime ge '{time_min}' and start/dateTime le '{time_max}'",
+        }
+        events = self._graph.get_all_pages("/me/events", params=params)
+        return events, []
 
     # -- push (Local → Graph) -----------------------------------------------
 

@@ -71,10 +71,16 @@ class OutlookIngestionPlugin(DocumentPlugin):
         super().__init__(config, tool_policy=tool_policy)
 
         self._graph: MicrosoftGraphClient | None = config.get("graph_client")
+        # Sync-state store (SyncStateStore) — injected at startup for
+        # delta-query catch-up.  ``None`` (tests, CLI) = list fallback.
+        self._state = config.get("sync_state")
         self.folder: str = config.get("folder", "inbox")
         self.max_results: int = min(config.get("max_results", 25), 25)
         self.filter_query: str = config.get("filter_query", "")
         self.source_type: str = config.get("source_type", "outlook_mail")
+        # Shared email cache root — materialized .eml files land here and
+        # are ingested by EmailPlugin (one path for all mail providers).
+        self._cache_root = Path(config.get("cache_path", "./data/email_cache"))
 
     def validate_config(self) -> bool:
         if self._graph is None:
@@ -86,10 +92,59 @@ class OutlookIngestionPlugin(DocumentPlugin):
         return True
 
     def discover_documents(self) -> Generator[Path, None, None]:
-        """Discover Outlook messages as virtual paths."""
+        """Discover Outlook messages as virtual paths.
+
+        Incremental sync tiers (mirrors the IMAP catch-up ladder):
+
+        1. Stored Graph delta state → ``messages/delta`` — only what
+           changed since the last cycle (and across restarts), including
+           ``@removed`` deletes/moves (which simply aren't yielded).
+        2. No state / delta unavailable → the regular throttled folder
+           listing below (first run or fallback).
+        """
         if self._graph is None:
             return
 
+        try:
+            message_ids = self._discover_delta()
+            if message_ids is None:
+                message_ids = self._discover_list()
+            for message_id in message_ids:
+                yield Path(f"outlook://{message_id}")
+
+        except Exception as exc:
+            logger.error("Outlook message discovery failed: %s", exc)
+
+    def _discover_delta(self) -> list[str] | None:
+        """Tier 1 — Graph delta query. ``None`` → fall back to listing."""
+        if self._state is None:
+            return None
+
+        from src.microsoft.delta import GraphDeltaPuller
+
+        puller = GraphDeltaPuller(
+            self._graph,
+            self._state,
+            key="ms_mail",
+            initial_path=f"/me/mailFolders/{self.folder}/messages/delta",
+            initial_params={
+                "$select": "id,isDeleted",
+                "$orderby": "receivedDateTime desc",
+            },
+            page_size=self.max_results,
+            max_pages=1,
+        )
+        batch = puller.fetch()
+        if batch is None:
+            return None
+        return [
+            str(item["id"])
+            for item in batch.items
+            if item.get("id") and not item.get("isDeleted")
+        ]
+
+    def _discover_list(self) -> list[str]:
+        """Tier 2 — regular folder listing (first run / fallback)."""
         params: dict = {
             "$top": self.max_results,
             "$orderby": "receivedDateTime desc",
@@ -98,70 +153,55 @@ class OutlookIngestionPlugin(DocumentPlugin):
         if self.filter_query:
             params["$filter"] = self.filter_query
 
-        try:
-            result = self._graph.get(
-                f"/me/mailFolders/{self.folder}/messages",
-                params=params,
-            )
-            if result is None:
-                return
+        result = self._graph.get(
+            f"/me/mailFolders/{self.folder}/messages",
+            params=params,
+        )
+        if result is None or not isinstance(result, dict):
+            return []
 
-            for msg in result.get("value", []):
-                msg_id = msg.get("id")
-                if msg_id:
-                    yield Path(f"outlook://{msg_id}")
-
-        except Exception as exc:
-            logger.error("Outlook message discovery failed: %s", exc)
+        ids: list[str] = []
+        for msg in result.get("value", []) or []:
+            if isinstance(msg, dict) and msg.get("id"):
+                ids.append(str(msg["id"]))
+        return ids
 
     def load_document(self, file_path: Path) -> PluginDocument:
-        """Load an Outlook message by ID and return a PluginDocument."""
-        message_id = file_path.name  # "outlook://<id>" → "<id>"
+        """Materialize the message MIME into the shared email cache, then
+        parse it via :class:`EmailPlugin` — one parser for all providers.
 
+        The returned ``file_path`` is the cache ``.eml`` (not the virtual
+        ``outlook://`` path) so document identity/dedupe is unified with
+        IMAP and Gmail mail.
+        """
+        message_id = file_path.name  # "outlook://<id>" → "<id>"
+        eml_path = self.materialize(message_id)
+
+        from src.plugins.email.plugin import EmailPlugin
+        return EmailPlugin({
+            "cache_path": str(self._cache_root),
+            "source_type": self.source_type,
+        }).load_document(eml_path)
+
+    def materialize(self, message_id: str) -> Path:
+        """Fetch the raw MIME (``/$value``) and write it to the email cache."""
         if self._graph is None:
             raise RuntimeError("Graph client not configured")
+        raw = self._graph.get_bytes(f"/me/messages/{message_id}/$value")
+        if not raw:
+            raise RuntimeError(f"Failed to fetch MIME for message {message_id}")
+        from src.ingestion.mail_cache import materialize_eml
+        return materialize_eml(
+            self._cache_root, "outlook", self.folder, message_id, raw,
+        )
 
-        msg = self._graph.get(
+    def fetch_message(self, message_id: str) -> dict | None:
+        """Fetch a full message resource (used for chat routing)."""
+        if self._graph is None:
+            return None
+        return self._graph.get(
             f"/me/messages/{message_id}",
             params={"$select": "id,subject,from,toRecipients,body,conversationId,receivedDateTime,importance,hasAttachments"},
-        )
-        if msg is None:
-            raise RuntimeError(f"Failed to fetch message {message_id}")
-
-        sender_obj = msg.get("from", {}).get("emailAddress", {})
-        sender = sender_obj.get("address", "")
-        sender_name = sender_obj.get("name", "")
-
-        to_recipients = msg.get("toRecipients", [])
-        to_str = ", ".join(
-            r.get("emailAddress", {}).get("address", "") for r in to_recipients
-        )
-
-        subject = msg.get("subject", "")
-        date_str = msg.get("receivedDateTime", "")
-        body_text = _graph_email_to_plain(msg)
-        conversation_id = msg.get("conversationId", "")
-
-        content = f"From: {sender_name} <{sender}>\nTo: {to_str}\nSubject: {subject}\nDate: {date_str}\n\n{body_text}"
-
-        return PluginDocument(
-            file_path=file_path,
-            content=content,
-            source_type=self.source_type,
-            plugin_metadata={
-                "message_id": message_id,
-                "conversation_id": conversation_id,
-                "sender": sender,
-                "sender_name": sender_name,
-                "to": to_str,
-                "subject": subject,
-                "date": date_str,
-                "importance": msg.get("importance", "normal"),
-                "has_attachments": msg.get("hasAttachments", False),
-            },
-            file_name=f"{subject or 'no-subject'}.eml",
-            file_size_bytes=len(content.encode()),
-            detected_language="en",
         )
 
     def get_sync_state(self) -> dict:

@@ -46,6 +46,11 @@ GOOGLE_SCOPES = {
     "photos": [
         "https://www.googleapis.com/auth/photoslibrary.readonly",
     ],
+    # Gmail push notifications (Phase 2): pulling from the Pub/Sub
+    # subscription reuses these OAuth creds, which need cloud-platform.
+    "pubsub": [
+        "https://www.googleapis.com/auth/cloud-platform",
+    ],
 }
 
 
@@ -281,3 +286,105 @@ class GoogleOAuthManager:
             "scopes": list(creds.scopes or []),
             "token_expiry": creds.expiry.isoformat() if creds.expiry else None,
         }
+
+
+# ---------------------------------------------------------------------------
+# CLI — python -m src.google.oauth --authenticate | --status | --revoke
+# ---------------------------------------------------------------------------
+
+def main(argv: list[str] | None = None) -> int:
+    """Command-line entry point for Google OAuth management."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="python -m src.google.oauth",
+        description="Google OAuth utilities for CoraCortex",
+    )
+    parser.add_argument(
+        "--config",
+        default="./config/app.yaml",
+        help="App config file for credentials/token paths and scopes "
+             "(default: ./config/app.yaml)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8090,
+        help="Local port for the OAuth redirect (default: 8090)",
+    )
+    actions = parser.add_mutually_exclusive_group(required=True)
+    actions.add_argument(
+        "--authenticate", action="store_true",
+        help="Run the browser consent flow and store tokens",
+    )
+    actions.add_argument(
+        "--status", action="store_true",
+        help="Print the current authentication state as JSON",
+    )
+    actions.add_argument(
+        "--revoke", action="store_true",
+        help="Revoke tokens and delete the local token file",
+    )
+    args = parser.parse_args(argv)
+
+    # Route logger output (the manager reports via logging) to the console.
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+
+    # Resolve paths/scopes from the app config when available so the CLI
+    # requests exactly what google_workspace.scopes declares (incl. "pubsub").
+    credentials_path = "config/google_credentials.json"
+    token_path = "data/google_tokens.json"
+    scopes: list[str] | None = None
+    try:
+        from src.config import AppConfig
+
+        gws = AppConfig.from_file(args.config).google_workspace
+        credentials_path = gws.credentials_path
+        token_path = gws.token_path
+        scopes = list(gws.scopes)
+    except Exception as exc:
+        print(f"Note: could not load {args.config} ({exc}); using default paths.")
+
+    manager = GoogleOAuthManager(
+        credentials_path=credentials_path,
+        token_path=token_path,
+        scopes=scopes,
+    )
+
+    if args.status:
+        status = manager.get_auth_status()
+        print(json.dumps(status, indent=2))
+        return 0 if status.get("authenticated") else 1
+
+    if args.revoke:
+        ok = manager.revoke()
+        print("Tokens revoked and local token file removed." if ok else "Revocation failed.")
+        return 0 if ok else 1
+
+    # --authenticate
+    resolved = manager._resolve_scopes()
+    if not resolved:
+        print("✗ No scopes configured — check google_workspace.scopes in your config.")
+        return 1
+    if not manager.credentials_path.exists():
+        print(
+            f"✗ Client secrets not found: {manager.credentials_path}\n"
+            "  Download the OAuth2 client JSON from Google Cloud Console."
+        )
+        return 1
+
+    print(f"Starting Google OAuth flow on port {args.port} — your browser will open.")
+    print(f"Requested scopes ({len(resolved)}):")
+    for scope in resolved:
+        print(f"  - {scope}")
+    print("Waiting for consent… (press Ctrl+C to abort)")
+
+    if manager.authenticate(port=args.port):
+        print(f"✓ Authenticated — token stored at {manager.token_path}")
+        return 0
+    print("✗ Authentication failed — see errors above.")
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

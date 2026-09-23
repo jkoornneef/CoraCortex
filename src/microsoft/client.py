@@ -142,6 +142,55 @@ class MicrosoftGraphClient:
         """DELETE request."""
         return self._request("DELETE", path, **kwargs)
 
+    def get_bytes(
+        self,
+        path: str,
+        *,
+        accept: str = "application/octet-stream",
+        timeout: int = 60,
+    ) -> bytes | None:
+        """GET a non-JSON resource (e.g. message MIME via ``/$value``).
+
+        Returns raw response bytes, or ``None`` on error.  Mirrors
+        ``_request``'s 429 backoff and one-shot 401 refresh.
+        """
+        token = self._oauth.get_access_token()
+        if not token:
+            logger.error("No valid Microsoft access token available.")
+            return None
+
+        url = f"{self._base_url}{path}"
+        headers = {"Authorization": f"Bearer {token}", "Accept": accept}
+
+        for attempt in range(3):
+            try:
+                resp = self._session.get(url, headers=headers, timeout=timeout)
+                if resp.status_code == 429:
+                    retry_after = int(resp.headers.get("Retry-After", 5))
+                    logger.warning("Graph API rate limited. Retrying in %ds", retry_after)
+                    time.sleep(retry_after)
+                    continue
+                if resp.status_code == 401 and attempt == 0:
+                    new_token = self._oauth.get_access_token()
+                    if new_token:
+                        headers["Authorization"] = f"Bearer {new_token}"
+                        continue
+                    return None
+                if resp.status_code >= 400:
+                    logger.error(
+                        "Graph bytes GET %s → %d", path, resp.status_code
+                    )
+                    return None
+                return resp.content
+            except requests.exceptions.Timeout:
+                logger.warning("Graph bytes request timed out (attempt %d)", attempt + 1)
+            except requests.exceptions.ConnectionError as exc:
+                logger.warning("Graph bytes connection error: %s", exc)
+            except Exception as exc:
+                logger.error("Graph bytes request failed: %s", exc)
+                return None
+        return None
+
     # -- pagination helper --------------------------------------------------
 
     def get_all_pages(
@@ -175,15 +224,10 @@ class MicrosoftGraphClient:
             if not next_link:
                 break
 
-            # nextLink is a full URL — extract the path portion
-            if next_link.startswith("http"):
-                from urllib.parse import urlparse
-                parsed = urlparse(next_link)
-                current_path = parsed.path
-                if parsed.query:
-                    current_path += f"?{parsed.query}"
-            else:
-                current_path = next_link
+            # nextLink is a full URL — convert to a base-relative path
+            # (strip origin + /v1.0 segment; base_url is re-prepended).
+            from src.microsoft.delta import _to_path
+            current_path = _to_path(next_link)
 
         return all_items
 

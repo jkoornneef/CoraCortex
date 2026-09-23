@@ -94,10 +94,14 @@ class OutlookTasksSync:
         client: MicrosoftGraphClient,
         store: TodoStore,
         task_list_id: str | None = None,
+        state: Any = None,
     ) -> None:
         self._graph = client
         self._store = store
         self._task_list_id: str | None = task_list_id
+        # Optional SyncStateStore — persisted tasks deltaLink for Phase 1
+        # catch-up (None = lastModified-window pull fallback, e.g. tests).
+        self._state = state
 
     def _resolve_default_list_id(self) -> str:
         """Get the default task list ID if not configured."""
@@ -121,6 +125,12 @@ class OutlookTasksSync:
     def pull(self, last_modified: str | None = None) -> dict[str, int]:
         """Fetch tasks from Microsoft To-Do and upsert into local store.
 
+        Phase 1 (catch-up / cheap polling) tiers:
+
+        1. Stored ``tasks/delta`` link → only tasks changed since the last
+           cycle, including ``@removed`` deletions.
+        2. No state / delta unavailable → lastModified-window pull below.
+
         Parameters
         ----------
         last_modified:
@@ -133,14 +143,24 @@ class OutlookTasksSync:
         stats = {"added": 0, "updated": 0, "deleted": 0, "errors": 0}
 
         try:
-            params: dict = {
-                "$top": 100,
-                "$select": "id,title,isCompleted,dueDateTime,completedDateTime,body,createdDateTime,lastModifiedDateTime,importance",
-            }
-            if last_modified:
-                params["$filter"] = f"lastModifiedDateTime ge {last_modified}"
+            tasks, removed_ids = self._fetch_tasks(last_modified)
 
-            tasks = self._graph.get_all_pages(self._list_path(), params=params)
+            # Apply deletions first so an item both changed and removed in
+            # one round ends up removed.
+            for graph_id in removed_ids:
+                try:
+                    existing = self._store.find_by_external_id(
+                        graph_id, EXTERNAL_SOURCE
+                    )
+                    if existing:
+                        self._store.delete(existing.todo_id)
+                        stats["deleted"] += 1
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to apply removal of MS To-Do task %s: %s",
+                        graph_id, exc,
+                    )
+                    stats["errors"] += 1
 
             for graph_task in tasks:
                 graph_id = graph_task.get("id")
@@ -194,6 +214,37 @@ class OutlookTasksSync:
             stats["added"], stats["updated"], stats["deleted"], stats["errors"],
         )
         return stats
+
+    def _fetch_tasks(
+        self, last_modified: str | None = None
+    ) -> tuple[list[dict], list[str]]:
+        """Tier 1: Graph tasks delta.  Tier 2: lastModified-window pull."""
+        select = (
+            "id,title,isCompleted,dueDateTime,completedDateTime,body,"
+            "createdDateTime,lastModifiedDateTime,importance"
+        )
+
+        if self._state is not None:
+            from src.microsoft.delta import GraphDeltaPuller
+
+            batch = GraphDeltaPuller(
+                self._graph,
+                self._state,
+                key="ms_tasks",
+                initial_path=f"{self._list_path()}/delta",
+                initial_params={"$select": select},
+                page_size=100,
+                max_pages=5,
+            ).fetch()
+            if batch is not None:
+                return batch.items, batch.removed
+
+        params: dict = {"$top": 100, "$select": select}
+        if last_modified:
+            params["$filter"] = f"lastModifiedDateTime ge {last_modified}"
+
+        tasks = self._graph.get_all_pages(self._list_path(), params=params)
+        return tasks, []
 
     # -- push (Local → Graph) -----------------------------------------------
 
