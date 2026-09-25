@@ -1697,6 +1697,8 @@ class PersonalAssistant:
                 reply = self._orchestrator_llm_call(
                     prompt, system=_MEMORY_REVIEW_SYSTEM, allow_shutdown=allow_shutdown
                 )
+                print(f"Memory sync for conversation {conversation_id} with last message ID {last_message_id}")
+                print(f"Memory sync reply for conversation {conversation_id}: {reply}")
                 if self.memory_store.apply_llm_reply(reply):
                     updated.append(conversation_id)
                 # Mark synced only on a successful call — a transient LLM

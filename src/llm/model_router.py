@@ -19,7 +19,7 @@ class RoutedModel:
     provider_configs: tuple = ()  # serialized dict of provider configs
     resource_lock: object = None  # injected ResourceLock instance
 
-    def generate(self, prompt: str) -> str:
+    def generate(self, prompt: str, system: str | None = None) -> str:
         from src.llm.llmrequest import ChatAgent
 
         configs = self.provider_configs[0] if self.provider_configs else None
@@ -35,7 +35,7 @@ class RoutedModel:
                     model=self.model,
                     provider_configs=configs,
                 )
-                response, _ = agent.run(prompt)
+                response, _ = agent.run(prompt, system=system)
                 return response
             finally:
                 lock.release(task_id=f"model:{self.provider}/{self.model}")
@@ -45,7 +45,7 @@ class RoutedModel:
                 model=self.model,
                 provider_configs=configs,
             )
-            response, _ = agent.run(prompt)
+            response, _ = agent.run(prompt, system=system)
             return response
 
     def generate_with_tools(
