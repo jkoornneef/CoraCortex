@@ -45,34 +45,40 @@ class ResponseGenerator:
                  search_type: str, history: list[dict[str, str]] | None = None,
                  execution_plan: ExecutionPlan | None = None,
                  web_results: Optional[List] = None,
-                 suggest_web_search: bool = False) -> str:
+                 suggest_web_search: bool = False,
+                 memory_context: str | None = None) -> str:
         """
         Route query based on search_type.
         Use STANDARD or SIMPLE model to reason over results.
         """
         
         if search_type == "web_search":
-            return self._handle_web_search(query, web_results, history, execution_plan)
+            return self._handle_web_search(query, web_results, history, execution_plan, memory_context)
         
         elif search_type == "document_search":
-            answer = self._handle_document_search(query, search_results, history, execution_plan)
+            answer = self._handle_document_search(query, search_results, history, execution_plan, memory_context)
             # RAG-first: offer web search when personal results are light
             if suggest_web_search and len(search_results) < 2:
                 answer += "\n\n*I can also search the web for more information if you'd like.*"
             return answer
         
         elif search_type == "hybrid":
-            return self._handle_hybrid_search(query, search_results, web_results=web_results, history=history, execution_plan=execution_plan)
+            return self._handle_hybrid_search(query, search_results, web_results=web_results, history=history, execution_plan=execution_plan, memory_context=memory_context)
 
         elif search_type == "none":
-            return self._handle_statement(query, history, execution_plan)
+            return self._handle_statement(query, history, execution_plan, memory_context)
 
         # Fallback — unknown search type
-        return self._handle_document_search(query, search_results, history, execution_plan)
-    
+        return self._handle_document_search(query, search_results, history, execution_plan, memory_context)
+
+    @staticmethod
+    def _format_memory(memory_context: str | None) -> str:
+        return memory_context.strip() if memory_context and memory_context.strip() else "(none)"
+
     def _handle_statement(self, query: str,
                            history: list[dict[str, str]] | None = None,
-                           execution_plan: ExecutionPlan | None = None) -> str:
+                           execution_plan: ExecutionPlan | None = None,
+                           memory_context: str | None = None) -> str:
         """Handle personal statements — acknowledge and remember.
 
         Used when the user shares a preference or personal fact
@@ -82,8 +88,12 @@ class ResponseGenerator:
         """
         llm = self._synthesis_model(execution_plan)
         conversation = self._format_history(history)
+        memory = self._format_memory(memory_context)
 
         prompt = f"""
+        Known memory:
+        {memory}
+
         The user just told you a personal fact or preference.
         Acknowledge it warmly and naturally in ONE short sentence.
         Do NOT search for anything. Do NOT say you will remember it.
@@ -100,7 +110,8 @@ class ResponseGenerator:
 
     def _handle_document_search(self, query: str, search_results: list,
                                 history: list[dict[str, str]] | None = None,
-                                execution_plan: ExecutionPlan | None = None) -> str:
+                                execution_plan: ExecutionPlan | None = None,
+                                memory_context: str | None = None) -> str:
         """
         Given search results from personal docs + skill results,
         use LLM to extract the answer.
@@ -136,11 +147,15 @@ class ResponseGenerator:
         
         context = self._format_context(doc_results) if doc_results else ""
         conversation = self._format_history(history)
+        memory = self._format_memory(memory_context)
         
         if skill_block and not context:
             # Pure action — no documents to cite
             prompt = f"""
             User Query: "{query}"
+
+            Known memory:
+            {memory}
 
             Recent conversation:
             {conversation}
@@ -151,6 +166,9 @@ class ResponseGenerator:
             # Action + document context
             prompt = f"""
             User Query: "{query}"
+
+            Known memory:
+            {memory}
 
             Recent conversation:
             {conversation}
@@ -164,6 +182,9 @@ class ResponseGenerator:
             # Pure document query — no actions
             prompt = f"""
             User Query: "{query}"
+
+            Known memory:
+            {memory}
 
             Recent conversation:
             {conversation}
@@ -187,7 +208,8 @@ class ResponseGenerator:
                               doc_results: list, 
                               web_results: Optional[List] = None,
                               history: list[dict[str, str]] | None = None,
-                              execution_plan: ExecutionPlan | None = None) -> str:
+                              execution_plan: ExecutionPlan | None = None,
+                              memory_context: str | None = None) -> str:
         """Handle queries needing both personal + web data"""
         
         llm = self._synthesis_model(execution_plan)
@@ -195,9 +217,13 @@ class ResponseGenerator:
         doc_context = self._format_context(doc_results)
         web_context = self._format_web_context(web_results) if web_results else "(no web results)"
         conversation = self._format_history(history)
+        memory = self._format_memory(memory_context)
         
         prompt = f"""
         User Query: "{query}"
+
+        Known memory:
+        {memory}
 
         Recent conversation:
         {conversation}
@@ -231,7 +257,8 @@ class ResponseGenerator:
     def _handle_web_search(self, query: str,
                            web_results: Optional[List] = None,
                            history: list[dict[str, str]] | None = None,
-                           execution_plan: ExecutionPlan | None = None) -> str:
+                           execution_plan: ExecutionPlan | None = None,
+                           memory_context: str | None = None) -> str:
         """Handle queries that need web search results."""
         
         if not web_results:
@@ -240,9 +267,13 @@ class ResponseGenerator:
         llm = self._synthesis_model(execution_plan)
         web_context = self._format_web_context(web_results)
         conversation = self._format_history(history)
+        memory = self._format_memory(memory_context)
         
         prompt = f"""
         User Query: "{query}"
+
+        Known memory:
+        {memory}
 
         Recent conversation:
         {conversation}
@@ -476,6 +507,7 @@ class ResponseGenerator:
         handlers: dict[str, Callable[[dict], Any]],
         history: list[dict[str, str]] | None = None,
         execution_plan: ExecutionPlan | None = None,
+        memory_context: str | None = None,
     ) -> str:
         """Synthesize a response that can invoke skill tools.
 
@@ -513,6 +545,7 @@ class ResponseGenerator:
         llm = self.model_router._model(tools_route)
         context = self._format_context(search_results)
         conversation = self._format_history(history)
+        memory = self._format_memory(memory_context)
         tool_list = "\n".join(
             f"- {s.name}: {s.description}" for s in skill_schemas
         )
@@ -544,6 +577,7 @@ class ResponseGenerator:
 
         prompt = (
             f"User Query: \"{query}\"\n\n"
+            f"Known memory:\n{memory}\n\n"
             f"Recent conversation:\n{conversation}\n"
             f"{evidence_block}\n"
             "Answer the user's query. Use tools as needed.\n"

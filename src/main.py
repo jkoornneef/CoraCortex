@@ -24,7 +24,7 @@ from src.channels.email_idle import EmailIdleService
 from src.mail.operations import EmailOperations
 from src.conversation import ConversationService, ConversationStore
 from src.scheduler import TaskScheduler
-from src.tasks import TaskStore
+from src.tasks import TaskDefinition, TaskStore
 from src.wiki import WikiStore
 from src.knowledge_sources import KnowledgeSourceStore
 from src.plugins.skills.web_search import WebSearchSkill
@@ -34,6 +34,7 @@ from src.plugins.skills.todo_ops import TodoOpsSkill
 from src.stores.todo_store import TodoStore
 from src.stores.calendar_store import CalendarStore
 from src.stores.goal_store import GoalStore
+from src.stores.memory_store import MemoryStore
 from src.ingestion.conversion import register_defaults as register_conversions
 from src.llm.resource_lock import ResourceLock, ResourceLockConfig
 from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
@@ -42,6 +43,42 @@ from src.plugins.registry import PluginRegistry
 import chromadb
 
 logger = logging.getLogger(__name__)
+
+# System framing + "what should be saved" question sent to the LLM during
+# the periodic/shutdown memory review (ported from the memtest.py POC).
+_MEMORY_REVIEW_SYSTEM = (
+    "You maintain two kinds of memory about the person you assist: structured "
+    "memory (known facts as JSON) and freeform memory (notes as Markdown). "
+    "Both describe the user, not a third party.\n"
+    "STRICT RULE — only store a fact when the user personally offered it about "
+    "themselves, anchored by first-person language (I, me, my, mine) or by the "
+    "user clearly acknowledging they were the one addressed, e.g. "
+    "\"My boss said 'Jim, fix the bug', so I did\" stores name: Jim because the "
+    "user was Jim. But \"My boss said 'Fred, fix the bug'\" stores nothing — "
+    "there is no reference to I/me tying Fred to the user.\n"
+    "Never store a fact merely because a name or address appears in the "
+    "transcript: quoted third parties, email addresses, sender headers, "
+    "signatures, and URLs are never the user's name. If unsure whether "
+    "something is about the user, omit it — forgetting is cheap, a wrong "
+    "memory persists."
+)
+_MEMORY_REVIEW_QUESTION = (
+    "Based on this conversation, what should be added or updated in memory?\n\n"
+    "Apply the strict first-person rule from your instructions. Examples:\n"
+    "- \"People call me Jim\" → name: Jim\n"
+    "- \"My boss said 'Jim, fix the bug', so I did\" → name: Jim\n"
+    "- \"My boss said 'Fred, fix the bug'\" → store nothing about Fred\n"
+    "- An email address or URL seen in the transcript is never the user's name\n"
+    "Only include a structured key when it is NEW or the user explicitly "
+    "corrected it — omitted keys keep their current value.\n\n"
+    "Reply with EXACTLY two parts, in this order, and nothing else:\n"
+    "1. A ```json fenced code block with ONLY the structured memory keys "
+    "that are new or changed (e.g. name, birthday, family members, "
+    "preferences). Omit keys that haven't changed.\n"
+    "2. A line containing only `---`\n"
+    "3. The full updated freeform memory as Markdown notes (anything worth "
+    "remembering that doesn't fit the structured fields).\n"
+)
 
 # -- Timezone helpers for the UI -------------------------------------------
 
@@ -193,6 +230,17 @@ class PersonalAssistant:
         self.conversation_store = ConversationStore(config.conversation_db_path)
         self.conversation_service = ConversationService(self.conversation_store, self._answer)
         self.conversation_service.set_resource_lock(self.llm_lock)
+
+        # Shared structured (memory.json) + freeform (memory.md) memory —
+        # code reads/writes keys directly (e.g. a "Logged in: {name}" banner);
+        # the LLM merges in new/updated keys during the periodic review in
+        # _run_memory_sync_task, so it never has to reproduce the whole file.
+        self.memory_store = MemoryStore(
+            config.data_root / "memory.json",
+            config.data_root / "memory.md",
+        )
+        self.memory_store.set("agent_name", config.dual_email.assistant_name)
+
         self.web_chat = WebChatAdapter(self.conversation_service, profile_id="owner",
                                         resource_lock=self.llm_lock)
         self.registry.register_channel("web", self.web_chat)
@@ -260,6 +308,9 @@ class PersonalAssistant:
         
         self.task_store = TaskStore(config.task_root)
         self.task_store.register_handler("rescan-directory", self._run_rescan_task)
+        self.task_store.register_handler("memory-sync", self._run_memory_sync_task)
+        if config.memory.enabled:
+            self._ensure_memory_sync_task()
         self.task_scheduler = TaskScheduler(self.task_store)
 
         # Web search skill (multi-provider failover)
@@ -1158,6 +1209,7 @@ class PersonalAssistant:
                 search_type="none",
                 history=history or [],
                 execution_plan=exec_plan,
+                memory_context=self.memory_store.context_block(),
             )
             # Persist the personal fact to wiki under "preferences" page type
             try:
@@ -1264,6 +1316,7 @@ class PersonalAssistant:
                 execution_plan=exec_plan,
                 web_results=web_results,
                 suggest_web_search=action_plan.suggest_web_search,
+                memory_context=self.memory_store.context_block(),
             )
         else:
             # Standard synthesis (no tool calls)
@@ -1284,6 +1337,7 @@ class PersonalAssistant:
                 execution_plan=exec_plan,
                 web_results=web_results,
                 suggest_web_search=action_plan.suggest_web_search,
+                memory_context=self.memory_store.context_block(),
             )
 
         self.last_grounded_interaction = {
@@ -1320,14 +1374,15 @@ class PersonalAssistant:
 
         return response
 
-    def _orchestrator_llm_call(self, prompt: str, system: str = "") -> str:
+    def _orchestrator_llm_call(self, prompt: str, system: str = "", *, allow_shutdown: bool = False) -> str:
         """LLM call helper for orchestrators.
 
         Uses the analysis route (fast/cheap) for extraction and follow-up
         generation.  Orchestrators call this instead of touching the model
-        router directly.
+        router directly.  ``allow_shutdown=True`` lets the final memory
+        review at shutdown make its call even after the flag is raised.
         """
-        if is_shutdown_requested():
+        if is_shutdown_requested() and not allow_shutdown:
             # Abort multi-step orchestrator workflows at their next LLM
             # boundary instead of starting another model call.
             raise RuntimeError("Shutdown requested — aborting orchestrator LLM call")
@@ -1507,6 +1562,16 @@ class PersonalAssistant:
         if self._closed:
             return
         self._closed = True
+        # Best-effort final memory review. The signal handler raises the
+        # shutdown flag before close() runs, so this sync must explicitly
+        # bypass it (allow_shutdown=True). Configurable via
+        # memory.sync_on_shutdown (app.yaml) for users who find the extra
+        # LLM call too slow at shutdown.
+        if self.config.memory.enabled and self.config.memory.sync_on_shutdown:
+            try:
+                self._run_memory_sync_task({}, allow_shutdown=True)
+            except Exception as exc:
+                logger.warning("Memory sync at shutdown failed: %s", exc)
         # Cover non-signal exit paths (KeyboardInterrupt, normal return):
         # background jobs must stop at the current file boundary or the
         # scheduler's wait=True below would block on a full sync cycle.
@@ -1572,6 +1637,75 @@ class PersonalAssistant:
         directory = Path(parameters["directory"])
         source_type = parameters.get("source_type", "local")
         return self.doc_processor.sync_directory(directory, source_type)
+
+    def _ensure_memory_sync_task(self) -> None:
+        """Write/refresh the memory-sync task definition from current config."""
+        interval = max(1, self.config.memory.sync_interval_minutes)
+        try:
+            self.task_store.write_task(TaskDefinition(
+                task_id="memory-sync",
+                title="Memory Sync",
+                handler="memory-sync",
+                parameters={},
+                schedule=f"*/{interval} * * * *",
+                enabled=True,
+                description="Review stale conversations and merge any new "
+                            "memory.json/memory.md updates the LLM finds.",
+            ))
+        except Exception as exc:
+            logger.warning("Failed to write memory-sync task: %s", exc)
+
+    def _run_memory_sync_task(self, parameters: dict, *, allow_shutdown: bool = False) -> dict:
+        """Review conversations idle past the sync interval and merge memory updates.
+
+        Called both by the scheduler (every ``sync_interval_minutes``) and,
+        optionally, once at shutdown (see ``close()``). Runs sequentially so
+        each conversation's LLM call sees the previous one's already-merged
+        memory (MemoryStore always reads fresh from disk).
+        """
+        from datetime import datetime, timedelta, timezone
+
+        interval = max(1, self.config.memory.sync_interval_minutes)
+        cutoff = datetime.now(timezone.utc) - timedelta(minutes=interval)
+        stale = self.conversation_store.list_conversations_older_than(cutoff)
+
+        processed: list[str] = []
+        updated: list[str] = []
+        skipped: list[str] = []
+
+        for conversation in stale:
+            conversation_id = conversation.conversation_id
+            messages = self.conversation_store.list_messages(conversation_id, limit=30)
+            if not messages:
+                skipped.append(conversation_id)
+                continue
+
+            last_message_id = messages[-1].message_id
+            watermark = self.sync_state.get(f"memory_sync:{conversation_id}")
+            if watermark is not None and int(watermark) >= last_message_id:
+                skipped.append(conversation_id)
+                continue
+
+            processed.append(conversation_id)
+            transcript = "\n".join(f"{m.role}: {m.content}" for m in messages)
+            prompt = (
+                f"{self.memory_store.context_block()}\n\n"
+                f"Conversation transcript:\n{transcript}\n\n"
+                f"{_MEMORY_REVIEW_QUESTION}"
+            )
+            try:
+                reply = self._orchestrator_llm_call(
+                    prompt, system=_MEMORY_REVIEW_SYSTEM, allow_shutdown=allow_shutdown
+                )
+                if self.memory_store.apply_llm_reply(reply):
+                    updated.append(conversation_id)
+                # Mark synced only on a successful call — a transient LLM
+                # failure should be retried next tick, not silently skipped.
+                self.sync_state.set(f"memory_sync:{conversation_id}", last_message_id)
+            except Exception as exc:
+                logger.warning("Memory sync failed for %s: %s", conversation_id, exc)
+
+        return {"processed": processed, "updated": updated, "skipped": skipped}
     
     def process_kb_directory(self, directory: str, source_type: str):
         """Process a directory of documents"""

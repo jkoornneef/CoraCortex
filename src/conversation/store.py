@@ -17,6 +17,16 @@ class Message:
     created_at: str
 
 
+@dataclass(frozen=True)
+class ConversationRecord:
+    conversation_id: str
+    profile_id: str
+    channel: str
+    channel_conversation_id: str
+    created_at: str
+    updated_at: str
+
+
 class ConversationStore:
     """SQLite persistence for one user's conversations and channel messages."""
 
@@ -139,12 +149,38 @@ class ConversationStore:
         ).fetchone()
         return self._message(row)
 
-    def list_messages(self, conversation_id: str) -> list[Message]:
-        rows = self.conn.execute(
-            "SELECT * FROM messages WHERE conversation_id = ? ORDER BY message_id",
-            (conversation_id,),
-        ).fetchall()
+    def list_messages(self, conversation_id: str, limit: int | None = None) -> list[Message]:
+        if limit is None:
+            rows = self.conn.execute(
+                "SELECT * FROM messages WHERE conversation_id = ? ORDER BY message_id",
+                (conversation_id,),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM messages WHERE conversation_id = ? "
+                "ORDER BY message_id DESC LIMIT ?",
+                (conversation_id, limit),
+            ).fetchall()
+            rows = list(reversed(rows))
         return [self._message(row) for row in rows]
+
+    def list_conversations_older_than(self, cutoff: datetime) -> list[ConversationRecord]:
+        """Conversations whose last message is older than *cutoff* (stale chats)."""
+        rows = self.conn.execute(
+            "SELECT * FROM conversations WHERE updated_at < ? ORDER BY updated_at",
+            (cutoff.isoformat(),),
+        ).fetchall()
+        return [
+            ConversationRecord(
+                conversation_id=row["conversation_id"],
+                profile_id=row["profile_id"],
+                channel=row["channel"],
+                channel_conversation_id=row["channel_conversation_id"],
+                created_at=row["created_at"],
+                updated_at=row["updated_at"],
+            )
+            for row in rows
+        ]
 
     @staticmethod
     def _message(row: sqlite3.Row) -> Message:

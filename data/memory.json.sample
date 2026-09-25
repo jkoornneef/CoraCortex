@@ -1,0 +1,10 @@
+{
+  "agent_name": "Cora",
+  "user_name": "Joe",
+  "user_DOB": "02/14/1979",
+  "user_pronouns": "he/him",
+  "user_marital_status": "married",
+  "user_significant_other": {"name":"Mary", "nickname": "love", "DOB":"04/23/1980"},
+  "user_children": [{"name":"Jack", "nickname": "", "pronouns":"he/him", "DOB":""},{"name":"Jillian", "nickname": "Jill", "pronouns":"", "DOB":"06/07/2010"}],
+  "user_pet": [{"name":"Spot", "type":"dog"},{"name":"Poly", "type":"parrot"},{"name":"Esther", "type":"parrot"}]
+}

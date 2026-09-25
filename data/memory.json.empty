@@ -1,0 +1,10 @@
+{
+  "agent_name": "Cora",
+  "user_name": "",
+  "user_DOB": "",
+  "user_pronouns": "",
+  "user_marital_status": "",
+  "user_significant_other": {"name":"", "nickname": "", "DOB":""},
+  "user_children": [{"name":"", "nickname": "", "pronouns":"", "DOB":""}],
+  "user_pet": [{"name":"", "type":""}]
+}

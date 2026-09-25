@@ -83,6 +83,32 @@ class WikiAutoPromoteConfig:
 
 
 @dataclass
+class MemoryConfig:
+    """Configuration for the shared structured/freeform memory store.
+
+    ``memory.json``/``memory.md`` are a shared, code-defined store — code
+    reads/writes keys directly at any time; the LLM merges in new/updated
+    keys during the periodic staleness review.
+
+    Parameters
+    ----------
+    enabled:
+        Master switch. When False, no memory context is injected and no
+        sync task runs.
+    sync_interval_minutes:
+        How long a conversation must be idle before it's eligible for an
+        LLM memory review. Also drives the scheduled task's cron cadence.
+    sync_on_shutdown:
+        Run one best-effort synchronous memory review at shutdown.
+        Disable to trade a small chance of losing the last few minutes of
+        memory updates for a faster shutdown.
+    """
+    enabled: bool = True
+    sync_interval_minutes: int = 5
+    sync_on_shutdown: bool = True
+
+
+@dataclass
 class ResourceLockConfig:
     """Configuration for a resource lock (LLM, OCR, TTS, etc.).
 
@@ -419,6 +445,7 @@ class AppConfig:
     plugin_defaults: dict[str, PluginGlobalConfig] = None
     providers: dict[str, LLMProviderConfig] = None
     wiki_auto_promote: WikiAutoPromoteConfig = None
+    memory: MemoryConfig = None
     resource_lock: ResourceLockConfig = None
     photo_plugin: PhotoPluginConfig = None
     google_workspace: GoogleWorkspaceConfig = None
@@ -455,6 +482,8 @@ class AppConfig:
             self.providers = _default_providers()
         if self.wiki_auto_promote is None:
             self.wiki_auto_promote = WikiAutoPromoteConfig()
+        if self.memory is None:
+            self.memory = MemoryConfig()
         if self.resource_lock is None:
             self.resource_lock = ResourceLockConfig()
         if self.photo_plugin is None:
@@ -519,6 +548,7 @@ class AppConfig:
         providers_data = data.get("providers", {})
         wiki_data = data.get("wiki", {})
         wiki_promote_data = wiki_data.get("auto_promote", {}) if wiki_data else {}
+        memory_data = data.get("memory", {})
         resource_lock_data = data.get("resource_lock", {})
         photo_data = data.get("photo_plugin", {})
         gws_data = data.get("google_workspace", {})
@@ -651,6 +681,14 @@ class AppConfig:
                 min_confidence=float(wiki_promote_data.get("min_confidence", 0.7)),
                 page_types=wiki_promote_data.get("page_types", []),
                 tags=wiki_promote_data.get("tags", []),
+            ),
+            memory=MemoryConfig(
+                enabled=bool(memory_data.get("enabled", True)),
+                sync_interval_minutes=int(memory_data.get("sync_interval_minutes", 5)),
+                sync_on_shutdown=_env_bool(
+                    "CORA_MEMORY_SYNC_ON_SHUTDOWN",
+                    bool(memory_data.get("sync_on_shutdown", True)),
+                ),
             ),
             resource_lock=ResourceLockConfig(
                 enabled=_env_bool(

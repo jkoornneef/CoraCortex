@@ -379,6 +379,18 @@ wiki:
     page_types: []                 # empty = all types; e.g. ["travel", "reference"]
     tags: []                       # empty = all tags; e.g. ["important", "verified"]
 
+# ── Memory ───────────────────────────────────────────────────────────────
+# Shared structured (memory.json) + freeform (memory.md) memory. Code can
+# read/write memory.json keys directly at any time; the LLM only merges in
+# new/updated keys during the periodic staleness review.
+memory:
+  enabled: true                   # master switch
+  sync_interval_minutes: 5        # idle threshold before a conversation is reviewed
+  sync_on_shutdown: true          # also via CORA_MEMORY_SYNC_ON_SHUTDOWN — one
+                                   # best-effort LLM review at shutdown; disable for
+                                   # a faster shutdown at the cost of a small delta
+                                   # of unsynced memory
+
 # ── Resource Lock ────────────────────────────────────────────────────────
 # Serialises access to scarce single-instance resources (LLM, OCR, TTS).
 # When the user is chatting, background tasks pause and resume after idle.
