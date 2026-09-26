@@ -9,6 +9,7 @@ from src.config import AppConfig
 from src.llm.model_router import ModelRouter
 from src.database.schema import DocumentDB
 from src.ingestion.chunking import chunk_text, chunk_email_thread
+from src.ingestion.email_utils import is_email_too_old, parse_email_date, peek_email_date
 from src.plugins.base import PluginDocument, PluginSkip, DocumentPlugin
 from src.core.shutdown import is_shutdown_requested
 
@@ -58,6 +59,49 @@ def classify_file_type(file_path: Path, mime_type: str | None = None) -> str:
         return file_type
     return _MIME_TO_TYPE.get((mime_type or "").lower(), "other")
 
+
+def _file_mtime(path: Path) -> datetime | None:
+    """Naive mtime of *path*, or ``None`` when the file is gone."""
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime)
+    except OSError:
+        return None
+
+
+def _email_age_exceeded(
+    date_str: str | None,
+    path: Path,
+    max_age_days: int,
+    now: datetime,
+) -> bool:
+    """Age decision for one email: Date header, falling back to file mtime.
+
+    Fail-open: when there is no usable date (header unparseable *and*
+    file gone) the message is kept.
+    """
+    when = parse_email_date(date_str) if date_str else None
+    if when is None:
+        when = _file_mtime(path)
+    if when is None:
+        return False
+    return is_email_too_old(when, max_age_days, now=now)
+
+
+def _is_under(path: Path, roots: list[Path]) -> bool:
+    """True when *path* lives inside any of *roots*."""
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    for root in roots:
+        try:
+            if resolved.is_relative_to(root.resolve()):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 class GenericDocumentProcessor:
     """
     Process ANY document type uniformly:
@@ -97,7 +141,8 @@ class GenericDocumentProcessor:
 
         Unchanged documents (same content hash, vector chunks present)
         are skipped, so repeat cycles are cheap no-ops.  Returns counts
-        keyed by ``new`` / ``changed`` / ``unchanged``.
+        keyed by ``new`` / ``changed`` / ``unchanged`` / ``skipped``
+        (``skipped`` = explicit skips such as the email age gate).
 
         When the global shutdown flag is raised (SIGINT/SIGTERM), the
         sweep finishes the file it is on and stops; deferred documents
@@ -110,7 +155,7 @@ class GenericDocumentProcessor:
         if plugin is None:
             raise ValueError(f"Plugin not found: {plugin_id}")
 
-        counts: dict[str, int] = {"new": 0, "changed": 0, "unchanged": 0}
+        counts: dict[str, int] = {"new": 0, "changed": 0, "unchanged": 0, "skipped": 0}
         for file_path in plugin.discover_documents():
             if is_shutdown_requested():
                 logger.info(
@@ -136,10 +181,16 @@ class GenericDocumentProcessor:
         plugin_document = plugin.load_document(file_path)
         # Explicit reprocess always rewrites — even when the hash is
         # unchanged (e.g. chunking config changed since the last index).
-        self._process_plugin_document(
+        status = self._process_plugin_document(
             plugin_document, plugin_id, force_refresh=True
         )
-        logger.info("Reprocessed %s from plugin %s", file_path.name, plugin_id)
+        if status == "skipped":
+            logger.info(
+                "Not reprocessing %s — older than email.maximum_age_days=%d",
+                file_path.name, self.config.email_max_age_days,
+            )
+        else:
+            logger.info("Reprocessed %s from plugin %s", file_path.name, plugin_id)
     
     def process_directory(
         self,
@@ -223,6 +274,14 @@ class GenericDocumentProcessor:
 
     def _process_generic(self, file_path: Path, source_type: str, force_refresh: bool, source_dir: str = "") -> str:
         """Generic text extraction — fallback when no plugin handles the file."""
+        # Email age gate for directory-synced .eml/.msg files (headers only)
+        if classify_file_type(file_path) == "email" and self._is_email_file_too_old(file_path):
+            logger.info(
+                "Skipping %s — older than email.maximum_age_days=%d",
+                file_path.name, self.config.email_max_age_days,
+            )
+            return "skipped"
+
         # 1. Extract text based on file type
         raw_text = self._extract_text(file_path)
         # context.md/context.txt are small metadata files — always index them
@@ -290,6 +349,17 @@ class GenericDocumentProcessor:
         re-embedding the whole corpus every cycle.  ``force_refresh``
         bypasses the check for explicit reprocess requests.
         """
+        # ── Email age gate (app.yaml: email.maximum_age_days) ───────────
+        # Individual-message ingest: after MIME parse, before hashing,
+        # chunking and embedding.  Every provider converges here — the
+        # IMAP cache, Gmail and Outlook all produce .eml documents.
+        if self._is_email_too_old(plugin_document):
+            logger.info(
+                "Skipping %s — older than email.maximum_age_days=%d",
+                plugin_document.file_name, self.config.email_max_age_days,
+            )
+            return "skipped"
+
         file_hash = hashlib.md5(plugin_document.content.encode()).hexdigest()
         doc_metadata = {
             "file_path": str(plugin_document.file_path),
@@ -322,6 +392,38 @@ class GenericDocumentProcessor:
             plugin_metadata=plugin_document.plugin_metadata,
         )
         return "changed" if existing else "new"
+
+    def _is_email_too_old(self, plugin_document: PluginDocument) -> bool:
+        """True when an email document exceeds ``email.maximum_age_days``.
+
+        Non-email documents and messages with a missing or unparseable
+        Date header are never treated as too old (fail open: ingest
+        rather than silently drop).
+        """
+        max_age = getattr(self.config, "email_max_age_days", 0) or 0
+        if max_age <= 0:
+            return False
+        is_email = (
+            classify_file_type(plugin_document.file_path) == "email"
+            or plugin_document.source_type
+            in ("email", "gmail", "outlook", "outlook_mail")
+        )
+        if not is_email:
+            return False
+        return is_email_too_old(
+            plugin_document.plugin_metadata.get("date", ""), max_age
+        )
+
+    def _is_email_file_too_old(self, file_path: Path) -> bool:
+        """Age gate for directory-synced ``.eml``/``.msg`` files.
+
+        Reads only the Date header — no full MIME walk for files that
+        are about to be skipped.
+        """
+        max_age = getattr(self.config, "email_max_age_days", 0) or 0
+        if max_age <= 0:
+            return False
+        return is_email_too_old(peek_email_date(file_path), max_age)
 
     def _process_with_plugin(
         self,
@@ -392,6 +494,79 @@ class GenericDocumentProcessor:
                 self._delete_document(document["id"])
                 removed += 1
         return removed
+
+    def purge_old_email_documents(
+        self,
+        max_age_days: int,
+        cache_roots: list[str | Path] | tuple[str | Path, ...] = (),
+    ) -> dict[str, int]:
+        r"""Remove expired email from the RAG corpus (retention sweep).
+
+        Idempotent two-pass purge, driven by the daily ``email-retention``
+        task.  ``max_age <= 0`` disables it (zero counts).
+
+        1. Unindex email documents whose Date header (plugin metadata,
+           falling back to the file's mtime) exceeds ``max_age_days`` —
+           vector chunks + SQLite rows are removed.
+        2. Delete ``.eml`` files older than the same cutoff from
+           *cache_roots*: both files belonging to removed documents and
+           stale files the ingest age gate skipped (those would otherwise
+           sit in the cache forever, never to be ingested).
+
+        Files outside *cache_roots* (e.g. ``.eml`` in a user-managed KB
+        folder) are unindexed but never deleted from disk.  Missing or
+        unparseable dates fail open — the message is kept.
+        """
+        if max_age_days <= 0:
+            return {"documents": 0, "files": 0}
+        if self.vector_db is None:
+            raise RuntimeError("vector_db must be assigned before purging documents")
+
+        roots = [Path(root) for root in cache_roots]
+        now = datetime.now()
+        removed_docs = 0
+        removed_files = 0
+
+        # Pass 1 — unindex expired email documents
+        for document in self.doc_db.list_email_documents():
+            doc_id = document["id"]
+            file_path = Path(document["file_path"])
+            date_str = self.doc_db.get_plugin_metadata(doc_id).get("date", "")
+            if not _email_age_exceeded(date_str, file_path, max_age_days, now):
+                continue
+            logger.info("Email retention: unindexing %s", document["file_path"])
+            self._delete_document(doc_id)
+            removed_docs += 1
+            if file_path.suffix.lower() == ".eml" and _is_under(file_path, roots):
+                removed_files += self._unlink_quietly(file_path)
+
+        # Pass 2 — sweep the managed caches (covers never-indexed files)
+        for root in roots:
+            if not root.exists():
+                continue
+            for eml_file in root.rglob("*.eml"):
+                if not eml_file.is_file():
+                    continue
+                if not _email_age_exceeded(
+                    peek_email_date(eml_file), eml_file, max_age_days, now
+                ):
+                    continue
+                logger.info("Email retention: deleting cached %s", eml_file)
+                removed_files += self._unlink_quietly(eml_file)
+
+        return {"documents": removed_docs, "files": removed_files}
+
+    @staticmethod
+    def _unlink_quietly(path: Path) -> int:
+        """Delete *path*; returns 1 on success, 0 when absent or failed."""
+        try:
+            if not path.is_file():
+                return 0
+            path.unlink()
+            return 1
+        except OSError as exc:
+            logger.warning("Email retention: could not delete %s: %s", path, exc)
+            return 0
 
     def _has_vector_document(self, doc_id: int) -> bool:
         """Detect partially indexed documents so a failed write can self-heal."""

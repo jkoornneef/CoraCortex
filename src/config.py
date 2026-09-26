@@ -134,32 +134,6 @@ class ResourceLockConfig:
     idle_timeout: float = 120.0
     resource_name: str = "llm"
 
-
-@dataclass
-class PhotoPluginConfig:
-    """Configuration for the photo album plugin.
-
-    Parameters
-    ----------
-    enabled:
-        Whether the photo plugin is active.
-    root_path:
-        Root directory of the photo collection.
-    describe_images:
-        When True, the plugin generates LLM-based image descriptions.
-        Requires a vision model configured in ``models.vision``.
-    vision_model:
-        Model name for image descriptions (e.g. "llava", "qwen3-vl").
-    vision_prompt:
-        Custom prompt for image description.  Uses the built-in prompt
-        when empty.
-    """
-    enabled: bool = False
-    root_path: str = ""
-    describe_images: bool = False
-    vision_model: str = "llava"
-    vision_prompt: str = ""
-
 @dataclass
 class LocaleConfig:
     country: str = "CA"
@@ -318,14 +292,6 @@ class DualEmailConfig:
 
 
 @dataclass
-class ConversionHandlerConfig:
-    """Configuration for a single conversion handler."""
-    input_type: str = ""
-    output_type: str = ""
-    enabled: bool = True
-
-
-@dataclass
 class MicrosoftGraphConfig:
     """Microsoft Graph API integration settings."""
     enabled: bool = False
@@ -440,14 +406,15 @@ class AppConfig:
     web_server: WebServerConfig = None
     data_retention: DataRetentionConfig = None
     email: EmailConfig = None
+    # 0 = ingest mail of any age; older messages are dropped at ingest
+    # (app.yaml: email.maximum_age_days)
+    email_max_age_days: int = 0
     dual_email: DualEmailConfig | None = None
-    conversions: dict[str, ConversionHandlerConfig] = None
     plugin_defaults: dict[str, PluginGlobalConfig] = None
     providers: dict[str, LLMProviderConfig] = None
     wiki_auto_promote: WikiAutoPromoteConfig = None
     memory: MemoryConfig = None
     resource_lock: ResourceLockConfig = None
-    photo_plugin: PhotoPluginConfig = None
     google_workspace: GoogleWorkspaceConfig = None
     microsoft_graph: MicrosoftGraphConfig = None
     
@@ -474,8 +441,6 @@ class AppConfig:
             self.email = EmailConfig()
         if self.dual_email is None:
             self.dual_email = DualEmailConfig(ingest=self.email)
-        if self.conversions is None:
-            self.conversions = {}
         if self.plugin_defaults is None:
             self.plugin_defaults = {}
         if self.providers is None:
@@ -486,8 +451,6 @@ class AppConfig:
             self.memory = MemoryConfig()
         if self.resource_lock is None:
             self.resource_lock = ResourceLockConfig()
-        if self.photo_plugin is None:
-            self.photo_plugin = PhotoPluginConfig()
         if self.google_workspace is None:
             self.google_workspace = GoogleWorkspaceConfig()
         if self.microsoft_graph is None:
@@ -532,7 +495,6 @@ class AppConfig:
         web_search_data = skills_data.get("web_search", {})
         web_server_data = data.get("web_server", {})
         retention_data = data.get("data_retention", {})
-        conversions_data = data.get("conversions", {})
         plugins_data = data.get("plugins", {})
         # Preferred: smtp_imap.email (symmetric with google_workspace:gmail
         # and microsoft_graph:mail). Falls back to legacy top-level email:,
@@ -545,12 +507,21 @@ class AppConfig:
             or {}
         )
         dual_email = _resolve_dual_email(email_data)
+        # Email age gate: email.maximum_age_days (top-level email: block,
+        # falling back to smtp_imap.email:). 0 = ingest mail of any age.
+        email_block = data.get("email") or {}
+        email_max_age_days = int(
+            email_block.get(
+                "maximum_age_days",
+                (smtp_imap_data.get("email") or {}).get("maximum_age_days", 0),
+            )
+            or 0
+        )
         providers_data = data.get("providers", {})
         wiki_data = data.get("wiki", {})
         wiki_promote_data = wiki_data.get("auto_promote", {}) if wiki_data else {}
         memory_data = data.get("memory", {})
         resource_lock_data = data.get("resource_lock", {})
-        photo_data = data.get("photo_plugin", {})
         gws_data = data.get("google_workspace", {})
         ms_data = data.get("microsoft_graph", {})
 
@@ -655,15 +626,8 @@ class AppConfig:
                 task_log_days=retention_data.get("task_log_days", 90),
             ),
             email=dual_email.ingest,
+            email_max_age_days=email_max_age_days,
             dual_email=dual_email,
-            conversions={
-                name: ConversionHandlerConfig(
-                    input_type=cfg.get("input", ""),
-                    output_type=cfg.get("output", ""),
-                    enabled=cfg.get("enabled", True),
-                )
-                for name, cfg in conversions_data.items()
-            },
             plugin_defaults={
                 name: PluginGlobalConfig(
                     clean_html=cfg.get("clean_html", True),
@@ -697,13 +661,6 @@ class AppConfig:
                 ),
                 idle_timeout=float(resource_lock_data.get("idle_timeout", 120)),
                 resource_name=resource_lock_data.get("resource_name", "llm"),
-            ),
-            photo_plugin=PhotoPluginConfig(
-                enabled=photo_data.get("enabled", False),
-                root_path=photo_data.get("root_path", ""),
-                describe_images=photo_data.get("describe_images", False),
-                vision_model=photo_data.get("vision_model", "llava"),
-                vision_prompt=photo_data.get("vision_prompt", ""),
             ),
             google_workspace=GoogleWorkspaceConfig(
                 enabled=gws_data.get("enabled", False),

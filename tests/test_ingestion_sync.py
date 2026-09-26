@@ -146,19 +146,19 @@ def test_process_plugin_counts_new_changed_unchanged(tmp_path):
     processor.vector_db = FakeVectorStore()
     try:
         first = processor.process_plugin("email")
-        assert first == {"new": 1, "changed": 0, "unchanged": 0}
+        assert first == {"new": 1, "changed": 0, "unchanged": 0, "skipped": 0}
         assert processor.doc_db.count_documents() == 1
 
         # Same content again → cheap no-op, no duplicate rows or vectors
         second = processor.process_plugin("email")
-        assert second == {"new": 0, "changed": 0, "unchanged": 1}
+        assert second == {"new": 0, "changed": 0, "unchanged": 1, "skipped": 0}
         assert processor.doc_db.count_documents() == 1
         assert len(processor.vector_db.items) == 1
 
         # Content edit → re-indexed in place
         plugin._content = "Subject: hello\n\n" + "updated " * 50
         third = processor.process_plugin("email")
-        assert third == {"new": 0, "changed": 1, "unchanged": 0}
+        assert third == {"new": 0, "changed": 1, "unchanged": 0, "skipped": 0}
         assert processor.doc_db.count_documents() == 1
         assert len(processor.vector_db.items) == 1
     finally:
@@ -217,7 +217,7 @@ def test_process_plugin_stops_after_current_file_on_shutdown(tmp_path):
     reset_shutdown()
     try:
         counts = processor.process_plugin("email")
-        assert counts == {"new": 1, "changed": 0, "unchanged": 0}
+        assert counts == {"new": 1, "changed": 0, "unchanged": 0, "skipped": 0}
         assert processor.doc_db.count_documents() == 1
     finally:
         reset_shutdown()

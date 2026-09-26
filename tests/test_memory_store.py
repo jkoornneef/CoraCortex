@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from src.stores.memory_store import MemoryStore
+from src.stores.memory_store import MemoryStore, split_memory_update
 
 
 def _store(tmp_path: Path) -> MemoryStore:
@@ -97,3 +97,104 @@ class TestContextBlock:
 
         assert '"name": "Jim"' in block
         assert "Likes hiking." in block
+
+
+class TestApplyStatementReply:
+    """3-tier statement replies: _meta stripped, memory.md never wiped."""
+
+    @staticmethod
+    def _reply(structured: str, md: str = "") -> str:
+        return f"```json\n{structured}\n```\n---\n{md}"
+
+    def test_meta_stripped_before_merge(self, tmp_path):
+        store = _store(tmp_path)
+        reply = self._reply(
+            '{"user_name": "Jim", "_meta": {"category": "name",'
+            ' "confidence": 0.95, "wiki": null}}'
+        )
+
+        meta = store.apply_statement_reply(reply)
+
+        assert store.snapshot() == {"user_name": "Jim"}
+        assert meta == {"category": "name", "confidence": 0.95, "wiki": None}
+
+    def test_merge_preserves_existing_keys(self, tmp_path):
+        store = _store(tmp_path)
+        store.set("agent_name", "Cora")
+
+        store.apply_statement_reply(
+            self._reply('{"user_name": "Jim", "_meta": {"category": "name"}}')
+        )
+
+        assert store.snapshot() == {"agent_name": "Cora", "user_name": "Jim"}
+
+    def test_empty_markdown_does_not_wipe_notes(self, tmp_path):
+        store = _store(tmp_path)
+        store.apply_llm_reply("```json\n{}\n```\n---\nLikes hiking.")
+
+        store.apply_statement_reply(
+            self._reply('{"_meta": {"category": "name"}}', md="")
+        )
+
+        assert "Likes hiking." in store.freeform()
+
+    def test_non_empty_markdown_replaces_notes(self, tmp_path):
+        store = _store(tmp_path)
+        store.apply_llm_reply("```json\n{}\n```\n---\nOld note.")
+
+        store.apply_statement_reply(
+            self._reply('{"_meta": {"category": "preference"}}', md="New note.")
+        )
+
+        assert store.freeform() == "New note."
+
+    def test_missing_delimiter_returns_none_and_writes_nothing(self, tmp_path):
+        store = _store(tmp_path)
+        store.set("user_name", "Jim")
+
+        meta = store.apply_statement_reply('```json\n{"user_name": "Bob"}\n```')
+
+        assert meta is None
+        assert store.get("user_name") == "Jim"
+
+    def test_reply_without_meta_returns_empty_dict(self, tmp_path):
+        """A usable reply with no _meta is NOT an error (no wiki fallback)."""
+        store = _store(tmp_path)
+
+        meta = store.apply_statement_reply(self._reply('{"user_name": "Jim"}'))
+
+        assert meta == {}
+        assert store.get("user_name") == "Jim"
+
+
+class TestSplitMemoryUpdateRobustness:
+    """Decorated replies (numbered sections, extra fences) still parse."""
+
+    def test_plain_fenced_reply_parses(self):
+        structured, md = split_memory_update('```json\n{"a": 1}\n```\n---\nNotes.')
+        assert structured == {"a": 1}
+        assert md == "Notes."
+
+    def test_recovers_nested_object_from_numbered_reply(self):
+        reply = (
+            "1.\n```json\n{\"user_children\": [{\"name\": \"x\"}]}\n```\n\n"
+            "2.\n```json\n---\n```\n\n"
+            "3.\n```markdown\nJim likes sailing.\n```\n"
+        )
+        structured, md = split_memory_update(reply)
+        assert structured == {"user_children": [{"name": "x"}]}
+        assert md == "Jim likes sailing."
+
+    def test_nothing_usable_returns_none_tuple(self):
+        assert split_memory_update("broken reply\n---\n") == (None, None)
+        assert split_memory_update("no delimiter at all") == (None, None)
+
+    def test_quiet_suppresses_but_behaves_the_same(self):
+        assert split_memory_update("no delimiter", quiet=True) == (None, None)
+
+    def test_invalid_json_with_markdown_keeps_markdown(self):
+        structured, md = split_memory_update(
+            "```json\nnot json\n```\n---\nsome notes"
+        )
+        assert structured is None
+        assert md == "some notes"

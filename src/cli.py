@@ -90,10 +90,13 @@ def process(plugin_id, config_file, app_config):
     
     try:
         counts = processor.process_plugin(plugin_id)
-        click.echo(
+        line = (
             f"{counts['new']} new, {counts['changed']} changed, "
             f"{counts['unchanged']} unchanged"
         )
+        if counts.get("skipped"):
+            line += f", {counts['skipped']} skipped"
+        click.echo(line)
     except Exception as e:
         click.echo(f"✗ Error: {e}", err=True)
 

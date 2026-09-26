@@ -37,7 +37,8 @@
         "config": {
             "source_type": "photo",
             "describe_images": true,
-            "vision_model": "llava:13b"
+            "vision_model": "llava:13b",
+            "vision_prompt": ""
         },
         "tools": {
             "enabled": false

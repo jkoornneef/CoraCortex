@@ -172,13 +172,13 @@ skills:
 # enable google_mail plugin in config/plugins.json to use Gmail ingestion or channel
 # Individual services can be enabled/disabled independently.
 google_workspace:
-  enabled: true
+  enabled: false
   credentials_path: "config/google_credentials.json"   # OAuth2 client secrets
   token_path: "data/google_tokens.json"                # auto-managed token store
   scopes: ["gmail", "calendar", "tasks", "drive"]    # services to request
   # Gmail — alternative channel and/or ingestion source
   gmail:
-    enabled: true
+    enabled: false
     channel_enabled: true          # true = use as communication channel
     ingestion_enabled: true        # true = use as RAG ingestion source
     labels: ["INBOX"]              # Gmail label IDs to monitor
@@ -210,7 +210,7 @@ google_workspace:
   # Drive — ingestion source for Docs/Sheets/Slides/PDFs
   drive:
     enabled: false
-    folder_ids: []                  # empty = entire Drive
+    folder_ids: []                  # folder names or IDs; empty = entire Drive
     file_types: ["document", "spreadsheet", "presentation", "pdf"]
     max_file_size_mb: 25
     sync_interval_minutes: 60
@@ -271,23 +271,6 @@ data_retention:
   conversation_days: 0           # 0 = keep forever
   task_log_days: 90
 
-# ── Conversion Handlers ─────────────────────────────────────────────────────
-# Each entry maps an (input_type → output_type) pair to a handler.
-# Set `enabled: false` to disable a built-in handler without removing it.
-conversions:
-  html_to_md:
-    input: "html"
-    output: "markdown"
-    enabled: true
-  # Future examples:
-  # pdf_to_md:
-  #   input: "pdf"
-  #   output: "markdown"
-  #   enabled: true
-  # mp3_tags:
-  #   input: "audio"
-  #   output: "mp3_tags"
-  #   enabled: false
 
 # ── Plugins (source connectors & file-type handlers) ────────────────────────
 # Global plugin configuration.  Per-instance overrides live in plugins.json.
@@ -295,6 +278,12 @@ plugins:
   onenote:
     clean_html: true
     extract_path_metadata: true
+
+# Email age gate: messages whose Date header is older than this are
+# dropped at ingest (never chunked/embedded). 0 = ingest mail of any age.
+# Day-level precision — ±1 day tolerance for timezones/clock skew.
+email:
+  maximum_age_days: 90
 
 # ── Email (SMTP/IMAP) ──────────────────────────────────────────────────────
 # Symmetric with google_workspace:gmail and microsoft_graph:mail:
@@ -353,6 +342,9 @@ wiki:
   # Automatic wiki promotion: when enabled, high-confidence conclusions
   # from grounded answers are automatically promoted to the wiki.
   # Users can also always promote manually via the "Save to Wiki" button.
+  # Also gates the statement path (tier 3): personal statements are always
+  # routed to memory.json/memory.md, but only reach the wiki when enabled
+  # and the extracted confidence meets min_confidence.
   #   If auto_wiki_write AND auto_promote is NOT enabled → user must manually save (legacy mode)
   #   If auto_wiki_write=true AND auto_promote is NOT enabled → save everything (legacy mode)
   #   If auto_promote.enabled=true → apply confidence/type/tag filters
@@ -363,6 +355,18 @@ wiki:
     page_types: []                 # empty = all types; e.g. ["travel", "reference"]
     tags: []                       # empty = all tags; e.g. ["important", "verified"]
 
+# ── Memory ───────────────────────────────────────────────────────────────
+# Shared structured (memory.json) + freeform (memory.md) memory. Code can
+# read/write memory.json keys directly at any time; the LLM only merges in
+# new/updated keys during the periodic staleness review.
+memory:
+  enabled: true                   # master switch
+  sync_interval_minutes: 5        # idle threshold before a conversation is reviewed
+  sync_on_shutdown: true          # also via CORA_MEMORY_SYNC_ON_SHUTDOWN — one
+                                   # best-effort LLM review at shutdown; disable for
+                                   # a faster shutdown at the cost of a small delta
+                                   # of unsynced memory
+
 # ── Resource Lock ────────────────────────────────────────────────────────
 # Serialises access to scarce single-instance resources (LLM, OCR, TTS).
 # When the user is chatting, background tasks pause and resume after idle.
@@ -371,12 +375,3 @@ resource_lock:
   idle_timeout: 120               # seconds before background tasks resume (2 min)
   resource_name: "llm"            # label for logging
 
-# ── Photo Album Plugin ──────────────────────────────────────────────────
-# Ingests photo folder trees with EXIF extraction and optional LLM
-# image descriptions.  Enable describe_images to use the vision model.
-photo_plugin:
-  enabled: false
-  root_path: ""                   # e.g. "D:/Photos"
-  describe_images: false          # requires vision model in models.vision
-  vision_model: "llava"           # model for image descriptions
-  vision_prompt: ""               # custom prompt (uses built-in when empty)

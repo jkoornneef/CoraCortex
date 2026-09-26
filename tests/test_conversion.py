@@ -196,39 +196,11 @@ class TestHtmlToMdIntegration:
 # ---------------------------------------------------------------------------
 
 class TestConversionConfigLoading:
-    def test_appconfig_has_conversions_field(self):
-        from src.config import AppConfig
-        config = AppConfig()
-        assert config.conversions is not None
-        assert isinstance(config.conversions, dict)
-
     def test_appconfig_has_plugin_defaults_field(self):
         from src.config import AppConfig
         config = AppConfig()
         assert config.plugin_defaults is not None
         assert isinstance(config.plugin_defaults, dict)
-
-    def test_from_file_loads_conversions(self, tmp_path):
-        from src.config import AppConfig
-        yaml_content = """
-conversions:
-  html_to_md:
-    input: "html"
-    output: "markdown"
-    enabled: true
-  pdf_to_md:
-    input: "pdf"
-    output: "markdown"
-    enabled: false
-"""
-        config_file = tmp_path / "app.yaml"
-        config_file.write_text(yaml_content)
-        config = AppConfig.from_file(str(config_file))
-        assert "html_to_md" in config.conversions
-        assert config.conversions["html_to_md"].input_type == "html"
-        assert config.conversions["html_to_md"].output_type == "markdown"
-        assert config.conversions["html_to_md"].enabled is True
-        assert config.conversions["pdf_to_md"].enabled is False
 
     def test_from_file_loads_plugin_defaults(self, tmp_path):
         from src.config import AppConfig

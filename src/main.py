@@ -34,7 +34,7 @@ from src.plugins.skills.todo_ops import TodoOpsSkill
 from src.stores.todo_store import TodoStore
 from src.stores.calendar_store import CalendarStore
 from src.stores.goal_store import GoalStore
-from src.stores.memory_store import MemoryStore
+from src.stores.memory_store import MemoryStore, split_memory_update
 from src.ingestion.conversion import register_defaults as register_conversions
 from src.llm.resource_lock import ResourceLock, ResourceLockConfig
 from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
@@ -65,19 +65,75 @@ _MEMORY_REVIEW_SYSTEM = (
 _MEMORY_REVIEW_QUESTION = (
     "Based on this conversation, what should be added or updated in memory?\n\n"
     "Apply the strict first-person rule from your instructions. Examples:\n"
-    "- \"People call me Jim\" → name: Jim\n"
-    "- \"My boss said 'Jim, fix the bug', so I did\" → name: Jim\n"
+    "- \"People call me Jim\" → user_name: \"Jim\"\n"
+    "- \"My boss said 'Jim, fix the bug', so I did\" → user_name: \"Jim\"\n"
     "- \"My boss said 'Fred, fix the bug'\" → store nothing about Fred\n"
     "- An email address or URL seen in the transcript is never the user's name\n"
     "Only include a structured key when it is NEW or the user explicitly "
     "corrected it — omitted keys keep their current value.\n\n"
-    "Reply with EXACTLY two parts, in this order, and nothing else:\n"
+    "Use ONLY these structured key names — code reads them back by exact "
+    "name (e.g. a \"Hello {user_name}\" banner needs no LLM pass):\n"
+    "user_name, user_nickname, user_DOB, user_pronouns, user_marital_status,\n"
+    "user_significant_other (object: name, nickname, DOB),\n"
+    "user_children (list of objects: name, nickname, pronouns, DOB),\n"
+    "user_pet (list of objects: name, type).\n"
+    "Never write placeholder values (empty strings, \"unspecified\", "
+    "\"unknown\", \"N/A\") — omit the key instead.\n\n"
+    "Reply with EXACTLY three parts, in this order, and nothing else:\n"
     "1. A ```json fenced code block with ONLY the structured memory keys "
-    "that are new or changed (e.g. name, birthday, family members, "
-    "preferences). Omit keys that haven't changed.\n"
+    "that are new or changed. Omit keys that haven't changed.\n"
     "2. A line containing only `---`\n"
     "3. The full updated freeform memory as Markdown notes (anything worth "
     "remembering that doesn't fit the structured fields).\n"
+)
+
+# Statement-path extraction prompt: routes ONE personal statement through the
+# 3-tier write-out — tier 1 profile keys → memory.json (always on), tier 2
+# freeform notes → memory.md (always on), tier 3 wiki page (gated by
+# wiki.auto_promote). Reuses the memory-review reply shape (```json … --- …)
+# so MemoryStore parsing is shared; the reserved `_meta` control key carries
+# routing info and is stripped before the structured merge.
+_FACT_EXTRACT_SYSTEM = (
+    _MEMORY_REVIEW_SYSTEM
+    + "\nToday's task: the user just made a personal statement and the "
+    "assistant has acknowledged it. Decide what (if anything) should be "
+    "remembered from it, and reply in exactly the requested format."
+)
+_FACT_EXTRACT_QUESTION = (
+    "Extract what should be remembered from the statement and "
+    "acknowledgment above.\n\n"
+    "Reply with EXACTLY three parts, in this order, and nothing else:\n"
+    "1. A ```json fenced code block containing:\n"
+    "   - canonical structured keys that are NEW or changed. Use ONLY these "
+    "key names (code reads them back by exact name): user_name, "
+    "user_nickname, user_DOB, user_pronouns, user_marital_status, "
+    "user_significant_other (object: name, nickname, DOB), "
+    "user_children (list of objects: name, nickname, pronouns, DOB), "
+    "user_pet (list of objects: name, type). Omit unchanged keys, and "
+    "never write placeholder values (empty strings, \"unspecified\", "
+    "\"unknown\", \"N/A\") — omit the key instead.\n"
+    "   - a reserved \"_meta\" object with:\n"
+    "     \"category\": one of name | nickname | age | gender | pronouns | "
+    "marital_status | significant_other | children | pets | preference | other\n"
+    "     \"confidence\": a number 0.0-1.0 for the extraction certainty\n"
+    "     \"wiki\": null, or an object {\"page_type\", \"title\", \"tags\"} "
+    "when the statement deserves a wiki page\n"
+    "2. A line containing only `---`\n"
+    "3. The full updated freeform memory as Markdown notes — or nothing at "
+    "all after `---` when no freeform note is warranted.\n\n"
+    "Routing rules:\n"
+    "- Profile facts (name, nickname, age, gender, pronouns, marital status, "
+    "significant other, children, pets) belong ONLY in the structured keys; "
+    "set \"wiki\": null for them.\n"
+    "- Details worth recalling often that do not fit a structured key go in "
+    "the Markdown notes (part 3).\n"
+    "- Opinions and preferences may set \"wiki\" when they are worth finding "
+    "again via wiki search; otherwise set \"wiki\": null.\n"
+    "- Apply the strict first-person rule: never store another person's "
+    "name as the user's.\n"
+    "- If nothing is worth remembering, reply with a ```json block "
+    "containing `{}` then `---` and nothing else.\n"
+    "- Return raw text only — no commentary outside the three parts.\n"
 )
 
 # -- Timezone helpers for the UI -------------------------------------------
@@ -277,6 +333,7 @@ class PersonalAssistant:
             cache_path=config.ingest_email.cache_path,
             trigger_override=config.dual_email.assistant_name,
             chat_only=not config.ingest_email.ingestion_enabled,
+            max_age_days=config.email_max_age_days,
         )
 
         # Additional ingestion-only accounts (smtp_imap.email.accounts with
@@ -288,6 +345,7 @@ class PersonalAssistant:
                 on_chat=lambda parsed, raw: self.email_chat_adapter.handle_inbound(parsed),
                 cache_path=acct.cache_path,
                 trigger_override=config.dual_email.assistant_name,
+                max_age_days=config.email_max_age_days,
             )
             for acct in config.dual_email.extra_ingest
         ]
@@ -302,6 +360,7 @@ class PersonalAssistant:
                 on_chat=lambda parsed, raw: self.email_chat_adapter.handle_inbound(parsed),
                 cache_path=config.chat_email.cache_path,
                 chat_only=not config.chat_email.ingestion_enabled,
+                max_age_days=config.email_max_age_days,
             )
         else:
             self.email_chat_idle = None  # same account — chat is handled by ingest_idle
@@ -309,8 +368,11 @@ class PersonalAssistant:
         self.task_store = TaskStore(config.task_root)
         self.task_store.register_handler("rescan-directory", self._run_rescan_task)
         self.task_store.register_handler("memory-sync", self._run_memory_sync_task)
+        self.task_store.register_handler("email-retention", self._run_email_retention_task)
         if config.memory.enabled:
             self._ensure_memory_sync_task()
+        if config.email_max_age_days > 0:
+            self._ensure_email_retention_task()
         self.task_scheduler = TaskScheduler(self.task_store)
 
         # Web search skill (multi-provider failover)
@@ -443,8 +505,24 @@ class PersonalAssistant:
         self.last_grounded_interaction = None
     
     def chat(self, query: str, history: list) -> str:
-        """Main chat entry point"""
-        response = self._answer(query, history or [])
+        """Main chat entry point — persisted via the shared conversation service.
+
+        Gradio's own ``history`` argument is intentionally ignored: the
+        durable transcript in ``data/conversations.db`` (the same format the
+        web/email channels pass to ``_answer``) is the canonical history.
+        Routing through the service means Gradio turns finally reach the
+        periodic Memory Sync review, which previously saw an empty work list
+        because nothing ever wrote this channel to the conversation DB.
+        """
+        if not str(query or "").strip():
+            return ""
+        result = self.conversation_service.handle_message(
+            profile_id="owner",
+            channel="gradio",
+            channel_conversation_id="gradio-main",
+            content=str(query),
+        )
+        response = result["answer"]
         self.chat_history.append({"query": query, "response": response})
         return response
 
@@ -733,8 +811,10 @@ class PersonalAssistant:
                     f", backlog={'pending' if state.get('backlog_pending') else 'drained'}"
                 )
             logger.info(
-                "Gmail ingestion sync complete: %d new, %d changed, %d unchanged%s",
-                counts["new"], counts["changed"], counts["unchanged"], detail,
+                "Gmail ingestion sync complete: %d new, %d changed, %d unchanged, "
+                "%d skipped%s",
+                counts["new"], counts["changed"], counts["unchanged"],
+                counts.get("skipped", 0), detail,
             )
         except Exception as exc:
             logger.warning("Gmail ingestion sync failed: %s", exc)
@@ -851,8 +931,10 @@ class PersonalAssistant:
         try:
             counts = self.doc_processor.process_plugin("email")
             logger.info(
-                "Email cache sync complete: %d new, %d changed, %d unchanged",
+                "Email cache sync complete: %d new, %d changed, %d unchanged, "
+                "%d skipped (age gate)",
                 counts["new"], counts["changed"], counts["unchanged"],
+                counts.get("skipped", 0),
             )
         except Exception as exc:
             logger.warning("Email cache sync failed: %s", exc)
@@ -1211,11 +1293,12 @@ class PersonalAssistant:
                 execution_plan=exec_plan,
                 memory_context=self.memory_store.context_block(),
             )
-            # Persist the personal fact to wiki under "preferences" page type
+            # Route the personal fact through the 3-tier write-out:
+            # memory.json (always) → memory.md (always) → wiki (auto_promote)
             try:
-                self._persist_personal_statement(query, response)
+                self._route_personal_fact(query, response)
             except Exception as exc:
-                logger.debug("Wiki persist for statement failed: %s", exc)
+                logger.warning("Statement routing failed: %s", exc)
             return response
 
         # 4. Determine if web search is needed
@@ -1441,18 +1524,102 @@ class PersonalAssistant:
             logger.error("Orchestrator check-in failed: %s", exc)
             return f"Check-in failed: {exc}"
 
-    def _persist_personal_statement(self, user_says: str, response: str) -> None:
-        """Persist a personal fact/preference to the wiki.
+    def _route_personal_fact(self, user_says: str, response: str) -> None:
+        """Route a personal statement through the 3-tier write-out.
 
-        Called when the classifier detects a personal statement
-        (e.g. \"I like blue\", \"My cat is named Whiskers\").  Writes a
-        small wiki page under the ``preferences`` page type so the
-        fact is searchable in future RAG queries.
+        Tier 1 (always on): profile keys → ``memory.json`` — structured so
+        code can read them back (e.g. a "Hello {user_name}" banner) without
+        an LLM pass.
+        Tier 2 (always on): freeform notes → ``memory.md`` (replaced only
+        when the extractor returned non-empty notes, never wiped).
+        Tier 3 (configurable): a wiki page — only when the extractor
+        proposed one AND ``wiki.auto_promote`` gates pass.
+
+        Falls back to the legacy direct wiki write when extraction fails,
+        so a statement is never silently dropped.
+        """
+        from types import SimpleNamespace
+
+        try:
+            prompt = (
+                f"{self.memory_store.context_block()}\n\n"
+                f"User statement:\n{user_says}\n\n"
+                f"Assistant acknowledgment:\n{response}\n\n"
+                f"{_FACT_EXTRACT_QUESTION}"
+            )
+            reply = self._orchestrator_llm_call(
+                prompt, system=_FACT_EXTRACT_SYSTEM
+            )
+            meta = self.memory_store.apply_statement_reply(reply)
+        except Exception as exc:
+            logger.warning(
+                "Fact extraction failed (%s); falling back to wiki write", exc
+            )
+            self._write_statement_wiki(user_says, response)
+            return
+
+        if meta is None:
+            logger.warning(
+                "Fact extraction reply unusable; falling back to wiki write"
+            )
+            self._write_statement_wiki(user_says, response)
+            return
+
+        wiki_proposal = meta.get("wiki")
+        if isinstance(wiki_proposal, dict) and wiki_proposal:
+            try:
+                confidence = float(meta.get("confidence"))
+            except (TypeError, ValueError):
+                confidence = 0.0
+            confidence = min(1.0, max(0.0, confidence))
+            page_type = str(wiki_proposal.get("page_type") or "").strip().lower()
+            tags = [
+                str(tag).strip()
+                for tag in (wiki_proposal.get("tags") or [])
+                if str(tag).strip()
+            ][:10]
+            gate = SimpleNamespace(
+                confidence=confidence, page_type=page_type, tags=tags
+            )
+            if should_auto_promote(self.config, gate):
+                self._write_statement_wiki(
+                    user_says,
+                    response,
+                    page_type=page_type or "preferences",
+                    title=str(wiki_proposal.get("title") or "") or None,
+                    tags=tags,
+                    confidence=confidence,
+                )
+            else:
+                logger.info(
+                    "Statement wiki write gated off by wiki.auto_promote "
+                    "(confidence=%.2f, page_type=%s)",
+                    confidence,
+                    page_type or "?",
+                )
+        logger.info(
+            "Statement routed: category=%s confidence=%s wiki=%s",
+            meta.get("category"),
+            meta.get("confidence"),
+            "yes" if isinstance(wiki_proposal, dict) and wiki_proposal else "no",
+        )
+
+    def _write_statement_wiki(
+        self,
+        user_says: str,
+        response: str,
+        *,
+        page_type: str = "preferences",
+        title: str | None = None,
+        tags: list[str] | None = None,
+        confidence: float = 1.0,
+    ) -> None:
+        """Write the statement + acknowledgment as a wiki page (tier 3 / fallback).
 
         Stores BOTH the user's original statement AND the assistant's
-        acknowledgment as the page content — the LLM response often
-        contains richer vocabulary (e.g. \"color\", \"favourite\") that
-        helps future searches match the page.
+        acknowledgment — the response often contains richer vocabulary
+        (e.g. "color" from "…it's a lovely color") that helps future
+        searches match the page.
         """
         import re as _re
         from datetime import date
@@ -1469,20 +1636,29 @@ class PersonalAssistant:
         ]
         slug = "-".join(words[:8]) or f"statement-{date.today().isoformat()}"
 
+        # WikiStore enforces ^[a-z0-9][a-z0-9-]*$ on page_type — coerce LLM
+        # junk instead of raising.
+        if not _re.fullmatch(r"[a-z0-9][a-z0-9-]*", page_type or ""):
+            page_type = "preferences"
+
+        final_tags = [str(tag) for tag in (tags or [])]
+        for tag in ("personal-fact", "statement"):
+            if tag not in final_tags:
+                final_tags.append(tag)
+
         # Content includes both statement and acknowledgment for richer search
         content = f"{user_says}\n\n{response}".strip()
-
         self.wiki_store.write_page(
-            page_type="preferences",
+            page_type=page_type,
             slug=slug,
-            title=user_says[:120],
+            title=(title or user_says)[:120],
             content=content,
             sources=["conversation"],
-            tags=["personal-fact", "statement"],
-            metadata={"confidence": 1.0},
-            refresh_index=False,
+            tags=final_tags,
+            metadata={"confidence": confidence},
+            refresh_index=True,
         )
-        logger.info("Persisted personal statement to wiki: preferences/%s", slug)
+        logger.info("Persisted personal statement to wiki: %s/%s", page_type, slug)
 
     def promote_last_to_wiki(self) -> str:
         """Save the latest grounded answer as a validated wiki page."""
@@ -1638,6 +1814,68 @@ class PersonalAssistant:
         source_type = parameters.get("source_type", "local")
         return self.doc_processor.sync_directory(directory, source_type)
 
+    def _email_cache_roots(self) -> list[Path]:
+        """Managed email cache directories (the only .eml files safe to delete).
+
+        Collects every configured cache path: IMAP/chat/extra accounts
+        (smtp_imap.email.accounts) plus any plugin that carries its own
+        cache_path (email / gmail / outlook materialization trees).
+        """
+        roots: dict[str, Path] = {}
+        for account in self.config.dual_email.all_accounts:
+            if account.cache_path:
+                roots[str(account.cache_path)] = Path(account.cache_path)
+        for plugin in self.plugin_registry.get_all_plugins().values():
+            cache_path = getattr(plugin, "cache_path", None) or (
+                (plugin.config or {}).get("cache_path")
+            )
+            if cache_path:
+                roots[str(cache_path)] = Path(cache_path)
+        return list(roots.values())
+
+    def _ensure_email_retention_task(self) -> None:
+        """Write/refresh the daily email-retention task from current config."""
+        max_age = self.config.email_max_age_days
+        if max_age <= 0:
+            return
+        try:
+            self.task_store.write_task(TaskDefinition(
+                task_id="email-retention",
+                title="Email Retention Purge",
+                handler="email-retention",
+                parameters={},
+                schedule="0 3 * * *",
+                enabled=True,
+                description=(
+                    "Daily: drop emails older than email.maximum_age_days "
+                    f"({max_age}d) from the RAG corpus and delete their "
+                    "cached .eml files."
+                ),
+            ))
+        except Exception as exc:
+            logger.warning("Failed to write email-retention task: %s", exc)
+
+    def _run_email_retention_task(self, parameters: dict) -> dict:
+        """Daily retention sweep: expired email out of RAG and cache.
+
+        Handler for the ``email-retention`` task (schedule written to
+        ``tasks/email-retention.json`` by ``_ensure_email_retention_task``).
+        No-op when email.maximum_age_days is 0.  The ingest age gate keeps
+        old mail from coming back, so a once-a-day sweep is enough.
+        """
+        max_age = self.config.email_max_age_days
+        if max_age <= 0:
+            return {"documents": 0, "files": 0}
+        counts = self.doc_processor.purge_old_email_documents(
+            max_age, cache_roots=self._email_cache_roots()
+        )
+        logger.info(
+            "Email retention: removed %d document(s), deleted %d cached "
+            ".eml file(s) older than %dd",
+            counts["documents"], counts["files"], max_age,
+        )
+        return counts
+
     def _ensure_memory_sync_task(self) -> None:
         """Write/refresh the memory-sync task definition from current config."""
         interval = max(1, self.config.memory.sync_interval_minutes)
@@ -1662,6 +1900,12 @@ class PersonalAssistant:
         optionally, once at shutdown (see ``close()``). Runs sequentially so
         each conversation's LLM call sees the previous one's already-merged
         memory (MemoryStore always reads fresh from disk).
+
+        Staleness + watermark are checked BEFORE any loop or LLM call, so a
+        tick with nothing new prints one line instead of an empty
+        start/end pass. Malformed replies are retried on later ticks, but
+        give up after 3 strikes so a persistently broken model reply can't
+        re-run the review forever.
         """
         from datetime import datetime, timedelta, timezone
 
@@ -1673,19 +1917,31 @@ class PersonalAssistant:
         updated: list[str] = []
         skipped: list[str] = []
 
+        # Pre-check — only conversations with messages newer than their last
+        # reviewed watermark need an LLM pass.
+        to_review: list[tuple[str, list, int]] = []
         for conversation in stale:
             conversation_id = conversation.conversation_id
             messages = self.conversation_store.list_messages(conversation_id, limit=30)
             if not messages:
                 skipped.append(conversation_id)
                 continue
-
             last_message_id = messages[-1].message_id
             watermark = self.sync_state.get(f"memory_sync:{conversation_id}")
             if watermark is not None and int(watermark) >= last_message_id:
                 skipped.append(conversation_id)
                 continue
+            to_review.append((conversation_id, messages, last_message_id))
 
+        if not to_review:
+            if stale:
+                print("Memory sync: nothing new since last check")
+            else:
+                print(f"Memory sync: nothing to review (no conversation idle {interval}m yet)")
+            return {"processed": processed, "updated": updated, "skipped": skipped}
+
+        print("Memory sync start")
+        for conversation_id, messages, last_message_id in to_review:
             processed.append(conversation_id)
             transcript = "\n".join(f"{m.role}: {m.content}" for m in messages)
             prompt = (
@@ -1693,20 +1949,42 @@ class PersonalAssistant:
                 f"Conversation transcript:\n{transcript}\n\n"
                 f"{_MEMORY_REVIEW_QUESTION}"
             )
+            fail_key = f"memory_sync_fail:{conversation_id}"
             try:
                 reply = self._orchestrator_llm_call(
                     prompt, system=_MEMORY_REVIEW_SYSTEM, allow_shutdown=allow_shutdown
                 )
                 print(f"Memory sync for conversation {conversation_id} with last message ID {last_message_id}")
                 print(f"Memory sync reply for conversation {conversation_id}: {reply}")
-                if self.memory_store.apply_llm_reply(reply):
+                # Peek first (quiet): a reply whose JSON part never parsed is
+                # malformed — retry instead of advancing the watermark and
+                # silently losing the structured keys.
+                structured, _ = split_memory_update(reply, quiet=True)
+                if structured is not None:
+                    self.memory_store.apply_llm_reply(reply)
                     updated.append(conversation_id)
-                # Mark synced only on a successful call — a transient LLM
-                # failure should be retried next tick, not silently skipped.
-                self.sync_state.set(f"memory_sync:{conversation_id}", last_message_id)
+                    self.sync_state.set(
+                        f"memory_sync:{conversation_id}", last_message_id
+                    )
+                    self.sync_state.delete(fail_key)
+                else:
+                    fails = int(self.sync_state.get(fail_key) or 0) + 1
+                    if fails >= 3:
+                        logger.warning(
+                            "Memory sync: giving up on %s after %d malformed replies",
+                            conversation_id,
+                            fails,
+                        )
+                        self.sync_state.set(
+                            f"memory_sync:{conversation_id}", last_message_id
+                        )
+                        self.sync_state.delete(fail_key)
+                    else:
+                        self.sync_state.set(fail_key, fails)
             except Exception as exc:
                 logger.warning("Memory sync failed for %s: %s", conversation_id, exc)
 
+        print("Memory sync end")
         return {"processed": processed, "updated": updated, "skipped": skipped}
     
     def process_kb_directory(self, directory: str, source_type: str):

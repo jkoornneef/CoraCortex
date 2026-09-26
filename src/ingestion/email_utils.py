@@ -19,9 +19,10 @@ import email
 import email.message
 import email.policy
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from email import policy
 from email.parser import BytesParser
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 from src.ingestion.binary_io import FileInput, to_stream
@@ -248,3 +249,85 @@ def is_reply(msg: ParsedEmail) -> bool:
 def get_reply_to_message_id(msg: ParsedEmail) -> str:
     """Get the Message-ID of the message this email is replying to."""
     return msg.in_reply_to
+
+
+def parse_email_date(date_str: str | None) -> datetime | None:
+    """Parse an RFC 2822 ``Date`` header into a naive ``datetime``.
+
+    Timezone offsets are normalised to UTC and then stripped — callers
+    only need day-level precision (age gates allow ±1 day tolerance),
+    so clock/timezone skew does not matter.
+
+    Returns ``None`` when the header is missing or unparseable.
+    """
+    if not date_str or not str(date_str).strip():
+        return None
+    text = str(date_str).strip()
+    parsed: datetime | None = None
+    try:
+        parsed = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError):
+        parsed = None
+    if parsed is None:
+        # Some servers send dates without a weekday and/or timezone
+        for fmt in (
+            "%a, %d %b %Y %H:%M:%S",
+            "%d %b %Y %H:%M:%S",
+            "%Y-%m-%d %H:%M:%S",
+        ):
+            try:
+                parsed = datetime.strptime(text, fmt)
+                break
+            except ValueError:
+                continue
+    if parsed is None:
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed
+
+
+def is_email_too_old(
+    date_str: str | datetime | None,
+    max_age_days: int,
+    now: datetime | None = None,
+) -> bool:
+    """True when an email's ``Date`` header is older than ``max_age_days``.
+
+    - ``max_age_days <= 0`` disables the check (never too old).
+    - Missing/unparseable dates fail open — the message is ingested
+      rather than silently dropped.
+    - One extra day of slack absorbs header timezone/clock differences
+      (dates are compared in UTC after normalisation).
+    - A ``datetime`` may be passed instead of a header string (e.g. a
+      file's mtime as the age fallback when sweeping the email cache).
+    """
+    if max_age_days <= 0:
+        return False
+    if isinstance(date_str, datetime):
+        when = date_str
+        if when.tzinfo is not None:
+            when = when.astimezone(timezone.utc).replace(tzinfo=None)
+    else:
+        when = parse_email_date(date_str)
+    if when is None:
+        return False
+    reference = now or datetime.now()
+    if reference.tzinfo is not None:
+        reference = reference.astimezone(timezone.utc).replace(tzinfo=None)
+    return when < reference - timedelta(days=max_age_days + 1)
+
+
+def peek_email_date(file_input: FileInput) -> str:
+    """Read only the ``Date`` header of an ``.eml`` input.
+
+    Header-only parse — avoids walking the MIME body just to decide
+    whether a message is too old to ingest.
+    """
+    try:
+        stream = to_stream(file_input)
+        stream.seek(0)
+        msg = BytesParser(policy=policy.default).parse(stream, headersonly=True)
+    except Exception:
+        return ""
+    return str(msg.get("Date") or "").strip()

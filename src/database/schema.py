@@ -151,6 +151,27 @@ class DocumentDB:
         )
         return [{"id": row[0], "file_path": row[1]} for row in self.cursor.fetchall()]
 
+    def list_email_documents(self) -> list[dict]:
+        r"""Documents that represent email messages.
+
+        Matches ``.eml``/``.msg`` paths regardless of source (covers
+        directory-synced mail) plus provider ``source_type`` values for
+        any row whose path is not a plain file.
+        """
+        self.cursor.execute(
+            """
+            SELECT id, file_path, source_type
+            FROM documents
+            WHERE lower(file_path) LIKE '%.eml'
+               OR lower(file_path) LIKE '%.msg'
+               OR source_type IN ('email', 'gmail', 'outlook', 'outlook_mail')
+            """
+        )
+        return [
+            {"id": row[0], "file_path": row[1], "source_type": row[2]}
+            for row in self.cursor.fetchall()
+        ]
+
     def list_documents_under(self, root_path: str, source_type: str | None = None) -> list[dict]:
         query = "SELECT id, file_path, file_hash FROM documents"
         parameters = ()

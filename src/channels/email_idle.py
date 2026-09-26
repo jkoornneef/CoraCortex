@@ -30,7 +30,7 @@ from typing import Callable
 
 from src.channels.email_transport import IMAPClientManager
 from src.config import EmailConfig
-from src.ingestion.email_utils import ParsedEmail
+from src.ingestion.email_utils import ParsedEmail, is_email_too_old
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +64,7 @@ class EmailIdleService:
         trigger_override: str | None = None,
         state_path: str | Path | None = None,
         chat_only: bool = False,
+        max_age_days: int = 0,
     ):
         """Initialize IDLE service.
 
@@ -88,6 +89,10 @@ class EmailIdleService:
             If True, this service handles chat messages only (no ingestion).
             On first run, fetches only UNSEEN messages instead of all messages.
             Default False (ingest or combined mode — fetch all on first run).
+        max_age_days:
+            Email age gate (app.yaml: email.maximum_age_days). Messages whose
+            Date header is older than this are dropped before caching/ingest.
+            0 disables the gate.
         """
         self.config = config
         self._on_message = on_message
@@ -108,6 +113,9 @@ class EmailIdleService:
 
         # Throttle limit
         self._max_fetch = config.max_fetch_per_cycle or _DEFAULT_MAX_FETCH
+
+        # Email age gate (app.yaml: email.maximum_age_days) — 0 = ingest all
+        self._max_age_days = int(max_age_days or 0)
 
     @property
     def is_running(self) -> bool:
@@ -487,6 +495,13 @@ class EmailIdleService:
             logger.info(
                 "_route_ingestion: ingestion disabled for account %r — dropping Subject=%r",
                 self.config.name or "(unnamed)", parsed.subject,
+            )
+            return
+        if is_email_too_old(parsed.date, self._max_age_days):
+            logger.info(
+                "_route_ingestion: dropping Subject=%r — Date %r older than "
+                "email.maximum_age_days=%d",
+                parsed.subject, parsed.date, self._max_age_days,
             )
             return
         logger.info("_route_ingestion: routing Subject=%r from %s to ingestion handler",
