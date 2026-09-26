@@ -26,6 +26,9 @@ def _todo_dict(item: Any) -> dict:
         "created_at": item.created_at,
         "updated_at": item.updated_at,
         "completed_at": item.completed_at,
+        "scope": getattr(item, "scope", "user"),
+        "target_list": getattr(item, "target_list", None) or "",
+        "external_source": item.external_source or "internal",
     }
 
 
@@ -43,6 +46,8 @@ def _event_dict(evt: Any) -> dict:
         "tags": list(evt.tags),
         "created_at": evt.created_at,
         "timezone": getattr(evt, "timezone", "UTC"),
+        "scope": getattr(evt, "scope", "user"),
+        "external_source": evt.external_source or "internal",
     }
 
 
@@ -308,12 +313,18 @@ def create_web_server(
                 priority = TodoPriority(payload.get("priority", "medium"))
             except ValueError:
                 priority = TodoPriority.MEDIUM
+            scope = str(payload.get("scope") or "user")
+            if scope not in ("user", "system"):
+                self._send_json(400, {"error": "scope must be 'user' or 'system'"})
+                return
             item = todo_store.create(
                 title=title,
                 description=payload.get("description", ""),
                 priority=priority,
                 due_date=payload.get("due_date"),
                 tags=tuple(payload.get("tags", [])),
+                scope=scope,
+                target_list=str(payload.get("target_list") or "").strip() or None,
             )
             self._send_json(201, _todo_dict(item))
 
@@ -402,6 +413,27 @@ def create_web_server(
                     end_time = (dt + timedelta(hours=1)).isoformat()
                 except (ValueError, TypeError):
                     end_time = start_time
+            scope = str(payload.get("scope") or "user")
+            if scope not in ("user", "system"):
+                self._send_json(400, {"error": "scope must be 'user' or 'system'"})
+                return
+            trigger = payload.get("trigger")
+            action_json = None
+            if trigger:
+                if scope != "system":
+                    self._send_json(
+                        400, {"error": "trigger only applies to scope='system' events"}
+                    )
+                    return
+                try:
+                    action_json = (
+                        trigger if isinstance(trigger, str) else json.dumps(trigger)
+                    )
+                except (TypeError, ValueError) as exc:
+                    self._send_json(
+                        400, {"error": f"trigger must be JSON-serialisable: {exc}"}
+                    )
+                    return
             try:
                 event = calendar_store.create(
                     summary=summary,
@@ -411,6 +443,8 @@ def create_web_server(
                     location=payload.get("location", ""),
                     all_day=payload.get("all_day", False),
                     timezone=payload.get("timezone", "UTC"),
+                    scope=scope,
+                    action=action_json,
                 )
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})

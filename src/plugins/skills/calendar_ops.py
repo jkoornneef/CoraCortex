@@ -24,6 +24,7 @@ as :class:`Evidence` items the synthesis LLM can cite.
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -109,6 +110,27 @@ class CalendarOpsSkill(SkillPlugin):
                         "description": (
                             "IANA timezone name for the event (for create/update). "
                             "Defaults to 'UTC'. Examples: 'America/Los_Angeles', 'Asia/Karachi'"
+                        ),
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["user", "system"],
+                        "description": (
+                            "'user' (default) = an event for the person's calendar — "
+                            "it syncs to Google/Microsoft. "
+                            "'system' = an internal app trigger/prompt — it stays "
+                            "local and runs automatically at its start time."
+                        ),
+                    },
+                    "trigger": {
+                        "type": "object",
+                        "description": (
+                            "For scope='system' only: JSON action run when the event "
+                            "fires, e.g. "
+                            "{\"kind\":\"skill\",\"skill\":\"todo_ops\","
+                            "\"params\":{\"action\":\"create\",\"title\":\"Butter\","
+                            "\"scope\":\"user\",\"target_list\":\"Shopping\"}} "
+                            "or {\"kind\":\"log\",\"message\":\"...\"}"
                         ),
                     },
                     "event_id": {
@@ -298,16 +320,32 @@ class CalendarOpsSkill(SkillPlugin):
         description: str = "",
         all_day: bool = False,
         timezone: str = "UTC",
+        scope: str = "user",
+        trigger: Any = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Create a new calendar event."""
+        """Create a new calendar event (``scope='user'``) or system trigger."""
         if not summary:
             return {"error": "summary is required for create", "success": False}
         if not start_time:
             return {"error": "start_time is required for create", "success": False}
+        if scope not in ("user", "system"):
+            return {"error": "scope must be 'user' or 'system'", "success": False}
+        if trigger and scope != "system":
+            return {
+                "error": "trigger only applies to scope='system' events",
+                "success": False,
+            }
         if not end_time:
             # Default: 1 hour after start for timed events, next day for all-day
             end_time = self._auto_end_time(start_time, all_day)
+
+        action_json = None
+        if trigger:
+            try:
+                action_json = trigger if isinstance(trigger, str) else json.dumps(trigger)
+            except (TypeError, ValueError) as exc:
+                return {"error": f"trigger must be JSON-serialisable: {exc}", "success": False}
 
         event = self._store.create(
             summary=summary,
@@ -317,6 +355,8 @@ class CalendarOpsSkill(SkillPlugin):
             description=description,
             all_day=all_day,
             timezone=timezone,
+            scope=scope,
+            action=action_json,
         )
         return {
             "success": True,
@@ -325,6 +365,7 @@ class CalendarOpsSkill(SkillPlugin):
             "start_time": event.start_time,
             "end_time": event.end_time,
             "timezone": event.timezone,
+            "scope": event.scope,
         }
 
     def _handle_update(self, event_id: str = "", **kwargs: Any) -> dict[str, Any]:

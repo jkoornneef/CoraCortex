@@ -79,7 +79,9 @@ class TodoStore(ChangeTracked):
                 updated_at      TEXT NOT NULL,
                 completed_at    TEXT,
                 external_id     TEXT,
-                external_source TEXT
+                external_source TEXT,
+                scope           TEXT NOT NULL DEFAULT 'user',
+                target_list     TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_todos_due
@@ -102,6 +104,16 @@ class TodoStore(ChangeTracked):
             """
         )
         self.conn.commit()
+        # Migrate databases created before scope/target_list existed
+        for ddl in (
+            "ALTER TABLE todos ADD COLUMN scope TEXT NOT NULL DEFAULT 'user'",
+            "ALTER TABLE todos ADD COLUMN target_list TEXT",
+        ):
+            try:
+                self.conn.execute(ddl)
+                self.conn.commit()
+            except sqlite3.OperationalError:
+                pass  # column already exists
 
     # -- CRUD ---------------------------------------------------------------
 
@@ -117,6 +129,8 @@ class TodoStore(ChangeTracked):
         tags: tuple[str, ...] = (),
         external_id: str | None = None,
         external_source: str | None = None,
+        scope: str = "user",
+        target_list: str | None = None,
     ) -> TodoItem:
         """Create and persist a new todo item.
 
@@ -137,14 +151,16 @@ class TodoStore(ChangeTracked):
             updated_at=now,
             external_id=external_id,
             external_source=external_source,
+            scope=scope,
+            target_list=target_list,
         )
         self.conn.execute(
             """
             INSERT INTO todos
                 (todo_id, title, description, priority, status, due_date,
                  due_date_all_day, tags, created_at, updated_at, completed_at,
-                 external_id, external_source)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 external_id, external_source, scope, target_list)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 item.todo_id,
@@ -160,6 +176,8 @@ class TodoStore(ChangeTracked):
                 item.completed_at,
                 item.external_id,
                 item.external_source,
+                item.scope,
+                item.target_list,
             ),
         )
         self.conn.commit()
@@ -182,7 +200,7 @@ class TodoStore(ChangeTracked):
         allowed = {
             "title", "description", "priority", "status", "due_date",
             "due_date_all_day", "tags", "completed_at",
-            "external_id", "external_source",
+            "external_id", "external_source", "scope", "target_list",
         }
         updates = {k: v for k, v in fields.items() if k in allowed}
         if not updates:
@@ -399,6 +417,26 @@ class TodoStore(ChangeTracked):
         ).fetchall()
         return [self._row_to_item(r) for r in rows]
 
+    def list_pending_push(self, *, limit: int = 500) -> list[TodoItem]:
+        """Return local, user-scoped todos not yet mirrored to a provider.
+
+        These are the rows a sync push must flush: ``scope='user'``
+        (system items never leave SQLite) and no provider owns them yet
+        (``external_id`` unset, ``external_source`` NULL/``"internal"``).
+        """
+        rows = self.conn.execute(
+            """
+            SELECT * FROM todos
+            WHERE scope = 'user'
+              AND external_id IS NULL
+              AND (external_source IS NULL OR external_source = 'internal')
+            ORDER BY created_at
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [self._row_to_item(r) for r in rows]
+
     def list_tombstones(
         self, external_source: str | None = None
     ) -> list[dict[str, str]]:
@@ -486,4 +524,8 @@ class TodoStore(ChangeTracked):
             completed_at=row["completed_at"],
             external_id=row["external_id"],
             external_source=row["external_source"],
+            scope=row["scope"] if "scope" in row.keys() else "user",
+            target_list=(
+                row["target_list"] if "target_list" in row.keys() else None
+            ),
         )

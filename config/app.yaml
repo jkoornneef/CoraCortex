@@ -375,3 +375,15 @@ resource_lock:
   idle_timeout: 120               # seconds before background tasks resume (2 min)
   resource_name: "llm"            # label for logging
 
+# ── Background sync cadence ───────────────────────────────────────────────
+# Cadence for BACKGROUND jobs only — not provider pull cadence (that lives
+# under google_workspace.* / microsoft_graph.* sync_interval_minutes).
+#   local_push_sync      — flushes LOCAL scope=user todos + calendar events
+#                          to Google/Microsoft (todos routed by target_list,
+#                          system rows never sent)
+#   system_event_tick    — checks/fires scope=system calendar events
+# Both run their first cycle immediately at startup (downtime catch-up).
+background_sync:
+  push_interval_minutes: 2        # local_push_sync cadence (todos + calendar)
+  system_event_tick_seconds: 60   # system_event_tick cadence
+

@@ -310,15 +310,24 @@ class GoogleTasksSync:
 
     # -- push (Local → Google) ---------------------------------------------
 
-    def push(self, items: list[TodoItem] | None = None) -> dict[str, int]:
+    def push(
+        self,
+        items: list[TodoItem] | None = None,
+        *,
+        tasklist_id: str | None = None,
+    ) -> dict[str, int]:
         """Push local tasks to Google Tasks.
 
         Parameters
         ----------
         items:
-            Specific items to push.  If ``None``, pushes all items
-            with ``external_source="internal"`` that have no
-            ``external_id`` (not yet pushed).
+            Specific items to push.  If ``None``, pushes every local
+            user-scoped todo not yet owned by a provider
+            (:meth:`TodoStore.list_pending_push` — system items excluded).
+        tasklist_id:
+            Google Tasks list to push into.  Set by the push router when a
+            todo names a target list (``target_list='Shopping'``); falls
+            back to the configured ``task_list_id``.
 
         Notes
         -----
@@ -335,8 +344,9 @@ class GoogleTasksSync:
         self._push_deletions(stats)
 
         if items is None:
-            all_local = self._store.list_by_external_source("internal")
-            items = [t for t in all_local if not t.external_id]
+            items = self._store.list_pending_push()
+
+        target_list = tasklist_id or self._list_id()
 
         for item in items:
             try:
@@ -344,7 +354,7 @@ class GoogleTasksSync:
 
                 if item.external_id:
                     self._gtasks.tasks().patch(
-                        tasklist=self._list_id(),
+                        tasklist=target_list,
                         task=item.external_id,
                         body=body,
                     ).execute()
@@ -352,7 +362,7 @@ class GoogleTasksSync:
                 else:
                     result = (
                         self._gtasks.tasks()
-                        .insert(tasklist=self._list_id(), body=body)
+                        .insert(tasklist=target_list, body=body)
                         .execute()
                     )
                     self._store.update(
@@ -430,6 +440,25 @@ class GoogleTasksSync:
         }
 
     # -- utilities ----------------------------------------------------------
+
+    def ensure_task_list(self, title: str) -> str:
+        """Return the ID of the task list with this display name, creating it.
+
+        The first list whose title matches (case-insensitive) wins, so a
+        name present on several lists resolves deterministically; if no
+        list has the name it is created here.
+        """
+        wanted = str(title).strip().casefold()
+        for task_list in self.list_task_lists():
+            if str(task_list.get("title", "")).strip().casefold() == wanted:
+                return task_list["id"]
+
+        created = self._gtasks.tasklists().insert(body={"title": title}).execute()
+        list_id = created.get("id") if isinstance(created, dict) else None
+        if not list_id:
+            raise RuntimeError(f"Google Tasks could not create list {title!r}")
+        logger.info("Created Google Tasks list %r -> %s", title, list_id)
+        return list_id
 
     def list_task_lists(self) -> list[dict[str, str]]:
         """List available Google Tasks lists."""

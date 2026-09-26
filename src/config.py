@@ -135,6 +135,25 @@ class ResourceLockConfig:
     resource_name: str = "llm"
 
 @dataclass
+class BackgroundSyncConfig:
+    """Cadence for background local → provider sync work (app.yaml
+    ``background_sync:``).
+
+    Parameters
+    ----------
+    push_interval_minutes:
+        How often the push router flushes ``scope='user'`` rows (todos
+        and calendar events) to their providers.  Todos are routed by
+        ``target_list`` to whichever provider owns that list.
+    system_event_tick_seconds:
+        How often due ``scope='system'`` events are checked and fired.
+        The startup run is the downtime catch-up either way — missed
+        events are simply still unfired.
+    """
+    push_interval_minutes: int = 2
+    system_event_tick_seconds: int = 60
+
+@dataclass
 class LocaleConfig:
     country: str = "CA"
     province: str = "ON"
@@ -415,6 +434,7 @@ class AppConfig:
     wiki_auto_promote: WikiAutoPromoteConfig = None
     memory: MemoryConfig = None
     resource_lock: ResourceLockConfig = None
+    background_sync: BackgroundSyncConfig = None
     google_workspace: GoogleWorkspaceConfig = None
     microsoft_graph: MicrosoftGraphConfig = None
     
@@ -451,6 +471,8 @@ class AppConfig:
             self.memory = MemoryConfig()
         if self.resource_lock is None:
             self.resource_lock = ResourceLockConfig()
+        if self.background_sync is None:
+            self.background_sync = BackgroundSyncConfig()
         if self.google_workspace is None:
             self.google_workspace = GoogleWorkspaceConfig()
         if self.microsoft_graph is None:
@@ -522,6 +544,7 @@ class AppConfig:
         wiki_promote_data = wiki_data.get("auto_promote", {}) if wiki_data else {}
         memory_data = data.get("memory", {})
         resource_lock_data = data.get("resource_lock", {})
+        sync_data = data.get("background_sync", {}) or {}
         gws_data = data.get("google_workspace", {})
         ms_data = data.get("microsoft_graph", {})
 
@@ -661,6 +684,15 @@ class AppConfig:
                 ),
                 idle_timeout=float(resource_lock_data.get("idle_timeout", 120)),
                 resource_name=resource_lock_data.get("resource_name", "llm"),
+            ),
+            background_sync=BackgroundSyncConfig(
+                # Clamped to >= 1: APScheduler jobs are at least 1s/1min.
+                push_interval_minutes=max(
+                    1, int(sync_data.get("push_interval_minutes", 2))
+                ),
+                system_event_tick_seconds=max(
+                    1, int(sync_data.get("system_event_tick_seconds", 60))
+                ),
             ),
             google_workspace=GoogleWorkspaceConfig(
                 enabled=gws_data.get("enabled", False),

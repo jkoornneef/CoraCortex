@@ -129,6 +129,24 @@ class TestTodoAPI:
         assert status == 400
         assert "title" in data["error"]
 
+    def test_create_todo_with_scope_and_target_list(self, server):
+        _, port = server
+        status, item = _post(port, "/api/todos", {
+            "title": "Butter",
+            "scope": "user",
+            "target_list": "Shopping",
+        })
+        assert status == 201
+        assert item["scope"] == "user"
+        assert item["target_list"] == "Shopping"
+        assert item["external_source"] == "internal"  # not pushed yet
+
+    def test_create_todo_rejects_bad_scope(self, server):
+        _, port = server
+        status, data = _post(port, "/api/todos", {"title": "X", "scope": "banana"})
+        assert status == 400
+        assert "scope" in data["error"]
+
     def test_update_todo(self, server):
         _, port = server
         _, item = _post(port, "/api/todos", {"title": "Original"})
@@ -219,6 +237,33 @@ class TestCalendarAPI:
         status, data = _post(port, "/api/calendar", {"summary": "Meeting"})
         assert status == 400
         assert "start_time" in data["error"]
+
+    def test_create_system_event_with_trigger(self, server):
+        _, port = server
+        status, evt = _post(port, "/api/calendar", {
+            "summary": "Create shopping list",
+            "start_time": "2026-09-13T14:00:00",
+            "end_time": "2026-09-13T14:30:00",
+            "scope": "system",
+            "trigger": {"kind": "log", "message": "hi"},
+        })
+        assert status == 201
+        assert evt["scope"] == "system"
+
+        # Still visible until it fires; never pushed to a provider
+        status, data = _get(port, "/api/calendar")
+        assert status == 200
+        assert data["count"] == 1
+
+    def test_trigger_requires_system_scope(self, server):
+        _, port = server
+        status, data = _post(port, "/api/calendar", {
+            "summary": "Human event",
+            "start_time": "2026-09-13T14:00:00",
+            "trigger": {"kind": "log"},
+        })
+        assert status == 400
+        assert "trigger" in data["error"]
 
     def test_update_event(self, server):
         _, port = server

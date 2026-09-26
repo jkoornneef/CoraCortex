@@ -140,6 +140,29 @@ _FACT_EXTRACT_QUESTION = (
 
 from src.stores.calendar_store import utc_to_tz
 
+# -- Sync-source indicator for the UI tables -------------------------------
+# `external_source` names the provider a row is mirrored to; NULL or
+# "internal" means the row lives only in the local stores and is never
+# pushed.  Known aliases collapse to the provider family so Google Calendar
+# ("google") and Google Tasks ("google_tasks") both read "google"; future
+# providers (ical, todoist, ...) are echoed verbatim.
+_PROVIDER_LABELS = {
+    "google": "google",
+    "google_tasks": "google",
+    "outlook": "microsoft",
+    "ms_todo": "microsoft",
+}
+
+
+def _source_id(external_source: str | None, scope: str = "user") -> str:
+    """Compact provider/scope indicator for calendar/todo rows in the UI."""
+    if scope == "system":
+        return "system"
+    if not external_source or external_source == "internal":
+        return "internal"
+    return _PROVIDER_LABELS.get(external_source, external_source)
+
+
 # Common IANA timezones offered in the UI dropdown.
 COMMON_TIMEZONES = [
     "UTC",
@@ -500,7 +523,12 @@ class PersonalAssistant:
         self.microsoft_calendar_sync = None
         self.microsoft_tasks_sync = None
         self._init_microsoft_graph()
-        
+
+        # Local → provider push router + system-event runner.  Must come
+        # after both provider blocks so every enabled sync object is
+        # registered before the first (immediate) catch-up tick.
+        self._init_local_sync()
+
         self.chat_history = []
         self.last_grounded_interaction = None
     
@@ -672,11 +700,12 @@ class PersonalAssistant:
                         state=self.sync_state,
                     )
                     # Schedule periodic sync (first cycle runs at startup
-                    # — the "fetch on restart" catch-up)
+                    # — the "fetch on restart" catch-up).  Pull only: the
+                    # push router owns local → Google flushing.
                     if gws.calendar_sync_enabled:
                         self._schedule_google_sync(
                             "google_calendar_sync",
-                            self.google_calendar_sync.sync,
+                            self.google_calendar_sync.pull,
                             gws.calendar_sync_interval_minutes,
                             run_immediately=True,
                         )
@@ -700,7 +729,7 @@ class PersonalAssistant:
                     if gws.tasks_sync_enabled:
                         self._schedule_google_sync(
                             "google_tasks_sync",
-                            self.google_tasks_sync.sync,
+                            self.google_tasks_sync.pull,
                             gws.tasks_sync_interval_minutes,
                             run_immediately=True,
                         )
@@ -761,9 +790,20 @@ class PersonalAssistant:
             logger.error("Failed to initialize Google Workspace: %s", exc)
 
     def _schedule_google_sync(
-        self, name: str, func, interval_minutes: int, *, run_immediately: bool = False
+        self,
+        name: str,
+        func,
+        interval_minutes: int | None = None,
+        *,
+        run_immediately: bool = False,
+        interval_seconds: int | None = None,
     ) -> None:
-        """Schedule a periodic Google/Graph sync job via APScheduler.
+        """Schedule a periodic sync/background job via APScheduler.
+
+        Cadence comes from ``interval_minutes``, or ``interval_seconds``
+        when sub-minute precision is needed (the system-event tick is
+        driven by ``background_sync.system_event_tick_seconds`` in
+        app.yaml).
 
         ``run_immediately=True`` performs the catch-up cycle right at
         startup (the "fetch on restart" run), then reverts to the normal
@@ -775,9 +815,17 @@ class PersonalAssistant:
             kwargs: dict = {}
             if run_immediately:
                 kwargs["next_run_time"] = datetime.now()
+            if interval_seconds:
+                seconds = max(1, int(interval_seconds))
+                trigger = IntervalTrigger(seconds=seconds)
+                cadence = f"every {seconds}s"
+            else:
+                minutes = max(1, int(interval_minutes or 1))
+                trigger = IntervalTrigger(minutes=minutes)
+                cadence = f"every {minutes} min"
             self.task_scheduler._scheduler.add_job(
                 func,
-                trigger=IntervalTrigger(minutes=interval_minutes),
+                trigger=trigger,
                 id=name,
                 name=name.replace("_", " ").title(),
                 replace_existing=True,
@@ -785,13 +833,60 @@ class PersonalAssistant:
                 **kwargs,
             )
             logger.info(
-                "Scheduled %s (every %d min%s)",
+                "Scheduled %s (%s%s)",
                 name,
-                interval_minutes,
+                cadence,
                 ", immediate catch-up run pending scheduler start" if run_immediately else "",
             )
         except Exception as exc:
             logger.warning("Failed to schedule %s: %s", name, exc)
+
+    def _init_local_sync(self) -> None:
+        """Register providers with the push router and start system events.
+
+        Two scheduled jobs (both with an immediate first run), cadence from
+        the ``background_sync:`` block in app.yaml (``BackgroundSyncConfig``):
+
+        * ``local_push_sync`` — flushes ``scope='user'`` rows the provider
+          pulls never touch: todos are routed by ``target_list`` to
+          whichever provider owns that list, events go to the first
+          calendar provider.  System rows are excluded by the stores'
+          ``list_pending_push()``.  Every ``background_sync.push_interval_minutes``.
+        * ``system_event_tick`` — fires due ``scope='system'`` events every
+          ``background_sync.system_event_tick_seconds``; the startup run is the
+          downtime catch-up (missed events are simply still unfired).
+        """
+        from src.scheduler.push_router import PushRouter
+        from src.scheduler.system_events import SystemEventRunner
+
+        sync_cfg = self.config.background_sync
+        push_minutes = max(1, int(sync_cfg.push_interval_minutes))
+        tick_seconds = max(1, int(sync_cfg.system_event_tick_seconds))
+
+        self.push_router = PushRouter(self.calendar_store, self.todo_store)
+        self.push_router.add_task_provider(self.google_tasks_sync)
+        self.push_router.add_task_provider(self.microsoft_tasks_sync)
+        self.push_router.add_calendar_provider(self.google_calendar_sync)
+        self.push_router.add_calendar_provider(self.microsoft_calendar_sync)
+        self._schedule_google_sync(
+            "local_push_sync",
+            self.push_router.push_all,
+            push_minutes,
+            run_immediately=True,
+        )
+
+        self.system_event_runner = SystemEventRunner(
+            self.calendar_store,
+            registry=self.registry,
+            resource_lock=self.llm_lock,
+        )
+        self._schedule_google_sync(
+            "system_event_tick",
+            self.system_event_runner.tick,
+            None,
+            run_immediately=True,  # downtime catch-up at startup
+            interval_seconds=tick_seconds,
+        )
 
     # ── Provider sync helpers (Phase 1 catch-up + Phase 2 push) ──────────
 
@@ -1118,7 +1213,7 @@ class PersonalAssistant:
                     if ms.calendar_sync_enabled:
                         self._schedule_google_sync(
                             "outlook_calendar_sync",
-                            self.microsoft_calendar_sync.sync,
+                            self.microsoft_calendar_sync.pull,
                             ms.calendar_sync_interval_minutes,
                             run_immediately=True,
                         )
@@ -1139,7 +1234,7 @@ class PersonalAssistant:
                     if ms.tasks_sync_enabled:
                         self._schedule_google_sync(
                             "ms_todo_sync",
-                            self.microsoft_tasks_sync.sync,
+                            self.microsoft_tasks_sync.pull,
                             ms.tasks_sync_interval_minutes,
                             run_immediately=True,
                         )
@@ -2364,7 +2459,10 @@ with gr.Blocks() as demo:
                     )
                     for e in events:
                         time_str = utc_to_tz(e.start_time, _tz)[-8:] if e.start_time else ""
-                        rows.append(["📅 Event", e.summary, time_str, e.location or ""])
+                        rows.append([
+                            f"📅 Event · {_source_id(e.external_source, e.scope)}",
+                            e.summary, time_str, e.location or "",
+                        ])
                 except Exception:
                     pass
 
@@ -2378,7 +2476,10 @@ with gr.Blocks() as demo:
                         due_str = t.due_date[:10] if t.due_date else ""
                         is_overdue = t.is_overdue
                         tag = "🔴 OVERDUE" if is_overdue else "📋 Todo"
-                        rows.append([tag, t.title, due_str, t.priority.value])
+                        rows.append([
+                            f"{tag} · {_source_id(t.external_source, t.scope)}",
+                            t.title, due_str, t.priority.value,
+                        ])
                 except Exception:
                     pass
 
@@ -2423,7 +2524,10 @@ with gr.Blocks() as demo:
                         disp = utc_to_tz(e.start_time, _tz) if e.start_time else ""
                         date_str = disp[:10] if disp else ""
                         time_str = disp[11:16] if len(disp) > 11 else ""
-                        rows.append(["📅 Event", e.summary, date_str, time_str or e.location or ""])
+                        rows.append([
+                            f"📅 Event · {_source_id(e.external_source, e.scope)}",
+                            e.summary, date_str, time_str or e.location or "",
+                        ])
                 except Exception:
                     pass
 
@@ -2435,7 +2539,10 @@ with gr.Blocks() as demo:
                     )
                     for t in todos:
                         due_str = t.due_date[:10] if t.due_date else ""
-                        rows.append(["📋 Todo", t.title, due_str, t.priority.value])
+                        rows.append([
+                            f"📋 Todo · {_source_id(t.external_source, t.scope)}",
+                            t.title, due_str, t.priority.value,
+                        ])
                 except Exception:
                     pass
 
@@ -2534,7 +2641,10 @@ with gr.Blocks() as demo:
                 for e in events:
                     start_disp = utc_to_tz(e.start_time, display_tz) if e.start_time else ""
                     end_disp = utc_to_tz(e.end_time, display_tz) if e.end_time else ""
-                    rows.append([e.event_id, e.summary, start_disp, end_disp, e.location or ""])
+                    rows.append([
+                        e.event_id, e.summary, start_disp, end_disp,
+                        e.location or "", _source_id(e.external_source, e.scope),
+                    ])
                 return rows
 
             # --- Display timezone selector ---
@@ -2545,7 +2655,7 @@ with gr.Blocks() as demo:
             )
 
             cal_table = gr.Dataframe(
-                headers=["ID", "Summary", "Start", "End", "Location"],
+                headers=["ID", "Summary", "Start", "End", "Location", "Source"],
                 value=_load_calendar_events(display_tz=_local_tz),
                 interactive=False,
                 label="Upcoming events (30 days)",
@@ -2644,10 +2754,11 @@ with gr.Blocks() as demo:
             def _load_todos():
                 from src.core.contracts import TodoStatus
                 items = assistant.todo_store.list(status=TodoStatus.OPEN, limit=100)
-                return [[t.todo_id, t.title, t.priority.value, t.due_date or "", t.status.value] for t in items]
+                return [[t.todo_id, t.title, t.priority.value, t.due_date or "", t.status.value,
+                         _source_id(t.external_source, t.scope)] for t in items]
 
             todo_table = gr.Dataframe(
-                headers=["ID", "Title", "Priority", "Due Date", "Status"],
+                headers=["ID", "Title", "Priority", "Due Date", "Status", "Source"],
                 value=_load_todos(),
                 interactive=False,
                 label="Open tasks",

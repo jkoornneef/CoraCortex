@@ -301,9 +301,10 @@ class OutlookCalendarSync:
         Parameters
         ----------
         events:
-            Specific events to push.  If ``None``, pushes all events
-            with ``external_source="internal"`` that have no
-            ``external_id``.
+            Specific events to push.  If ``None``, pushes every local
+            user-scoped event not yet owned by a provider
+            (:meth:`CalendarStore.list_pending_push` — system events
+            never leave SQLite).
 
         Notes
         -----
@@ -320,8 +321,8 @@ class OutlookCalendarSync:
         self._push_deletions(stats)
 
         if events is None:
-            all_local = self._store.list_by_external_source("internal")
-            events = [e for e in all_local if not e.external_id]
+            # Local events no provider owns yet (scope=user only)
+            events = self._store.list_pending_push()
 
         for event in events:
             try:

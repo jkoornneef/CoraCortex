@@ -146,11 +146,40 @@ See `src/api/web.py` for the exact field sets; the payloads mirror the
 # create a todo
 curl -X POST http://127.0.0.1:8765/api/todos \
   -H "Content-Type: application/json" \
-  -d '{"title": "Write API docs", "priority": "high"}'
+  -d '{"title": "Write API docs", "priority": "high", "target_list": "Work"}'
 
 # this week's calendar
 curl http://127.0.0.1:8765/api/calendar/week
 ```
+
+### Sync fields
+
+Every todo/event carries where it lives and whether it may leave SQLite:
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `scope` | `"user"` \| `"system"` | **`user`** (default) belongs to the person's calendar/task lists and is pushed to a provider. **`system`** is the app's own trigger/prompt — it never syncs, and once it fires (`fired_at`) it is **omitted from the list endpoints**. |
+| `target_list` | string (todos) | Provider task list name to file the todo under, e.g. `"Shopping"`. The push router finds that list on Google **or** Microsoft (first match wins; created on the first provider if nobody has it). Empty → the first provider's default list. |
+| `external_source` | string | `"internal"` = local only, not pushed yet. Otherwise the owning provider id: `google`, `google_tasks`, `outlook`, `ms_todo`. |
+
+Requests:
+
+- `POST /api/todos` accepts `scope` and `target_list` (`400` on an unknown scope).
+- `POST /api/calendar` accepts `scope` and, for `scope: "system"` only, a
+  `trigger` object — the JSON action the system-event runner executes when
+  the event's start time passes, e.g.
+  `{"kind":"skill","skill":"todo_ops","params":{"action":"create","title":"Butter","target_list":"Shopping","scope":"user"}}`
+  or `{"kind":"log","message":"..."}`. `trigger` with `scope: "user"` → `400`.
+- `PUT /api/{todos,calendar}/{id}` passes fields straight to the store, so
+  `scope`, `target_list` and `action` can be changed after creation.
+- `DELETE /api/{todos,calendar}/{id}` removes the local row and queues a
+  **tombstone**: if the item was synced, its provider copy is deleted on the
+  next push cycle (`background_sync.push_interval_minutes`, default 2 min).
+
+Cadence for the push flush and the system-event runner lives under
+`background_sync:` in `config/app.yaml` (see
+[ARCHITECTURE.md](ARCHITECTURE.md#5-calendar--todo-sync-local--googlemicrosoft)); provider **pull**
+cadence is under `google_workspace.*` / `microsoft_graph.*`.
 
 ## Rate limiting
 

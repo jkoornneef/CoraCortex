@@ -100,6 +100,24 @@ class TodoOpsSkill(SkillPlugin):
                             "Examples: '2026-09-12', '2026-09-12T14:00:00'"
                         ),
                     },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["user", "system"],
+                        "description": (
+                            "'user' (default) = a todo for the person — it syncs to "
+                            "their provider task list. 'system' = an internal "
+                            "app-reminder that never syncs."
+                        ),
+                    },
+                    "target_list": {
+                        "type": "string",
+                        "description": (
+                            "Provider task list to file this todo under (for "
+                            "create/update), e.g. 'Shopping' or 'Trip'. The sync "
+                            "finds that list on Google or Microsoft (creating it "
+                            "if no provider has it)."
+                        ),
+                    },
                     "tags": {
                         "type": "array",
                         "items": {"type": "string"},
@@ -234,11 +252,15 @@ class TodoOpsSkill(SkillPlugin):
         priority: str = "medium",
         due_date: str = "",
         tags: list[str] | None = None,
+        scope: str = "user",
+        target_list: str = "",
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Create a new todo."""
         if not title:
             return {"error": "title is required for create", "success": False}
+        if scope not in ("user", "system"):
+            return {"error": "scope must be 'user' or 'system'", "success": False}
 
         try:
             todo_priority = TodoPriority(priority)
@@ -251,6 +273,8 @@ class TodoOpsSkill(SkillPlugin):
             priority=todo_priority,
             due_date=due_date or None,
             tags=tuple(tags) if tags else (),
+            scope=scope,
+            target_list=(target_list or "").strip() or None,
         )
         return {
             "success": True,
@@ -258,13 +282,15 @@ class TodoOpsSkill(SkillPlugin):
             "title": item.title,
             "priority": item.priority.value,
             "due_date": item.due_date,
+            "scope": item.scope,
+            "target_list": item.target_list,
         }
 
     def _handle_update(self, todo_id: str = "", **kwargs: Any) -> dict[str, Any]:
         """Update an existing todo."""
         if not todo_id:
             return {"error": "todo_id is required for update", "success": False}
-        allowed = {"title", "description", "priority", "due_date", "tags"}
+        allowed = {"title", "description", "priority", "due_date", "tags", "scope", "target_list"}
         fields = {k: v for k, v in kwargs.items() if k in allowed and k != "action"}
         # Normalise priority
         if "priority" in fields and isinstance(fields["priority"], str):

@@ -317,6 +317,9 @@ class TodoItem:
     completed_at: str | None = None
     external_id: str | None = None       # Sync with external providers
     external_source: str | None = None   # "todoist", "ms_todo", "internal"
+    scope: str = "user"                   # "user" = for the person (syncs);
+                                          # "system" = the app's own item (never syncs)
+    target_list: str | None = None       # Provider task list name (e.g. "Shopping")
 
     def __post_init__(self) -> None:
         now = datetime.now(timezone.utc).isoformat()
@@ -369,6 +372,10 @@ class CalendarEvent:
     external_id: str | None = None
     external_source: str | None = None   # "google", "outlook", "internal"
     timezone: str = "UTC"                  # IANA tz name (e.g. "America/Los_Angeles")
+    scope: str = "user"                    # "user" = for the person (syncs);
+                                           # "system" = app-internal trigger (never syncs)
+    action: str | None = None              # JSON action payload for scope="system"
+    fired_at: str | None = None            # set once a system event has run (then hidden)
 
     def __post_init__(self) -> None:
         now = datetime.now(timezone.utc).isoformat()

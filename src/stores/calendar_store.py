@@ -150,7 +150,10 @@ class CalendarStore(ChangeTracked):
                 updated_at     TEXT NOT NULL,
                 external_id    TEXT,
                 external_source TEXT,
-                timezone       TEXT DEFAULT 'UTC'
+                timezone       TEXT DEFAULT 'UTC',
+                scope          TEXT NOT NULL DEFAULT 'user',
+                action         TEXT,
+                fired_at       TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_events_start
@@ -180,6 +183,17 @@ class CalendarStore(ChangeTracked):
             self.conn.commit()
         except sqlite3.OperationalError:
             pass  # column already exists
+        # Migrate databases created before scope/action/fired_at existed
+        for ddl in (
+            "ALTER TABLE calendar_events ADD COLUMN scope TEXT NOT NULL DEFAULT 'user'",
+            "ALTER TABLE calendar_events ADD COLUMN action TEXT",
+            "ALTER TABLE calendar_events ADD COLUMN fired_at TEXT",
+        ):
+            try:
+                self.conn.execute(ddl)
+                self.conn.commit()
+            except sqlite3.OperationalError:
+                pass  # column already exists
 
     # -- CRUD ---------------------------------------------------------------
 
@@ -199,6 +213,8 @@ class CalendarStore(ChangeTracked):
         external_id: str | None = None,
         external_source: str | None = None,
         timezone: str = "UTC",
+        scope: str = "user",
+        action: str | None = None,
     ) -> CalendarEvent:
         """Create and persist a new calendar event.
 
@@ -237,14 +253,16 @@ class CalendarStore(ChangeTracked):
             external_id=external_id,
             external_source=external_source,
             timezone=timezone,
+            scope=scope,
+            action=action,
         )
         self.conn.execute(
             """
             INSERT INTO calendar_events
                 (event_id, summary, description, location, start_time, end_time,
                  all_day, recurrence, status, calendar_id, tags, created_at,
-                 updated_at, external_id, external_source, timezone)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 updated_at, external_id, external_source, timezone, scope, action)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 event.event_id,
@@ -263,6 +281,8 @@ class CalendarStore(ChangeTracked):
                 event.external_id,
                 event.external_source,
                 event.timezone,
+                event.scope,
+                event.action,
             ),
         )
         self.conn.commit()
@@ -286,6 +306,7 @@ class CalendarStore(ChangeTracked):
             "summary", "description", "location", "start_time", "end_time",
             "all_day", "recurrence", "status", "calendar_id", "tags",
             "external_id", "external_source", "timezone",
+            "scope", "action", "fired_at",
         }
         updates = {k: v for k, v in fields.items() if k in allowed}
         if not updates:
@@ -397,6 +418,9 @@ class CalendarStore(ChangeTracked):
         clauses = ["start_time >= ?", "start_time <= ?"]
         params: list[Any] = [_to_utc_iso(start), _to_utc_iso(end)]
 
+        # Fired system triggers are hidden — one-shot: done means gone.
+        clauses.append("(scope IS NULL OR scope != 'system' OR fired_at IS NULL)")
+
         if calendar_id:
             clauses.append("calendar_id = ?")
             params.append(calendar_id)
@@ -440,7 +464,8 @@ class CalendarStore(ChangeTracked):
         rows = self.conn.execute(
             """
             SELECT * FROM calendar_events
-            WHERE summary LIKE ? OR description LIKE ? OR location LIKE ?
+            WHERE (scope IS NULL OR scope != 'system' OR fired_at IS NULL)
+              AND (summary LIKE ? OR description LIKE ? OR location LIKE ?)
             ORDER BY start_time DESC
             LIMIT ?
             """,
@@ -531,6 +556,60 @@ class CalendarStore(ChangeTracked):
         )
         self.conn.commit()
 
+    # -- sync + system-event helpers ----------------------------------------
+
+    def list_pending_push(self, *, limit: int = 500) -> list[CalendarEvent]:
+        """Return local, user-scoped events not yet mirrored to a provider.
+
+        ``scope='system'`` rows never leave SQLite, and a row already owned
+        by a provider (``external_id`` set) is that provider's copy.
+        """
+        rows = self.conn.execute(
+            """
+            SELECT * FROM calendar_events
+            WHERE scope = 'user'
+              AND external_id IS NULL
+              AND (external_source IS NULL OR external_source = 'internal')
+            ORDER BY start_time
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [self._row_to_event(r) for r in rows]
+
+    def system_due(self, now: str | None = None) -> list[CalendarEvent]:
+        """Unfired ``scope='system'`` events whose start time has passed.
+
+        Also serves as the downtime catch-up: anything missed while the app
+        was down is still unfired, so it is returned here on the next run.
+        """
+        now = now or _now_iso()
+        rows = self.conn.execute(
+            """
+            SELECT * FROM calendar_events
+            WHERE scope = 'system'
+              AND fired_at IS NULL
+              AND status != 'cancelled'
+              AND start_time <= ?
+            ORDER BY start_time
+            LIMIT 200
+            """,
+            (now,),
+        ).fetchall()
+        return [self._row_to_event(r) for r in rows]
+
+    def mark_fired(self, event_id: str) -> bool:
+        """Record that a system event has run — it is hidden from queries."""
+        ts = _now_iso()
+        cursor = self.conn.execute(
+            "UPDATE calendar_events SET fired_at = ?, updated_at = ? "
+            "WHERE event_id = ? AND scope = 'system'",
+            (ts, ts, event_id),
+        )
+        self.conn.commit()
+        self._bump()
+        return cursor.rowcount > 0
+
     # -- internal -----------------------------------------------------------
 
     @staticmethod
@@ -564,4 +643,7 @@ class CalendarStore(ChangeTracked):
             external_id=row["external_id"],
             external_source=row["external_source"],
             timezone=row["timezone"] if "timezone" in row.keys() else "UTC",
+            scope=row["scope"] if "scope" in row.keys() else "user",
+            action=row["action"] if "action" in row.keys() else None,
+            fired_at=row["fired_at"] if "fired_at" in row.keys() else None,
         )

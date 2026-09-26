@@ -90,6 +90,58 @@ gr.Timer(every=5) → checks store.version → if changed → refresh Dataframe
 Stores inherit `ChangeTracked` mixin — thread-safe version counter bumped on
 every write. Gradio polls every 5 seconds; no callback wiring needed.
 
+### 5. Calendar & Todo Sync (local ↔ Google/Microsoft)
+
+Every `TodoItem` / `CalendarEvent` carries a **`scope`** that decides where
+it may go — the *creator* (human, plugin, or LLM) does not:
+
+| `scope` | Meaning | Syncs | Who sees it |
+|---------|---------|-------|-------------|
+| `user` (default) | belongs to the person's calendar / task lists | yes — pushed to a provider | Gradio, web API, providers |
+| `system` | the app's own trigger, prompt, or internal step | **never** leaves SQLite | local views until it fires |
+
+```
+creator (Gradio / web API / skill / LLM)
+    → store.create(scope=…, target_list=…)
+         ├─ scope=user    → list_pending_push() → PushRouter  → provider
+         └─ scope=system  → SystemEventRunner (due = unfired & started)
+                              → action JSON → skill/log → mark_fired → hidden
+```
+
+**Push router** — `src/scheduler/push_router.py`, every
+`background_sync.push_interval_minutes` (first cycle runs at startup):
+
+- **Todos route by list name across providers.** Providers are searched in a
+  stable order, the **first** list whose name matches (case-insensitive)
+  wins, and if no provider has that list it is **created on the first
+  provider**. No `target_list` → the first provider's configured default.
+- **Calendar events** go to the first calendar provider (one configured
+  calendar per provider); the others still get an empty push each cycle so
+  their deletion tombstones flush.
+- **Deletion**: `store.delete()` records a tombstone; the owning provider
+  removes its copy on the next cycle (404/410 = already gone, anything
+  else keeps the tombstone for retry).
+- Selection is `list_pending_push()` — `scope='user'`, not yet owned by a
+  provider — so system rows are structurally excluded.
+
+**System events** — `src/scheduler/system_events.py`, every
+`background_sync.system_event_tick_seconds`:
+
+- **Due = `scope='system'` + unfired + started** → missed events fire after
+  downtime (the startup tick *is* the catch-up run).
+- **One-shot**: `mark_fired()` sets `fired_at` and the row disappears from
+  range/search queries.
+- Actions are JSON on the row: `{"kind":"skill","skill":…,"params":…}`
+  (resolved via `AppRegistry.get_skill`) or `{"kind":"log"}`. A failure
+  leaves the event unfired for the next retry; the runner backs off while
+  `ResourceLock` reports the user is chatting.
+
+Provider **pull** cadence is separate (`google_workspace.*` /
+`microsoft_graph.*` `sync_interval_minutes`) and those scheduled jobs call
+`pull()` only — the router owns push, so two providers never race to adopt
+the same row. The Gradio **Source** column shows `system` / `internal` /
+provider id for every row.
+
 ## Plugin Types
 
 CoraCortex has two plugin families, serving different roles:
@@ -210,7 +262,8 @@ All subsystems communicate through stable data contracts defined in
 - `SkillSchema` / `SkillCapability` — skill metadata
 - `ChatMessage` — conversation history
 - `WikiFact` — sourced wiki conclusions
-- `TodoItem` / `CalendarEvent` — user data models
+- `TodoItem` / `CalendarEvent` — user data models (`scope`, `target_list`,
+  `action`, `fired_at` see [Calendar & Todo Sync](#5-calendar--todo-sync-local--googlemicrosoft))
 
 ## Key Modules
 
@@ -235,3 +288,7 @@ All subsystems communicate through stable data contracts defined in
 | `src/stores/todo_store.py` | SQLite persistence for to-do items |
 | `src/clock.py` | Centralised clock (real / offset / frozen) for test reproducibility |
 | `src/config.py` | `AppConfig` + all configuration dataclasses |
+| `src/scheduler/push_router.py` | Routes local todos/events to providers (by task-list name) |
+| `src/scheduler/system_events.py` | Runs `scope='system'` calendar events (one-shot + downtime catch-up) |
+| `src/google/tasks_sync.py` / `src/microsoft/tasks_sync.py` | Provider pull/push for tasks (+ name→ID task-list resolution) |
+| `src/google/calendar_sync.py` / `src/microsoft/calendar_sync.py` | Provider pull/push for calendar events |
