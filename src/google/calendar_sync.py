@@ -5,7 +5,8 @@ Syncs events between the local :class:`CalendarStore` and Google Calendar
 using the Calendar API v3.  Supports:
 
 - **Pull** (Google → Local): Fetch events, upsert into local store
-- **Push** (Local → Google): Create agent-generated events in Google
+- **Push** (Local → Google): Create agent-generated events in Google,
+  and delete events that were deleted locally (tombstones)
 - **Conflict resolution**: Timestamp-based (Google wins for human events,
   local wins for agent-created events)
 
@@ -29,6 +30,19 @@ logger = logging.getLogger(__name__)
 
 # External source identifier for Google Calendar
 EXTERNAL_SOURCE = "google"
+
+
+def _http_status(exc: Exception) -> int | None:
+    """Best-effort HTTP status extraction from a googleapiclient HttpError."""
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return status
+    resp = getattr(exc, "resp", None)
+    status = getattr(resp, "status", None)
+    try:
+        return int(status)
+    except (TypeError, ValueError):
+        return None
 
 
 def _google_to_calendar_event(google_event: dict) -> dict[str, Any]:
@@ -118,7 +132,8 @@ class GoogleCalendarSync:
     store:
         Local :class:`CalendarStore` for persistence.
     calendar_id:
-        Google Calendar ID to sync with.  Defaults to ``"primary"``.
+        Google Calendar ID, calendar address, *or display name* to sync
+        with.  Defaults to ``"primary"``.
     """
 
     def __init__(
@@ -131,11 +146,65 @@ class GoogleCalendarSync:
         self._gcal = service
         self._store = store
         self.calendar_id = calendar_id
+        # Name → ID resolution (lazy, cached): calendar_id may be a
+        # display name as written in app.yaml, not just an address/ID.
+        self._resolved_calendar_id: str | None = None
+        self._calendar_resolved = False
         # Optional SyncStateStore — persists nextSyncToken across restarts
         # so a restart resumes incrementally instead of a full window pull.
         self._state = state
         stored_token = state.get("google_calendar:sync_token") if state is not None else None
         self._sync_token: str | None = stored_token or None
+
+    def _calendar_id(self) -> str:
+        """Effective Google Calendar ID for API calls.
+
+        ``calendar_id`` may be a calendar *display name* (e.g.
+        ``Holidays in Canada``), a calendar address/ID
+        (``user@example.com``), or ``"primary"``.  Display names are
+        looked up once via ``calendarList().list()`` and cached;
+        ``"primary"`` is passed straight through.  A miss falls back to
+        using the configured value as-is, so addresses/IDs keep working
+        (same policy as the Drive ``folder_ids`` resolver).
+        """
+        ref = (self.calendar_id or "primary").strip()
+        if ref == "primary":
+            return ref
+        if self._calendar_resolved:
+            return self._resolved_calendar_id or ref
+
+        resolved: str | None = None
+        try:
+            page_token: str | None = None
+            for _ in range(5):  # page cap — covers 1000 calendars
+                kwargs: dict[str, Any] = {"maxResults": 250}
+                if page_token:
+                    kwargs["pageToken"] = page_token
+                result = self._gcal.calendarList().list(**kwargs).execute()
+                for cal in result.get("items", []) or []:
+                    summary = str(cal.get("summary", "")).strip().casefold()
+                    if cal.get("id") and summary == ref.casefold():
+                        resolved = cal["id"]
+                        break
+                token = result.get("nextPageToken")
+                # isinstance guard: never follow a non-string page token
+                if resolved or not isinstance(token, str) or not token:
+                    break
+                page_token = token
+        except Exception as exc:
+            logger.warning("Could not resolve Google calendar %r: %s", ref, exc)
+
+        if resolved:
+            if resolved != ref:
+                logger.info("Google calendar %r -> %s", ref, resolved)
+        else:
+            logger.warning(
+                "No Google calendar named %r — using the value as a calendar ID",
+                ref,
+            )
+        self._resolved_calendar_id = resolved
+        self._calendar_resolved = True
+        return resolved or ref
 
     # -- pull (Google → Local) ---------------------------------------------
 
@@ -173,7 +242,7 @@ class GoogleCalendarSync:
                     logger.info("Google Calendar pull stopped — shutdown requested")
                     break
                 kwargs: dict[str, Any] = {
-                    "calendarId": self.calendar_id,
+                    "calendarId": self._calendar_id(),
                     "singleEvents": True,  # expand recurring events
                     "maxResults": 250,
                 }
@@ -227,7 +296,8 @@ class GoogleCalendarSync:
                             google_id, EXTERNAL_SOURCE
                         )
                         if existing:
-                            self._store.delete(existing.event_id)
+                            # Upstream already knows — no tombstone needed.
+                            self._store.delete(existing.event_id, tombstone=False)
                             stats["updated"] += 1
                         continue
 
@@ -288,11 +358,19 @@ class GoogleCalendarSync:
             with ``external_source="internal"`` that have no
             ``external_id`` (not yet pushed).
 
+        Notes
+        -----
+        Pending local deletions (tombstones recorded by
+        :meth:`CalendarStore.delete`) are always flushed first, so events
+        deleted in the UI/skills are deleted in Google Calendar as well.
+
         Returns
         -------
-        Dict with counts: ``{"created": N, "updated": N, "errors": N}``.
+        Dict with counts: ``{"created": N, "updated": N, "deleted": N, "errors": N}``.
         """
-        stats = {"created": 0, "updated": 0, "errors": 0}
+        stats = {"created": 0, "updated": 0, "deleted": 0, "errors": 0}
+
+        self._push_deletions(stats)
 
         if events is None:
             # Find local events that haven't been synced yet
@@ -306,7 +384,7 @@ class GoogleCalendarSync:
                 if event.external_id:
                     # Update existing Google event
                     self._gcal.events().update(
-                        calendarId=self.calendar_id,
+                        calendarId=self._calendar_id(),
                         eventId=event.external_id,
                         body=body,
                     ).execute()
@@ -315,7 +393,7 @@ class GoogleCalendarSync:
                     # Create new Google event
                     result = (
                         self._gcal.events()
-                        .insert(calendarId=self.calendar_id, body=body)
+                        .insert(calendarId=self._calendar_id(), body=body)
                         .execute()
                     )
                     # Store Google's ID back into local store
@@ -333,10 +411,42 @@ class GoogleCalendarSync:
                 stats["errors"] += 1
 
         logger.info(
-            "Google Calendar push: +%d ^%d !%d",
-            stats["created"], stats["updated"], stats["errors"],
+            "Google Calendar push: +%d ^%d -%d !%d",
+            stats["created"], stats["updated"], stats["deleted"], stats["errors"],
         )
         return stats
+
+    def _push_deletions(self, stats: dict[str, int]) -> None:
+        """Delete locally-deleted events in Google Calendar (tombstone flush).
+
+        Failures keep the tombstone so the next sync cycle retries;
+        a 404/410 means the event is already gone upstream.
+        """
+        for tomb in self._store.list_tombstones(EXTERNAL_SOURCE):
+            # An event that reappeared locally (edited upstream after it was
+            # deleted here) must not survive its own deletion.
+            resurrected = self._store.find_by_external_id(
+                tomb["external_id"], EXTERNAL_SOURCE
+            )
+            if resurrected:
+                self._store.delete(resurrected.event_id, tombstone=False)
+
+            try:
+                self._gcal.events().delete(
+                    calendarId=self._calendar_id(),
+                    eventId=tomb["external_id"],
+                ).execute()
+            except Exception as exc:
+                if _http_status(exc) not in (404, 410):
+                    logger.warning(
+                        "Failed to delete event %s from Google Calendar: %s",
+                        tomb["event_id"],
+                        exc,
+                    )
+                    stats["errors"] += 1
+                    continue  # keep the tombstone, retry next cycle
+            self._store.drop_tombstone(tomb["event_id"])
+            stats["deleted"] += 1
 
     # -- bidirectional sync -------------------------------------------------
 
@@ -360,6 +470,7 @@ class GoogleCalendarSync:
             "push": push_stats,
             "total_added": pull_stats.get("added", 0) + push_stats.get("created", 0),
             "total_updated": pull_stats.get("updated", 0) + push_stats.get("updated", 0),
+            "total_deleted": push_stats.get("deleted", 0),
             "total_errors": pull_stats.get("errors", 0) + push_stats.get("errors", 0),
         }
 

@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 
 from src.microsoft.calendar_sync import OutlookCalendarSync
+from src.microsoft.client import GraphApiError
 from src.microsoft.tasks_sync import OutlookTasksSync
 from src.google.calendar_sync import GoogleCalendarSync
 from src.google.tasks_sync import GoogleTasksSync
@@ -150,6 +151,59 @@ class TestOutlookCalendarDelta:
         assert client.get_calls == []  # delta never attempted
 
 
+class TestOutlookCalendarDeletionPush:
+    """Events deleted locally must be deleted in Outlook Calendar too."""
+
+    def _sync(self, cal_store) -> tuple[OutlookCalendarSync, _FakeGraphClient]:
+        graph = _FakeGraphClient()
+        sync = OutlookCalendarSync(
+            client=graph, store=cal_store, calendar_id="primary", state=None
+        )
+        return sync, graph
+
+    @staticmethod
+    def _delete_locally(cal_store) -> str:
+        event = cal_store.create(
+            summary="Delete me",
+            start_time="2026-10-15T14:00:00Z",
+            end_time="2026-10-15T15:00:00Z",
+            external_id="graph_ev9",
+            external_source="outlook",
+        )
+        cal_store.delete(event.event_id)  # records a tombstone
+        return event.event_id
+
+    def test_push_propagates_local_deletion(self, cal_store) -> None:
+        sync, graph = self._sync(cal_store)
+        self._delete_locally(cal_store)
+
+        stats = sync.push()
+
+        assert stats["deleted"] == 1 and stats["errors"] == 0
+        assert graph.delete_calls == [("/me/events/graph_ev9", {"strict": True})]
+        assert cal_store.list_tombstones() == []
+
+    def test_upstream_already_gone_is_not_an_error(self, cal_store) -> None:
+        sync, graph = self._sync(cal_store)
+        self._delete_locally(cal_store)
+        graph.raise_on_delete = GraphApiError(404, "gone")
+
+        stats = sync.push()
+
+        assert stats["deleted"] == 1 and stats["errors"] == 0
+        assert cal_store.list_tombstones() == []
+
+    def test_transient_failure_keeps_tombstone_for_retry(self, cal_store) -> None:
+        sync, graph = self._sync(cal_store)
+        self._delete_locally(cal_store)
+        graph.raise_on_delete = GraphApiError(500, "boom")
+
+        stats = sync.push()
+
+        assert stats["errors"] == 1 and stats["deleted"] == 0
+        assert len(cal_store.list_tombstones()) == 1
+
+
 # ---------------------------------------------------------------------------
 # Outlook To-Do
 # ---------------------------------------------------------------------------
@@ -190,6 +244,97 @@ class TestOutlookTasksDelta:
 
         _, kwargs = client.get_all_pages_calls[0]
         assert kwargs["params"]["$filter"] == "lastModifiedDateTime ge 2026-09-01T00:00:00Z"
+
+
+class _FakeGraphClient:
+    """Graph client fake covering the calls OutlookTasksSync makes."""
+
+    def __init__(self) -> None:
+        self.delete_calls: list[tuple[str, dict]] = []
+        self.raise_on_delete: Exception | None = None
+
+    def get(self, path: str, **kwargs):
+        return {"value": [{"id": "list-1"}]}
+
+    def get_all_pages(self, path: str, **kwargs):
+        return []
+
+    def delete(self, path: str, **kwargs):
+        self.delete_calls.append((path, kwargs))
+        if self.raise_on_delete is not None:
+            raise self.raise_on_delete
+        return {}
+
+
+class TestOutlookTasksDeletionPush:
+    """Tasks deleted locally must be deleted in Microsoft To-Do too."""
+
+    def _sync(self, todo_store) -> tuple[OutlookTasksSync, _FakeGraphClient]:
+        graph = _FakeGraphClient()
+        sync = OutlookTasksSync(
+            client=graph, store=todo_store, task_list_id="list-1", state=None
+        )
+        return sync, graph
+
+    @staticmethod
+    def _delete_locally(todo_store) -> str:
+        item = todo_store.create(
+            "Delete me",
+            external_id="graph_task9",
+            external_source="ms_todo",
+        )
+        todo_store.delete(item.todo_id)  # records a tombstone
+        return item.todo_id
+
+    def test_push_propagates_local_deletion(self, todo_store) -> None:
+        sync, graph = self._sync(todo_store)
+        self._delete_locally(todo_store)
+
+        stats = sync.push()
+
+        assert stats["deleted"] == 1 and stats["errors"] == 0
+        assert graph.delete_calls == [
+            ("/me/todo/lists/list-1/tasks/graph_task9", {"strict": True})
+        ]
+        assert todo_store.list_tombstones() == []
+
+    def test_upstream_already_gone_is_not_an_error(self, todo_store) -> None:
+        sync, graph = self._sync(todo_store)
+        self._delete_locally(todo_store)
+        graph.raise_on_delete = GraphApiError(404, "gone")
+
+        stats = sync.push()
+
+        assert stats["deleted"] == 1 and stats["errors"] == 0
+        assert todo_store.list_tombstones() == []
+
+    def test_transient_failure_keeps_tombstone_for_retry(self, todo_store) -> None:
+        sync, graph = self._sync(todo_store)
+        self._delete_locally(todo_store)
+        graph.raise_on_delete = GraphApiError(500, "boom")
+
+        stats = sync.push()
+
+        assert stats["errors"] == 1 and stats["deleted"] == 0
+        assert len(todo_store.list_tombstones()) == 1
+
+    def test_remote_removal_does_not_create_tombstone(self, todo_store) -> None:
+        todo_store.create(
+            "Gone upstream",
+            external_id="graph_task_gone",
+            external_source="ms_todo",
+        )
+        graph = _FakeGraphClient()
+        graph.get_all_pages = lambda *a, **kw: []  # type: ignore[assignment]
+        sync = OutlookTasksSync(
+            client=graph, store=todo_store, task_list_id="list-1", state=None
+        )
+        sync._fetch_tasks = lambda *a, **kw: ([], ["graph_task_gone"])  # type: ignore[assignment]
+
+        stats = sync.pull()
+
+        assert stats["deleted"] == 1
+        assert todo_store.list_tombstones() == []
 
 
 # ---------------------------------------------------------------------------

@@ -7,7 +7,8 @@ using the Graph API ``/me/todo/lists`` endpoint.
 Supports:
 
 - **Pull** (Graph → Local): Fetch tasks, upsert into local store
-- **Push** (Local → Graph): Create agent-generated tasks in Microsoft To-Do
+- **Push** (Local → Graph): Create agent-generated tasks in Microsoft To-Do,
+  and delete tasks that were deleted locally (tombstones)
 - **Conflict resolution**: Timestamp-based (Graph wins for human tasks,
   local wins for agent-created tasks)
 
@@ -28,6 +29,19 @@ logger = logging.getLogger(__name__)
 
 # External source identifier for Microsoft To-Do
 EXTERNAL_SOURCE = "ms_todo"
+
+
+def _http_status(exc: Exception) -> int | None:
+    """Best-effort HTTP status extraction from an HTTP client error."""
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return status
+    resp = getattr(exc, "resp", None)
+    status = getattr(resp, "status", None)
+    try:
+        return int(status)
+    except (TypeError, ValueError):
+        return None
 
 
 def _graph_task_to_todo(task: dict) -> dict[str, Any]:
@@ -153,7 +167,8 @@ class OutlookTasksSync:
                         graph_id, EXTERNAL_SOURCE
                     )
                     if existing:
-                        self._store.delete(existing.todo_id)
+                        # Upstream already knows — no tombstone needed.
+                        self._store.delete(existing.todo_id, tombstone=False)
                         stats["deleted"] += 1
                 except Exception as exc:
                     logger.warning(
@@ -175,7 +190,8 @@ class OutlookTasksSync:
                             graph_id, EXTERNAL_SOURCE
                         )
                         if existing:
-                            self._store.delete(existing.todo_id)
+                            # Upstream already knows — no tombstone needed.
+                            self._store.delete(existing.todo_id, tombstone=False)
                             stats["deleted"] += 1
                         continue
 
@@ -258,11 +274,19 @@ class OutlookTasksSync:
             with ``external_source="internal"`` that have no
             ``external_id``.
 
+        Notes
+        -----
+        Pending local deletions (tombstones recorded by
+        :meth:`TodoStore.delete`) are always flushed first, so tasks
+        deleted in the UI/skills are deleted in Microsoft To-Do too.
+
         Returns
         -------
-        Dict with counts: ``{"created": N, "updated": N, "errors": N}``.
+        Dict with counts: ``{"created": N, "updated": N, "deleted": N, "errors": N}``.
         """
-        stats = {"created": 0, "updated": 0, "errors": 0}
+        stats = {"created": 0, "updated": 0, "deleted": 0, "errors": 0}
+
+        self._push_deletions(stats)
 
         if items is None:
             all_local = self._store.list_by_external_source("internal")
@@ -298,10 +322,42 @@ class OutlookTasksSync:
                 stats["errors"] += 1
 
         logger.info(
-            "MS To-Do push: +%d ^%d !%d",
-            stats["created"], stats["updated"], stats["errors"],
+            "MS To-Do push: +%d ^%d -%d !%d",
+            stats["created"], stats["updated"], stats["deleted"], stats["errors"],
         )
         return stats
+
+    def _push_deletions(self, stats: dict[str, int]) -> None:
+        """Delete locally-deleted tasks in Microsoft To-Do (tombstone flush).
+
+        Failures keep the tombstone so the next sync cycle retries;
+        a 404/410 means the task is already gone upstream.
+        """
+        for tomb in self._store.list_tombstones(EXTERNAL_SOURCE):
+            # A task that reappeared locally (edited upstream after it was
+            # deleted here) must not survive its own deletion.
+            resurrected = self._store.find_by_external_id(
+                tomb["external_id"], EXTERNAL_SOURCE
+            )
+            if resurrected:
+                self._store.delete(resurrected.todo_id, tombstone=False)
+
+            try:
+                self._graph.delete(
+                    f"{self._list_path()}/{tomb['external_id']}",
+                    strict=True,
+                )
+            except Exception as exc:
+                if _http_status(exc) not in (404, 410):
+                    logger.warning(
+                        "Failed to delete todo %s from MS To-Do: %s",
+                        tomb["todo_id"],
+                        exc,
+                    )
+                    stats["errors"] += 1
+                    continue  # keep the tombstone, retry next cycle
+            self._store.drop_tombstone(tomb["todo_id"])
+            stats["deleted"] += 1
 
     # -- bidirectional sync -------------------------------------------------
 
@@ -315,6 +371,7 @@ class OutlookTasksSync:
             "push": push_stats,
             "total_added": pull_stats.get("added", 0) + push_stats.get("created", 0),
             "total_updated": pull_stats.get("updated", 0) + push_stats.get("updated", 0),
+            "total_deleted": pull_stats.get("deleted", 0) + push_stats.get("deleted", 0),
             "total_errors": pull_stats.get("errors", 0) + push_stats.get("errors", 0),
         }
 

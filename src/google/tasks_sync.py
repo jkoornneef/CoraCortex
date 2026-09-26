@@ -5,7 +5,8 @@ Syncs tasks between the local :class:`TodoStore` and Google Tasks
 using the Tasks API v1.  Supports:
 
 - **Pull** (Google → Local): Fetch tasks, upsert into local store
-- **Push** (Local → Google): Create agent-generated tasks in Google
+- **Push** (Local → Google): Create agent-generated tasks in Google,
+  and delete tasks that were deleted locally (tombstones)
 - **Conflict resolution**: Timestamp-based (Google wins for human tasks,
   local wins for agent-created tasks)
 """
@@ -34,6 +35,19 @@ _PRIORITY_MAP = {
     "3": TodoPriority.LOW,
     "4": TodoPriority.LOW,
 }
+
+
+def _http_status(exc: Exception) -> int | None:
+    """Best-effort HTTP status extraction from a googleapiclient HttpError."""
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return status
+    resp = getattr(exc, "resp", None)
+    status = getattr(resp, "status", None)
+    try:
+        return int(status)
+    except (TypeError, ValueError):
+        return None
 
 
 def _google_to_todo_item(google_task: dict) -> dict[str, Any]:
@@ -111,7 +125,8 @@ class GoogleTasksSync:
     store:
         Local :class:`TodoStore` for persistence.
     task_list_id:
-        Google Tasks list ID to sync with.  Defaults to ``"@default"``.
+        Google Tasks list ID *or display name* to sync with.
+        Defaults to ``"@default"``.
     """
 
     def __init__(
@@ -124,9 +139,63 @@ class GoogleTasksSync:
         self._gtasks = service
         self._store = store
         self.task_list_id = task_list_id
+        # Name → ID resolution (lazy, cached): task_list_id may be a list
+        # display name as written in app.yaml, not just an opaque ID.
+        self._resolved_list_id: str | None = None
+        self._list_resolved = False
         # Optional SyncStateStore — persists the updatedMin watermark so
         # restarts only fetch tasks changed since the last clean pull.
         self._state = state
+
+    def _list_id(self) -> str:
+        """Effective Google Tasks list ID for API calls.
+
+        ``task_list_id`` may be a list *display name* (e.g. ``Home
+        Tasks``) or a raw list ID — app.yaml configs almost always use
+        names, while the API needs IDs.  Names are looked up once via
+        ``tasklists().list()`` and cached; ``"@default"`` is passed
+        straight through.  A miss falls back to using the configured
+        value as-is, so raw IDs keep working (same policy as the Drive
+        ``folder_ids`` resolver).
+        """
+        ref = (self.task_list_id or "@default").strip()
+        if ref == "@default":
+            return ref
+        if self._list_resolved:
+            return self._resolved_list_id or ref
+
+        resolved: str | None = None
+        try:
+            page_token: str | None = None
+            for _ in range(5):  # page cap — covers 500 lists
+                kwargs: dict[str, Any] = {"maxResults": 100}
+                if page_token:
+                    kwargs["pageToken"] = page_token
+                result = self._gtasks.tasklists().list(**kwargs).execute()
+                for task_list in result.get("items", []) or []:
+                    title = str(task_list.get("title", "")).strip().casefold()
+                    if task_list.get("id") and title == ref.casefold():
+                        resolved = task_list["id"]
+                        break
+                token = result.get("nextPageToken")
+                # isinstance guard: never follow a non-string page token
+                if resolved or not isinstance(token, str) or not token:
+                    break
+                page_token = token
+        except Exception as exc:
+            logger.warning("Could not resolve Google Tasks list %r: %s", ref, exc)
+
+        if resolved:
+            if resolved != ref:
+                logger.info("Google Tasks list %r -> %s", ref, resolved)
+        else:
+            logger.warning(
+                "No Google Tasks list named %r — using the value as a list ID",
+                ref,
+            )
+        self._resolved_list_id = resolved
+        self._list_resolved = True
+        return resolved or ref
 
     # -- pull (Google → Local) ---------------------------------------------
 
@@ -162,7 +231,7 @@ class GoogleTasksSync:
                     logger.info("Google Tasks pull stopped — shutdown requested")
                     return stats
                 kwargs: dict[str, Any] = {
-                    "tasklist": self.task_list_id,
+                    "tasklist": self._list_id(),
                     "maxResults": 100,
                     "showCompleted": True,
                     "showHidden": True,
@@ -188,7 +257,8 @@ class GoogleTasksSync:
                                 google_id, EXTERNAL_SOURCE
                             )
                             if existing:
-                                self._store.delete(existing.todo_id)
+                                # Upstream already knows — no tombstone needed.
+                                self._store.delete(existing.todo_id, tombstone=False)
                                 stats["deleted"] += 1
                             continue
 
@@ -250,11 +320,19 @@ class GoogleTasksSync:
             with ``external_source="internal"`` that have no
             ``external_id`` (not yet pushed).
 
+        Notes
+        -----
+        Pending local deletions (tombstones recorded by
+        :meth:`TodoStore.delete`) are always flushed first, so tasks
+        deleted in the UI/skills are deleted in Google Tasks as well.
+
         Returns
         -------
-        Dict with counts: ``{"created": N, "updated": N, "errors": N}``.
+        Dict with counts: ``{"created": N, "updated": N, "deleted": N, "errors": N}``.
         """
-        stats = {"created": 0, "updated": 0, "errors": 0}
+        stats = {"created": 0, "updated": 0, "deleted": 0, "errors": 0}
+
+        self._push_deletions(stats)
 
         if items is None:
             all_local = self._store.list_by_external_source("internal")
@@ -266,7 +344,7 @@ class GoogleTasksSync:
 
                 if item.external_id:
                     self._gtasks.tasks().patch(
-                        tasklist=self.task_list_id,
+                        tasklist=self._list_id(),
                         task=item.external_id,
                         body=body,
                     ).execute()
@@ -274,7 +352,7 @@ class GoogleTasksSync:
                 else:
                     result = (
                         self._gtasks.tasks()
-                        .insert(tasklist=self.task_list_id, body=body)
+                        .insert(tasklist=self._list_id(), body=body)
                         .execute()
                     )
                     self._store.update(
@@ -292,10 +370,42 @@ class GoogleTasksSync:
                 stats["errors"] += 1
 
         logger.info(
-            "Google Tasks push: +%d ^%d !%d",
-            stats["created"], stats["updated"], stats["errors"],
+            "Google Tasks push: +%d ^%d -%d !%d",
+            stats["created"], stats["updated"], stats["deleted"], stats["errors"],
         )
         return stats
+
+    def _push_deletions(self, stats: dict[str, int]) -> None:
+        """Delete locally-deleted tasks in Google Tasks (tombstone flush).
+
+        Failures keep the tombstone so the next sync cycle retries;
+        a 404/410 means the task is already gone upstream.
+        """
+        for tomb in self._store.list_tombstones(EXTERNAL_SOURCE):
+            # A task that reappeared locally (edited upstream after it was
+            # deleted here) must not survive its own deletion.
+            resurrected = self._store.find_by_external_id(
+                tomb["external_id"], EXTERNAL_SOURCE
+            )
+            if resurrected:
+                self._store.delete(resurrected.todo_id, tombstone=False)
+
+            try:
+                self._gtasks.tasks().delete(
+                    tasklist=self._list_id(),
+                    task=tomb["external_id"],
+                ).execute()
+            except Exception as exc:
+                if _http_status(exc) not in (404, 410):
+                    logger.warning(
+                        "Failed to delete todo %s from Google Tasks: %s",
+                        tomb["todo_id"],
+                        exc,
+                    )
+                    stats["errors"] += 1
+                    continue  # keep the tombstone, retry next cycle
+            self._store.drop_tombstone(tomb["todo_id"])
+            stats["deleted"] += 1
 
     # -- bidirectional sync -------------------------------------------------
 
@@ -315,6 +425,7 @@ class GoogleTasksSync:
             "push": push_stats,
             "total_added": pull_stats.get("added", 0) + push_stats.get("created", 0),
             "total_updated": pull_stats.get("updated", 0) + push_stats.get("updated", 0),
+            "total_deleted": pull_stats.get("deleted", 0) + push_stats.get("deleted", 0),
             "total_errors": pull_stats.get("errors", 0) + push_stats.get("errors", 0),
         }
 

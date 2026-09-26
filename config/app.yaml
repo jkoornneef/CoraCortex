@@ -200,13 +200,13 @@ google_workspace:
     enabled: false
     sync_enabled: true
     sync_interval_minutes: 15
-    calendar_id: "primary"          # Google Calendar ID
+    calendar_id: "primary"          # "primary" | calendar address/ID | display name (auto-resolved)
   # Tasks — bidirectional sync with local TodoStore
   tasks:
     enabled: false
     sync_enabled: true
     sync_interval_minutes: 15
-    task_list_id: "@default"        # Google Tasks list ID
+    task_list_id: "@default"        # list display name or ID; "@default" = My Tasks
   # Drive — ingestion source for Docs/Sheets/Slides/PDFs
   drive:
     enabled: false

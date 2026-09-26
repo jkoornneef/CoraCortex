@@ -25,6 +25,19 @@ from src.microsoft.oauth import MicrosoftOAuthManager, GRAPH_BASE_URL
 logger = logging.getLogger(__name__)
 
 
+class GraphApiError(Exception):
+    """HTTP error returned by the Graph API.
+
+    Raised instead of returning ``None`` when a request is made with
+    ``strict=True``.  Carries the HTTP status code so callers can tell
+    "already gone" (404/410) from a transient failure.
+    """
+
+    def __init__(self, status: int, message: str = "") -> None:
+        super().__init__(message or f"Graph API HTTP {status}")
+        self.status_code = status
+
+
 class MicrosoftGraphClient:
     """HTTP client for Microsoft Graph API.
 
@@ -57,10 +70,13 @@ class MicrosoftGraphClient:
         params: dict | None = None,
         headers: dict | None = None,
         timeout: int = 30,
+        strict: bool = False,
     ) -> dict[str, Any] | None:
         """Make an authenticated request to the Graph API.
 
         Returns the parsed JSON response, or ``None`` on error.
+        When ``strict`` is set, HTTP 4xx/5xx responses raise
+        :class:`GraphApiError` instead of returning ``None``.
         """
         token = self._oauth.get_access_token()
         if not token:
@@ -106,6 +122,11 @@ class MicrosoftGraphClient:
                         "Graph API %s %s → %d: %s",
                         method, path, resp.status_code, resp.text[:500],
                     )
+                    if strict:
+                        raise GraphApiError(
+                            resp.status_code,
+                            f"{method} {path} → {resp.status_code}",
+                        )
                     return None
 
                 # 204 No Content (DELETE success)
@@ -114,6 +135,8 @@ class MicrosoftGraphClient:
 
                 return resp.json()
 
+            except GraphApiError:
+                raise
             except requests.exceptions.Timeout:
                 logger.warning("Graph API request timed out (attempt %d)", attempt + 1)
             except requests.exceptions.ConnectionError as exc:

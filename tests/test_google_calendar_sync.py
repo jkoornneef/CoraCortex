@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch, call
 
 import pytest
@@ -285,6 +286,89 @@ class TestPush:
         assert stats["errors"] == 1
 
 
+class _FakeHttpError(Exception):
+    """Duck-typed googleapiclient HttpError (resp.status)."""
+
+    def __init__(self, status: int) -> None:
+        super().__init__(f"HTTP {status}")
+        self.status = status
+        self.resp = SimpleNamespace(status=status)
+
+
+class TestPushDeletions:
+    """Events deleted locally must be deleted in Google Calendar too."""
+
+    @staticmethod
+    def _delete_locally(store: CalendarStore) -> str:
+        event = store.create(
+            summary="Delete me remotely",
+            start_time="2026-10-15T14:00:00Z",
+            end_time="2026-10-15T15:00:00Z",
+            external_id="gcal_del",
+            external_source=EXTERNAL_SOURCE,
+        )
+        store.delete(event.event_id)  # records a tombstone
+        return event.event_id
+
+    def test_push_deletes_upstream_and_drops_tombstone(self, sync, store) -> None:
+        event_id = self._delete_locally(store)
+
+        stats = sync.push()
+
+        assert stats["deleted"] == 1 and stats["errors"] == 0
+        sync._gcal.events().delete.assert_called_once_with(
+            calendarId="primary", eventId="gcal_del"
+        )
+        assert store.list_tombstones() == []
+        assert store.get(event_id) is None
+
+    def test_upstream_already_gone_is_not_an_error(self, sync, store) -> None:
+        self._delete_locally(store)
+        sync._gcal.events().delete().execute.side_effect = _FakeHttpError(404)
+
+        stats = sync.push()
+
+        assert stats["deleted"] == 1 and stats["errors"] == 0
+        assert store.list_tombstones() == []
+
+    def test_transient_failure_keeps_tombstone_for_retry(self, sync, store) -> None:
+        self._delete_locally(store)
+        sync._gcal.events().delete().execute.side_effect = _FakeHttpError(500)
+
+        stats = sync.push()
+
+        assert stats["errors"] == 1 and stats["deleted"] == 0
+        assert len(store.list_tombstones()) == 1  # retried next cycle
+
+    def test_remote_cancellation_does_not_create_tombstone(self, sync, store) -> None:
+        store.create(
+            summary="Cancelled upstream",
+            start_time="2026-10-15T14:00:00Z",
+            end_time="2026-10-15T15:00:00Z",
+            external_id="gcal_cancelled",
+            external_source=EXTERNAL_SOURCE,
+        )
+        sync._gcal.events().list().execute.return_value = {
+            "items": [{"id": "gcal_cancelled", "status": "cancelled"}]
+        }
+
+        sync.pull()
+
+        assert store.list_tombstones() == []
+
+    def test_local_only_delete_records_nothing(self, sync, store) -> None:
+        event = store.create(
+            summary="Never pushed",
+            start_time="2026-10-15T14:00:00Z",
+            end_time="2026-10-15T15:00:00Z",
+        )
+        store.delete(event.event_id)
+
+        stats = sync.push()
+
+        assert stats == {"created": 0, "updated": 0, "deleted": 0, "errors": 0}
+
+
 class TestSync:
     """Test bidirectional sync."""
 
@@ -334,3 +418,65 @@ class TestListCalendars:
         sync._gcal.calendarList().list().execute.side_effect = Exception("API error")
         calendars = sync.list_calendars()
         assert calendars == []
+
+
+class TestCalendarIdNameResolution:
+    """calendar_id may be a display name, not just an address/ID."""
+
+    @staticmethod
+    def _cals(sync, items, next_page: str | None = None) -> None:
+        payload: dict = {"items": items}
+        if next_page:
+            payload["nextPageToken"] = next_page
+        sync._gcal.calendarList().list.return_value.execute.return_value = payload
+
+    def test_display_name_resolves_to_calendar_id(self, sync) -> None:
+        sync.calendar_id = "Holidays in Canada"
+        self._cals(
+            sync,
+            [{"id": "en.ca#holiday@group.v.calendar.google.com", "summary": "Holidays in Canada"}],
+        )
+
+        assert sync._calendar_id() == "en.ca#holiday@group.v.calendar.google.com"
+        # Cached — the lookup runs once per process
+        assert sync._calendar_id() == "en.ca#holiday@group.v.calendar.google.com"
+        assert sync._gcal.calendarList.return_value.list.call_count == 1
+
+    def test_primary_skips_lookup_entirely(self, sync) -> None:
+        assert sync._calendar_id() == "primary"
+        sync._gcal.calendarList.return_value.list.assert_not_called()
+
+    def test_address_is_unchanged_when_no_name_matches(self, sync) -> None:
+        sync.calendar_id = "you@example.com"
+        self._cals(sync, [{"id": "other@example.com", "summary": "Other"}])
+
+        assert sync._calendar_id() == "you@example.com"
+
+    def test_lookup_failure_falls_back_to_raw_value(self, sync) -> None:
+        sync.calendar_id = "Work"
+        sync._gcal.calendarList().list.return_value.execute.side_effect = Exception(
+            "API error"
+        )
+
+        assert sync._calendar_id() == "Work"
+
+    def test_searches_beyond_first_page(self, sync) -> None:
+        sync.calendar_id = "Second"
+        sync._gcal.calendarList().list.return_value.execute.side_effect = [
+            {"items": [{"id": "first@example.com", "summary": "First"}], "nextPageToken": "p2"},
+            {"items": [{"id": "second@example.com", "summary": "Second"}]},
+        ]
+
+        assert sync._calendar_id() == "second@example.com"
+
+    def test_pull_uses_resolved_calendar_id(self, sync, store) -> None:
+        sync.calendar_id = "Work"
+        self._cals(sync, [{"id": "work@example.com", "summary": "Work"}])
+        sync._gcal.events().list.return_value.execute.return_value = {"items": []}
+
+        sync.pull()
+
+        assert (
+            sync._gcal.events().list.call_args.kwargs["calendarId"]
+            == "work@example.com"
+        )

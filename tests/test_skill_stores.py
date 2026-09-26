@@ -92,6 +92,36 @@ class TestTodoStoreCRUD:
     def test_delete_missing(self, todo_db: TodoStore):
         assert todo_db.delete("nonexistent") is False
 
+    def test_delete_records_tombstone_for_synced_todo(self, todo_db: TodoStore):
+        item = todo_db.create(
+            "Synced",
+            external_id="gtask_1",
+            external_source="google_tasks",
+        )
+        assert todo_db.delete(item.todo_id) is True
+
+        tombs = todo_db.list_tombstones("google_tasks")
+        assert len(tombs) == 1
+        assert tombs[0]["todo_id"] == item.todo_id
+        assert tombs[0]["external_id"] == "gtask_1"
+
+        todo_db.drop_tombstone(item.todo_id)
+        assert todo_db.list_tombstones() == []
+
+    def test_delete_local_only_todo_records_no_tombstone(self, todo_db: TodoStore):
+        item = todo_db.create("Never pushed")
+        todo_db.delete(item.todo_id)
+        assert todo_db.list_tombstones() == []
+
+    def test_delete_from_upstream_skips_tombstone(self, todo_db: TodoStore):
+        item = todo_db.create(
+            "Remote",
+            external_id="gtask_2",
+            external_source="google_tasks",
+        )
+        todo_db.delete(item.todo_id, tombstone=False)
+        assert todo_db.list_tombstones() == []
+
     def test_complete(self, todo_db: TodoStore):
         item = todo_db.create("Finish report")
         completed = todo_db.complete(item.todo_id)
@@ -256,6 +286,44 @@ class TestCalendarStoreCRUD:
 
     def test_delete_missing(self, cal_db: CalendarStore):
         assert cal_db.delete("nonexistent") is False
+
+    def test_delete_records_tombstone_for_synced_event(self, cal_db: CalendarStore):
+        evt = cal_db.create(
+            summary="Synced",
+            start_time="2026-09-12T14:00:00",
+            end_time="2026-09-12T15:00:00",
+            external_id="gcal_1",
+            external_source="google",
+        )
+        assert cal_db.delete(evt.event_id) is True
+
+        tombs = cal_db.list_tombstones("google")
+        assert len(tombs) == 1
+        assert tombs[0]["event_id"] == evt.event_id
+        assert tombs[0]["external_id"] == "gcal_1"
+
+        cal_db.drop_tombstone(evt.event_id)
+        assert cal_db.list_tombstones() == []
+
+    def test_delete_local_only_event_records_no_tombstone(self, cal_db: CalendarStore):
+        evt = cal_db.create(
+            summary="Never pushed",
+            start_time="2026-09-12T14:00:00",
+            end_time="2026-09-12T15:00:00",
+        )
+        cal_db.delete(evt.event_id)
+        assert cal_db.list_tombstones() == []
+
+    def test_delete_from_upstream_skips_tombstone(self, cal_db: CalendarStore):
+        evt = cal_db.create(
+            summary="Remote",
+            start_time="2026-09-12T14:00:00",
+            end_time="2026-09-12T15:00:00",
+            external_id="gcal_2",
+            external_source="google",
+        )
+        cal_db.delete(evt.event_id, tombstone=False)
+        assert cal_db.list_tombstones() == []
 
     def test_count(self, cal_db: CalendarStore):
         assert cal_db.count() == 0

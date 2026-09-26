@@ -200,13 +200,13 @@ google_workspace:
     enabled: false
     sync_enabled: true
     sync_interval_minutes: 15
-    calendar_id: "primary"          # Google Calendar ID
+    calendar_id: "primary"          # "primary" | calendar address/ID | display name (auto-resolved)
   # Tasks — bidirectional sync with local TodoStore
   tasks:
     enabled: false
     sync_enabled: true
     sync_interval_minutes: 15
-    task_list_id: "@default"        # Google Tasks list ID
+    task_list_id: "@default"        # list display name or ID; "@default" = My Tasks
   # Drive — ingestion source for Docs/Sheets/Slides/PDFs
   drive:
     enabled: false
@@ -271,30 +271,18 @@ data_retention:
   conversation_days: 0           # 0 = keep forever
   task_log_days: 90
 
-# ── Conversion Handlers ─────────────────────────────────────────────────────
-# Each entry maps an (input_type → output_type) pair to a handler.
-# Set `enabled: false` to disable a built-in handler without removing it.
-conversions:
-  html_to_md:
-    input: "html"
-    output: "markdown"
-    enabled: true
-  # Future examples:
-  # pdf_to_md:
-  #   input: "pdf"
-  #   output: "markdown"
-  #   enabled: true
-  # mp3_tags:
-  #   input: "audio"
-  #   output: "mp3_tags"
-  #   enabled: false
-
 # ── Plugins (source connectors & file-type handlers) ────────────────────────
 # Global plugin configuration.  Per-instance overrides live in plugins.json.
 plugins:
   onenote:
     clean_html: true
     extract_path_metadata: true
+
+# Email age gate: messages whose Date header is older than this are
+# dropped at ingest (never chunked/embedded). 0 = ingest mail of any age.
+# Day-level precision — ±1 day tolerance for timezones/clock skew.
+email:
+  maximum_age_days: 90
 
 # ── Email (SMTP/IMAP) ──────────────────────────────────────────────────────
 # Symmetric with google_workspace:gmail and microsoft_graph:mail:
@@ -399,12 +387,3 @@ resource_lock:
   idle_timeout: 120               # seconds before background tasks resume (2 min)
   resource_name: "llm"            # label for logging
 
-# ── Photo Album Plugin ──────────────────────────────────────────────────
-# Ingests photo folder trees with EXIF extraction and optional LLM
-# image descriptions.  Enable describe_images to use the vision model.
-photo_plugin:
-  enabled: false
-  root_path: ""                   # e.g. "D:/Photos"
-  describe_images: false          # requires vision model in models.vision
-  vision_model: "llava"           # model for image descriptions
-  vision_prompt: ""               # custom prompt (uses built-in when empty)

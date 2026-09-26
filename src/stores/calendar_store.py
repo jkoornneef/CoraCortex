@@ -159,6 +159,16 @@ class CalendarStore(ChangeTracked):
                 ON calendar_events(calendar_id);
             CREATE INDEX IF NOT EXISTS idx_events_status
                 ON calendar_events(status);
+
+            -- Pending provider deletions: written when an event that lives
+            -- in an external calendar (Google, Outlook, ...) is deleted
+            -- locally, so the sync services can delete it upstream too.
+            CREATE TABLE IF NOT EXISTS calendar_tombstones (
+                event_id        TEXT PRIMARY KEY,
+                external_id     TEXT NOT NULL,
+                external_source TEXT NOT NULL,
+                deleted_at      TEXT NOT NULL
+            );
             """
         )
         self.conn.commit()
@@ -315,8 +325,45 @@ class CalendarStore(ChangeTracked):
         self._bump()
         return self.get(event_id)
 
-    def delete(self, event_id: str) -> bool:
-        """Delete an event by ID.  Returns ``True`` if a row was removed."""
+    def delete(self, event_id: str, *, tombstone: bool = True) -> bool:
+        """Delete an event by ID.  Returns ``True`` if a row was removed.
+
+        Parameters
+        ----------
+        tombstone:
+            When ``True`` (default) and the event is synced with an external
+            calendar (it carries an ``external_id``), a tombstone is recorded
+            so the matching sync service can delete it upstream too.
+            Pass ``False`` when the deletion originated upstream — the
+            provider already knows and must not be told again.
+        """
+        row = self.conn.execute(
+            "SELECT external_id, external_source FROM calendar_events "
+            "WHERE event_id = ?",
+            (event_id,),
+        ).fetchone()
+
+        if (
+            tombstone
+            and row is not None
+            and row["external_id"]
+            and row["external_source"]
+            and row["external_source"] != "internal"
+        ):
+            self.conn.execute(
+                """
+                INSERT OR REPLACE INTO calendar_tombstones
+                    (event_id, external_id, external_source, deleted_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    event_id,
+                    row["external_id"],
+                    row["external_source"],
+                    _now_iso(),
+                ),
+            )
+
         cursor = self.conn.execute(
             "DELETE FROM calendar_events WHERE event_id = ?", (event_id,)
         )
@@ -457,6 +504,32 @@ class CalendarStore(ChangeTracked):
             (external_source, limit),
         ).fetchall()
         return [self._row_to_event(r) for r in rows]
+
+    def list_tombstones(
+        self, external_source: str | None = None
+    ) -> list[dict[str, str]]:
+        """Return pending upstream deletions recorded by :meth:`delete`.
+
+        Each entry is ``{"event_id", "external_id", "external_source",
+        "deleted_at"}``.  Optionally filtered by provider.
+        """
+        query = (
+            "SELECT event_id, external_id, external_source, deleted_at "
+            "FROM calendar_tombstones"
+        )
+        params: tuple[Any, ...] = ()
+        if external_source:
+            query += " WHERE external_source = ?"
+            params = (external_source,)
+        rows = self.conn.execute(query + " ORDER BY deleted_at", params).fetchall()
+        return [dict(r) for r in rows]
+
+    def drop_tombstone(self, event_id: str) -> None:
+        """Forget a pending deletion once the provider confirmed it."""
+        self.conn.execute(
+            "DELETE FROM calendar_tombstones WHERE event_id = ?", (event_id,)
+        )
+        self.conn.commit()
 
     # -- internal -----------------------------------------------------------
 

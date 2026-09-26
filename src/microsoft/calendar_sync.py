@@ -5,7 +5,8 @@ Syncs events between the local :class:`CalendarStore` and Outlook Calendar.
 Supports:
 
 - **Pull** (Graph → Local): Fetch events, upsert into local store
-- **Push** (Local → Graph): Create agent-generated events in Outlook
+- **Push** (Local → Graph): Create agent-generated events in Outlook,
+  and delete events that were deleted locally (tombstones)
 - **Conflict resolution**: Timestamp-based (Graph wins for human events,
   local wins for agent-created events)
 """
@@ -24,6 +25,19 @@ logger = logging.getLogger(__name__)
 
 # External source identifier for Outlook Calendar
 EXTERNAL_SOURCE = "outlook"
+
+
+def _http_status(exc: Exception) -> int | None:
+    """Best-effort HTTP status extraction from an HTTP client error."""
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return status
+    resp = getattr(exc, "resp", None)
+    status = getattr(resp, "status", None)
+    try:
+        return int(status)
+    except (TypeError, ValueError):
+        return None
 
 
 def _graph_event_to_calendar(event: dict) -> dict[str, Any]:
@@ -189,7 +203,8 @@ class OutlookCalendarSync:
                         graph_id, EXTERNAL_SOURCE
                     )
                     if existing:
-                        self._store.delete(existing.event_id)
+                        # Upstream already knows — no tombstone needed.
+                        self._store.delete(existing.event_id, tombstone=False)
                         stats["deleted"] += 1
                 except Exception as exc:
                     logger.warning(
@@ -210,7 +225,8 @@ class OutlookCalendarSync:
                             graph_id, EXTERNAL_SOURCE
                         )
                         if existing:
-                            self._store.delete(existing.event_id)
+                            # Upstream already knows — no tombstone needed.
+                            self._store.delete(existing.event_id, tombstone=False)
                             stats["deleted"] += 1
                         continue
 
@@ -289,11 +305,19 @@ class OutlookCalendarSync:
             with ``external_source="internal"`` that have no
             ``external_id``.
 
+        Notes
+        -----
+        Pending local deletions (tombstones recorded by
+        :meth:`CalendarStore.delete`) are always flushed first, so events
+        deleted in the UI/skills are deleted in Outlook Calendar too.
+
         Returns
         -------
-        Dict with counts: ``{"created": N, "updated": N, "errors": N}``.
+        Dict with counts: ``{"created": N, "updated": N, "deleted": N, "errors": N}``.
         """
-        stats = {"created": 0, "updated": 0, "errors": 0}
+        stats = {"created": 0, "updated": 0, "deleted": 0, "errors": 0}
+
+        self._push_deletions(stats)
 
         if events is None:
             all_local = self._store.list_by_external_source("internal")
@@ -329,10 +353,42 @@ class OutlookCalendarSync:
                 stats["errors"] += 1
 
         logger.info(
-            "Outlook Calendar push: +%d ^%d !%d",
-            stats["created"], stats["updated"], stats["errors"],
+            "Outlook Calendar push: +%d ^%d -%d !%d",
+            stats["created"], stats["updated"], stats["deleted"], stats["errors"],
         )
         return stats
+
+    def _push_deletions(self, stats: dict[str, int]) -> None:
+        """Delete locally-deleted events in Outlook Calendar (tombstone flush).
+
+        Failures keep the tombstone so the next sync cycle retries;
+        a 404/410 means the event is already gone upstream.
+        """
+        for tomb in self._store.list_tombstones(EXTERNAL_SOURCE):
+            # An event that reappeared locally (edited upstream after it was
+            # deleted here) must not survive its own deletion.
+            resurrected = self._store.find_by_external_id(
+                tomb["external_id"], EXTERNAL_SOURCE
+            )
+            if resurrected:
+                self._store.delete(resurrected.event_id, tombstone=False)
+
+            try:
+                self._graph.delete(
+                    f"/me/events/{tomb['external_id']}",
+                    strict=True,
+                )
+            except Exception as exc:
+                if _http_status(exc) not in (404, 410):
+                    logger.warning(
+                        "Failed to delete event %s from Outlook: %s",
+                        tomb["event_id"],
+                        exc,
+                    )
+                    stats["errors"] += 1
+                    continue  # keep the tombstone, retry next cycle
+            self._store.drop_tombstone(tomb["event_id"])
+            stats["deleted"] += 1
 
     # -- bidirectional sync -------------------------------------------------
 
@@ -350,6 +406,7 @@ class OutlookCalendarSync:
             "push": push_stats,
             "total_added": pull_stats.get("added", 0) + push_stats.get("created", 0),
             "total_updated": pull_stats.get("updated", 0) + push_stats.get("updated", 0),
+            "total_deleted": pull_stats.get("deleted", 0) + push_stats.get("deleted", 0),
             "total_errors": pull_stats.get("errors", 0) + push_stats.get("errors", 0),
         }
 

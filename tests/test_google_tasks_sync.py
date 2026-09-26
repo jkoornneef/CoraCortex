@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -200,6 +201,84 @@ class TestPush:
         assert stats["errors"] == 1
 
 
+class _FakeHttpError(Exception):
+    """Duck-typed googleapiclient HttpError (resp.status)."""
+
+    def __init__(self, status: int) -> None:
+        super().__init__(f"HTTP {status}")
+        self.status = status
+        self.resp = SimpleNamespace(status=status)
+
+
+class TestPushDeletions:
+    """Tasks deleted locally must be deleted in Google Tasks too."""
+
+    @staticmethod
+    def _delete_locally(store: TodoStore) -> str:
+        item = store.create(
+            "Delete me remotely",
+            external_id="gtask_del",
+            external_source=EXTERNAL_SOURCE,
+        )
+        store.delete(item.todo_id)  # records a tombstone
+        return item.todo_id
+
+    def test_push_deletes_upstream_and_drops_tombstone(
+        self, sync, store
+    ) -> None:
+        todo_id = self._delete_locally(store)
+
+        stats = sync.push()
+
+        assert stats["deleted"] == 1 and stats["errors"] == 0
+        sync._gtasks.tasks().delete.assert_called_once_with(
+            tasklist="@default", task="gtask_del"
+        )
+        assert store.list_tombstones() == []
+        assert store.get(todo_id) is None
+
+    def test_upstream_already_gone_is_not_an_error(self, sync, store) -> None:
+        self._delete_locally(store)
+        sync._gtasks.tasks().delete().execute.side_effect = _FakeHttpError(404)
+
+        stats = sync.push()
+
+        assert stats["deleted"] == 1 and stats["errors"] == 0
+        assert store.list_tombstones() == []
+
+    def test_transient_failure_keeps_tombstone_for_retry(self, sync, store) -> None:
+        self._delete_locally(store)
+        sync._gtasks.tasks().delete().execute.side_effect = _FakeHttpError(500)
+
+        stats = sync.push()
+
+        assert stats["errors"] == 1 and stats["deleted"] == 0
+        assert len(store.list_tombstones()) == 1  # retried next cycle
+
+    def test_remote_delete_does_not_create_tombstone(self, sync, store) -> None:
+        store.create(
+            "Gone upstream",
+            external_id="gtask_gone",
+            external_source=EXTERNAL_SOURCE,
+        )
+        sync._gtasks.tasks().list().execute.return_value = {
+            "items": [{"id": "gtask_gone", "title": "Gone", "deleted": True}]
+        }
+
+        stats = sync.pull()
+
+        assert stats["deleted"] == 1
+        assert store.list_tombstones() == []
+
+    def test_local_only_delete_records_nothing(self, sync, store) -> None:
+        item = store.create("Never pushed")
+        store.delete(item.todo_id)
+
+        stats = sync.push()
+
+        assert stats == {"created": 0, "updated": 0, "deleted": 0, "errors": 0}
+
+
 class TestSync:
     """Test bidirectional sync."""
 
@@ -240,3 +319,80 @@ class TestListTaskLists:
         sync._gtasks.tasklists().list().execute.side_effect = Exception("API error")
         lists = sync.list_task_lists()
         assert lists == []
+
+
+class TestTaskListNameResolution:
+    """task_list_id may be a display name, not just an opaque list ID."""
+
+    @staticmethod
+    def _lists(sync, items, next_page: str | None = None) -> None:
+        payload: dict = {"items": items}
+        if next_page:
+            payload["nextPageToken"] = next_page
+        sync._gtasks.tasklists().list.return_value.execute.return_value = payload
+
+    def test_display_name_resolves_to_list_id(self, sync) -> None:
+        sync.task_list_id = "Home Tasks"
+        self._lists(sync, [{"id": "list_123", "title": "Home Tasks"}])
+
+        assert sync._list_id() == "list_123"
+        # Cached — the lookup runs once per process
+        assert sync._list_id() == "list_123"
+        assert sync._gtasks.tasklists.return_value.list.call_count == 1
+
+    def test_match_is_trimmed_and_case_insensitive(self, sync) -> None:
+        sync.task_list_id = "  home tasks "
+        self._lists(sync, [{"id": "list_1", "title": "Home Tasks"}])
+
+        assert sync._list_id() == "list_1"
+
+    def test_unknown_name_falls_back_to_raw_value(self, sync) -> None:
+        sync.task_list_id = "not-a-list"
+        self._lists(sync, [{"id": "list_1", "title": "Other"}])
+
+        assert sync._list_id() == "not-a-list"
+
+    def test_default_skips_lookup_entirely(self, sync) -> None:
+        assert sync._list_id() == "@default"
+        sync._gtasks.tasklists.return_value.list.assert_not_called()
+
+    def test_lookup_failure_falls_back_to_raw_value(self, sync) -> None:
+        sync.task_list_id = "Home Tasks"
+        sync._gtasks.tasklists().list.return_value.execute.side_effect = Exception(
+            "API error"
+        )
+
+        assert sync._list_id() == "Home Tasks"
+
+    def test_searches_beyond_first_page(self, sync) -> None:
+        sync.task_list_id = "Second"
+        sync._gtasks.tasklists().list.return_value.execute.side_effect = [
+            {"items": [{"id": "list_1", "title": "First"}], "nextPageToken": "p2"},
+            {"items": [{"id": "list_2", "title": "Second"}]},
+        ]
+
+        assert sync._list_id() == "list_2"
+
+    def test_push_uses_resolved_list_id(self, sync, store) -> None:
+        sync.task_list_id = "Home Tasks"
+        self._lists(sync, [{"id": "list_123", "title": "Home Tasks"}])
+        item = store.create(title="Agent task")
+        sync._gtasks.tasks().insert.return_value.execute.return_value = {
+            "id": "gtask_new"
+        }
+
+        stats = sync.push(items=[item])
+
+        assert stats["created"] == 1
+        assert (
+            sync._gtasks.tasks().insert.call_args.kwargs["tasklist"] == "list_123"
+        )
+
+    def test_pull_uses_resolved_list_id(self, sync, store) -> None:
+        sync.task_list_id = "Home Tasks"
+        self._lists(sync, [{"id": "list_123", "title": "Home Tasks"}])
+        sync._gtasks.tasks().list.return_value.execute.return_value = {"items": []}
+
+        sync.pull()
+
+        assert sync._gtasks.tasks().list.call_args.kwargs["tasklist"] == "list_123"
