@@ -113,6 +113,10 @@ class OutlookTasksSync:
         self._graph = client
         self._store = store
         self._task_list_id: str | None = task_list_id
+        # Name → ID resolution (lazy, cached): task_list_id may be a list
+        # display name as written in app.yaml, not just a list ID.
+        self._resolved_list_id: str | None = None
+        self._list_resolved = False
         # Optional SyncStateStore — persisted tasks deltaLink for Phase 1
         # catch-up (None = lastModified-window pull fallback, e.g. tests).
         self._state = state
@@ -129,10 +133,50 @@ class OutlookTasksSync:
 
         return "@default"
 
+    def _list_id(self) -> str:
+        """Effective To-Do list ID for API calls.
+
+        ``task_list_id`` may be a list *display name* (resolved once via
+        ``/me/todo/lists`` and cached), a raw list ID, or ``"@default"``/
+        empty (the default list).  A miss falls back to the configured
+        value as-is — the same policy as Google's ``_list_id()``.
+        """
+        if self._list_resolved:
+            return self._resolved_list_id or "@default"
+
+        ref = (self._task_list_id or "@default").strip()
+        if ref in ("", "@default"):
+            # Configured default → the account's first list (cached).
+            default_id = self._resolve_default_list_id()
+            self._resolved_list_id = default_id
+            self._list_resolved = True
+            return default_id
+
+        resolved: str | None = None
+        try:
+            wanted = ref.casefold()
+            for task_list in self.list_task_lists():
+                name = task_list.get("title") or task_list.get("name") or ""
+                if str(name).strip().casefold() == wanted and task_list.get("id"):
+                    resolved = task_list["id"]
+                    break
+        except Exception as exc:
+            logger.warning("Could not resolve MS To-Do list %r: %s", ref, exc)
+
+        if resolved:
+            if resolved != ref:
+                logger.info("MS To-Do list %r -> %s", ref, resolved)
+        else:
+            logger.warning(
+                "No MS To-Do list named %r — using the value as a list id", ref
+            )
+        self._resolved_list_id = resolved
+        self._list_resolved = True
+        return resolved or ref
+
     def _list_path(self) -> str:
         """Get the Graph API path for the task list."""
-        list_id = self._resolve_default_list_id()
-        return f"/me/todo/lists/{list_id}/tasks"
+        return f"/me/todo/lists/{self._list_id()}/tasks"
 
     # -- pull (Graph → Local) -----------------------------------------------
 

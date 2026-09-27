@@ -35,6 +35,47 @@ def sync(store, mock_client) -> OutlookTasksSync:
     )
 
 
+class TestTaskListNameResolution:
+    """task_list_id may be a display name — same policy as Google."""
+
+    @staticmethod
+    def _lists(sync, items) -> None:
+        sync._graph.get.return_value = {"value": items}
+
+    def test_display_name_resolves_to_list_id(self, sync) -> None:
+        sync._task_list_id = "Shopping"
+        self._lists(sync, [{"id": "list_1", "displayName": "Shopping"}])
+
+        assert sync._list_id() == "list_1"
+        assert sync._list_id() == "list_1"  # cached — one lookup per process
+        assert sync._graph.get.call_count == 1
+        assert sync._list_path() == "/me/todo/lists/list_1/tasks"
+
+    def test_match_is_trimmed_and_case_insensitive(self, sync) -> None:
+        sync._task_list_id = "  shopping "
+        self._lists(sync, [{"id": "list_1", "displayName": "Shopping"}])
+
+        assert sync._list_id() == "list_1"
+
+    def test_unknown_name_falls_back_to_raw_id(self, sync) -> None:
+        sync._task_list_id = "list-123"
+        self._lists(sync, [{"id": "list_1", "displayName": "Shopping"}])
+
+        assert sync._list_id() == "list-123"
+
+    def test_default_config_resolves_to_first_list(self, sync) -> None:
+        sync._task_list_id = ""
+        self._lists(sync, [{"id": "first_list"}])
+
+        assert sync._list_id() == "first_list"
+
+    def test_lookup_failure_falls_back_to_raw_id(self, sync) -> None:
+        sync._task_list_id = "Shopping"
+        sync._graph.get.side_effect = RuntimeError("boom")
+
+        assert sync._list_id() == "Shopping"
+
+
 class TestConversion:
     """Test Graph ↔ local task conversion."""
 

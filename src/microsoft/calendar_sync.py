@@ -140,8 +140,8 @@ class OutlookCalendarSync:
     store:
         Local :class:`CalendarStore` for persistence.
     calendar_id:
-        Outlook Calendar ID.  Defaults to ``"default"``
-        (the user's primary calendar).
+        Outlook Calendar *ID or display name*.  Defaults to ``"default"``
+        (the user's primary calendar → the ``/me/events`` paths).
     """
 
     def __init__(
@@ -154,9 +154,63 @@ class OutlookCalendarSync:
         self._graph = client
         self._store = store
         self.calendar_id = calendar_id
+        # Name → ID resolution (lazy, cached): calendar_id may be a display
+        # name as written in app.yaml, not just a calendar ID.
+        self._resolved_calendar_id: str | None = None
+        self._calendar_resolved = False
         # Optional SyncStateStore — persisted calendarView deltaLink for
         # Phase 1 catch-up (None = window-pull fallback, e.g. in tests).
         self._state = state
+
+    def _calendar_id(self) -> str | None:
+        """Effective Graph calendar ID, or ``None`` for the primary one.
+
+        ``calendar_id`` may be a calendar *display name* (resolved once
+        via ``/me/calendars``), a raw calendar ID, or ``"default"``/
+        empty — the latter two keep the account's primary calendar and
+        the plain ``/me/...`` paths.  A miss falls back to using the
+        configured value as-is (same policy as Google's resolver).
+        """
+        ref = (self.calendar_id or "default").strip()
+        if ref in ("", "default"):
+            return None
+        if self._calendar_resolved:
+            return self._resolved_calendar_id or ref
+
+        resolved: str | None = None
+        try:
+            wanted = ref.casefold()
+            for cal in (self._graph.get("/me/calendars") or {}).get("value", []):
+                name = str(cal.get("name") or cal.get("displayName") or "")
+                if cal.get("id") and name.strip().casefold() == wanted:
+                    resolved = cal["id"]
+                    break
+        except Exception as exc:
+            logger.warning("Could not resolve Outlook calendar %r: %s", ref, exc)
+
+        if resolved:
+            if resolved != ref:
+                logger.info("Outlook calendar %r -> %s", ref, resolved)
+        else:
+            logger.warning(
+                "No Outlook calendar named %r — using the value as a calendar id",
+                ref,
+            )
+        self._resolved_calendar_id = resolved
+        self._calendar_resolved = True
+        return resolved or ref
+
+    def _events_path(self) -> str:
+        """Graph path for this calendar's events collection."""
+        calendar_id = self._calendar_id()
+        return f"/me/calendars/{calendar_id}/events" if calendar_id else "/me/events"
+
+    def _calendar_view_path(self) -> str:
+        """Graph path for this calendar's calendarView collection."""
+        calendar_id = self._calendar_id()
+        if calendar_id:
+            return f"/me/calendars/{calendar_id}/calendarView"
+        return "/me/calendarView"
 
     # -- pull (Graph → Local) -----------------------------------------------
 
@@ -273,7 +327,7 @@ class OutlookCalendarSync:
                 self._graph,
                 self._state,
                 key="ms_calendar",
-                initial_path="/me/calendarView/delta",
+                initial_path=f"{self._calendar_view_path()}/delta",
                 initial_params={
                     "startDateTime": time_min,
                     "endDateTime": time_max,
@@ -290,7 +344,7 @@ class OutlookCalendarSync:
             "$select": "id,subject,bodyPreview,location,start,end,isAllDay,isCancelled,recurrence,calendar",
             "$filter": f"start/dateTime ge '{time_min}' and start/dateTime le '{time_max}'",
         }
-        events = self._graph.get_all_pages("/me/events", params=params)
+        events = self._graph.get_all_pages(self._events_path(), params=params)
         return events, []
 
     # -- push (Local → Graph) -----------------------------------------------
@@ -330,12 +384,12 @@ class OutlookCalendarSync:
 
                 if event.external_id:
                     self._graph.patch(
-                        f"/me/events/{event.external_id}",
+                        f"{self._events_path()}/{event.external_id}",
                         json=body,
                     )
                     stats["updated"] += 1
                 else:
-                    result = self._graph.post("/me/events", json=body)
+                    result = self._graph.post(self._events_path(), json=body)
                     if result and "id" in result:
                         self._store.update(
                             event.event_id,
@@ -376,7 +430,7 @@ class OutlookCalendarSync:
 
             try:
                 self._graph.delete(
-                    f"/me/events/{tomb['external_id']}",
+                    f"{self._events_path()}/{tomb['external_id']}",
                     strict=True,
                 )
             except Exception as exc:

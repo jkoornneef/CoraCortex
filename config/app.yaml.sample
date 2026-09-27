@@ -240,13 +240,13 @@ microsoft_graph:
     enabled: false
     sync_enabled: true
     sync_interval_minutes: 15
-    calendar_id: "default"            # "default" = user's primary calendar
+    calendar_id: "default"            # "default" | calendar ID | display name (auto-resolved)
   # Microsoft To-Do — bidirectional sync with local TodoStore
   tasks:
     enabled: false
     sync_enabled: true
     sync_interval_minutes: 15
-    task_list_id: ""                  # empty = default list
+    task_list_id: ""                  # list display name or ID; "" = default list
   # OneDrive — ingestion source (off by default; local sync covers Windows)
   onedrive:
     enabled: false

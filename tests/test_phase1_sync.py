@@ -157,7 +157,7 @@ class TestOutlookCalendarDeletionPush:
     def _sync(self, cal_store) -> tuple[OutlookCalendarSync, _FakeGraphClient]:
         graph = _FakeGraphClient()
         sync = OutlookCalendarSync(
-            client=graph, store=cal_store, calendar_id="primary", state=None
+            client=graph, store=cal_store, calendar_id="default", state=None
         )
         return sync, graph
 
@@ -219,7 +219,9 @@ class TestOutlookTasksDelta:
         stats = sync.pull()
         assert stats["added"] == 1 and stats["errors"] == 0
         assert state.get("ms_tasks:link") == delta_link
-        assert "/tasks/delta" in client.get_calls[0][0]
+        # _list_id() resolves a configured name/ID first, so the delta
+        # fetch is no longer necessarily the very first graph call.
+        assert any("/tasks/delta" in path for path, _ in client.get_calls)
 
     def test_removed_task_deletes_local_copy(self, todo_store, state) -> None:
         seeded = todo_store.create(

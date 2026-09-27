@@ -291,4 +291,4 @@ All subsystems communicate through stable data contracts defined in
 | `src/scheduler/push_router.py` | Routes local todos/events to providers (by task-list name) |
 | `src/scheduler/system_events.py` | Runs `scope='system'` calendar events (one-shot + downtime catch-up) |
 | `src/google/tasks_sync.py` / `src/microsoft/tasks_sync.py` | Provider pull/push for tasks (+ name→ID task-list resolution) |
-| `src/google/calendar_sync.py` / `src/microsoft/calendar_sync.py` | Provider pull/push for calendar events |
+| `src/google/calendar_sync.py` / `src/microsoft/calendar_sync.py` | Provider pull/push for calendar events (+ name→ID calendar resolution) |

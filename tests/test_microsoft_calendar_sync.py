@@ -35,6 +35,66 @@ def sync(store, mock_client) -> OutlookCalendarSync:
     )
 
 
+class TestCalendarPathResolution:
+    """calendar_id may be a display name — same policy as Google."""
+
+    @staticmethod
+    def _sync(store, calendar_id: str) -> tuple[OutlookCalendarSync, MagicMock]:
+        client = MagicMock()
+        return (
+            OutlookCalendarSync(client=client, store=store, calendar_id=calendar_id),
+            client,
+        )
+
+    def test_default_calendar_keeps_primary_paths(self, store) -> None:
+        sync, client = self._sync(store, "default")
+
+        assert sync._calendar_id() is None
+        assert sync._events_path() == "/me/events"
+        assert sync._calendar_view_path() == "/me/calendarView"
+        client.get.assert_not_called()  # nothing to resolve
+
+    def test_display_name_resolves_to_calendar_id(self, store) -> None:
+        sync, client = self._sync(store, "Holidays")
+        client.get.return_value = {
+            "value": [{"id": "cal_1", "name": "Holidays"}]
+        }
+
+        assert sync._calendar_id() == "cal_1"
+        assert sync._calendar_id() == "cal_1"  # cached
+        assert client.get.call_count == 1
+        assert sync._events_path() == "/me/calendars/cal_1/events"
+        assert sync._calendar_view_path() == "/me/calendars/cal_1/calendarView"
+
+    def test_unknown_name_falls_back_to_raw_id(self, store) -> None:
+        sync, client = self._sync(store, "AAMkADk4")
+        client.get.return_value = {
+            "value": [{"id": "cal_1", "name": "Holidays"}]
+        }
+
+        assert sync._calendar_id() == "AAMkADk4"
+        assert sync._events_path() == "/me/calendars/AAMkADk4/events"
+
+    def test_lookup_failure_falls_back_to_raw_id(self, store) -> None:
+        sync, client = self._sync(store, "Holidays")
+        client.get.side_effect = RuntimeError("boom")
+
+        assert sync._calendar_id() == "Holidays"
+
+    def test_pull_and_push_use_the_resolved_path(self, store) -> None:
+        sync, client = self._sync(store, "Work")
+        client.get.return_value = {"value": [{"id": "cal_work", "name": "Work"}]}
+        client.get_all_pages.return_value = []
+
+        stats = sync.pull()  # no state → window fallback
+        assert stats["errors"] == 0
+        assert client.get_all_pages.call_args.args[0] == "/me/calendars/cal_work/events"
+
+        store.create("Local event", "2099-01-01T10:00:00", "2099-01-01T11:00:00")
+        sync.push()
+        assert client.post.call_args.args[0] == "/me/calendars/cal_work/events"
+
+
 class TestConversion:
     """Test Graph ↔ local event conversion."""
 

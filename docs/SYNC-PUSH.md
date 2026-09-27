@@ -74,8 +74,16 @@ Runs at startup and every `mail.sync_interval_minutes`
 - **Calendar:** `GET /me/calendarView/delta?startDateTime&endDateTime`
   (same −30d…+365d window as before) → upsert changed events, delete
   `@removed`/cancelled ones. Fallback: the original window pull.
+  When `microsoft_graph.calendar.calendar_id` is anything other than
+  `default`, every path is calendar-scoped —
+  `/me/calendars/{id}/calendarView/delta`, `/me/calendars/{id}/events`
+  (pull, push and tombstone deletes). Display names are resolved once via
+  `/me/calendars` and cached; a miss uses the value as a raw calendar id.
 - **To-Do:** `GET /me/todo/lists/{id}/tasks/delta` → same pattern.
-  Fallback: `lastModifiedDateTime` window pull.
+  Fallback: `lastModifiedDateTime` window pull. `task_list_id` may be a
+  list **display name**: resolved once via `/me/todo/lists` (first match
+  wins, cached), otherwise used as a raw list id — identical to the
+  Google resolver.
 
 Both run a catch-up cycle **at startup**, then on their
 `sync_interval_minutes`.
