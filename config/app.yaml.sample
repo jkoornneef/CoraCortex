@@ -221,6 +221,7 @@ google_workspace:
 # Works with personal Microsoft accounts (outlook.com, hotmail.com, live.com).
 # enable outlook_mail plugin in config/plugins.json to use Outlook Mail ingestion or channel.
 # Register an app at https://entra.microsoft.com → App registrations
+# Full walkthrough: docs/MICROSOFT-AUTH.md
 microsoft_graph:
   enabled: false
   client_id: ""                      # Azure AD app (client) ID

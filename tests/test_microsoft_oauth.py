@@ -38,18 +38,29 @@ class TestMicrosoftOAuthManager:
         assert "Mail.ReadWrite" in scopes
         assert "Calendars.ReadWrite" in scopes
         assert "Tasks.ReadWrite" not in scopes
-        assert "offline_access" in scopes
+        # reserved OIDC scopes must never be requested — MSAL rejects them
+        # as input and appends them itself.
+        assert "offline_access" not in scopes
 
-    def test_resolve_scopes_always_includes_offline(self, tmp_path: Path) -> None:
-        from src.microsoft.oauth import MicrosoftOAuthManager
+    def test_resolve_scopes_strips_reserved_oidc_scopes(
+        self, tmp_path: Path
+    ) -> None:
+        from src.microsoft.oauth import MicrosoftOAuthManager, RESERVED_SCOPES
 
         mgr = MicrosoftOAuthManager(
             client_id="test",
             token_path=tmp_path / "tokens.json",
-            scopes=[],
+            scopes=["mail", "offline_access", "openid", "profile"],
         )
         scopes = mgr._resolve_scopes()
-        assert "offline_access" in scopes
+        assert not set(scopes) & set(RESERVED_SCOPES)
+        assert "Mail.ReadWrite" in scopes
+        # reserved service names alone resolve to no requested scopes
+        assert MicrosoftOAuthManager(
+            client_id="test",
+            token_path=tmp_path / "t2.json",
+            scopes=["offline_access", "openid", "profile"],
+        )._resolve_scopes() == []
 
     def test_is_authenticated_false_by_default(self, tmp_path: Path) -> None:
         mgr = self._make_manager(tmp_path)
