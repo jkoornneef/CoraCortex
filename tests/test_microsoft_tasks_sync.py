@@ -83,7 +83,7 @@ class TestConversion:
         graph_task = {
             "id": "ms_task_1",
             "title": "Buy groceries",
-            "isCompleted": False,
+            "status": "notStarted",
             "body": {"content": "Milk, eggs", "contentType": "text"},
         }
         fields = _graph_task_to_todo(graph_task)
@@ -95,7 +95,7 @@ class TestConversion:
         graph_task = {
             "id": "ms_task_2",
             "title": "Done task",
-            "isCompleted": True,
+            "status": "completed",
             "completedDateTime": {"dateTime": "2026-10-15T12:00:00Z"},
         }
         fields = _graph_task_to_todo(graph_task)
@@ -106,7 +106,7 @@ class TestConversion:
         graph_task = {
             "id": "ms_task_3",
             "title": "Due task",
-            "isCompleted": False,
+            "status": "notStarted",
             "dueDateTime": {"dateTime": "2026-10-20T04:00:00.000Z", "timeZone": "UTC"},
         }
         fields = _graph_task_to_todo(graph_task)
@@ -123,7 +123,7 @@ class TestConversion:
         )
         body = _todo_item_to_graph(item)
         assert body["title"] == "Task to push"
-        assert body["isCompleted"] is False
+        assert body["status"] == "notStarted"
         assert body["dueDateTime"]["dateTime"] == "2026-10-20"
 
     def test_todo_item_to_graph_completed(self) -> None:
@@ -133,7 +133,7 @@ class TestConversion:
             status=TodoStatus.COMPLETED,
         )
         body = _todo_item_to_graph(item)
-        assert body["isCompleted"] is True
+        assert body["status"] == "completed"
 
 
 class TestPull:
@@ -144,7 +144,7 @@ class TestPull:
             {
                 "id": "ms_task_1",
                 "title": "Buy groceries",
-                "isCompleted": False,
+                "status": "notStarted",
             },
         ]
         stats = sync.pull()
@@ -163,7 +163,7 @@ class TestPull:
             {
                 "id": "ms_task_1",
                 "title": "Updated",
-                "isCompleted": False,
+                "status": "notStarted",
             },
         ]
         stats = sync.pull()
@@ -176,6 +176,29 @@ class TestPull:
         sync._graph.get.side_effect = Exception("API error")
         stats = sync.pull()
         assert "errors" in stats
+
+    def test_pull_does_not_clobber_an_unpushed_local_edit(
+        self, sync, store
+    ) -> None:
+        """A local edit outranks the copy still upstream until its push
+        confirms — otherwise a completion is reverted before it syncs."""
+        item = store.create(
+            title="Local edit",
+            external_id="ms_task_1",
+            external_source=EXTERNAL_SOURCE,
+        )
+        store.update(item.todo_id, status=TodoStatus.COMPLETED)  # dirty
+        sync._graph.get_all_pages.return_value = [
+            {"id": "ms_task_1", "title": "Upstream", "status": "notStarted"},
+        ]
+
+        stats = sync.pull()
+
+        kept = store.get(item.todo_id)
+        assert stats["updated"] == 0
+        assert kept.status == TodoStatus.COMPLETED
+        # still queued for push
+        assert [t.todo_id for t in store.list_pending_push()] == [item.todo_id]
 
 
 class TestPush:
@@ -199,6 +222,26 @@ class TestPush:
         stats = sync.push(items=[item])
         assert stats["updated"] == 1
 
+    def test_push_patches_local_edits_and_marks_them_clean(
+        self, sync, store
+    ) -> None:
+        """Edits to a provider-owned task must leave SQLite (the 2026-09-27
+        gap: list_pending_push() used to exclude owned rows, so completions
+        never reached Microsoft To-Do)."""
+        item = store.create(
+            title="From Graph",
+            external_id="ms_task_owned",
+            external_source=EXTERNAL_SOURCE,
+        )
+        store.update(item.todo_id, status=TodoStatus.COMPLETED)  # local edit
+        assert [t.todo_id for t in store.list_pending_push()] == [item.todo_id]
+
+        fresh = store.get(item.todo_id)
+        stats = sync.push(items=[fresh])
+
+        assert stats["updated"] == 1
+        assert store.list_pending_push() == []  # confirmed upstream → quiet
+
     def test_push_handles_api_error(self, sync, store) -> None:
         item = store.create(title="Failing")
         sync._graph.post.return_value = None
@@ -211,7 +254,7 @@ class TestSync:
 
     def test_sync_returns_combined_stats(self, sync, store) -> None:
         sync._graph.get_all_pages.return_value = [
-            {"id": "ms_task_1", "title": "From Graph", "isCompleted": False},
+            {"id": "ms_task_1", "title": "From Graph", "status": "notStarted"},
         ]
         sync._graph.post.return_value = {"id": "ms_task_new"}
         store.create(title="Local task")

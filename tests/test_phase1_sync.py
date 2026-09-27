@@ -46,7 +46,7 @@ GRAPH_EVENT = {
 GRAPH_TASK = {
     "id": "graph_task1",
     "title": "Write report",
-    "isCompleted": False,
+    "status": "notStarted",
     "createdDateTime": "2026-10-01T10:00:00Z",
     "lastModifiedDateTime": "2026-10-02T10:00:00Z",
 }
@@ -218,10 +218,37 @@ class TestOutlookTasksDelta:
 
         stats = sync.pull()
         assert stats["added"] == 1 and stats["errors"] == 0
-        assert state.get("ms_tasks:link") == delta_link
+        assert state.get("ms_tasks:list-1:link") == delta_link
         # _list_id() resolves a configured name/ID first, so the delta
         # fetch is no longer necessarily the very first graph call.
         assert any("/tasks/delta" in path for path, _ in client.get_calls)
+
+    def test_delta_state_is_scoped_per_list(self, todo_store, state) -> None:
+        # A link saved for another list must not be resumed for this one —
+        # it would answer with the *other* list's (empty) state.
+        stale = (
+            "https://graph.microsoft.com/v1.0/me/todo/lists/OTHER/tasks/"
+            "delta?$deltatoken=stale"
+        )
+        state.set("ms_tasks:link", stale)
+        fresh_link = (
+            "https://graph.microsoft.com/v1.0/me/todo/lists/list-1/tasks/"
+            "delta?$deltatoken=T9"
+        )
+        client = FakeClient(
+            delta_response={"value": [GRAPH_TASK], "@odata.deltaLink": fresh_link}
+        )
+        client.list_response = {"value": [{"id": "list-1"}]}
+        sync = OutlookTasksSync(
+            client=client, store=todo_store, task_list_id="list-1", state=state
+        )
+
+        stats = sync.pull()
+
+        # Fresh per-list key → a full round against list-1, not the stale link.
+        assert stats["added"] == 1
+        assert state.get("ms_tasks:list-1:link") == fresh_link
+        assert state.get("ms_tasks:link") == stale  # untouched
 
     def test_removed_task_deletes_local_copy(self, todo_store, state) -> None:
         seeded = todo_store.create(

@@ -129,6 +129,8 @@ class GoogleTasksSync:
         Defaults to ``"@default"``.
     """
 
+    external_source = EXTERNAL_SOURCE
+
     def __init__(
         self,
         service: Resource,
@@ -268,10 +270,17 @@ class GoogleTasksSync:
                         )
 
                         if existing:
+                            if self._store.is_dirty(existing.todo_id):
+                                # Local edit still waiting for its push — keep
+                                # it; the next pull catches up afterwards.
+                                continue
                             # Conflict resolution: Google wins for all tasks
                             # Remove completed_at from fields since TodoStore.create() doesn't accept it
                             update_fields = {k: v for k, v in fields.items() if k != "completed_at"}
-                            self._store.update(existing.todo_id, **update_fields)
+                            saved = self._store.update(existing.todo_id, **update_fields)
+                            if saved:
+                                # Remote data — don't echo it straight back.
+                                self._store.mark_pushed(saved.todo_id, saved.updated_at)
                             stats["updated"] += 1
                         else:
                             # Remove completed_at from fields since TodoStore.create() doesn't accept it
@@ -353,11 +362,15 @@ class GoogleTasksSync:
                 body = _todo_item_to_google(item)
 
                 if item.external_id:
+                    # Capture before the call: an edit made while the PATCH
+                    # is in flight must keep the row dirty for next cycle.
+                    pushed_at = item.updated_at
                     self._gtasks.tasks().patch(
                         tasklist=target_list,
                         task=item.external_id,
                         body=body,
                     ).execute()
+                    self._store.mark_pushed(item.todo_id, pushed_at)
                     stats["updated"] += 1
                 else:
                     result = (
@@ -365,11 +378,13 @@ class GoogleTasksSync:
                         .insert(tasklist=target_list, body=body)
                         .execute()
                     )
-                    self._store.update(
+                    saved = self._store.update(
                         item.todo_id,
                         external_id=result.get("id"),
                         external_source=EXTERNAL_SOURCE,
                     )
+                    if saved:
+                        self._store.mark_pushed(saved.todo_id, saved.updated_at)
                     stats["created"] += 1
 
             except Exception as exc:

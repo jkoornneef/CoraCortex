@@ -272,7 +272,9 @@ class TestPush:
 
         stats = sync.push(events=[event])
         assert stats["updated"] == 1
-        sync._gcal.events().update.assert_called_once()
+        # patch(), not update(): a partial local row must not wipe fields
+        # we don't model (attendees, attachments, reminders).
+        sync._gcal.events().patch.assert_called_once()
 
     def test_push_handles_api_error(self, sync, store) -> None:
         event = store.create(

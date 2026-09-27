@@ -115,14 +115,23 @@ creator (Gradio / web API / skill / LLM)
   stable order, the **first** list whose name matches (case-insensitive)
   wins, and if no provider has that list it is **created on the first
   provider**. No `target_list` → the first provider's configured default.
-- **Calendar events** go to the first calendar provider (one configured
-  calendar per provider); the others still get an empty push each cycle so
-  their deletion tombstones flush.
+  A row a provider already owns (`external_source`) is routed back to
+  **that** provider only — never duplicated onto another.
+- **Calendar events**: unowned ones go to the first calendar provider (one
+  configured calendar per provider); owned ones go back to their own
+  provider. Every provider still gets an empty push each cycle so its
+  deletion tombstones flush.
 - **Deletion**: `store.delete()` records a tombstone; the owning provider
   removes its copy on the next cycle (404/410 = already gone, anything
   else keeps the tombstone for retry).
-- Selection is `list_pending_push()` — `scope='user'`, not yet owned by a
-  provider — so system rows are structurally excluded.
+- **Selection** is `list_pending_push()` — `scope='user'` **and** either
+  not owned yet (a create) or owned but **dirty** (`updated_at` newer than
+  `last_pushed_at`, i.e. a local edit that still has to be PATCHed
+  upstream). System rows are structurally excluded; a successful write
+  calls `mark_pushed()` so clean rows go quiet again.
+- **Pulls never clobber an unpushed edit**: an incoming remote copy skips
+  any row that is still dirty (`is_dirty()`), and rows written *from* the
+  provider are marked clean so they are not echoed straight back.
 
 **System events** — `src/scheduler/system_events.py`, every
 `background_sync.system_event_tick_seconds`:

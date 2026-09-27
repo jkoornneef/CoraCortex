@@ -122,7 +122,13 @@ class PushRouter:
         groups: dict[tuple[int, str | None], list[Any]] = {}
         for item in pending:
             try:
-                idx, list_id = self._resolve_target(item, snapshots)
+                owner = self._owner_index(item, snapshots)
+                if owner is None:
+                    idx, list_id = self._resolve_target(item, snapshots)
+                else:
+                    # Row already lives in a provider's list: send it back
+                    # there (never to another provider — that would fork it).
+                    idx, list_id = owner, self._owned_list_id(owner, item, snapshots)
             except Exception as exc:
                 logger.warning(
                     "No task list target for todo %s (%s): %s",
@@ -171,6 +177,45 @@ class PushRouter:
         provider, _ = snapshots[0]
         return 0, provider.ensure_task_list(title)
 
+    def _owner_index(
+        self, item: Any, snapshots: list[tuple[Any, list[dict]]]
+    ) -> int | None:
+        """Index of the provider that owns ``item``, or ``None`` if unowned.
+
+        Ownership comes from ``external_source`` (each sync class exposes
+        ``external_source``) so a dirty row is patched by the provider that
+        created it instead of being duplicated onto another provider.
+        """
+        source = getattr(item, "external_source", None)
+        if not getattr(item, "external_id", None) or not source:
+            return None
+        if source == "internal":
+            return None
+        for idx, (provider, _) in enumerate(snapshots):
+            if getattr(provider, "external_source", None) == source:
+                return idx
+        return None
+
+    def _owned_list_id(
+        self, idx: int, item: Any, snapshots: list[tuple[Any, list[dict]]]
+    ) -> str | None:
+        """Target list for a row the provider already owns.
+
+        ``None`` lets the provider use its configured list (where the pull
+        found the row in the first place); a named ``target_list`` only
+        wins when that list exists on this provider.
+        """
+        title = (item.target_list or "").strip()
+        if not title:
+            return None
+        _, lists = snapshots[idx]
+        wanted = title.casefold()
+        for task_list in lists:
+            name = task_list.get("title") or task_list.get("name") or ""
+            if str(name).strip().casefold() == wanted and task_list.get("id"):
+                return task_list["id"]
+        return None
+
     # -- calendar ------------------------------------------------------------
 
     def push_calendar(self) -> dict[str, int]:
@@ -180,11 +225,26 @@ class PushRouter:
             return stats
 
         pending = self._calendar_store.list_pending_push()
+
+        def owned(event: Any) -> bool:
+            return bool(getattr(event, "external_id", None)) and bool(
+                getattr(event, "external_source", None)
+            ) and event.external_source != "internal"
+
         for idx, provider in enumerate(self._calendar_providers):
             # Deterministic ownership: the first provider adopts every
-            # pending event (later providers must not duplicate them) but
-            # still runs its push so Outlook/Google tombstones flush.
-            events = pending if idx == 0 else []
+            # unowned event, while rows another provider already owns go
+            # back to that provider only (never duplicated elsewhere).
+            # Every provider still gets a push() call so its tombstones flush.
+            source = getattr(provider, "external_source", None)
+            if idx == 0:
+                events = [
+                    e for e in pending if not owned(e) or e.external_source == source
+                ]
+            else:
+                events = [
+                    e for e in pending if owned(e) and e.external_source == source
+                ]
             try:
                 stats = _merge(stats, provider.push(events=events))
             except Exception as exc:

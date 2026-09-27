@@ -108,6 +108,9 @@ class TodoStore(ChangeTracked):
         for ddl in (
             "ALTER TABLE todos ADD COLUMN scope TEXT NOT NULL DEFAULT 'user'",
             "ALTER TABLE todos ADD COLUMN target_list TEXT",
+            # Dirty tracking for push: a provider-owned row is pushed only
+            # while updated_at is newer than the last successful push.
+            "ALTER TABLE todos ADD COLUMN last_pushed_at TEXT",
         ):
             try:
                 self.conn.execute(ddl)
@@ -137,6 +140,14 @@ class TodoStore(ChangeTracked):
         Returns the created :class:`TodoItem`.
         """
         now = _now_iso()
+        # Rows that arrive FROM a provider (pull) are born clean — they must
+        # not be pushed straight back. Locally created rows stay dirty until
+        # a provider has actually taken them.
+        last_pushed = (
+            now
+            if external_id and external_source and external_source != "internal"
+            else None
+        )
         todo_id = f"todo_{uuid.uuid4().hex[:12]}"
         item = TodoItem(
             todo_id=todo_id,
@@ -159,8 +170,8 @@ class TodoStore(ChangeTracked):
             INSERT INTO todos
                 (todo_id, title, description, priority, status, due_date,
                  due_date_all_day, tags, created_at, updated_at, completed_at,
-                 external_id, external_source, scope, target_list)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 external_id, external_source, scope, target_list, last_pushed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 item.todo_id,
@@ -178,6 +189,7 @@ class TodoStore(ChangeTracked):
                 item.external_source,
                 item.scope,
                 item.target_list,
+                last_pushed,
             ),
         )
         self.conn.commit()
@@ -418,24 +430,76 @@ class TodoStore(ChangeTracked):
         return [self._row_to_item(r) for r in rows]
 
     def list_pending_push(self, *, limit: int = 500) -> list[TodoItem]:
-        """Return local, user-scoped todos not yet mirrored to a provider.
+        """Return local, user-scoped todos a sync push must flush.
 
-        These are the rows a sync push must flush: ``scope='user'``
-        (system items never leave SQLite) and no provider owns them yet
-        (``external_id`` unset, ``external_source`` NULL/``"internal"``).
+        Two kinds of row:
+
+        * **not owned yet** — ``scope='user'``, no ``external_id``: a create
+          waiting for its first push.
+        * **owned but dirty** — provider-owned rows whose ``updated_at`` is
+          newer than ``last_pushed_at``: local edits (complete, rename, due
+          date) that still have to be PATCHed upstream.  Without this,
+          edits to synced tasks never leave SQLite.
+
+        ``scope='system'`` rows never leave SQLite at all.
         """
         rows = self.conn.execute(
             """
             SELECT * FROM todos
             WHERE scope = 'user'
-              AND external_id IS NULL
-              AND (external_source IS NULL OR external_source = 'internal')
+              AND (
+                (external_id IS NULL
+                 AND (external_source IS NULL OR external_source = 'internal'))
+                OR
+                (external_id IS NOT NULL
+                 AND external_source IS NOT NULL
+                 AND external_source != 'internal'
+                 AND (last_pushed_at IS NULL OR last_pushed_at < updated_at))
+              )
             ORDER BY created_at
             LIMIT ?
             """,
             (limit,),
         ).fetchall()
         return [self._row_to_item(r) for r in rows]
+
+    def mark_pushed(self, todo_id: str, when: str | None = None) -> None:
+        """Record that a row was successfully mirrored upstream.
+
+        Pass the row's ``updated_at`` captured *before* the API call so an
+        edit made while the request was in flight keeps the row dirty.
+        """
+        self.conn.execute(
+            "UPDATE todos SET last_pushed_at = ? WHERE todo_id = ?",
+            (when or _now_iso(), todo_id),
+        )
+        self.conn.commit()
+
+    def is_dirty(self, todo_id: str) -> bool:
+        """True when a row has changes upstream hasn't confirmed yet.
+
+        Unowned rows are always dirty (they still need creating); owned
+        rows are dirty while ``updated_at`` is newer than ``last_pushed_at``.
+        Pulls consult this so an unpushed local edit is not clobbered by the
+        copy that happens to still be upstream.
+        """
+        row = self.conn.execute(
+            "SELECT external_id, external_source, updated_at, last_pushed_at "
+            "FROM todos WHERE todo_id = ?",
+            (todo_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        if (
+            not row["external_id"]
+            or not row["external_source"]
+            or row["external_source"] == "internal"
+        ):
+            return True
+        return (
+            row["last_pushed_at"] is None
+            or row["last_pushed_at"] < row["updated_at"]
+        )
 
     def list_tombstones(
         self, external_source: str | None = None

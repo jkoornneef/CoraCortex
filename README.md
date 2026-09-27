@@ -17,6 +17,7 @@ Most AI assistants are LLM-first: the model orchestrates, calls tools, and hopes
 - **[Architecture](docs/ARCHITECTURE.md)** — System overview, data flow, LLM call hierarchy, tool permission pipeline
 - **[Web API](docs/WEB-API.md)** — JSON endpoints (`/health`, `/chat`, todos/calendar) for building your own front-end
 - **[Sync & Push](docs/SYNC-PUSH.md)** — Gmail/Graph incremental sync, restart catch-up, Gmail Pub/Sub push setup
+- **[Microsoft Graph Auth](docs/MICROSOFT-AUTH.md)** — Entra app registration, delegated permissions, sign-in, troubleshooting
 - **[Plugin Guide](docs/PLUGIN-GUIDE.md)** — How to build Document Plugins and Skill Plugins
 - **[Security](SECURITY.md)** — Threat model, credential handling, skill risks
 - **[Contributing](CONTRIBUTING.md)** — Development setup, code style, PR process
@@ -322,6 +323,8 @@ At most one account may set `channel_enabled: true`. The legacy
   * Download OAuth2 client secrets from Google Cloud Console → save as config/google_credentials.json
   * Set google_workspace.enabled: true in app.yaml and configure which services to enable
 * \[ ] External provider sync Todoist.
-* \[ ] External provider sync MS Graph API.
+* \[x] External provider sync MS Graph API.
+  * Register the app at https://entra.microsoft.com and authenticate — see [docs/MICROSOFT-AUTH.md](docs/MICROSOFT-AUTH.md)
+  * Run `microsoft_oauth_authenticate.bat`, then set `microsoft_graph.enabled: true` + `client_id` in app.yaml and enable the services you want
 * \[ ] Workflow engine for multi-step planning (vacation planner, medication reminders).
 

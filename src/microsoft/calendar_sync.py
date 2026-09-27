@@ -144,6 +144,8 @@ class OutlookCalendarSync:
         (the user's primary calendar → the ``/me/events`` paths).
     """
 
+    external_source = EXTERNAL_SOURCE
+
     def __init__(
         self,
         client: MicrosoftGraphClient,
@@ -290,7 +292,13 @@ class OutlookCalendarSync:
                     )
 
                     if existing:
-                        self._store.update(existing.event_id, **fields)
+                        if self._store.is_dirty(existing.event_id):
+                            # Local edit still waiting for its push — keep it.
+                            continue
+                        saved = self._store.update(existing.event_id, **fields)
+                        if saved:
+                            # Remote data — don't echo it straight back.
+                            self._store.mark_pushed(saved.event_id, saved.updated_at)
                         stats["updated"] += 1
                     else:
                         self._store.create(
@@ -383,19 +391,25 @@ class OutlookCalendarSync:
                 body = _calendar_event_to_graph(event)
 
                 if event.external_id:
+                    # Capture before the call: an edit made while the PATCH
+                    # is in flight must keep the row dirty for next cycle.
+                    pushed_at = event.updated_at
                     self._graph.patch(
                         f"{self._events_path()}/{event.external_id}",
                         json=body,
                     )
+                    self._store.mark_pushed(event.event_id, pushed_at)
                     stats["updated"] += 1
                 else:
                     result = self._graph.post(self._events_path(), json=body)
                     if result and "id" in result:
-                        self._store.update(
+                        saved = self._store.update(
                             event.event_id,
                             external_id=result["id"],
                             external_source=EXTERNAL_SOURCE,
                         )
+                        if saved:
+                            self._store.mark_pushed(saved.event_id, saved.updated_at)
                         stats["created"] += 1
                     else:
                         stats["errors"] += 1

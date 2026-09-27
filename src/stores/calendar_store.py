@@ -188,6 +188,9 @@ class CalendarStore(ChangeTracked):
             "ALTER TABLE calendar_events ADD COLUMN scope TEXT NOT NULL DEFAULT 'user'",
             "ALTER TABLE calendar_events ADD COLUMN action TEXT",
             "ALTER TABLE calendar_events ADD COLUMN fired_at TEXT",
+            # Dirty tracking for push: a provider-owned event is pushed only
+            # while updated_at is newer than the last successful push.
+            "ALTER TABLE calendar_events ADD COLUMN last_pushed_at TEXT",
         ):
             try:
                 self.conn.execute(ddl)
@@ -235,6 +238,14 @@ class CalendarStore(ChangeTracked):
                     f"End time ({end_time}) must not be before start time ({start_time})"
                 )
         now = _now_iso()
+        # Rows that arrive FROM a provider (pull) are born clean — they must
+        # not be pushed straight back. Locally created events stay dirty
+        # until a provider has actually taken them.
+        last_pushed = (
+            now
+            if external_id and external_source and external_source != "internal"
+            else None
+        )
         event_id = f"evt_{uuid.uuid4().hex[:12]}"
         event = CalendarEvent(
             event_id=event_id,
@@ -261,8 +272,9 @@ class CalendarStore(ChangeTracked):
             INSERT INTO calendar_events
                 (event_id, summary, description, location, start_time, end_time,
                  all_day, recurrence, status, calendar_id, tags, created_at,
-                 updated_at, external_id, external_source, timezone, scope, action)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 updated_at, external_id, external_source, timezone, scope, action,
+                 last_pushed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 event.event_id,
@@ -283,6 +295,7 @@ class CalendarStore(ChangeTracked):
                 event.timezone,
                 event.scope,
                 event.action,
+                last_pushed,
             ),
         )
         self.conn.commit()
@@ -559,23 +572,76 @@ class CalendarStore(ChangeTracked):
     # -- sync + system-event helpers ----------------------------------------
 
     def list_pending_push(self, *, limit: int = 500) -> list[CalendarEvent]:
-        """Return local, user-scoped events not yet mirrored to a provider.
+        """Return local, user-scoped events a sync push must flush.
 
-        ``scope='system'`` rows never leave SQLite, and a row already owned
-        by a provider (``external_id`` set) is that provider's copy.
+        Two kinds of row:
+
+        * **not owned yet** — ``scope='user'``, no ``external_id``: an event
+          waiting for its first push.
+        * **owned but dirty** — provider-owned events whose ``updated_at``
+          is newer than ``last_pushed_at``: local edits that still have to
+          be PATCHed upstream (without this, edits to synced events never
+          leave SQLite).
+
+        ``scope='system'`` rows never leave SQLite.
         """
         rows = self.conn.execute(
             """
             SELECT * FROM calendar_events
             WHERE scope = 'user'
-              AND external_id IS NULL
-              AND (external_source IS NULL OR external_source = 'internal')
+              AND (
+                (external_id IS NULL
+                 AND (external_source IS NULL OR external_source = 'internal'))
+                OR
+                (external_id IS NOT NULL
+                 AND external_source IS NOT NULL
+                 AND external_source != 'internal'
+                 AND (last_pushed_at IS NULL OR last_pushed_at < updated_at))
+              )
             ORDER BY start_time
             LIMIT ?
             """,
             (limit,),
         ).fetchall()
         return [self._row_to_event(r) for r in rows]
+
+    def mark_pushed(self, event_id: str, when: str | None = None) -> None:
+        """Record that an event was successfully mirrored upstream.
+
+        Pass the row's ``updated_at`` captured *before* the API call so an
+        edit made while the request was in flight keeps the row dirty.
+        """
+        self.conn.execute(
+            "UPDATE calendar_events SET last_pushed_at = ? WHERE event_id = ?",
+            (when or _now_iso(), event_id),
+        )
+        self.conn.commit()
+
+    def is_dirty(self, event_id: str) -> bool:
+        """True when an event has changes upstream hasn't confirmed yet.
+
+        Unowned events are always dirty (they still need creating); owned
+        events are dirty while ``updated_at`` is newer than
+        ``last_pushed_at``.  Pulls consult this so an unpushed local edit is
+        not clobbered by the copy that happens to still be upstream.
+        """
+        row = self.conn.execute(
+            "SELECT external_id, external_source, updated_at, last_pushed_at "
+            "FROM calendar_events WHERE event_id = ?",
+            (event_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        if (
+            not row["external_id"]
+            or not row["external_source"]
+            or row["external_source"] == "internal"
+        ):
+            return True
+        return (
+            row["last_pushed_at"] is None
+            or row["last_pushed_at"] < row["updated_at"]
+        )
 
     def system_due(self, now: str | None = None) -> list[CalendarEvent]:
         """Unfired ``scope='system'`` events whose start time has passed.

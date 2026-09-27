@@ -75,6 +75,45 @@ class TestTodoScope:
         pending = todo_store.list_pending_push()
         assert [t.title for t in pending] == ["Local"]
 
+    def test_provider_owned_rows_push_again_only_when_edited(
+        self, todo_store
+    ) -> None:
+        item = todo_store.create(
+            "Synced",
+            external_id="gtask_2",
+            external_source="google_tasks",
+        )
+        # Born clean (pull semantics) → nothing to push.
+        assert todo_store.list_pending_push() == []
+
+        # A local edit makes it dirty → it must be PATCHed upstream.
+        todo_store.update(item.todo_id, title="Synced (edited)")
+        assert [t.title for t in todo_store.list_pending_push()] == [
+            "Synced (edited)"
+        ]
+
+        # After the provider confirms the write it goes quiet again.
+        saved = todo_store.get(item.todo_id)
+        todo_store.mark_pushed(saved.todo_id, saved.updated_at)
+        assert todo_store.list_pending_push() == []
+
+    def test_mark_pushed_with_stale_snapshot_keeps_row_dirty(
+        self, todo_store
+    ) -> None:
+        """An edit made while the API call was in flight must survive it."""
+        item = todo_store.create(
+            "Race",
+            external_id="gtask_3",
+            external_source="google_tasks",
+        )
+        todo_store.update(item.todo_id, title="Edited mid-push")
+        # Snapshot captured before the request started …
+        todo_store.mark_pushed(item.todo_id, "2026-01-01T00:00:00+00:00")
+
+        assert [t.title for t in todo_store.list_pending_push()] == [
+            "Edited mid-push"
+        ]
+
     def test_system_todo_never_syncs_or_tombstones(self, todo_store) -> None:
         item = todo_store.create(
             "Internal",
@@ -205,6 +244,7 @@ class FakeTaskProvider:
 
     def __init__(self, name: str, lists: list[str], store: TodoStore) -> None:
         self.name = name
+        self.external_source = f"src_{name}"
         self._lists = [
             {"id": f"{name}_list_{i}", "title": title}
             for i, title in enumerate(lists)
@@ -230,30 +270,39 @@ class FakeTaskProvider:
         if not items:
             self.empty_pushes += 1
             return {"created": 0, "updated": 0, "deleted": 0, "errors": 0}
-        for item in items:  # simulate adoption
-            self._store.update(
-                item.todo_id,
-                external_id=f"ext_{item.todo_id}",
-                external_source=f"src_{self.name}",
-            )
+        for item in items:  # simulate adoption / patch + the mark_pushed contract
+            if not item.external_id:
+                self._store.update(
+                    item.todo_id,
+                    external_id=f"ext_{item.todo_id}",
+                    external_source=self.external_source,
+                )
+            saved = self._store.get(item.todo_id)
+            if saved:
+                self._store.mark_pushed(saved.todo_id, saved.updated_at)
         return {"created": len(items), "updated": 0, "deleted": 0, "errors": 0}
 
 
 class FakeCalendarProvider:
     def __init__(self, name: str, store: CalendarStore) -> None:
         self.name = name
+        self.external_source = f"src_{name}"
         self._store = store
         self.pushed: list[list[str]] = []
 
     def push(self, events=None):
         events = list(events or [])
         self.pushed.append([e.event_id for e in events])
-        for event in events:  # simulate adoption
-            self._store.update(
-                event.event_id,
-                external_id=f"ext_{event.event_id}",
-                external_source=f"src_{self.name}",
-            )
+        for event in events:  # simulate adoption + the mark_pushed contract
+            if not event.external_id:
+                self._store.update(
+                    event.event_id,
+                    external_id=f"ext_{event.event_id}",
+                    external_source=self.external_source,
+                )
+            saved = self._store.get(event.event_id)
+            if saved:
+                self._store.mark_pushed(saved.event_id, saved.updated_at)
         return {"created": len(events), "updated": 0, "deleted": 0, "errors": 0}
 
 
@@ -327,6 +376,25 @@ class TestPushRouterTodos:
         # nothing routed, but each provider still ran a tombstone flush
         assert google.pushed == [([], None)]
         assert microsoft.pushed == [([], None)]
+
+    def test_dirty_owned_todo_routes_back_to_its_owner(
+        self, router, todo_store
+    ) -> None:
+        """An edit to a synced task goes to ITS provider, never another one."""
+        google, microsoft = router.google, router.microsoft
+        item = todo_store.create(
+            "Eggs",
+            target_list="Shopping",
+            external_id="ext_eggs",
+            external_source=microsoft.external_source,
+        )
+        todo_store.update(item.todo_id, title="Eggs (edited)")
+
+        router.push_todos()
+
+        assert microsoft.pushed[0][0] == [item.todo_id]
+        assert microsoft.pushed[0][1] == "microsoft_list_0"  # its own list
+        assert google.pushed == [([], None)]  # never duplicated to Google
 
     def test_pushed_todos_are_not_pushed_twice(self, router, todo_store) -> None:
         google, microsoft = router.google, router.microsoft

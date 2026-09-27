@@ -136,6 +136,8 @@ class GoogleCalendarSync:
         with.  Defaults to ``"primary"``.
     """
 
+    external_source = EXTERNAL_SOURCE
+
     def __init__(
         self,
         service: Resource,
@@ -308,9 +310,16 @@ class GoogleCalendarSync:
                         )
 
                         if existing:
+                            if self._store.is_dirty(existing.event_id):
+                                # Local edit still waiting for its push — keep
+                                # it; the next pull catches up afterwards.
+                                continue
                             # Conflict resolution: Google wins for all events
                             # (it's the authoritative source for human-created events)
-                            self._store.update(existing.event_id, **fields)
+                            saved = self._store.update(existing.event_id, **fields)
+                            if saved:
+                                # Remote data — don't echo it straight back.
+                                self._store.mark_pushed(saved.event_id, saved.updated_at)
                             stats["updated"] += 1
                         else:
                             self._store.create(
@@ -382,12 +391,17 @@ class GoogleCalendarSync:
                 body = _calendar_event_to_google(event)
 
                 if event.external_id:
-                    # Update existing Google event
-                    self._gcal.events().update(
+                    # Update existing Google event.  patch() — not update() —
+                    # so a partial local row can't wipe fields we don't model
+                    # (attendees, attachments, reminders).  Capture the row's
+                    # updated_at first so an edit during the call stays dirty.
+                    pushed_at = event.updated_at
+                    self._gcal.events().patch(
                         calendarId=self._calendar_id(),
                         eventId=event.external_id,
                         body=body,
                     ).execute()
+                    self._store.mark_pushed(event.event_id, pushed_at)
                     stats["updated"] += 1
                 else:
                     # Create new Google event
@@ -397,11 +411,13 @@ class GoogleCalendarSync:
                         .execute()
                     )
                     # Store Google's ID back into local store
-                    self._store.update(
+                    saved = self._store.update(
                         event.event_id,
                         external_id=result.get("id"),
                         external_source=EXTERNAL_SOURCE,
                     )
+                    if saved:
+                        self._store.mark_pushed(saved.event_id, saved.updated_at)
                     stats["created"] += 1
 
             except Exception as exc:

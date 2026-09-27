@@ -50,8 +50,13 @@ def _graph_task_to_todo(task: dict) -> dict[str, Any]:
     due = task.get("dueDateTime", {})
     due_date = due.get("dateTime", None)
 
-    # Map status
-    is_completed = task.get("isCompleted", False)
+    # Map status — Graph's todoTask exposes `status` ("completed",
+    # "notStarted", …).  `isCompleted` is not a valid property: it 400s on
+    # $select and PATCH, and is only tolerated here for legacy data.
+    if "status" in task:
+        is_completed = str(task["status"]).lower() == "completed"
+    else:
+        is_completed = bool(task.get("isCompleted", False))
     status = TodoStatus.COMPLETED if is_completed else TodoStatus.OPEN
 
     completed_at = None
@@ -81,10 +86,10 @@ def _todo_item_to_graph(item: TodoItem) -> dict[str, Any]:
             "dateTime": item.due_date,
             "timeZone": "UTC",
         }
-    if item.status == TodoStatus.COMPLETED:
-        body["isCompleted"] = True
-    else:
-        body["isCompleted"] = False
+    # Graph's todoTask takes `status` (taskStatus enum), never `isCompleted`.
+    body["status"] = (
+        "completed" if item.status == TodoStatus.COMPLETED else "notStarted"
+    )
 
     return body
 
@@ -102,6 +107,8 @@ class OutlookTasksSync:
         Microsoft To-Do list ID.  Defaults to ``"@default"``
         (the user's primary list).
     """
+
+    external_source = EXTERNAL_SOURCE
 
     def __init__(
         self,
@@ -245,9 +252,16 @@ class OutlookTasksSync:
                     )
 
                     if existing:
+                        if self._store.is_dirty(existing.todo_id):
+                            # Local edit still waiting for its push — keep it.
+                            # Once the push confirms, the next pull catches up.
+                            continue
                         # Remove completed_at from update fields
                         update_fields = {k: v for k, v in fields.items() if k != "completed_at"}
-                        self._store.update(existing.todo_id, **update_fields)
+                        saved = self._store.update(existing.todo_id, **update_fields)
+                        if saved:
+                            # Remote data — mark clean so it isn't echoed back.
+                            self._store.mark_pushed(saved.todo_id, saved.updated_at)
                         stats["updated"] += 1
                     else:
                         # Remove completed_at from create fields
@@ -279,27 +293,30 @@ class OutlookTasksSync:
         self, last_modified: str | None = None
     ) -> tuple[list[dict], list[str]]:
         """Tier 1: Graph tasks delta.  Tier 2: lastModified-window pull."""
-        select = (
-            "id,title,isCompleted,dueDateTime,completedDateTime,body,"
-            "createdDateTime,lastModifiedDateTime,importance"
-        )
-
+        # Deliberately NO $select: Graph's To-Do backend rejects
+        # `$select=title` with 400 invalidRequest (RequestBroker--ParseUri) —
+        # deterministic on both /tasks and /tasks/delta — and a task without
+        # its title is useless anyway, so pull the full (small) task objects.
         if self._state is not None:
             from src.microsoft.delta import GraphDeltaPuller
 
+            # A deltaLink is bound to the list it was fetched from, so scope
+            # the state key per list.  Reusing a link saved for a different
+            # task_list_id returns *that* list's state (often empty) and the
+            # configured list is never queried — a silent "+0 ~0 -0" sync.
+            list_id = self._list_id()
             batch = GraphDeltaPuller(
                 self._graph,
                 self._state,
-                key="ms_tasks",
+                key=f"ms_tasks:{list_id}",
                 initial_path=f"{self._list_path()}/delta",
-                initial_params={"$select": select},
                 page_size=100,
                 max_pages=5,
             ).fetch()
             if batch is not None:
                 return batch.items, batch.removed
 
-        params: dict = {"$top": 100, "$select": select}
+        params: dict = {"$top": 100}
         if last_modified:
             params["$filter"] = f"lastModifiedDateTime ge {last_modified}"
 
@@ -355,19 +372,25 @@ class OutlookTasksSync:
                 body = _todo_item_to_graph(item)
 
                 if item.external_id:
+                    # Capture before the call: an edit made while the PATCH
+                    # is in flight must keep the row dirty for next cycle.
+                    pushed_at = item.updated_at
                     self._graph.patch(
                         f"{base}/{item.external_id}",
                         json=body,
                     )
+                    self._store.mark_pushed(item.todo_id, pushed_at)
                     stats["updated"] += 1
                 else:
                     result = self._graph.post(base, json=body)
                     if result and "id" in result:
-                        self._store.update(
+                        saved = self._store.update(
                             item.todo_id,
                             external_id=result["id"],
                             external_source=EXTERNAL_SOURCE,
                         )
+                        if saved:
+                            self._store.mark_pushed(saved.todo_id, saved.updated_at)
                         stats["created"] += 1
                     else:
                         stats["errors"] += 1
