@@ -46,10 +46,14 @@ def _http_status(exc: Exception) -> int | None:
 
 
 def _google_to_calendar_event(google_event: dict) -> dict[str, Any]:
-    """Convert a Google Calendar event resource to CalendarStore kwargs."""
+    """Convert a Google Calendar event resource to CalendarStore kwargs.
+
+    Google also returns explicit ``null`` for absent optional fields, so
+    every lookup is guarded with ``or {}`` / ``or ""`` / ``or []``.
+    """
     # Parse start/end times
-    start = google_event.get("start", {})
-    end = google_event.get("end", {})
+    start = google_event.get("start") or {}
+    end = google_event.get("end") or {}
 
     all_day = "date" in start
     if all_day:
@@ -75,22 +79,23 @@ def _google_to_calendar_event(google_event: dict) -> dict[str, Any]:
 
     # Extract RRULE from recurrence list
     recurrence = None
-    recurrences = google_event.get("recurrence", [])
+    recurrences = google_event.get("recurrence") or []
     for r in recurrences:
         if r.startswith("RRULE:"):
             recurrence = r[6:]  # strip "RRULE:" prefix
             break
 
     return {
-        "summary": google_event.get("summary", "(No title)"),
-        "description": google_event.get("description", ""),
-        "location": google_event.get("location", ""),
+        "summary": google_event.get("summary") or "(No title)",
+        "description": google_event.get("description") or "",
+        "location": google_event.get("location") or "",
         "start_time": start_time,
         "end_time": end_time,
         "all_day": all_day,
         "recurrence": recurrence,
         "status": status,
-        "calendar_id": google_event.get("organizer", {}).get("email", "primary"),
+        "calendar_id": (google_event.get("organizer") or {}).get("email")
+        or "primary",
         "timezone": event_tz,
     }
 

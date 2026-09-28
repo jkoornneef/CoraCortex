@@ -52,8 +52,8 @@ def _http_status(exc: Exception) -> int | None:
 
 def _google_to_todo_item(google_task: dict) -> dict[str, Any]:
     """Convert a Google Tasks resource to TodoStore kwargs."""
-    # Parse due date
-    due_str = google_task.get("due", "")
+    # Parse due date — Google sends an explicit null when there is none
+    due_str = google_task.get("due") or ""
     due_date = None
     if due_str:
         # Google Tasks due is always RFC 3339 date (YYYY-MM-DDTHH:MM:SS.sssZ)
@@ -81,8 +81,8 @@ def _google_to_todo_item(google_task: dict) -> dict[str, Any]:
         completed_at = google_task["completed"]
 
     return {
-        "title": google_task.get("title", "(No title)"),
-        "description": google_task.get("notes", ""),
+        "title": google_task.get("title") or "(No title)",
+        "description": google_task.get("notes") or "",
         "due_date": due_date,
         "due_date_all_day": True,
         "status": status,

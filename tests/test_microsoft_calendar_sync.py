@@ -115,6 +115,32 @@ class TestConversion:
         assert fields["start_time"] == "2026-10-15T14:00:00Z"
         assert fields["status"] == CalendarEventStatus.CONFIRMED
 
+    def test_graph_event_with_explicit_nulls_converts(self) -> None:
+        """Graph sends ``null`` (not a missing key) for optional fields —
+        ``event.get(k, {})`` does not fall back for an explicit null, which
+        failed 19 events per pull until this was guarded."""
+        graph_event = {
+            "id": "graph_nulls",
+            "subject": "Plain event",
+            "start": {"dateTime": "2026-10-15T14:00:00Z", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-10-15T15:00:00Z", "timeZone": "UTC"},
+            "location": None,
+            "recurrence": None,
+            "calendar": None,
+            "bodyPreview": None,
+            "isAllDay": None,
+            "isCancelled": None,
+        }
+        fields = _graph_event_to_calendar(graph_event)
+
+        assert fields["summary"] == "Plain event"
+        assert fields["description"] == ""
+        assert fields["location"] == ""
+        assert fields["calendar_id"] == "default"
+        assert fields["recurrence"] is None
+        assert fields["all_day"] is False
+        assert fields["status"] == CalendarEventStatus.CONFIRMED
+
     def test_graph_event_to_calendar_all_day(self) -> None:
         graph_event = {
             "id": "graph_456",
@@ -153,6 +179,50 @@ class TestConversion:
         fields = _graph_event_to_calendar(graph_event)
         assert fields["recurrence"] is not None
         assert "FREQ=WEEKLY" in fields["recurrence"]
+
+    def test_recurrence_absolute_monthly_maps_to_rrule(self) -> None:
+        """Graph types like ``absoluteMonthly`` are not valid FREQs — they
+        must map to FREQ=MONTHLY plus the day-of-month."""
+        graph_event = {
+            "id": "graph_monthly",
+            "subject": "CRA income submit",
+            "start": {"dateTime": "2026-10-15T00:00:00Z", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-10-16T00:00:00Z", "timeZone": "UTC"},
+            "isAllDay": True,
+            "recurrence": {
+                "pattern": {
+                    "type": "absoluteMonthly",
+                    "interval": 3,
+                    "dayOfMonth": 15,
+                },
+                "range": {"type": "endDate", "endDate": "2026-12-31T00:00:00Z"},
+            },
+        }
+        fields = _graph_event_to_calendar(graph_event)
+
+        assert fields["recurrence"] == (
+            "FREQ=MONTHLY;INTERVAL=3;BYMONTHDAY=15;UNTIL=20261231"
+        )
+
+    def test_recurrence_absolute_yearly_maps_to_rrule(self) -> None:
+        graph_event = {
+            "id": "graph_yearly",
+            "subject": "Birthday",
+            "start": {"dateTime": "2026-10-28T00:00:00Z", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-10-29T00:00:00Z", "timeZone": "UTC"},
+            "isAllDay": True,
+            "recurrence": {
+                "pattern": {
+                    "type": "absoluteYearly",
+                    "interval": 1,
+                    "month": 10,
+                    "dayOfMonth": 28,
+                },
+            },
+        }
+        fields = _graph_event_to_calendar(graph_event)
+
+        assert fields["recurrence"] == "FREQ=YEARLY;BYMONTH=10;BYMONTHDAY=28"
 
     def test_calendar_event_to_graph_timed(self) -> None:
         event = CalendarEvent(
@@ -222,6 +292,110 @@ class TestPull:
         assert stats["updated"] == 1
         events = store.list_by_external_source(EXTERNAL_SOURCE)
         assert events[0].summary == "New Title"
+
+    def test_pull_hydrates_truncated_delta_occurrences(self, sync, store) -> None:
+        """calendarView/delta sends occurrences with id/start/end only —
+        without hydration they were stored as "(No title)" with no notes."""
+        truncated = {
+            "id": "occ_1",
+            "type": "occurrence",
+            "start": {"dateTime": "2026-10-15T00:00:00Z", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-10-16T00:00:00Z", "timeZone": "UTC"},
+        }
+        full = {
+            "id": "occ_1",
+            "subject": "CRA income submit",
+            "bodyPreview": "Notes:\r\nLogin",
+            "isAllDay": True,
+            "start": {"dateTime": "2026-10-15T00:00:00Z", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-10-16T00:00:00Z", "timeZone": "UTC"},
+            "recurrence": None,
+            "calendar": None,
+        }
+        sync._graph.get_all_pages.return_value = [truncated]
+        sync._graph.get.return_value = full
+
+        stats = sync.pull()
+
+        assert stats["added"] == 1
+        sync._graph.get.assert_called_once_with("/me/events/occ_1")
+        stored = store.find_by_external_id("occ_1", EXTERNAL_SOURCE)
+        assert stored is not None
+        assert stored.summary == "CRA income submit"
+        assert stored.description == "Notes:\r\nLogin"
+
+    def test_pull_does_not_refetch_events_that_have_a_subject(
+        self, sync, store
+    ) -> None:
+        sync._graph.get_all_pages.return_value = [
+            {
+                "id": "graph_2",
+                "subject": "Already complete",
+                "start": {"dateTime": "2026-10-15T10:00:00Z"},
+                "end": {"dateTime": "2026-10-15T11:00:00Z"},
+            },
+        ]
+
+        stats = sync.pull()
+
+        assert stats["added"] == 1
+        sync._graph.get.assert_not_called()
+
+    def test_occurrence_inherits_its_series_recurrence(self, sync, store) -> None:
+        """Instances carry ``recurrence: null`` — the rule lives on the
+        series master, so occurrences fetch it (once) and display it."""
+        occurrence = {
+            "id": "occ_r",
+            "type": "occurrence",
+            "seriesMasterId": "master_1",
+            "subject": "CRA income submit",
+            "start": {"dateTime": "2026-10-15T00:00:00Z", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-10-16T00:00:00Z", "timeZone": "UTC"},
+            "isAllDay": True,
+            "recurrence": None,
+        }
+        master = {
+            "id": "master_1",
+            "recurrence": {
+                "pattern": {"type": "absoluteMonthly", "interval": 3, "dayOfMonth": 15},
+            },
+        }
+        sync._graph.get_all_pages.return_value = [occurrence]
+        sync._graph.get.return_value = master
+
+        stats = sync.pull()
+
+        assert stats["added"] == 1
+        sync._graph.get.assert_called_once_with("/me/events/master_1")
+        stored = store.find_by_external_id("occ_r", EXTERNAL_SOURCE)
+        assert stored is not None
+        assert stored.recurrence == "FREQ=MONTHLY;INTERVAL=3;BYMONTHDAY=15"
+
+    def test_series_master_is_fetched_once_per_pull(self, sync, store) -> None:
+        sync._graph.get_all_pages.return_value = [
+            {
+                "id": "occ_a",
+                "type": "occurrence",
+                "seriesMasterId": "master_1",
+                "subject": "Instance A",
+                "start": {"dateTime": "2026-10-15T00:00:00Z"},
+                "end": {"dateTime": "2026-10-16T00:00:00Z"},
+            },
+            {
+                "id": "occ_b",
+                "type": "occurrence",
+                "seriesMasterId": "master_1",
+                "subject": "Instance B",
+                "start": {"dateTime": "2026-11-15T00:00:00Z"},
+                "end": {"dateTime": "2026-11-16T00:00:00Z"},
+            },
+        ]
+        sync._graph.get.return_value = {"id": "master_1", "recurrence": None}
+
+        stats = sync.pull()
+
+        assert stats["added"] == 2
+        sync._graph.get.assert_called_once()  # cached across the round
 
     def test_pull_deletes_cancelled_events(self, sync, store) -> None:
         store.create(

@@ -40,12 +40,81 @@ def _http_status(exc: Exception) -> int | None:
         return None
 
 
-def _graph_event_to_calendar(event: dict) -> dict[str, Any]:
-    """Convert a Graph API calendar event to CalendarStore kwargs."""
-    start = event.get("start", {})
-    end = event.get("end", {})
+# Graph pattern type → RFC 5545 FREQ (Graph's names are not valid FREQs)
+_FREQ_BY_PATTERN = {
+    "daily": "DAILY",
+    "weekly": "WEEKLY",
+    "absolutemonthly": "MONTHLY",
+    "relativemonthly": "MONTHLY",
+    "absoluteyearly": "YEARLY",
+    "relativeyearly": "YEARLY",
+}
+# Graph relative-pattern index → RFC 5545 BYDAY prefix
+_INDEX_BY_NAME = {"first": "1", "second": "2", "third": "3", "fourth": "4", "last": "-1"}
 
-    all_day = event.get("isAllDay", False)
+
+def _graph_recurrence_to_rrule(recurrence: dict[str, Any]) -> str | None:
+    """Convert a Graph ``recurrence`` object into an RFC 5545 RRULE string.
+
+    Graph nests ``pattern`` + ``range`` and uses types like
+    ``absoluteMonthly``/``relativeYearly`` — not valid ``FREQ`` values — so
+    they are mapped here and the day/month/index details are emitted as
+    ``BYMONTHDAY``/``BYMONTH``/``BYDAY`` parts (plus ``UNTIL``/``COUNT``
+    from the range).  Returns ``None`` for no/unsupported recurrence.
+    """
+    if not recurrence:
+        return None
+    pattern = recurrence.get("pattern") or {}
+    ptype = str(pattern.get("type") or "").lower()
+    freq = _FREQ_BY_PATTERN.get(ptype)
+    if not freq:
+        return None
+
+    parts = [f"FREQ={freq}"]
+    try:
+        interval = int(pattern.get("interval") or 1)
+    except (TypeError, ValueError):
+        interval = 1
+    if interval > 1:
+        parts.append(f"INTERVAL={interval}")
+
+    days = [str(d)[:2].upper() for d in (pattern.get("daysOfWeek") or [])]
+    if ptype == "weekly" and days:
+        parts.append("BYDAY=" + ",".join(days))
+    if ptype in ("relativemonthly", "relativeyearly"):
+        if days:
+            nth = _INDEX_BY_NAME.get(str(pattern.get("index") or "").lower(), "")
+            parts.append("BYDAY=" + ",".join(f"{nth}{d}" for d in days))
+    if ptype == "absolutemonthly" and pattern.get("dayOfMonth"):
+        parts.append(f"BYMONTHDAY={int(pattern['dayOfMonth'])}")
+    if ptype in ("absoluteyearly", "relativeyearly"):
+        if pattern.get("month"):
+            parts.append(f"BYMONTH={int(pattern['month'])}")
+        if ptype == "absoluteyearly" and pattern.get("dayOfMonth"):
+            parts.append(f"BYMONTHDAY={int(pattern['dayOfMonth'])}")
+
+    date_range = recurrence.get("range") or {}
+    range_type = str(date_range.get("type") or "").lower()
+    if range_type == "enddate" and date_range.get("endDate"):
+        parts.append("UNTIL=" + str(date_range["endDate"])[:10].replace("-", ""))
+    elif range_type == "numbered" and date_range.get("numberOfOccurrences"):
+        parts.append(f"COUNT={int(date_range['numberOfOccurrences'])}")
+
+    return ";".join(parts)
+
+
+def _graph_event_to_calendar(event: dict) -> dict[str, Any]:
+    """Convert a Graph API calendar event to CalendarStore kwargs.
+
+    Graph sends explicit ``null`` for absent optional fields (``recurrence``,
+    ``calendar``, ``location``, ``bodyPreview`` …) and ``event.get(x, {})``
+    does **not** apply its default for an explicit null — so every lookup is
+    guarded with ``or {}`` / ``or ""``.
+    """
+    start = event.get("start") or {}
+    end = event.get("end") or {}
+
+    all_day = bool(event.get("isAllDay") or False)
     start_time = start.get("dateTime", "")
     end_time = end.get("dateTime", "")
 
@@ -72,34 +141,24 @@ def _graph_event_to_calendar(event: dict) -> dict[str, Any]:
     event_tz = _win_to_iana.get(event_tz, event_tz)
 
     # Map Graph status
-    is_cancelled = event.get("isCancelled", False)
+    is_cancelled = bool(event.get("isCancelled") or False)
     if is_cancelled:
         status = CalendarEventStatus.CANCELLED
     else:
         status = CalendarEventStatus.CONFIRMED
 
-    recurrence = None
-    recurrences = event.get("recurrence", {})
-    pattern = recurrences.get("pattern", {})
-    if pattern.get("type") and pattern["type"] != "none":
-        # Build RRULE-like string from Graph pattern
-        freq = pattern.get("type", "").upper()  # daily, weekly, monthly
-        interval = pattern.get("interval", 1)
-        recurrence = f"FREQ={freq};INTERVAL={interval}"
-        if pattern.get("daysOfWeek"):
-            days = ",".join(d.upper()[:2] for d in pattern["daysOfWeek"])
-            recurrence += f";BYDAY={days}"
+    recurrence = _graph_recurrence_to_rrule(event.get("recurrence") or {})
 
     return {
-        "summary": event.get("subject", "(No title)"),
-        "description": event.get("bodyPreview", ""),
-        "location": event.get("location", {}).get("displayName", ""),
+        "summary": event.get("subject") or "(No title)",
+        "description": event.get("bodyPreview") or "",
+        "location": (event.get("location") or {}).get("displayName") or "",
         "start_time": start_time,
         "end_time": end_time,
         "all_day": all_day,
         "recurrence": recurrence,
         "status": status,
-        "calendar_id": event.get("calendar", {}).get("id", "default"),
+        "calendar_id": (event.get("calendar") or {}).get("id") or "default",
         "timezone": event_tz,
     }
 
@@ -269,6 +328,9 @@ class OutlookCalendarSync:
                     )
                     stats["errors"] += 1
 
+            # Master-id/type are needed to attach an occurrence's series
+            # rule (instances carry no recurrence object of their own).
+            series_rules: dict[str, str | None] = {}
             for graph_event in events:
                 graph_id = graph_event.get("id")
                 if not graph_id:
@@ -276,6 +338,15 @@ class OutlookCalendarSync:
                     continue
 
                 try:
+                    # calendarView/delta returns a truncated payload for
+                    # recurring-series occurrences (id/etag/type/start/end
+                    # only — no subject/body/location), which stored them as
+                    # "(No title)".  Hydrate such items from /me/events/{id}.
+                    if graph_event.get("subject") is None:
+                        full = self._graph.get(f"/me/events/{graph_id}")
+                        if full:
+                            graph_event = full
+
                     if graph_event.get("isCancelled"):
                         existing = self._store.find_by_external_id(
                             graph_id, EXTERNAL_SOURCE
@@ -287,6 +358,13 @@ class OutlookCalendarSync:
                         continue
 
                     fields = _graph_event_to_calendar(graph_event)
+                    # Instances carry no recurrence object — show the series
+                    # rule so an occurrence reads like the calendar app does
+                    # ("every 3 months on the 15th").
+                    if not fields.get("recurrence") and graph_event.get("type") == "occurrence":
+                        fields["recurrence"] = self._series_rrule(
+                            graph_event.get("seriesMasterId"), series_rules
+                        )
                     existing = self._store.find_by_external_id(
                         graph_id, EXTERNAL_SOURCE
                     )
@@ -349,7 +427,8 @@ class OutlookCalendarSync:
         params = {
             "$top": 100,
             "$orderby": "start/dateTime desc",
-            "$select": "id,subject,bodyPreview,location,start,end,isAllDay,isCancelled,recurrence,calendar",
+            "$select": "id,subject,bodyPreview,location,start,end,isAllDay,"
+            "isCancelled,recurrence,calendar,type,seriesMasterId",
             "$filter": f"start/dateTime ge '{time_min}' and start/dateTime le '{time_max}'",
         }
         events = self._graph.get_all_pages(self._events_path(), params=params)
@@ -480,6 +559,24 @@ class OutlookCalendarSync:
         }
 
     # -- utilities ----------------------------------------------------------
+
+    def _series_rrule(
+        self, series_master_id: str | None, cache: dict[str, str | None]
+    ) -> str | None:
+        """RRULE of the series an occurrence belongs to (cached per pull).
+
+        ``calendarView``/``events`` instances have ``recurrence: null`` —
+        the rule lives on the series master, which is fetched once per
+        unique series.
+        """
+        if not series_master_id:
+            return None
+        if series_master_id not in cache:
+            master = self._graph.get(f"/me/events/{series_master_id}") or {}
+            cache[series_master_id] = _graph_recurrence_to_rrule(
+                master.get("recurrence") or {}
+            )
+        return cache[series_master_id]
 
     def list_calendars(self) -> list[dict[str, str]]:
         """List available Outlook calendars."""

@@ -234,9 +234,15 @@ class MicrosoftGraphClient:
         """
         all_items: list[dict] = []
         current_path = path
+        # @odata.nextLink is a complete URL carrying the original query
+        # options, so follow-up pages must NOT resend `params` — Graph
+        # rejects the result with "$top was specified more than once".
+        follow_kwargs = {k: v for k, v in kwargs.items() if k != "params"}
 
-        for _ in range(max_pages):
-            result = self.get(current_path, **kwargs)
+        for page in range(max_pages):
+            result = self.get(
+                current_path, **(kwargs if page == 0 else follow_kwargs)
+            )
             if result is None:
                 break
 

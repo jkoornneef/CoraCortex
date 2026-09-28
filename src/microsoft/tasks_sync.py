@@ -46,8 +46,8 @@ def _http_status(exc: Exception) -> int | None:
 
 def _graph_task_to_todo(task: dict) -> dict[str, Any]:
     """Convert a Graph API task to TodoStore kwargs."""
-    # Parse due date
-    due = task.get("dueDateTime", {})
+    # Parse due date — Graph sends an explicit null for "no due date"
+    due = task.get("dueDateTime") or {}
     due_date = due.get("dateTime", None)
 
     # Map status — Graph's todoTask exposes `status` ("completed",
@@ -64,8 +64,8 @@ def _graph_task_to_todo(task: dict) -> dict[str, Any]:
         completed_at = task["completedDateTime"].get("dateTime")
 
     return {
-        "title": task.get("title", "(No title)"),
-        "description": task.get("body", {}).get("content", "") if task.get("body") else "",
+        "title": task.get("title") or "(No title)",
+        "description": (task.get("body") or {}).get("content") or "",
         "due_date": due_date,
         "due_date_all_day": True,
         "status": status,
