@@ -110,6 +110,7 @@ class OutlookAdapter(ChannelAdapter):
                 subject=payload.get("subject", ""),
                 body=result.get("answer", ""),
                 conversation_id=payload.get("conversation_id"),
+                message_id=str(payload.get("message_id") or ""),
             )
 
         return result
@@ -151,6 +152,7 @@ class OutlookAdapter(ChannelAdapter):
         subject: str,
         body: str,
         conversation_id: str | None = None,
+        message_id: str = "",
     ) -> bool:
         """Send a reply email via the Graph API."""
         if not to:
@@ -162,21 +164,20 @@ class OutlookAdapter(ChannelAdapter):
             reply_subject = f"Re: {subject}"
 
         try:
-            message = {
-                "message": {
-                    "comment": body,
-                },
-            }
-
-            # Use reply endpoint if we have a message ID
-            result = self._graph.post(
-                f"/me/messages/{conversation_id}/reply",
-                json={"comment": body},
-            )
-
-            if result is not None:
-                logger.info("Outlook reply sent to %s (conversation %s)", to, conversation_id)
-                return True
+            # /me/messages/{id}/reply needs a MESSAGE id.  Passing a
+            # conversationId gets 400 ErrorInvalidOperation —
+            # "ConversationId isn't supported in the context of this
+            # operation" (seen live 2026-09-28) — which dropped every reply.
+            if message_id:
+                result = self._graph.post(
+                    f"/me/messages/{message_id}/reply",
+                    json={"comment": body},
+                )
+                if result is not None:
+                    logger.info(
+                        "Outlook reply sent to %s (message %s)", to, message_id
+                    )
+                    return True
 
             # Fallback: create and send new message
             new_message = {

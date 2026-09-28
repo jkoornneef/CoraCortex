@@ -129,8 +129,13 @@ class MicrosoftGraphClient:
                         )
                     return None
 
-                # 204 No Content (DELETE success)
-                if resp.status_code == 204:
+                # 202 Accepted (sendMail / reply / mark-read) and any
+                # other empty body are successes: resp.json() on them used
+                # to raise "Expecting value: line 1 column 1" and log a
+                # bogus failure that made successful sends look broken.
+                if resp.status_code in (202, 204):
+                    return {}
+                if not (resp.text or "").strip():
                     return {}
 
                 return resp.json()

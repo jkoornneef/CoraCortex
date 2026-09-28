@@ -87,9 +87,6 @@
         "plugin_type": "google_drive",
         "enabled": true,
         "config": {
-            "folder_ids": [],
-            "file_types": ["document", "spreadsheet", "presentation", "pdf"],
-            "max_file_size_mb": 25,
             "source_type": "google_drive"
         },
         "tools": {
@@ -97,7 +94,7 @@
             "disallowed": ["write_file"]
         },
         "model_requirements": {
-            "vision": false,
+            "vision": true,
             "tools": false
         }
     },
@@ -121,11 +118,8 @@
     },
     "onedrive": {
         "plugin_type": "onedrive",
-        "enabled": false,
+        "enabled": true,
         "config": {
-            "folder_path": "/",
-            "max_file_size_mb": 25,
-            "file_extensions": [],
             "source_type": "onedrive"
         },
         "tools": {
@@ -133,7 +127,7 @@
             "disallowed": ["write_file"]
         },
         "model_requirements": {
-            "vision": false,
+            "vision": true,
             "tools": false
         }
     }

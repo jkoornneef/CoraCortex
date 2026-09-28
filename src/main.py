@@ -277,9 +277,25 @@ class PersonalAssistant:
         logger.info("Loaded %d plugins from %s", len(self.plugin_registry.plugins), plugin_config_path)
 
         # Inject resource lock into plugins that need LLM access
+        # Image enrichment (describe/OCR): global ingestion.images defaults,
+        # then per-scope overrides (photo_album > source block > global).
+        from src.ingestion.image_enrich import ImageEnrichOptions
+
+        self._image_enrich_defaults = ImageEnrichOptions.from_image_config(
+            config.image_ingest
+        )
         photo_plugin = self.plugin_registry.get_plugin("photo_album")
         if photo_plugin and hasattr(photo_plugin, "set_resource_lock"):
             photo_plugin.set_resource_lock(self.llm_lock)
+        if photo_plugin and hasattr(photo_plugin, "apply_global_defaults"):
+            # Collection scope wins over the global default
+            photo_plugin.apply_global_defaults(self._image_enrich_defaults)
+        # …and the global default covers loose local files that no
+        # collection plugin claims (e.g. images dropped into the KB).
+        if hasattr(self.doc_processor, "set_image_enrichment"):
+            self.doc_processor.set_image_enrichment(
+                self._image_enrich_defaults, self.llm_lock
+            )
 
         self.knowledge_sources = KnowledgeSourceStore(
             config.data_root / "knowledge_sources.json"
@@ -760,6 +776,19 @@ class PersonalAssistant:
                             )
                         scope = ", ".join(drive_plugin.folder_ids) or "ENTIRE DRIVE"
                         logger.info("Google Drive sync scope: %s", scope)
+                        # describe/OCR: global ingestion.images, overridden by
+                        # the google_workspace.drive block (None = keep)
+                        drive_plugin.set_enrich_options(
+                            self._image_enrich_defaults.merged_with(
+                                {
+                                    "describe": gws.drive_describe_images,
+                                    "ocr": gws.drive_ocr_images,
+                                    "vision_model": gws.drive_vision_model,
+                                    "scope": "google_drive",
+                                }
+                            )
+                        )
+                        drive_plugin.set_resource_lock(self.llm_lock)
                         print("✓ Google Drive ingestion plugin activated")
                         # Phase 1 catch-up — runs once at startup, then every
                         # drive_sync_interval_minutes (was previously parsed
@@ -935,34 +964,93 @@ class PersonalAssistant:
                 return
 
             message_ids = [path.name for path in plugin.discover_documents()]
-            ingested = 0
+            counts: dict[str, int] = {
+                "new": 0, "changed": 0, "unchanged": 0, "skipped": 0,
+            }
+            # Chat routing is a side effect of the FIRST ingest of a message
+            # that arrived while this process was running — re-yielded ids
+            # (delta pages / newest window) must never re-reply.
+            route_candidates: list[str] = []
+            is_live_arrival = getattr(plugin, "is_live_arrival", None)
             for message_id in message_ids:
                 if is_shutdown_requested():
                     logger.info(
                         "Outlook ingest stopped by shutdown after %d message(s)",
-                        ingested,
+                        sum(counts.values()),
                     )
                     break
                 try:
-                    self.doc_processor.reprocess_plugin_document(
-                        "outlook_mail", Path(f"outlook://{message_id}"),
+                    status = self.doc_processor.reprocess_plugin_document(
+                        "outlook_mail",
+                        Path(f"outlook://{message_id}"),
+                        force_refresh=False,  # hash dedupe: the sweep re-yields
                     )
-                    ingested += 1
+                    counts[status or "skipped"] = counts.get(
+                        status or "skipped", 0
+                    ) + 1
+                    if (
+                        status == "new"
+                        and is_live_arrival is not None
+                        and is_live_arrival(message_id)
+                    ):
+                        route_candidates.append(message_id)
                 except Exception as exc:
                     logger.warning(
                         "Outlook ingest failed for %s: %s", message_id, exc
                     )
 
-            routed = self._route_outlook_chat(plugin, message_ids)
+            routed = self._route_outlook_chat(plugin, route_candidates)
             logger.info(
-                "Outlook mail sync complete: %d ingested, %d chat-routed",
-                ingested, routed,
+                "Outlook mail sync complete: %d new, %d changed, %d unchanged, "
+                "%d skipped, %d chat-routed",
+                counts["new"], counts["changed"], counts["unchanged"],
+                counts["skipped"], routed,
             )
         except Exception as exc:
             logger.warning("Outlook mail ingestion sync failed: %s", exc)
 
+    def _is_addressed_to_assistant(self, graph_message: dict, subject: str) -> bool:
+        """Is this mail *for the agent*?  (Graph equivalent of
+        ``EmailIdleService._is_addressed_to_assistant``.)
+
+        True when:
+
+        1. no assistant name is configured (legacy behaviour: every
+           message counts), or
+        2. the subject contains the assistant name, or
+        3. any To/Cc recipient contains it.
+
+        Used for the mark-as-read filter: the assistant's own mail is
+        marked read (Graph ``isRead`` — Outlook's ``\\Seen``), everything
+        else stays unread for the human.
+        """
+        chat_cfg = getattr(self.config, "chat_email", None) or getattr(
+            self.config, "ingest_email", None
+        )
+        assistant = ""
+        if chat_cfg is not None:
+            assistant = getattr(chat_cfg, "assistant_name", "") or ""
+        if not assistant:
+            return True
+        needle = assistant.lower()
+        if needle in (subject or "").lower():
+            return True
+        for field in ("toRecipients", "ccRecipients"):
+            for entry in graph_message.get(field) or []:
+                address = (entry or {}).get("emailAddress") or {}
+                if needle in str(address.get("address", "")).lower():
+                    return True
+                if needle in str(address.get("name", "")).lower():
+                    return True
+        return False
+
     def _route_outlook_chat(self, plugin, message_ids: list[str]) -> int:
-        """Route messages matching the chat rules to the Outlook adapter."""
+        """Route messages matching the chat rules to the Outlook adapter.
+
+        Also applies the mark-as-read filter: mail addressed to the
+        assistant is marked read whether or not it routed (mirrors IMAP,
+        which marks ``\\Seen`` right after processing).
+        """
         ms = self.config.microsoft_graph
         if not ms or not ms.mail_channel_enabled or not message_ids:
             return 0
@@ -970,6 +1058,7 @@ class PersonalAssistant:
         if adapter is None:
             return 0
 
+        mark_read = getattr(plugin, "mark_read", None)
         routed = 0
         for message_id in message_ids:
             if is_shutdown_requested():
@@ -985,10 +1074,20 @@ class PersonalAssistant:
                 sender_obj = msg.get("from", {}).get("emailAddress", {})
                 sender = sender_obj.get("address", "") if sender_obj else ""
                 subject = msg.get("subject", "") or ""
+                addressed = self._is_addressed_to_assistant(msg, subject)
+
                 if not self._mail_chat_filter(sender, subject):
+                    # For the agent (subject/recipient matches) but not
+                    # routable — e.g. sender not whitelisted — still mark
+                    # it read so it doesn't sit unread forever.
+                    if addressed and mark_read is not None:
+                        mark_read(message_id)
                     continue
+
                 adapter.handle_inbound(msg)
                 routed += 1
+                if addressed and mark_read is not None:
+                    mark_read(message_id)
             except Exception as exc:
                 logger.warning(
                     "Outlook chat routing failed for %s: %s", message_id, exc
@@ -1047,6 +1146,22 @@ class PersonalAssistant:
             )
         except Exception as exc:
             logger.warning("Google Drive ingestion sync failed: %s", exc)
+
+    def _run_onedrive_ingestion(self) -> None:
+        """Scheduled OneDrive catch-up → RAG ingestion."""
+        if is_shutdown_requested():
+            logger.info("OneDrive sync skipped — shutdown in progress")
+            return
+        try:
+            counts = self.doc_processor.process_plugin("onedrive")
+            logger.info(
+                "OneDrive ingestion sync complete: %d new, %d changed, %d unchanged, "
+                "%d skipped",
+                counts["new"], counts["changed"], counts["unchanged"],
+                counts.get("skipped", 0),
+            )
+        except Exception as exc:
+            logger.warning("OneDrive ingestion sync failed: %s", exc)
 
     def _gmail_push_token(self, force_refresh: bool = False) -> str | None:
         """OAuth access token for the Pub/Sub pull (refreshes if expired)."""
@@ -1187,6 +1302,12 @@ class PersonalAssistant:
                     if outlook_plugin:
                         outlook_plugin._graph = self.microsoft_client
                         outlook_plugin._state = self.sync_state
+                        # Discovery filters old mail before download and
+                        # only chat-routes messages received while this
+                        # process is running (historic catch-up = ingest only).
+                        outlook_plugin.maximum_age_days = int(
+                            self.config.email_max_age_days or 0
+                        )
                         print("✓ Outlook Mail ingestion plugin activated")
                         # Phase 1: scheduled delta catch-up — runs once at
                         # startup ("fetch on restart"), then every
@@ -1242,13 +1363,67 @@ class PersonalAssistant:
                 except Exception as exc:
                     logger.warning("Failed to init MS To-Do sync: %s", exc)
 
-            # OneDrive plugin — inject client
+            # OneDrive plugin — inject client + authoritative app.yaml
+            # scope, then schedule the ingestion catch-up (mirrors the
+            # Google Drive block above: without a scheduled job the
+            # plugin was activated but nothing ever called
+            # process_plugin("onedrive"), so no file ever reached RAG).
             if ms.onedrive_enabled:
                 try:
                     onedrive_plugin = self.registry.plugins.get_plugin("onedrive")
                     if onedrive_plugin:
                         onedrive_plugin._graph = self.microsoft_client
+                        # microsoft_graph.onedrive in app.yaml is the
+                        # authoritative scope (same source as
+                        # onedrive_enabled and the sync interval).
+                        # plugins.json no longer carries these keys.
+                        if ms.onedrive_folder_path:
+                            onedrive_plugin.folder_path = ms.onedrive_folder_path
+                        if ms.onedrive_max_file_size_mb:
+                            onedrive_plugin.max_file_size_bytes = (
+                                ms.onedrive_max_file_size_mb * 1024 * 1024
+                            )
+                        if ms.onedrive_file_extensions:
+                            onedrive_plugin.file_extensions = list(
+                                ms.onedrive_file_extensions
+                            )
+                        logger.info(
+                            "OneDrive sync scope: %s (extensions=%s, max=%dMB)",
+                            onedrive_plugin.folder_path or "/",
+                            onedrive_plugin.file_extensions or "all",
+                            ms.onedrive_max_file_size_mb,
+                        )
+                        # describe/OCR: global ingestion.images, overridden
+                        # by the microsoft_graph.onedrive block (None = keep)
+                        onedrive_plugin.set_enrich_options(
+                            self._image_enrich_defaults.merged_with(
+                                {
+                                    "describe": ms.onedrive_describe_images,
+                                    "ocr": ms.onedrive_ocr_images,
+                                    "vision_model": ms.onedrive_vision_model,
+                                    "scope": "onedrive",
+                                }
+                            )
+                        )
+                        onedrive_plugin.set_resource_lock(self.llm_lock)
                         print("✓ OneDrive ingestion plugin activated")
+                        # Scheduled catch-up — runs once at startup
+                        # ("fetch on restart"), then every
+                        # sync_interval_minutes as a cheap re-sweep
+                        # (unchanged files are hash-skipped).
+                        self._schedule_google_sync(
+                            "onedrive_sync",
+                            self._run_onedrive_ingestion,
+                            ms.onedrive_sync_interval_minutes,
+                            run_immediately=True,
+                        )
+                    else:
+                        logger.warning(
+                            "OneDrive ingestion enabled in app.yaml but the "
+                            "'onedrive' plugin is not registered — set "
+                            "\"enabled\": true for onedrive in "
+                            "config/plugins.json. No OneDrive sync will run."
+                        )
                 except Exception as exc:
                     logger.warning("Failed to activate OneDrive: %s", exc)
 
@@ -2233,7 +2408,7 @@ class PersonalAssistant:
 config = AppConfig.from_file()
 config.ensure_directories()
 
-setup_logging(level=config.logging_level)
+setup_logging(level=config.logging_level, log_file=config.log_file or None)
 
 assistant = PersonalAssistant(config)
 assistant.start_scheduler()
@@ -2968,6 +3143,13 @@ if __name__ == "__main__":
     import signal
     import sys
 
+    # Fatal native errors (access violations in C extensions) print a
+    # Python stack before the process dies — a silent exit is otherwise
+    # impossible to diagnose from the console.
+    import faulthandler
+
+    faulthandler.enable()
+
     def _shutdown_handler(signum, frame):
         signame = signal.Signals(signum).name
         logger.info("Received %s — initiating graceful shutdown", signame)
@@ -2980,6 +3162,11 @@ if __name__ == "__main__":
 
     signal.signal(signal.SIGTERM, _shutdown_handler)
     signal.signal(signal.SIGINT, _shutdown_handler)
+    if hasattr(signal, "SIGBREAK"):
+        # Windows only: Ctrl+Break and some console control events arrive
+        # as SIGBREAK, which otherwise kills the process instantly with no
+        # log line and no shutdown at all.
+        signal.signal(signal.SIGBREAK, _shutdown_handler)
 
     try:
         assistant.start_web_api_server()

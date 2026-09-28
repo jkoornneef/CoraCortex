@@ -60,6 +60,7 @@ class FakeClient:
         self.list_response = list_response if list_response is not None else {"value": []}
         self.get_calls: list[tuple[str, dict]] = []
         self.get_all_pages_calls: list[tuple[str, dict]] = []
+        self.patch_calls: list[tuple[str, dict]] = []
 
     def get(self, path: str, **kwargs):
         self.get_calls.append((path, kwargs))
@@ -72,6 +73,36 @@ class FakeClient:
         if self.list_response is None:
             return []
         return self.list_response.get("value", []) if isinstance(self.list_response, dict) else self.list_response
+
+    def patch(self, path: str, **kwargs):
+        """Graph PATCH (e.g. mark-as-read ``isRead``)."""
+        self.patch_calls.append((path, kwargs))
+        return {"id": "msg", "isRead": True}
+
+def test_mark_read_patches_is_read(state) -> None:
+    """Outlook's \\Seen: PATCH /me/messages/{id} {isRead: true}."""
+    plugin = OutlookIngestionPlugin({
+        "graph_client": FakeClient(),
+        "folder": "inbox",
+        "max_results": 25,
+    })
+    plugin._state = state
+
+    assert plugin.mark_read("AQMk-MESSAGE") is True
+    path, kwargs = plugin._graph.patch_calls[-1]
+    assert path == "/me/messages/AQMk-MESSAGE"
+    assert kwargs["json"] == {"isRead": True}
+
+
+def test_mark_read_without_graph_client_returns_false(state) -> None:
+    plugin = OutlookIngestionPlugin({
+        "graph_client": FakeClient(),
+        "folder": "inbox",
+        "max_results": 25,
+    })
+    plugin._state = state
+    plugin._graph = None
+    assert plugin.mark_read("AQMk-MESSAGE") is False
 
 
 @pytest.fixture
@@ -420,6 +451,67 @@ class TestOutlookPluginDeltaDiscovery:
         # The delta endpoint is never attempted without injected state
         # (the folder list itself legitimately uses .get).
         assert all("/delta" not in path for path, _ in client.get_calls)
+
+    def test_newest_window_merged_while_first_round_pending(self, state) -> None:
+        """New mail must surface before the first delta round completes.
+
+        The initial round walks the whole mailbox page by page in arbitrary
+        order, so without the newest window a message sent right now would
+        only be seen once the round finishes (hours on a large inbox).
+        """
+        from datetime import datetime, timezone
+
+        recent = datetime.now(timezone.utc).isoformat()
+        delta_page = {
+            "value": [
+                {"id": "backlog_1", "receivedDateTime": "2020-01-01T10:00:00Z"},
+            ],
+            # no @odata.deltaLink → round still pending (ms_mail:link absent)
+        }
+        client = FakeClient(
+            delta_response=delta_page,
+            list_response={
+                "value": [
+                    {"id": "brand_new", "receivedDateTime": recent},
+                    {"id": "also_new", "receivedDateTime": recent},
+                ]
+            },
+        )
+        plugin = self._plugin(state, client)
+
+        paths = [p.name for p in plugin.discover_documents()]
+
+        # Newest window first (live mail before backlog), delta page folded
+        # in behind it, nothing duplicated.
+        assert paths[:2] == ["brand_new", "also_new"]
+        assert "backlog_1" in paths
+        assert len(paths) == len(set(paths))
+        assert state.get("ms_mail:link") is None
+
+    def test_old_messages_are_dropped_before_download(self, state) -> None:
+        """Age-gate at discovery: old mail never reaches the cache."""
+        from datetime import datetime, timezone
+
+        recent = datetime.now(timezone.utc).isoformat()
+        client = FakeClient(
+            delta_response=None,  # delta unavailable → folder list fallback
+            list_response={
+                "value": [
+                    {"id": "ancient", "receivedDateTime": "2020-01-01T00:00:00Z"},
+                    {"id": "fresh", "receivedDateTime": recent},
+                ]
+            },
+        )
+        plugin = self._plugin(state, client)
+        plugin.maximum_age_days = 90
+
+        paths = [p.name for p in plugin.discover_documents()]
+
+        assert paths == ["fresh"]
+        # Live-arrival signal: only mail received after startup chat-routes
+        assert plugin.is_live_arrival("fresh") is True
+        assert plugin.is_live_arrival("ancient") is False
+        assert plugin.is_live_arrival("never_seen") is False
 
 
 # ---------------------------------------------------------------------------

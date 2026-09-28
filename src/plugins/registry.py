@@ -159,9 +159,11 @@ class PluginRegistry:
         """Get a specific plugin by ID"""
         plugin = self.plugins.get(plugin_id)
         if plugin is None:
-            logger.info("get_plugin(%s) -> None (registered plugins: %s)", plugin_id, list(self.plugins.keys()))
+            # debug: this fires several times per message per sweep —
+            # at INFO it drowned out the sync summaries.
+            logger.debug("get_plugin(%s) -> None (registered plugins: %s)", plugin_id, list(self.plugins.keys()))
         else:
-            logger.info("get_plugin(%s) -> %s", plugin_id, type(plugin).__name__)
+            logger.debug("get_plugin(%s) -> %s", plugin_id, type(plugin).__name__)
         return plugin
     
     def get_all_plugins(self) -> Dict[str, DocumentPlugin]:

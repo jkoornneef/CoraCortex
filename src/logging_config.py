@@ -151,6 +151,10 @@ def setup_logging(
     if log_file:
         from logging.handlers import RotatingFileHandler
 
+        parent = os.path.dirname(str(log_file))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+
         file_handler = RotatingFileHandler(
             log_file, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8",
         )

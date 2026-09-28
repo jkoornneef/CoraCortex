@@ -144,6 +144,62 @@ Then enable the individual services you want (`microsoft_graph.mail.enabled`,
 an ingestion source or channel, the `outlook_mail` entry in
 `config/plugins.json`.
 
+### OneDrive scope
+
+`microsoft_graph.onedrive` in `app.yaml` is the **single source of truth**
+for OneDrive ingestion — the `onedrive` entry in `config/plugins.json` only
+needs `source_type`, `tools` and `model_requirements`:
+
+```yaml
+microsoft_graph:
+  onedrive:
+    enabled: true
+    folder_path: "/"              # folder to walk (recursive); "/" = whole drive
+    max_file_size_mb: 1           # skip anything larger
+    file_extensions: ["txt"]      # empty = all readable files; "txt" or ".txt"
+    sync_interval_minutes: 60     # ingestion cadence (startup run = catch-up)
+```
+
+On activation the values are injected into the plugin and a `onedrive_sync`
+job is scheduled: one catch-up sweep at startup, then every
+`sync_interval_minutes`. Unchanged files are hash-skipped, so repeat cycles
+are cheap. Watch the log for `OneDrive ingestion sync complete: …` to
+confirm it is running.
+
+**Binary payloads** go through the shared per-file dispatch
+(`src/ingestion/content_extract.py` — the same code local folders and
+Google Drive use): PDF → `pdf_to_md`, images → `exif_to_md`
+(camera/date/GPS metadata), audio → `audio_tags_to_md`, `.eml` →
+`email_to_md`. Formats with **no** registered converter — Office
+documents, OneNote `.one`, video, unknown binaries — are skipped (counted
+as `skipped` in the sync log) instead of being indexed as garbage text.
+OCR for scanned PDFs and in-image text is still deferred.
+
+**Describe / OCR (optional).** Images can be enriched with an LLM
+description and/or OCR (transcription via the vision model). Options
+resolve most-specific-wins:
+
+`ingestion.images` (global) ← `microsoft_graph.onedrive.describe_images` /
+`ocr_images` (this source) ← `photo_album` in `config/plugins.json`
+(collection).
+
+```yaml
+microsoft_graph:
+  onedrive:
+    describe_images: true     # omit the key to inherit ingestion.images
+    ocr_images: false
+```
+
+Two gates must both be open before any vision call: the app.yaml flag
+above, and `model_requirements.vision: true` for `onedrive` in
+`config/plugins.json` (capability consent). Enrichment runs under the
+shared LLM resource lock, so image descriptions pause while you are
+chatting and resume after idle.
+
+The same rule applies to Google Drive: `google_workspace.drive` in
+`app.yaml` owns `folder_ids`, `file_types`, `max_file_size_mb` and
+`sync_interval_minutes`.
+
 ---
 
 ## 6. Authenticate

@@ -30,6 +30,14 @@ import logging
 from pathlib import Path
 from typing import Any, Generator
 
+from src.ingestion.image_enrich import (
+    DEFAULT_VISION_PROMPT as _DEFAULT_VISION_PROMPT,
+    OCR_PROMPT,
+    ImageEnrichOptions,
+    ImageEnrichmentMixin,
+    augment_vision_prompt,
+    describe_image,
+)
 from src.ingestion.photo_metadata import (
     extract_path_metadata,
     find_companion_description,
@@ -42,41 +50,11 @@ from src.plugins.tool_policy import PluginToolPolicy
 
 logger = logging.getLogger(__name__)
 
-# Default vision prompt — based on the proven prompt from
-# L:/PhotoProcess/describe_images.py
-_DEFAULT_VISION_PROMPT = """\
-Describe this photograph in detail for use in a personal \
-photo-search system.
-
-The description should make the photograph searchable by concepts, \
-objects, places, activities, people, events, and visual characteristics.
-
-Include, when applicable:
-
-- Main subject and important objects
-- Mountains, landscapes, buildings, beaches, water, snow, forests, etc.
-- Vehicles, boats, airplanes, and identifiable aircraft
-- Signs, logos, and other visible text
-- Activities taking place
-- Recognizable landmarks or locations
-- Weather, season, and general environment
-- Colors or distinctive visual characteristics
-- Types of animals
-- Types of vehicles or aircraft when reasonably identifiable
-- Any other distinctive details that would help someone find this photo
-
-If text is visible in the photograph, transcribe it.
-
-Do not invent information that cannot reasonably be determined from \
-the image. If a location, person, aircraft, or other object is uncertain, \
-describe it as uncertain rather than guessing.
-
-Write a concise but reasonably detailed natural-language description. \
-Do not use JSON or markdown headings.\
-"""
+# Default vision prompt is shared with the cloud image sources — see
+# DEFAULT_VISION_PROMPT in src/ingestion/image_enrich.py (imported above).
 
 
-class PhotoAlbumPlugin(DocumentPlugin):
+class PhotoAlbumPlugin(ImageEnrichmentMixin, DocumentPlugin):
     """Plugin for ingesting a photo album folder tree.
 
     Each image becomes a ``PluginDocument`` whose ``content`` is a
@@ -106,16 +84,51 @@ class PhotoAlbumPlugin(DocumentPlugin):
         root = config.get("root_path") or config.get("photo_path")
         self.root_path = Path(root) if root else Path("__unset__")
         self.source_type = config.get("source_type", "photo")
-        self.describe_images: bool = config.get("describe_images", False)
-        self.vision_model: str = config.get("vision_model", "llava")
-        self.vision_prompt: str = config.get("vision_prompt", "")
 
-        # Lazily initialised LLM resource lock (injected by main.py)
+        # Per-scope enrichment options: only the keys PRESENT in
+        # plugins.json override the global app.yaml `ingestion.images`
+        # defaults (main.py applies those via apply_global_defaults()).
+        # That is the per-scope override rule — album describe: true beats
+        # a global describe: false, and an absent key inherits.
+        self._scope_overrides: dict = {"scope": "photo_album"}
+        if "describe_images" in config:
+            self._scope_overrides["describe"] = config["describe_images"]
+        if "ocr_images" in config:
+            self._scope_overrides["ocr"] = config["ocr_images"]
+        if "vision_model" in config:
+            self._scope_overrides["vision_model"] = config["vision_model"]
+        if "vision_prompt" in config:
+            self._scope_overrides["vision_prompt"] = config["vision_prompt"]
+        self.enrich_options = ImageEnrichOptions().merged_with(self._scope_overrides)
+
+        # Lazily initialised LLM resource lock (injected by main.py; the
+        # setter comes from ImageEnrichmentMixin)
         self._resource_lock = None
 
-    def set_resource_lock(self, lock) -> None:
-        """Inject the LLM resource lock (called by main.py at startup)."""
-        self._resource_lock = lock
+    # Effective settings (collection scope, else global default)
+    @property
+    def describe_images(self) -> bool:
+        return self.enrich_options.describe
+
+    @property
+    def ocr_images(self) -> bool:
+        return self.enrich_options.ocr
+
+    @property
+    def vision_model(self) -> str:
+        return self.enrich_options.vision_model
+
+    @property
+    def vision_prompt(self) -> str:
+        return self.enrich_options.vision_prompt
+
+    def apply_global_defaults(self, global_options: ImageEnrichOptions) -> None:
+        """Layer the global ``ingestion.images`` defaults UNDER this album's.
+
+        Most specific scope wins: keys this album sets explicitly keep
+        their value, everything else falls back to the global default.
+        """
+        self.enrich_options = global_options.merged_with(self._scope_overrides)
 
     def validate_config(self) -> bool:
         if not self.root_path.exists():
@@ -158,9 +171,17 @@ class PhotoAlbumPlugin(DocumentPlugin):
 
         # ── LLM description (optional) ──
         llm_description = existing_desc
-        if self.describe_images and not existing_desc:
+        if self.enrich_options.describe and not existing_desc:
             llm_description = self._generate_llm_description(
                 file_path, context_text, path_meta
+            )
+
+        # ── OCR pass (optional — a second, transcription-only call) ──
+        ocr_text = self._generate_ocr_text(file_path, context_text)
+        if ocr_text:
+            block = f"### TEXT IN IMAGE (OCR):\n{ocr_text}"
+            llm_description = (
+                f"{llm_description}\n\n{block}" if llm_description else block
             )
 
         # ── Build Markdown content ──
@@ -260,72 +281,38 @@ class PhotoAlbumPlugin(DocumentPlugin):
             )
             return None
 
-        try:
-            from src.llm.llmrequest import ChatAgent
+        prompt = self._build_vision_prompt(file_path, context_text, path_meta)
+        desc = describe_image(
+            file_path,
+            prompt,
+            options=self.enrich_options,
+            lock=self._resource_lock,
+            task_id=f"photo:{file_path.name}",
+        )
+        if desc:
+            print(f"LLMImageDesc: {file_path.name}: {desc[:200]}")
+        return desc
 
-            prompt = self._build_vision_prompt(file_path, context_text, path_meta)
-
-            # Acquire resource lock if available
-            lock = self._resource_lock
-            if lock is not None and lock.config.enabled:
-                if not lock.acquire(task_id=f"photo:{file_path.name}", timeout=300):
-                    logger.warning(
-                        "Timed out waiting for LLM resource for %s",
-                        file_path.name,
-                    )
-                    return None
-                try:
-                    desc = self._call_vision_llm(file_path, prompt)
-                finally:
-                    lock.release(task_id=f"photo:{file_path.name}")
-            else:
-                desc = self._call_vision_llm(file_path, prompt)
-
-            if desc:
-                print(f"LLMImageDesc: {file_path.name}: {desc[:200]}")
-            return desc
-
-        except Exception as e:
-            logger.error("Failed to generate LLM description for %s: %s", file_path.name, e)
+    def _generate_ocr_text(
+        self, file_path: Path, context_text: str | None
+    ) -> str | None:
+        """Optional OCR pass — the vision model transcribing visible text."""
+        if not self.enrich_options.ocr:
             return None
-
-    def _call_vision_llm(self, file_path: Path, prompt: str) -> str | None:
-        """Make the actual LLM API call for image description."""
-        try:
-            import base64
-            from src.llm.llmrequest import ChatAgent
-
-            # Read and encode the image
-            image_data = base64.b64encode(file_path.read_bytes()).decode("utf-8")
-
-            agent = ChatAgent(provider="ollama", model=self.vision_model)
-
-            # Build multimodal message
-            messages = [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": f"data:image/jpeg;base64,{image_data}"},
-                        },
-                    ],
-                }
-            ]
-
-            response, _ = agent.run(
-                prompt,
-                attachments=[{
-                    "type": "image_url",
-                    "image_url": {"url": f"data:image/jpeg;base64,{image_data}"},
-                }],
+        if not self.tool_policy.model_vision:
+            logger.debug(
+                "Photo plugin: model_requirements.vision=false — skipping OCR",
             )
-            return response.strip() if response else None
-
-        except Exception as e:
-            logger.error("Vision LLM call failed for %s: %s", file_path.name, e)
             return None
+
+        prompt = augment_vision_prompt(OCR_PROMPT, file_path.name, context_text or "")
+        return describe_image(
+            file_path,
+            prompt,
+            options=self.enrich_options,
+            lock=self._resource_lock,
+            task_id=f"ocr:{file_path.name}",
+        )
 
     def _build_vision_prompt(
         self, file_path: Path, context_text: str | None, path_meta: dict

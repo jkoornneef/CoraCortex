@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from src.config import AppConfig
 from src.core.shutdown import request_shutdown, reset_shutdown
 from src.ingestion.generic_processor import GenericDocumentProcessor
-from src.plugins.base import PluginDocument
+from src.plugins.base import PluginDocument, PluginSkip
 
 
 class FakeVectorStore:
@@ -160,6 +160,64 @@ def test_process_plugin_counts_new_changed_unchanged(tmp_path):
         third = processor.process_plugin("email")
         assert third == {"new": 0, "changed": 1, "unchanged": 0, "skipped": 0}
         assert processor.doc_db.count_documents() == 1
+        assert len(processor.vector_db.items) == 1
+    finally:
+        processor.close()
+
+
+def test_process_plugin_counts_plugin_skip(tmp_path):
+    """A PluginSkip from load_document counts as skipped — nothing indexed."""
+    eml = tmp_path / "message.eml"
+    eml.write_bytes(b"binary blob the plugin refuses to decode")
+
+    class _SkippingPlugin(_FakePlugin):
+        def load_document(self, file_path):
+            return PluginSkip("unsupported binary payload")
+
+    config = AppConfig(
+        kb_root=tmp_path,
+        metadata_db_path=tmp_path / "metadata.db",
+    )
+    processor = GenericDocumentProcessor(
+        config, plugin_registry=_FakeRegistry(_SkippingPlugin(eml, ""))
+    )
+    processor.vector_db = FakeVectorStore()
+    try:
+        counts = processor.process_plugin("email")
+        assert counts == {"new": 0, "changed": 0, "unchanged": 0, "skipped": 1}
+        assert processor.doc_db.count_documents() == 0
+        assert processor.vector_db.items == {}
+    finally:
+        processor.close()
+
+
+def test_reprocess_returns_status_and_dedupes_without_force(tmp_path):
+    """Sweeps pass force_refresh=False: status drives chat routing."""
+    eml = tmp_path / "message.eml"
+    eml.write_bytes(b"raw eml on disk - content comes from the plugin")
+    plugin = _FakePlugin(eml, "Subject: hello\n\n" + "body " * 50)
+
+    config = AppConfig(
+        kb_root=tmp_path,
+        metadata_db_path=tmp_path / "metadata.db",
+    )
+    processor = GenericDocumentProcessor(
+        config, plugin_registry=_FakeRegistry(plugin)
+    )
+    processor.vector_db = FakeVectorStore()
+    try:
+        assert processor.reprocess_plugin_document("email", eml) == "new"
+        # Sweep semantics: unchanged content → no re-embed, status reported
+        assert (
+            processor.reprocess_plugin_document(
+                "email", eml, force_refresh=False
+            )
+            == "unchanged"
+        )
+        assert processor.doc_db.count_documents() == 1
+        assert len(processor.vector_db.items) == 1
+        # Explicit reprocess (default) still rewrites
+        assert processor.reprocess_plugin_document("email", eml) == "changed"
         assert len(processor.vector_db.items) == 1
     finally:
         processor.close()

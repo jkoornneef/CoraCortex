@@ -14,10 +14,12 @@ Parameters come from two places:
 
 1. ``google_workspace.drive`` in ``app.yaml`` — the authoritative scope.
    It is injected at activation time in ``main.py`` and overrides the
-   ``plugins.json`` defaults below (the same source as ``drive_enabled``
-   and ``sync_interval_minutes``).
-2. ``plugins.json`` — fallback defaults when ``app.yaml`` leaves a value
-   empty.
+   class defaults below (the same source as ``drive_enabled`` and
+   ``sync_interval_minutes``).
+2. ``plugins.json`` — plugin identity only (``source_type``, ``tools``,
+   ``model_requirements``).  Scope keys (``folder_ids``, ``file_types``,
+   ``max_file_size_mb``) live solely in ``app.yaml``; the class defaults
+   below cover anything ``app.yaml`` leaves empty.
 
 .. code-block:: json
 
@@ -26,13 +28,17 @@ Parameters come from two places:
             "plugin_type": "google_drive",
             "enabled": true,
             "config": {
-                "folder_ids": [],
-                "file_types": ["document", "spreadsheet", "presentation", "pdf"],
-                "max_file_size_mb": 25,
-                "sync_enabled": true
+                "source_type": "google_drive"
             }
         }
     }
+
+``file_types`` accepts ``document``, ``spreadsheet``, ``presentation``,
+``pdf``, ``image`` and ``audio`` — a Drive folder is ingested like any
+other loose folder of mixed files: each file goes through the shared
+per-file dispatch in ``src/ingestion/content_extract.py`` (the same one
+local folders and OneDrive use), and formats with no converter are
+skipped rather than indexed as garbage.
 
 ``folder_ids`` accepts Drive folder IDs *or* folder display names;
 names are resolved to IDs lazily on the first sync.
@@ -49,9 +55,11 @@ from typing import Generator
 
 from googleapiclient.discovery import Resource
 
-from src.plugins.base import DocumentPlugin, PluginDocument
+from src.plugins.base import DocumentPlugin, PluginDocument, PluginSkip
 from src.plugins.tool_policy import PluginToolPolicy
 from src.core.shutdown import is_shutdown_requested
+from src.ingestion.content_extract import extract_content, is_image
+from src.ingestion.image_enrich import ImageEnrichmentMixin, enrich_image_markdown
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +98,27 @@ FILE_TYPE_FILTERS: dict[str, list[str]] = {
     "pdf": [
         "application/pdf",
     ],
+    # Opt-in: loose folders of mixed files (images → exif, audio → tags)
+    "image": [
+        "image/jpeg",
+        "image/png",
+        "image/gif",
+        "image/webp",
+        "image/bmp",
+        "image/tiff",
+        "image/svg+xml",
+    ],
+    "audio": [
+        "audio/mpeg",
+        "audio/mp4",
+        "audio/x-m4a",
+        "audio/flac",
+        "audio/wav",
+        "audio/x-wav",
+        "audio/ogg",
+        "audio/aac",
+        "audio/x-ms-wma",
+    ],
 }
 
 _FOLDER_MIME = "application/vnd.google-apps.folder"
@@ -103,7 +132,7 @@ def _looks_like_drive_id(value: str) -> bool:
     return bool(_DRIVE_ID_RE.match(value))
 
 
-class GoogleDrivePlugin(DocumentPlugin):
+class GoogleDrivePlugin(ImageEnrichmentMixin, DocumentPlugin):
     """Plugin for ingesting Google Drive files via the Drive API.
 
     Parameters
@@ -341,8 +370,12 @@ class GoogleDrivePlugin(DocumentPlugin):
         except Exception as exc:
             logger.error("Google Drive file discovery failed: %s", exc)
 
-    def load_document(self, file_path: Path) -> PluginDocument:
-        """Load a Google Drive file and return a PluginDocument."""
+    def load_document(self, file_path: Path) -> PluginDocument | PluginSkip:
+        """Load a Google Drive file as a :class:`PluginDocument`.
+
+        Returns :class:`PluginSkip` when the payload cannot become text
+        (unsupported format, failed conversion) so nothing is indexed.
+        """
         file_id = file_path.name  # "gdrive://<id>" → "<id>"
 
         if self._drive is None:
@@ -366,6 +399,10 @@ class GoogleDrivePlugin(DocumentPlugin):
 
         # Export the file content based on type
         content = self._export_file(file_id, mime_type, file_name)
+        if content is None or not content.strip():
+            return PluginSkip(
+                f"no readable text extracted ({mime_type or 'unknown type'})"
+            )
 
         return PluginDocument(
             file_path=file_path,
@@ -384,8 +421,16 @@ class GoogleDrivePlugin(DocumentPlugin):
             detected_language="en",
         )
 
-    def _export_file(self, file_id: str, mime_type: str, file_name: str = "unknown") -> str:
-        """Export a Google Drive file to readable text content."""
+    def _export_file(
+        self, file_id: str, mime_type: str, file_name: str = "unknown"
+    ) -> str | None:
+        """Export a Google Drive file to readable text content.
+
+        Google-native formats need the Drive export API; everything else
+        (pdf, images, audio, text, …) goes through the same per-file
+        dispatch as local folder and OneDrive ingest.  Returns ``None``
+        when no text can be extracted.
+        """
         # Google Workspace files need special export
         if mime_type == "application/vnd.google-apps.document":
             return self._export_gdoc(file_id)
@@ -393,24 +438,37 @@ class GoogleDrivePlugin(DocumentPlugin):
             return self._export_gsheet(file_id)
         elif mime_type == "application/vnd.google-apps.presentation":
             return self._export_gslide(file_id)
-        elif mime_type == "application/pdf":
-            try:
-                from src.ingestion.pdf_to_md import pdf_to_markdown
 
-                content = pdf_to_markdown(self._download_bytes(file_id))
-            except Exception as exc:
-                logger.warning("Failed to extract text from PDF %s: %s", file_name, exc)
-                content = ""
-            if content.strip():
-                return content
-            return (
-                f"PDF file: {file_name}\n"
-                f"Google Drive file ID: {file_id}\n"
-                "No embedded text was extracted; OCR is deferred."
+        # Shared dispatch: txt/md/html, pdf→md, image→exif, audio→tags,
+        # eml→md; unsupported formats come back as None → PluginSkip.
+        try:
+            payload = self._download_bytes(file_id)
+        except Exception as exc:
+            logger.warning("Failed to download %s: %s", file_name, exc)
+            return None
+
+        content = extract_content(
+            payload, file_name=file_name, mime_type=mime_type
+        )
+
+        # Optional LLM describe/OCR for images (per-scope options from
+        # app.yaml: ingestion.images + google_workspace.drive block).
+        # Runs even when EXIF extraction was empty — a description alone
+        # still makes the photo searchable.
+        if is_image(mime_type, file_name) and self.enrich_options.enabled:
+            content = enrich_image_markdown(
+                content or "",
+                payload,
+                options=self.enrich_options,
+                lock=self._resource_lock,
+                file_name=file_name,
+                context=f"Google Drive path: {file_name}",
+                vision_allowed=self.tool_policy.model_vision,
             )
 
-        # For other files, download and decode text content.
-        return self._download_as_text(file_id)
+        if content is None or not content.strip():
+            return None
+        return content
 
     def _export_gdoc(self, file_id: str) -> str:
         """Export a Google Doc as HTML (will be converted to MD later)."""
@@ -456,14 +514,6 @@ class GoogleDrivePlugin(DocumentPlugin):
         except Exception as exc:
             logger.warning("Failed to export Google Slide %s: %s", file_id, exc)
             return f"[Error exporting presentation: {exc}]"
-
-    def _download_as_text(self, file_id: str) -> str:
-        """Download a file as text content."""
-        try:
-            return self._download_bytes(file_id).decode("utf-8", errors="replace")
-        except Exception as exc:
-            logger.warning("Failed to download file %s: %s", file_id, exc)
-            return f"[Error downloading file: {exc}]"
 
     def _download_bytes(self, file_id: str) -> bytes:
         """Download a Drive file without converting binary content to text."""

@@ -9,6 +9,7 @@ from src.config import AppConfig
 from src.llm.model_router import ModelRouter
 from src.database.schema import DocumentDB
 from src.ingestion.chunking import chunk_text, chunk_email_thread
+from src.ingestion.image_enrich import ImageEnrichOptions, enrich_image_markdown
 from src.ingestion.email_utils import is_email_too_old, parse_email_date, peek_email_date
 from src.plugins.base import PluginDocument, PluginSkip, DocumentPlugin
 from src.core.shutdown import is_shutdown_requested
@@ -125,6 +126,17 @@ class GenericDocumentProcessor:
         # the plugin's load_document() instead of generic text extraction.
         # plugin_type in plugins.json = source_type in the KB dropdown.
         self._plugin_backed_types: set[str] = {"photo_album", "music_collection"}
+        # Global image enrichment for LOOSE local files — images that are
+        # not inside a registered photo_album root.  Installed by main.py
+        # from app.yaml ``ingestion.images`` (most specific scope wins:
+        # an album's own setting covers its own files, this covers the rest).
+        self.image_enrich_options = ImageEnrichOptions()
+        self._image_lock = None
+
+    def set_image_enrichment(self, options: ImageEnrichOptions, lock=None) -> None:
+        """Install the global describe/OCR options and the LLM lock."""
+        self.image_enrich_options = options
+        self._image_lock = lock
 
     def close(self) -> None:
         """Release resources owned by the processor."""
@@ -165,12 +177,36 @@ class GenericDocumentProcessor:
                 )
                 break
             plugin_document = plugin.load_document(file_path)
+            if isinstance(plugin_document, PluginSkip):
+                # The plugin read/attempted the file but it cannot become
+                # text (unsupported binary, failed conversion, …).  Count it
+                # as skipped — never index a stub document.
+                if plugin_document.reason:
+                    logger.info(
+                        "Skipping %s — %s",
+                        file_path.name,
+                        plugin_document.reason,
+                    )
+                counts["skipped"] += 1
+                continue
             status = self._process_plugin_document(plugin_document, plugin_id)
             counts[status] = counts.get(status, 0) + 1
         return counts
 
-    def reprocess_plugin_document(self, plugin_id: str, file_path: Path) -> None:
-        """Reprocess a single document from a plugin, replacing old index entries."""
+    def reprocess_plugin_document(
+        self, plugin_id: str, file_path: Path, *, force_refresh: bool = True
+    ) -> str | None:
+        """Reprocess a single document from a plugin, replacing old index entries.
+
+        Returns the ingest status — ``"new"`` / ``"changed"`` /
+        ``"unchanged"`` / ``"skipped"`` — or ``None`` when the plugin
+        skipped the file outright.  Scheduled sweeps pass
+        ``force_refresh=False`` to get content-hash dedupe (and use
+        ``"new"`` to trigger side effects such as chat routing).
+
+        ``force_refresh=True`` (default) always rewrites — what an explicit
+        reprocess wants (e.g. chunking config changed since the last index).
+        """
         if self.plugin_registry is None:
             raise RuntimeError("plugin_registry must be assigned before processing plugins")
 
@@ -179,18 +215,31 @@ class GenericDocumentProcessor:
             raise ValueError(f"Plugin not found: {plugin_id}")
 
         plugin_document = plugin.load_document(file_path)
-        # Explicit reprocess always rewrites — even when the hash is
-        # unchanged (e.g. chunking config changed since the last index).
+        if isinstance(plugin_document, PluginSkip):
+            logger.debug(
+                "Not reprocessing %s — %s",
+                file_path.name,
+                plugin_document.reason or "plugin skipped file",
+            )
+            return None
         status = self._process_plugin_document(
-            plugin_document, plugin_id, force_refresh=True
+            plugin_document, plugin_id, force_refresh=force_refresh
         )
         if status == "skipped":
-            logger.info(
+            # Summaries already report the skipped total — keep the per-file
+            # line quiet so a 90-day gate doesn't flood the console.
+            logger.debug(
                 "Not reprocessing %s — older than email.maximum_age_days=%d",
                 file_path.name, self.config.email_max_age_days,
             )
-        else:
-            logger.info("Reprocessed %s from plugin %s", file_path.name, plugin_id)
+        elif status in ("new", "changed"):
+            logger.info(
+                "%s %s from plugin %s",
+                "Reprocessed" if force_refresh else "Ingested",
+                file_path.name,
+                plugin_id,
+            )
+        return status
     
     def process_directory(
         self,
@@ -284,6 +333,22 @@ class GenericDocumentProcessor:
 
         # 1. Extract text based on file type
         raw_text = self._extract_text(file_path)
+
+        # 1b. Optional LLM describe/OCR for loose images (global scope —
+        # collection plugins such as photo_album handle their own files).
+        if (
+            self.image_enrich_options.enabled
+            and classify_file_type(file_path) == "image"
+        ):
+            enriched = enrich_image_markdown(
+                raw_text or "",
+                file_path,
+                options=self.image_enrich_options,
+                lock=self._image_lock,
+                file_name=file_path.name,
+                vision_allowed=True,
+            )
+            raw_text = enriched or raw_text
         # context.md/context.txt are small metadata files — always index them
         is_context_file = file_path.name.lower() in ("context.md", "context.txt")
         if not raw_text or (len(raw_text.strip()) < 50 and not is_context_file):
@@ -354,7 +419,7 @@ class GenericDocumentProcessor:
         # chunking and embedding.  Every provider converges here — the
         # IMAP cache, Gmail and Outlook all produce .eml documents.
         if self._is_email_too_old(plugin_document):
-            logger.info(
+            logger.debug(
                 "Skipping %s — older than email.maximum_age_days=%d",
                 plugin_document.file_name, self.config.email_max_age_days,
             )
@@ -605,58 +670,18 @@ class GenericDocumentProcessor:
         }
     
     def _extract_text(self, file_path: Path) -> str:
-        """Extract text from various file types"""
-        suffix = file_path.suffix.lower()
-        
-        if suffix == ".md":
-            with open(file_path, 'r', encoding='utf-8') as f:
-                return f.read()
-        
-        elif suffix == ".txt":
-            with open(file_path, 'r', encoding='utf-8') as f:
-                return f.read()
-        
-        elif suffix in (".html", ".htm"):
-            from src.ingestion.conversion import convert, ContentType
-            with open(file_path, 'r', encoding='utf-8') as f:
-                return convert(ContentType.HTML, ContentType.MARKDOWN, f.read())
-        
-        elif suffix == ".pdf":
-            from src.ingestion.conversion import convert, ContentType
-            try:
-                return convert(ContentType.PDF, ContentType.MARKDOWN, file_path)
-            except Exception:
-                return ""
-        
-        elif suffix in (".png", ".jpg", ".jpeg"):
-            from src.ingestion.conversion import convert, ContentType
-            try:
-                return convert(ContentType.IMAGE, ContentType.MARKDOWN, file_path)
-            except Exception:
-                # No EXIF data, corrupt image, etc. — keep a linked-resource placeholder
-                return f"[Image: {file_path.name}]"
-        
-        elif suffix in (".mp3", ".flac", ".m4a", ".aac", ".mp4", ".ogg", ".opus", ".wma"):
-            from src.ingestion.conversion import convert, ContentType
-            try:
-                return convert(ContentType.AUDIO, ContentType.MARKDOWN, file_path)
-            except Exception:
-                return f"[Audio: {file_path.name}]"
-        
-        elif suffix in (".eml", ".msg"):
-            from src.ingestion.conversion import convert, ContentType
-            try:
-                return convert(ContentType.EMAIL, ContentType.MARKDOWN, file_path)
-            except Exception:
-                return f"[Email: {file_path.name}]"
-        
-        else:
-            # Try generic read
-            try:
-                with open(file_path, 'r', encoding='utf-8') as f:
-                    return f.read()
-            except:
-                return ""
+        """Extract text from a local file via the shared per-file dispatch.
+
+        A local loose folder, a Google Drive folder and a OneDrive folder
+        are the same problem — a directory of mixed files — so all three go
+        through ``src/ingestion/content_extract.py`` (txt/md/csv, html→md,
+        pdf→md, image→exif, audio→tags, eml→md; anything without a
+        registered converter yields ``""`` and is dropped by the
+        too-short gate below).
+        """
+        from src.ingestion.content_extract import extract_content
+
+        return extract_content(file_path, file_name=file_path.name) or ""
     
     def _clean_text(self, text: str) -> str:
         """Basic text cleaning"""

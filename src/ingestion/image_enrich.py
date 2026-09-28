@@ -1,0 +1,304 @@
+"""
+Optional image enrichment — LLM describe and OCR — shared by every source.
+
+Three layers resolve the effective options for an image (most specific
+wins, keys that are absent are inherited)::
+
+    global  (app.yaml  ingestion.images)
+      < source   (microsoft_graph.onedrive / google_workspace.drive)
+        < collection (plugins.json photo_album)
+
+So the user's case — *"describe on for the photo album, but not for loose
+files"* — is just ``global.describe=False`` + ``photo_album.describe_images=True``.
+
+Everything runs through the shared vision call in :func:`describe_image`,
+which honours the LLM resource lock (descriptions pause while the user is
+chatting) and the plugin's ``model_requirements.vision`` tool-policy gate.
+"""
+
+from __future__ import annotations
+
+import base64
+import logging
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+# Proven prompt from L:/PhotoProcess/describe_images.py — used by the photo
+# album and by any source that does not supply its own vision_prompt.
+DEFAULT_VISION_PROMPT = """\
+Describe this photograph in detail for use in a personal \
+photo-search system.
+
+The description should make the photograph searchable by concepts, \
+objects, places, activities, people, events, and visual characteristics.
+
+Include, when applicable:
+
+- Main subject and important objects
+- Mountains, landscapes, buildings, beaches, water, snow, forests, etc.
+- Vehicles, boats, airplanes, and identifiable aircraft
+- Signs, logos, and other visible text
+- Activities taking place
+- Recognizable landmarks or locations
+- Weather, season, and general environment
+- Colors or distinctive visual characteristics
+- Types of animals
+- Types of vehicles or aircraft when reasonably identifiable
+- Any other distinctive details that would help someone find this photo
+
+If text is visible in the photograph, transcribe it.
+
+Do not invent information that cannot reasonably be determined from \
+the image. If a location, person, aircraft, or other object is uncertain, \
+describe it as uncertain rather than guessing.
+
+Write a concise but reasonably detailed natural-language description. \
+Do not use JSON or markdown headings.\
+"""
+
+# OCR is not a separate engine — it is the vision model asked to transcribe.
+OCR_PROMPT = """\
+Transcribe every piece of text visible in this image exactly as written, \
+preserving line breaks and reading order. Output only the transcribed \
+text, nothing else. If there is no text in the image, reply with exactly: \
+NONE
+"""
+
+_SCOPE_KEYS = (
+    "describe",
+    "ocr",
+    "vision_provider",
+    "vision_model",
+    "vision_prompt",
+    "scope",
+)
+
+
+@dataclass(frozen=True)
+class ImageEnrichOptions:
+    """Resolved describe/OCR settings for one ingest scope."""
+
+    describe: bool = False
+    ocr: bool = False
+    vision_provider: str = "ollama"
+    vision_model: str = "llava:13b"
+    vision_prompt: str = ""
+    scope: str = ""
+
+    @property
+    def enabled(self) -> bool:
+        """True when at least one enrichment pass is switched on."""
+        return self.describe or self.ocr
+
+    @classmethod
+    def from_image_config(cls, cfg: Any, scope: str = "") -> "ImageEnrichOptions":
+        """Build from an ``app.yaml`` ``ingestion.images`` block."""
+        if cfg is None:
+            return cls(scope=scope)
+        return cls(
+            describe=bool(getattr(cfg, "describe", False)),
+            ocr=bool(getattr(cfg, "ocr", False)),
+            vision_provider=getattr(cfg, "vision_provider", "") or "ollama",
+            vision_model=getattr(cfg, "vision_model", "") or "llava:13b",
+            vision_prompt=getattr(cfg, "vision_prompt", "") or "",
+            scope=scope,
+        )
+
+    def merged_with(self, scope: dict[str, Any]) -> "ImageEnrichOptions":
+        """Return a copy with *scope* overrides applied.
+
+        Only keys present in *scope* with a non-``None`` value win — that
+        is the per-scope override rule (collection > source > global).
+        """
+        overrides = {
+            key: scope[key]
+            for key in _SCOPE_KEYS
+            if key in scope and scope[key] is not None
+        }
+        if not overrides:
+            return self
+        data = asdict(self)
+        data.update(overrides)
+        return ImageEnrichOptions(**data)
+
+    def as_scope_dict(self) -> dict[str, Any]:
+        """The settable keys — handy for building override layers."""
+        return {f.name: getattr(self, f.name) for f in fields(self)}
+
+
+class ImageEnrichmentMixin:
+    """Shared describe/OCR plumbing for plugins that can enrich images.
+
+    Provides ``set_resource_lock`` / ``set_enrich_options`` plus the
+    ``enrich_options`` slot every enrichment call reads from.
+    """
+
+    enrich_options: ImageEnrichOptions = ImageEnrichOptions()
+    _resource_lock: Any = None
+
+    def set_resource_lock(self, lock: Any) -> None:
+        """Inject the LLM resource lock (called by main.py at startup)."""
+        self._resource_lock = lock
+
+    def set_enrich_options(self, options: ImageEnrichOptions) -> None:
+        """Install the resolved per-scope options (main.py at startup)."""
+        self.enrich_options = options
+
+
+# ---------------------------------------------------------------------------
+# The single vision call
+# ---------------------------------------------------------------------------
+
+def describe_image(
+    image: bytes | str | Path,
+    prompt: str,
+    *,
+    options: ImageEnrichOptions,
+    lock: Any = None,
+    task_id: str = "",
+    vision_allowed: bool = True,
+) -> str | None:
+    """Call the vision model on *image* and return its text (or ``None``).
+
+    *image* may be raw bytes (cloud payloads) or a path (local files).
+
+    Gates, in order: ``vision_allowed`` (the plugin's
+    ``model_requirements.vision``), then the shared resource lock
+    (descriptions pause while the user is chatting, timeout 300 s).
+    """
+    if not vision_allowed:
+        logger.debug(
+            "model_requirements.vision=false — skipping %s for %s",
+            "OCR" if task_id.startswith("ocr:") else "describe",
+            task_id or "image",
+        )
+        return None
+
+    try:
+        image_b64 = _to_base64(image)
+
+        def _call() -> str | None:
+            from src.llm.llmrequest import ChatAgent
+
+            agent = ChatAgent(
+                provider=options.vision_provider, model=options.vision_model
+            )
+            response, _ = agent.run(
+                prompt,
+                attachments=[
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:image/jpeg;base64,{image_b64}"
+                        },
+                    }
+                ],
+            )
+            return (response or "").strip() or None
+
+        if lock is not None and getattr(lock, "config", None) is not None:
+            if lock.config.enabled:
+                if not lock.acquire(task_id=task_id or "vision", timeout=300):
+                    logger.warning(
+                        "Timed out waiting for LLM resource for %s",
+                        task_id or "image",
+                    )
+                    return None
+                try:
+                    return _call()
+                finally:
+                    lock.release(task_id=task_id or "vision")
+
+        return _call()
+
+    except Exception as exc:
+        logger.error("Vision call failed for %s: %s", task_id or "image", exc)
+        return None
+
+
+def enrich_image_markdown(
+    content: str,
+    image: bytes | str | Path,
+    *,
+    options: ImageEnrichOptions,
+    lock: Any = None,
+    file_name: str = "",
+    context: str = "",
+    vision_allowed: bool = True,
+) -> str:
+    """Append describe/OCR sections to *content* (usually EXIF markdown).
+
+    Returns *content* unchanged when enrichment is off or produces
+    nothing, so a failed LLM call never costs the file its EXIF entry.
+    """
+    if not options.enabled:
+        return content
+
+    label = file_name or "image"
+    sections: list[tuple[str, str]] = []
+
+    if options.describe:
+        prompt = augment_vision_prompt(
+            options.vision_prompt or DEFAULT_VISION_PROMPT, label, context
+        )
+        description = describe_image(
+            image,
+            prompt,
+            options=options,
+            lock=lock,
+            task_id=f"describe:{label}",
+            vision_allowed=vision_allowed,
+        )
+        if description:
+            sections.append(("Description", description))
+
+    if options.ocr:
+        prompt = augment_vision_prompt(OCR_PROMPT, label, context)
+        text = describe_image(
+            image,
+            prompt,
+            options=options,
+            lock=lock,
+            task_id=f"ocr:{label}",
+            vision_allowed=vision_allowed,
+        )
+        if text and text.strip() and text.strip().upper() != "NONE":
+            sections.append(("Text in image (OCR)", text))
+
+    if not sections:
+        return content
+
+    extra = "\n\n".join(f"## {title}\n\n{body}" for title, body in sections)
+    return f"{content.rstrip()}\n\n{extra}\n"
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+def augment_vision_prompt(base: str, file_name: str, context: str) -> str:
+    """Filename/context hints — the model may use them but must not invent."""
+    parts = [base]
+    if context:
+        parts.append(
+            f"\n\n### CONTEXT INFORMATION:\n{context}\n\n"
+            "This context applies to the following image and is "
+            "verified factual and may be referred to:"
+        )
+    if file_name:
+        parts.append(f"\n\nThe original filename is: {file_name}")
+    parts.append(
+        "\nThe filename and/or file path may contain useful context "
+        "(trip, location, event, date), but do not assume that "
+        "information is true unless the image supports it."
+    )
+    return "".join(parts)
+
+
+def _to_base64(image: bytes | str | Path) -> str:
+    """Base64-encode raw bytes or a local file."""
+    data = image if isinstance(image, (bytes, bytearray)) else Path(image).read_bytes()
+    return base64.b64encode(bytes(data)).decode("utf-8")

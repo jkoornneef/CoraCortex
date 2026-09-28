@@ -60,6 +60,80 @@ class TestOutlookAdapter:
         result = adapter._send_reply(to="", subject="Test", body="Hi")
         assert result is False
 
+    def test_send_reply_uses_message_id_not_conversation(self) -> None:
+        """/me/messages/{id}/reply needs a MESSAGE id — a conversationId
+        gets 400 ErrorInvalidOperation and the reply is lost."""
+        adapter = self._make_adapter()
+        adapter._graph.post.return_value = {}
+
+        result = adapter._send_reply(
+            to="a@b.c",
+            subject="Cora test",
+            body="Answer",
+            conversation_id="AAQk-CONVERSATION",
+            message_id="AQMk-MESSAGE",
+        )
+
+        assert result is True
+        adapter._graph.post.assert_called_once_with(
+            "/me/messages/AQMk-MESSAGE/reply", json={"comment": "Answer"}
+        )
+
+    def test_send_reply_falls_back_to_send_mail(self) -> None:
+        """Reply endpoint unavailable → new message via /me/sendMail."""
+        adapter = self._make_adapter()
+        adapter._graph.post.side_effect = [None, {}]
+
+        result = adapter._send_reply(
+            to="a@b.c",
+            subject="Cora test",
+            body="Answer",
+            message_id="AQMk-MESSAGE",
+        )
+
+        assert result is True
+        assert adapter._graph.post.call_count == 2
+        fallback = adapter._graph.post.call_args_list[1]
+        assert fallback.args[0] == "/me/sendMail"
+        sent = fallback.kwargs["json"]["message"]
+        assert sent["subject"].startswith("Re:")
+        assert sent["toRecipients"][0]["emailAddress"]["address"] == "a@b.c"
+
+    def test_send_reply_without_message_id_uses_send_mail(self) -> None:
+        adapter = self._make_adapter()
+        adapter._graph.post.return_value = {}
+
+        result = adapter._send_reply(
+            to="a@b.c", subject="Hi", body="Answer",
+            conversation_id="AAQk-CONVERSATION",
+        )
+
+        assert result is True
+        adapter._graph.post.assert_called_once()
+        assert adapter._graph.post.call_args.args[0] == "/me/sendMail"
+
+    def test_handle_inbound_replies_to_the_message(self) -> None:
+        """End to end: inbound message id (not conversationId) is used."""
+        adapter = self._make_adapter()
+        adapter.conversation_service.handle_message.return_value = {
+            "answer": "Got it!",
+            "conversation_id": "conv_1",
+            "message_id": "msg_1",
+        }
+        adapter._graph.post.return_value = {}
+
+        adapter.handle_inbound({
+            "id": "AQMk-MESSAGE",
+            "subject": "Cora test",
+            "bodyPreview": "Hi there",
+            "from": {"emailAddress": {"address": "sender@test.com"}},
+            "conversationId": "AAQk-CONVERSATION",
+        })
+
+        adapter._graph.post.assert_called_once_with(
+            "/me/messages/AQMk-MESSAGE/reply", json={"comment": "Got it!"}
+        )
+
     def test_handle_inbound_extracts_sender(self) -> None:
         adapter = self._make_adapter()
         adapter.conversation_service.handle_message.return_value = {

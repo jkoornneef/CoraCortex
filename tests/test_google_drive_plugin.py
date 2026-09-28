@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from src.google.drive_plugin import GoogleDrivePlugin, FILE_TYPE_FILTERS
+from src.plugins.base import PluginSkip
 
 
 @pytest.fixture
@@ -271,11 +272,14 @@ class TestGoogleDrivePlugin:
         assert doc.plugin_metadata["file_id"] == "file_1"
 
     def test_pdf_content_is_extracted_before_ingestion(self, plugin) -> None:
+        """PDFs go through the shared per-file dispatch (pdf_to_md)."""
         from unittest.mock import patch
+
+        from src.ingestion.conversion import ContentType
 
         with patch.object(plugin, "_download_bytes", return_value=b"pdf bytes") as download:
             with patch(
-                "src.ingestion.pdf_to_md.pdf_to_markdown",
+                "src.ingestion.content_extract.convert",
                 return_value="Extracted PDF text",
             ) as extract:
                 content = plugin._export_file(
@@ -284,23 +288,50 @@ class TestGoogleDrivePlugin:
 
         assert content == "Extracted PDF text"
         download.assert_called_once_with("file_1")
-        extract.assert_called_once_with(b"pdf bytes")
+        extract.assert_called_once_with(
+            ContentType.PDF, ContentType.MARKDOWN, b"pdf bytes"
+        )
 
-    def test_textless_pdf_retains_searchable_metadata(self, plugin) -> None:
+    def test_textless_pdf_is_skipped_not_stubbed(self, plugin) -> None:
+        """No embedded text → None → PluginSkip; no stub document."""
         from unittest.mock import patch
 
         with patch.object(plugin, "_download_bytes", return_value=b"pdf bytes"):
             with patch(
-                "src.ingestion.pdf_to_md.pdf_to_markdown",
-                return_value="",
+                "src.ingestion.content_extract.convert", return_value=""
             ):
                 content = plugin._export_file(
                     "file_1", "application/pdf", "Scanned.pdf"
                 )
 
-        assert "PDF file: Scanned.pdf" in content
-        assert "Google Drive file ID: file_1" in content
-        assert "OCR is deferred" in content
+        assert content is None
+
+    def test_load_document_skips_unextractable_payload(
+        self, plugin, mock_service
+    ) -> None:
+        """Unsupported binaries are skipped, never indexed as garbage."""
+        from unittest.mock import patch
+
+        mock_service.files().get().execute.return_value = {
+            "id": "file_1",
+            "name": "archive.zip",
+            "mimeType": "application/zip",
+            "size": "10",
+            "modifiedTime": "2026-10-15T10:00:00Z",
+            "createdTime": "2026-10-01T08:00:00Z",
+        }
+        with patch.object(
+            plugin, "_download_bytes", return_value=b"PK\x03\x04\x00"
+        ):
+            result = plugin.load_document(Path("gdrive://file_1"))
+
+        assert isinstance(result, PluginSkip)
+        assert "no readable text" in result.reason
+
+    def test_image_and_audio_categories_are_available(self) -> None:
+        """Loose folders: jpg/mp3 opt in via file_types like any folder."""
+        assert "image/jpeg" in FILE_TYPE_FILTERS["image"]
+        assert "audio/mpeg" in FILE_TYPE_FILTERS["audio"]
 
 
 class TestFileTypeFilters:

@@ -4,6 +4,7 @@ app:
   name: "Personal Knowledge Assistant"
   version: "0.1.0"
   logging_level: "INFO"  # DEBUG | INFO | WARNING | ERROR | CRITICAL
+  log_file: "data/cora.log"  # rotating file log (10 MB x5); "" = console only
 
 storage:
   vector_db_path: "./data/chroma.db"
@@ -207,13 +208,18 @@ google_workspace:
     sync_enabled: true
     sync_interval_minutes: 15
     task_list_id: "@default"        # list display name or ID; "@default" = My Tasks
-  # Drive — ingestion source for Docs/Sheets/Slides/PDFs
+  # Drive — ingestion source for Docs/Sheets/Slides/PDFs (and, opt-in,
+  # images and audio — a Drive folder then ingests like any loose folder
+  # of mixed files: pdf→md, image→exif, audio→tags, text→plain)
   drive:
     enabled: false
     folder_ids: []                  # folder names or IDs; empty = entire Drive
+    # categories: document | spreadsheet | presentation | pdf | image | audio
     file_types: ["document", "spreadsheet", "presentation", "pdf"]
     max_file_size_mb: 25
     sync_interval_minutes: 60
+    describe_images: false          # LLM describe (omit to inherit ingestion.images)
+    ocr_images: false               # OCR via vision model (omit to inherit)
 
 # ── Microsoft Graph API ──────────────────────────────────────────────────────
 # Unified Microsoft Graph integration for Outlook Mail, Calendar, To-Do, OneDrive.
@@ -249,11 +255,17 @@ microsoft_graph:
     sync_interval_minutes: 15
     task_list_id: ""                  # list display name or ID; "" = default list
   # OneDrive — ingestion source (off by default; local sync covers Windows)
+  # This block is the SINGLE source of truth for OneDrive scope (folder,
+  # size, extensions, cadence).  The onedrive entry in config/plugins.json
+  # only carries identity/tooling: source_type, tools, model_requirements.
   onedrive:
     enabled: false
     folder_path: "/"                  # OneDrive folder to sync
     max_file_size_mb: 25
-    file_extensions: []               # empty = all readable files
+    file_extensions: []               # empty = all readable files; "txt" or ".txt" both work
+    sync_interval_minutes: 60         # ingestion cadence; startup run = downtime catch-up
+    describe_images: false          # LLM describe (omit to inherit ingestion.images)
+    ocr_images: false               # OCR via vision model (omit to inherit)
 
 # ── Web Server ──────────────────────────────────────────────────────────────
 # JSON API: GET /health, POST /chat, /api/todos, /api/calendar, /api/dashboard
@@ -271,6 +283,20 @@ web_server:
 data_retention:
   conversation_days: 0           # 0 = keep forever
   task_log_days: 90
+
+# ── Ingestion enrichment (optional) ─────────────────────────────────────────
+# LLM describe / OCR for ingested images.  Scopes resolve most-specific-
+# wins: photo_album (plugins.json) > per-source block (onedrive / drive)
+# > these globals — an absent per-source key inherits the global value.
+# The plugin must also have model_requirements.vision: true in
+# config/plugins.json before any vision call is allowed.
+ingestion:
+  images:
+    describe: false               # LLM vision description of loose images
+    ocr: false                    # transcribe visible text (vision model)
+    vision_provider: "ollama"
+    vision_model: "llava:13b"
+    vision_prompt: ""             # empty = built-in describe prompt
 
 # ── Plugins (source connectors & file-type handlers) ────────────────────────
 # Global plugin configuration.  Per-instance overrides live in plugins.json.
@@ -328,18 +354,11 @@ smtp_imap:
         smtp_password: ""              # prefer env CORA_SMTP_PASSWORD
         smtp_use_tls: true
 
-      # Example: separate chat account (dual-account mode). Move
-      # channel_enabled to this account and set primary's to false.
-      # Whitelisted senders route straight to chat — no subject trigger.
-      # chat:
-      #   channel_enabled: true
-      #   ingestion_enabled: false
-      #   cache_path: "./data/email_cache/chat"
-      #   imap_host: "imap.gmail.com"
-      #   imap_username: "you@example.com"
-      #   smtp_host: "smtp.gmail.com"
+      # Example: a second ingestion-only mailbox. Uncomment and configure.
+      # Each account gets its own IDLE connection + state file; .eml files
+      # land in its cache_path for the EmailPlugin to discover (point the
+      # plugin's cache_path at a parent directory to cover all accounts).
 
-      # Example: extra ingestion-only mailbox. Any number of these allowed.
       # archive:
       #   channel_enabled: false
       #   ingestion_enabled: true
@@ -358,6 +377,9 @@ wiki:
   # Automatic wiki promotion: when enabled, high-confidence conclusions
   # from grounded answers are automatically promoted to the wiki.
   # Users can also always promote manually via the "Save to Wiki" button.
+  # Also gates the statement path (tier 3): personal statements are always
+  # routed to memory.json/memory.md, but only reach the wiki when enabled
+  # and the extracted confidence meets min_confidence.
   #   If auto_wiki_write AND auto_promote is NOT enabled → user must manually save (legacy mode)
   #   If auto_wiki_write=true AND auto_promote is NOT enabled → save everything (legacy mode)
   #   If auto_promote.enabled=true → apply confidence/type/tag filters

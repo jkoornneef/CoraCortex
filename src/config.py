@@ -340,6 +340,11 @@ class MicrosoftGraphConfig:
     onedrive_folder_path: str = "/"
     onedrive_max_file_size_mb: int = 25
     onedrive_file_extensions: list[str] = None
+    onedrive_sync_interval_minutes: int = 60
+    # Enrichment — None means "inherit app.yaml ingestion.images"
+    onedrive_describe_images: bool | None = None
+    onedrive_ocr_images: bool | None = None
+    onedrive_vision_model: str | None = None
 
     def __post_init__(self):
         if self.scopes is None:
@@ -386,6 +391,10 @@ class GoogleWorkspaceConfig:
     drive_file_types: list[str] = None  # default: ["document", "spreadsheet", "presentation", "pdf"]
     drive_max_file_size_mb: int = 25
     drive_sync_interval_minutes: int = 60
+    # Enrichment — None means "inherit app.yaml ingestion.images"
+    drive_describe_images: bool | None = None
+    drive_ocr_images: bool | None = None
+    drive_vision_model: str | None = None
 
     def __post_init__(self):
         if self.scopes is None:
@@ -396,6 +405,22 @@ class GoogleWorkspaceConfig:
             self.drive_folder_ids = []
         if self.drive_file_types is None:
             self.drive_file_types = ["document", "spreadsheet", "presentation", "pdf"]
+
+
+@dataclass
+class ImageIngestConfig:
+    """Global defaults for image enrichment (app.yaml: ``ingestion.images``).
+
+    Per-scope overrides — ``microsoft_graph.onedrive`` /
+    ``google_workspace.drive`` (``describe_images``/``ocr_images``) and the
+    ``photo_album`` plugin in ``plugins.json`` — layer on top of these;
+    the most specific scope wins.
+    """
+    describe: bool = False
+    ocr: bool = False
+    vision_provider: str = "ollama"
+    vision_model: str = "llava:13b"
+    vision_prompt: str = ""
 
 
 @dataclass
@@ -417,6 +442,9 @@ class AppConfig:
     task_root: Path = Path("./tasks")
     auto_wiki_write: bool = False
     logging_level: str = "INFO"
+    # Rotating file log in addition to the console (empty = console only).
+    # Keeps a record of crashes/tracebacks that scroll away in the terminal.
+    log_file: str = "data/cora.log"
     
     locale: LocaleConfig = None
     model_routes: dict[str, ModelRoute] = None
@@ -435,6 +463,7 @@ class AppConfig:
     memory: MemoryConfig = None
     resource_lock: ResourceLockConfig = None
     background_sync: BackgroundSyncConfig = None
+    image_ingest: ImageIngestConfig = None
     google_workspace: GoogleWorkspaceConfig = None
     microsoft_graph: MicrosoftGraphConfig = None
     
@@ -473,6 +502,8 @@ class AppConfig:
             self.resource_lock = ResourceLockConfig()
         if self.background_sync is None:
             self.background_sync = BackgroundSyncConfig()
+        if self.image_ingest is None:
+            self.image_ingest = ImageIngestConfig()
         if self.google_workspace is None:
             self.google_workspace = GoogleWorkspaceConfig()
         if self.microsoft_graph is None:
@@ -547,6 +578,8 @@ class AppConfig:
         sync_data = data.get("background_sync", {}) or {}
         gws_data = data.get("google_workspace", {})
         ms_data = data.get("microsoft_graph", {})
+        ingestion_data = data.get("ingestion", {}) or {}
+        image_ingest_data = ingestion_data.get("images", {}) or {}
 
         def route(name: str, *legacy_names: str) -> ModelRoute:
             values = models.get(name)
@@ -602,6 +635,7 @@ class AppConfig:
                 bool(storage.get("auto_wiki_write", False)),
             ),
             logging_level=app_data.get("logging_level", "INFO"),
+            log_file=app_data.get("log_file", "data/cora.log"),
             locale=LocaleConfig(
                 country=locale_data.get("country", "CA"),
                 province=locale_data.get("province", "ON"),
@@ -694,6 +728,17 @@ class AppConfig:
                     1, int(sync_data.get("system_event_tick_seconds", 60))
                 ),
             ),
+            image_ingest=ImageIngestConfig(
+                describe=bool(image_ingest_data.get("describe", False)),
+                ocr=bool(image_ingest_data.get("ocr", False)),
+                vision_provider=(
+                    image_ingest_data.get("vision_provider") or "ollama"
+                ),
+                vision_model=(
+                    image_ingest_data.get("vision_model") or "llava:13b"
+                ),
+                vision_prompt=image_ingest_data.get("vision_prompt") or "",
+            ),
             google_workspace=GoogleWorkspaceConfig(
                 enabled=gws_data.get("enabled", False),
                 credentials_path=gws_data.get("credentials_path", "config/google_credentials.json"),
@@ -725,6 +770,9 @@ class AppConfig:
                 drive_file_types=gws_data.get("drive", {}).get("file_types", ["document", "spreadsheet", "presentation", "pdf"]),
                 drive_max_file_size_mb=gws_data.get("drive", {}).get("max_file_size_mb", 25),
                 drive_sync_interval_minutes=gws_data.get("drive", {}).get("sync_interval_minutes", 60),
+                drive_describe_images=gws_data.get("drive", {}).get("describe_images"),
+                drive_ocr_images=gws_data.get("drive", {}).get("ocr_images"),
+                drive_vision_model=gws_data.get("drive", {}).get("vision_model"),
             ),
             microsoft_graph=MicrosoftGraphConfig(
                 enabled=ms_data.get("enabled", False),
@@ -750,6 +798,10 @@ class AppConfig:
                 onedrive_folder_path=ms_data.get("onedrive", {}).get("folder_path", "/"),
                 onedrive_max_file_size_mb=ms_data.get("onedrive", {}).get("max_file_size_mb", 25),
                 onedrive_file_extensions=ms_data.get("onedrive", {}).get("file_extensions", []),
+                onedrive_sync_interval_minutes=ms_data.get("onedrive", {}).get("sync_interval_minutes", 60),
+                onedrive_describe_images=ms_data.get("onedrive", {}).get("describe_images"),
+                onedrive_ocr_images=ms_data.get("onedrive", {}).get("ocr_images"),
+                onedrive_vision_model=ms_data.get("onedrive", {}).get("vision_model"),
             ),
         )
     

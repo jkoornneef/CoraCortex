@@ -1,6 +1,32 @@
 import sqlite3
+import threading
+from functools import wraps
 
 # src/database/schema.py (additions)
+
+
+def _synchronized(method):
+    """Serialise a DocumentDB method on the connection lock.
+
+    The connection is deliberately shared across threads
+    (``check_same_thread=False``) and historically used ONE cursor for
+    every operation.  Two threads stepping that same cursor at once made
+    SQLite raise ``Recursive use of cursors not allowed`` — seen live
+    during concurrent Outlook ingest + background sync (2026-09-28).
+    ``RLock`` keeps nested calls (``insert_document`` →
+    ``get_document_by_path``) safe.
+    """
+
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return method(self, *args, **kwargs)
+        with lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
 
 class DocumentDB:
     """
@@ -11,8 +37,10 @@ class DocumentDB:
     def __init__(self, db_path: str):
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
         self.cursor = self.conn.cursor()
+        self._lock = threading.RLock()
         self.init_schema()
 
+    @_synchronized
     def close(self) -> None:
         """Close the SQLite connection."""
         self.conn.close()
@@ -23,6 +51,7 @@ class DocumentDB:
     def __exit__(self, exc_type, exc_value, traceback):
         self.close()
     
+    @_synchronized
     def init_schema(self):
         # Documents - store metadata about files
         self.cursor.execute("""
@@ -76,6 +105,7 @@ class DocumentDB:
         
         self.conn.commit()
     
+    @_synchronized
     def insert_document(self, metadata: dict) -> int:
         existing = self.get_document_by_path(metadata["file_path"])
         if existing:
@@ -99,6 +129,7 @@ class DocumentDB:
         self.conn.commit()
         return self.cursor.lastrowid
     
+    @_synchronized
     def insert_plugin_metadata(self, doc_id: int, plugin_metadata: dict):
         """
         Store plugin-specific metadata.
@@ -128,10 +159,12 @@ class DocumentDB:
         
         self.conn.commit()
     
+    @_synchronized
     def get_document_by_path(self, file_path: str):
         self.cursor.execute("SELECT id FROM documents WHERE file_path = ?", (file_path,))
         return [row[0] for row in self.cursor.fetchall()]
 
+    @_synchronized
     def get_document(self, file_path: str):
         self.cursor.execute(
             "SELECT id, file_hash, source_type FROM documents WHERE file_path = ?",
@@ -142,6 +175,7 @@ class DocumentDB:
             return None
         return {"id": row[0], "file_hash": row[1], "source_type": row[2]}
 
+    @_synchronized
     def list_documents_with_prefix(self, prefix: str) -> list[dict]:
         r"""Documents whose file_path starts with ``prefix`` (e.g. legacy
         virtual mail paths ``gmail:\...`` / ``outlook:\...``)."""
@@ -151,6 +185,7 @@ class DocumentDB:
         )
         return [{"id": row[0], "file_path": row[1]} for row in self.cursor.fetchall()]
 
+    @_synchronized
     def list_email_documents(self) -> list[dict]:
         r"""Documents that represent email messages.
 
@@ -172,6 +207,7 @@ class DocumentDB:
             for row in self.cursor.fetchall()
         ]
 
+    @_synchronized
     def list_documents_under(self, root_path: str, source_type: str | None = None) -> list[dict]:
         query = "SELECT id, file_path, file_hash FROM documents"
         parameters = ()
@@ -191,6 +227,7 @@ class DocumentDB:
             or document["file_path"].casefold().startswith(root + "/")
         ]
     
+    @_synchronized
     def get_documents_by_plugin(self, plugin_id: str) -> list:
         """Get all documents processed by a plugin"""
         self.cursor.execute(
@@ -199,6 +236,7 @@ class DocumentDB:
         )
         return self.cursor.fetchall()
     
+    @_synchronized
     def get_plugin_metadata(self, doc_id: int) -> dict:
         """Retrieve all plugin metadata for a document"""
         self.cursor.execute(
@@ -207,6 +245,7 @@ class DocumentDB:
         )
         return {row[0]: row[1] for row in self.cursor.fetchall()}
     
+    @_synchronized
     def add_tag(self, doc_id: int, tag: str, source: str = "user"):
         """Add a tag to a document"""
         self.cursor.execute("""
@@ -215,6 +254,7 @@ class DocumentDB:
         """, (doc_id, tag, source))
         self.conn.commit()
     
+    @_synchronized
     def delete_document(self, doc_id: int):
         """Delete a document and all associated data"""
         self.cursor.execute("DELETE FROM plugin_metadata WHERE document_id = ?", (doc_id,))
@@ -222,10 +262,12 @@ class DocumentDB:
         self.cursor.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
         self.conn.commit()
     
+    @_synchronized
     def count_documents(self) -> int:
         self.cursor.execute("SELECT COUNT(*) FROM documents")
         return self.cursor.fetchone()[0]
     
+    @_synchronized
     def search_by_metadata(self, key: str, value: str) -> list:
         """
         Search documents by plugin metadata.

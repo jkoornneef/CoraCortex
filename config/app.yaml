@@ -207,13 +207,18 @@ google_workspace:
     sync_enabled: true
     sync_interval_minutes: 15
     task_list_id: "@default"        # list display name or ID; "@default" = My Tasks
-  # Drive — ingestion source for Docs/Sheets/Slides/PDFs
+  # Drive — ingestion source for Docs/Sheets/Slides/PDFs (and, opt-in,
+  # images and audio — a Drive folder then ingests like any loose folder
+  # of mixed files: pdf→md, image→exif, audio→tags, text→plain)
   drive:
     enabled: false
     folder_ids: []                  # folder names or IDs; empty = entire Drive
+    # categories: document | spreadsheet | presentation | pdf | image | audio
     file_types: ["document", "spreadsheet", "presentation", "pdf"]
     max_file_size_mb: 25
     sync_interval_minutes: 60
+    describe_images: false            # LLM describe (omit to inherit ingestion.images)
+    ocr_images: false                 # OCR via vision model (omit to inherit)
 
 # ── Microsoft Graph API ──────────────────────────────────────────────────────
 # Unified Microsoft Graph integration for Outlook Mail, Calendar, To-Do, OneDrive.
@@ -224,7 +229,7 @@ google_workspace:
 # Full walkthrough: docs/MICROSOFT-AUTH.md
 microsoft_graph:
   enabled: false
-  client_id: ""                      # Azure AD app (client) ID
+  client_id: ""  # Application (client) ID
   token_path: "data/microsoft_tokens.json"  # auto-managed token store
   authority: "consumers"              # consumers | organizations
   scopes: ["mail", "calendar", "tasks", "files"]
@@ -249,11 +254,17 @@ microsoft_graph:
     sync_interval_minutes: 15
     task_list_id: ""                  # list display name or ID; "" = default list
   # OneDrive — ingestion source (off by default; local sync covers Windows)
+  # This block is the SINGLE source of truth for OneDrive scope (folder,
+  # size, extensions, cadence).  The onedrive entry in config/plugins.json
+  # only carries identity/tooling: source_type, tools, model_requirements.
   onedrive:
     enabled: false
     folder_path: "/"                  # OneDrive folder to sync
     max_file_size_mb: 25
-    file_extensions: []               # empty = all readable files
+    file_extensions: []          # empty = all readable files; "txt" or ".txt" both work
+    sync_interval_minutes: 60         # ingestion cadence; startup run = downtime catch-up
+    describe_images: false            # LLM describe (omit to inherit ingestion.images)
+    ocr_images: false                 # OCR via vision model (omit to inherit)
 
 # ── Web Server ──────────────────────────────────────────────────────────────
 # JSON API: GET /health, POST /chat, /api/todos, /api/calendar, /api/dashboard
@@ -272,6 +283,19 @@ data_retention:
   conversation_days: 0           # 0 = keep forever
   task_log_days: 90
 
+# ── Ingestion enrichment (optional) ───────────────────────────────────────
+# LLM describe / OCR for ingested images.  Scopes resolve most-specific-
+# wins: photo_album (plugins.json) > per-source block (onedrive / drive)
+# > these globals — an absent per-source key inherits the global value.
+# The plugin must also have model_requirements.vision: true in
+# config/plugins.json before any vision call is allowed.
+ingestion:
+  images:
+    describe: false               # LLM vision description of loose images
+    ocr: false                    # transcribe visible text (vision model)
+    vision_provider: "ollama"
+    vision_model: "llava:13b"
+    vision_prompt: ""             # empty = built-in describe prompt
 
 # ── Plugins (source connectors & file-type handlers) ────────────────────────
 # Global plugin configuration.  Per-instance overrides live in plugins.json.
@@ -296,7 +320,9 @@ email:
 # Flags split across ACCOUNTS → dual-account mode (one chat, one ingest, ...)
 smtp_imap:
   email:
-    assistant_name: "Cora"          # subject trigger + mark-as-read filter
+    # Assistant name for mark-as-read filter and single-account subject
+    # trigger. Only emails addressed to this name will be marked as read.
+    assistant_name: "Cora"    
     # Senders allowed to chat — service-level, applied to the
     # channel_enabled account (single-account mode: the combined account)
     whitelist:

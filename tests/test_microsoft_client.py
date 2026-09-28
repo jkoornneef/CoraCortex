@@ -7,6 +7,36 @@ from unittest.mock import MagicMock
 from src.microsoft.client import MicrosoftGraphClient
 
 
+class TestEmptyBodySuccess:
+    """202/empty responses must count as success, not as JSON errors."""
+
+    @staticmethod
+    def _client(status_code: int, text: str, payload: dict | None = None):
+        client = MicrosoftGraphClient(oauth_manager=MagicMock())
+        response = MagicMock()
+        response.status_code = status_code
+        response.text = text
+        response.headers = {}
+        response.json.return_value = payload if payload is not None else {}
+        client._session = MagicMock()
+        client._session.request.return_value = response
+        return client
+
+    def test_send_mail_202_empty_body_is_success(self) -> None:
+        """Graph answers /me/sendMail with 202 + empty body — parsing it
+        used to raise 'Expecting value' and log a bogus failure."""
+        client = self._client(202, "")
+        assert client.post("/me/sendMail", json={"message": {}}) == {}
+
+    def test_empty_body_without_202_is_success(self) -> None:
+        client = self._client(200, "")
+        assert client.post("/me/messages/x/reply", json={"comment": "hi"}) == {}
+
+    def test_json_body_still_parsed(self) -> None:
+        client = self._client(200, '{"id": "m1"}', payload={"id": "m1"})
+        assert client.get("/me/messages/m1") == {"id": "m1"}
+
+
 class TestGetAllPages:
     @staticmethod
     def _client(pages: list[dict]) -> tuple[MicrosoftGraphClient, list]:
