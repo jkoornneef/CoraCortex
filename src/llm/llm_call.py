@@ -46,6 +46,24 @@ Usage::
         capability_resolver=resolver,
     )
 
+Skill documents (SKILL.md)
+-------------------------
+Requesting the ``load_skill`` tool *is* the opt-in for the two-phase skill
+flow — there is no separate flag::
+
+    request = LLMPermissionRequest(
+        model_category="analysis",
+        tools=True,
+        requested_tools=["read_file", "write_file", "load_skill"],
+    )
+
+Because the trigger is a tool that has already survived the cascading
+filter, a plugin's ``tools.disallowed: ["load_skill"]`` (or a caller's
+``disallowed``, or the route's ``tools_disallowed``) turns skill routing off
+for free.  When enabled, the call splits into a routing phase (select and
+load one skill) and an execution phase (follow its instructions with the
+remaining tools).
+
 The function resolves the model for the requested category, checks
 capability requirements, resolves the requested agent tools from the
 registry (only the named subset — not the full 30-40 toolset), and
@@ -68,6 +86,106 @@ from src.llm.modality import LLMPermissionRequest, ModelCapabilities, ModelRoute
 from src.llm.model_router import ModelRouter, RoutedModel
 
 logger = logging.getLogger(__name__)
+
+
+def _get_skill_library():
+    """Return the injected SkillLibrary, or ``None`` if not initialised."""
+    from src.llm.agent_tools import get_skill_library
+    return get_skill_library()
+
+
+LOAD_SKILL = "load_skill"
+
+
+def _pick_load_skill(
+    tools: list[dict] | None,
+    handlers: dict[str, Callable] | None,
+) -> tuple[dict | None, Callable | None]:
+    """Return the ``load_skill`` entry from an **already-filtered** tool set.
+
+    Taking the schema/handler from the caller's resolved tools (rather than
+    re-resolving from the registry) is what makes the cascading filter
+    authoritative: if a plugin policy, the caller's ``disallowed`` list, or
+    the route's ``tools_disallowed`` removed ``load_skill``, it is simply
+    absent here and the two-phase flow never starts.
+    """
+    if not tools:
+        return None, None
+    for schema in tools:
+        if schema.get("function", {}).get("name") == LOAD_SKILL:
+            return schema, (handlers or {}).get(LOAD_SKILL)
+    return None, None
+
+
+def _has_load_skill(tools: list[dict] | None) -> bool:
+    """True when ``load_skill`` survived the filter for this call.
+
+    This is the single trigger for the two-phase skill flow.  Requesting
+    ``load_skill`` alongside other tools (e.g.
+    ``["read_file", "write_file", "load_skill"]``) is how a caller opts in —
+    there is no separate flag, so policy, ``disallowed`` lists, and
+    model-level restrictions all apply to skill routing exactly as they do
+    to any other tool.
+    """
+    if not tools:
+        return False
+    return any(
+        schema.get("function", {}).get("name") == LOAD_SKILL for schema in tools
+    )
+
+
+def _route_skill(
+    routed_model: RoutedModel,
+    prompt: str,
+    *,
+    library,
+    text_fallback: bool,
+    schema: dict,
+    handler: Callable,
+) -> str | None:
+    """Phase 1 — ask the model to select and load one skill.
+
+    Returns the loaded skill name, or ``None`` when routing did not produce
+    a usable ``load_skill`` call (no call, unknown name, bad envelope).  A
+    miss is not an error: the caller falls back to the ordinary
+    single-phase path.
+    """
+    from src.skills.prompts import routing_system_prompt
+
+    loaded: list[str] = []
+
+    def _record(args: dict) -> dict:
+        result = handler(args)
+        name = result.get("name")
+        if isinstance(name, str):
+            loaded.append(name)
+        return result
+
+    try:
+        routed_model.generate_with_tools(
+            prompt,
+            system=routing_system_prompt(library.catalog_prompt(), text_fallback),
+            tools=[schema],
+            handlers={"load_skill": _record},
+            temperature=0.0,
+            text_tool_calls=text_fallback,
+            stop_after_tool_call=True,
+        )
+    except Exception as exc:
+        # Routing is best-effort — never fail the call because of it.
+        logger.warning(
+            "[skilldocs] Routing phase failed (%s) — falling back to single-phase.",
+            exc,
+        )
+        return None
+
+    if len(loaded) != 1:
+        logger.debug(
+            "[skilldocs] Routing produced %d load_skill call(s); expected 1 — "
+            "falling back to single-phase.", len(loaded),
+        )
+        return None
+    return loaded[0]
 
 
 def _check_capabilities(
@@ -124,6 +242,9 @@ def llm_call(
     temperature: float = 0.2,
     model_router: ModelRouter | None = None,
     capability_resolver: CapabilityResolver | None = None,
+    text_tool_calls: bool | None = None,
+    stop_after_tool_call: bool = False,
+    preserve_system: bool = False,
 ) -> tuple[str, list]:
     """Single entry point for making an LLM call.
 
@@ -156,6 +277,14 @@ def llm_call(
         The application's ModelRouter (provides model routes and RoutedModel).
     capability_resolver:
         The capability resolver (provides resolved capabilities).
+    preserve_system:
+        In the no-tools single-phase path, keep ``system`` as a real system
+        message instead of prepending it to the prompt.  Defaults to False
+        (the historical inline behaviour).  Set True when the system prompt
+        carries a behavioural instruction the model must treat as a role
+        directive — e.g. structured-JSON extraction on the orchestrator
+        path.  Ignored when tools are in play, since that branch already
+        passes ``system`` through natively.
 
     Returns
     -------
@@ -178,17 +307,25 @@ def llm_call(
     resolved_tools: list[dict[str, Any]] | None = None
     resolved_handlers: dict[str, Callable] | None = None
 
-    if request.requested_tools:
+    if request.requested_tools and tools is None:
+        # Skip the registry lookup entirely when the caller supplies
+        # explicit tools — resolving names it never asked for would emit
+        # misleading "unknown tool" warnings for tools the override
+        # replaces anyway.
         caps_tools = caps.tools if caps else True
+        caps_allowed = caps.tools_allowed if caps else None
         caps_disallowed = caps.tools_disallowed if caps else ()
 
         # Level 1: caller/plugin-level disallowed
         allowed = filter_disallowed(request.requested_tools, request.disallowed)
 
-        # Level 2: model-level disallowed (applied inside resolve_agent_tools)
+        # Level 2: model-level allow-list + disallowed (inside
+        # resolve_agent_tools).  The allow-list was already narrowed against
+        # the deny-list by ModelRoute.effective_tools().
         resolved_tools, resolved_handlers = resolve_agent_tools(
             allowed,
             caps_tools=caps_tools,
+            caps_allowed=caps_allowed,
             caps_disallowed=caps_disallowed,
         )
         if not resolved_tools:
@@ -207,6 +344,98 @@ def llm_call(
     route = model_router._configured_route(route_name)
     routed_model = model_router._model(route)
 
+    # Per-route text-envelope flags from the model profile probe.
+    if text_tool_calls is None and capability_resolver is not None:
+        routing_fb, execution_fb = capability_resolver.get_routing_flags(route_name)
+    else:
+        routing_fb, execution_fb = (text_tool_calls or False), (text_tool_calls or False)
+
+    # ── Two-phase skill routing ──────────────────────────────────────────
+    # Triggered purely by load_skill being present in the resolved tool set.
+    # Because that set has already passed the cascading filter (caller
+    # disallowed → model tools_disallowed → model tool support), a policy that
+    # forbids load_skill disables skill routing with no extra plumbing.
+    skill_session = request.skill_session
+    skill_instructions: str | None = None
+    skill_name: str | None = None
+
+    load_schema, load_handler = _pick_load_skill(resolved_tools, resolved_handlers)
+    if load_schema is not None and load_handler is not None:
+        # Fast path: a skill is already active — skip the routing phase and
+        # go straight to execution with the cached instructions.
+        if skill_session is not None and skill_session.is_active:
+            skill_instructions = skill_session.instructions
+            skill_name = skill_session.active
+            logger.debug(
+                "[skilldocs] Skill routing skipped — %s still active", skill_name,
+            )
+        else:
+            library = _get_skill_library()
+            if library is None or len(library) == 0:
+                logger.debug("[skilldocs] No skill library available — single-phase")
+            else:
+                skill_name = _route_skill(
+                    routed_model, prompt,
+                    library=library,
+                    text_fallback=routing_fb,
+                    schema=load_schema,
+                    handler=load_handler,
+                )
+                if skill_name is not None:
+                    try:
+                        doc = library.get(skill_name)
+                    except KeyError as exc:
+                        logger.warning("[skilldocs] %s", exc)
+                        skill_name = None
+                    else:
+                        skill_instructions = doc.instructions
+                        if skill_session is not None:
+                            skill_session.activate(skill_name, doc.instructions)
+
+    if skill_instructions:
+        # ── Phase 2: execute the loaded skill ─────────────────────────────
+        from src.skills.prompts import execution_system_prompt
+
+        # load_skill belongs to the routing phase only — drop it from the
+        # execution tool set so the model does not re-load a skill it already
+        # has.  resolved_tools may be None (no tools requested).
+        exec_tools = resolved_tools
+        exec_handlers = resolved_handlers
+        if _has_load_skill(resolved_tools):
+            exec_tools = [
+                t for t in resolved_tools
+                if t.get("function", {}).get("name") != LOAD_SKILL
+            ]
+            exec_handlers = {
+                k: v for k, v in (resolved_handlers or {}).items()
+                if k != LOAD_SKILL
+            }
+
+        if skill_session is not None:
+            skill_session.consume_turn()
+
+        logger.info(
+            "[skilldocs] Executing skill %r via %s",
+            skill_name, route_name,
+        )
+        if exec_tools and exec_handlers:
+            response, history_out = routed_model.generate_with_tools(
+                prompt,
+                system=execution_system_prompt(skill_instructions),
+                history=history,
+                tools=exec_tools,
+                handlers=exec_handlers,
+                temperature=temperature,
+                text_tool_calls=execution_fb,
+            )
+        else:
+            response = routed_model.generate(
+                f"{execution_system_prompt(skill_instructions)}\n\n{prompt}"
+            )
+            history_out = history or []
+        return response, history_out
+
+    # ── Single-phase (default) ───────────────────────────────────────────
     # Decide whether to use tool-aware generation
     if resolved_tools and resolved_handlers:
         response, history_out = routed_model.generate_with_tools(
@@ -216,13 +445,22 @@ def llm_call(
             tools=resolved_tools,
             handlers=resolved_handlers,
             temperature=temperature,
+            text_tool_calls=routing_fb,
+            stop_after_tool_call=stop_after_tool_call,
         )
     else:
-        # Build full prompt with system context if provided
-        full_prompt = prompt
-        if system:
-            full_prompt = f"{system}\n\n{prompt}"
-        response = routed_model.generate(full_prompt)
+        if preserve_system and system:
+            # Keep the system prompt in a real system message rather than
+            # inlining it into the user turn.  Used by the orchestrator
+            # path, whose prompts are structured-extraction tasks where the
+            # system role ("Respond with JSON only") is load-bearing.
+            response = routed_model.generate(prompt, system=system)
+        else:
+            # Build full prompt with system context if provided
+            full_prompt = prompt
+            if system:
+                full_prompt = f"{system}\n\n{prompt}"
+            response = routed_model.generate(full_prompt)
         history_out = history or []
 
     return response, history_out

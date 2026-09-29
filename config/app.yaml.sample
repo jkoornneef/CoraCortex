@@ -241,6 +241,10 @@ microsoft_graph:
     ingestion_enabled: false          # true = use as RAG ingestion source
     folder: "inbox"
     max_results: 25
+    # The ONLY new-mail latency knob for Outlook: Graph has no push /
+    # webhook equivalent to Gmail's `gmail.push` block (it would require
+    # a public HTTPS endpoint), so worst-case chat latency = this value.
+    # A no-change delta round is one cheap GET, so 1 is fine. See docs/SYNC-PUSH.md
     sync_interval_minutes: 5
   # Outlook Calendar — bidirectional sync with local CalendarStore
   calendar:

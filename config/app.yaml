@@ -4,6 +4,7 @@ app:
   name: "Personal Knowledge Assistant"
   version: "0.1.0"
   logging_level: "INFO"  # DEBUG | INFO | WARNING | ERROR | CRITICAL
+  log_file: "data/cora.log"  # rotating file log (10 MB x5); "" = console only
 
 storage:
   vector_db_path: "./data/chroma.db"
@@ -54,6 +55,20 @@ providers:
   #   api_key_env: "MIMO_API_KEY"
   #   default_model: "mimo-7b"
 
+# ── Skill Documents (progressive disclosure) ───────────────────────────────
+# Instruction documents loaded on demand in a second LLM phase. Each skill
+# lives at <root>/<name>/SKILL.md with YAML frontmatter (name, description).
+# Distinct from the `skills:` block further down, which configures web search.
+#
+# At startup each model's tool-calling style is probed once (native vs. text
+# JSON envelope) and cached in data/model_profiles.json. Set
+# CORA_SKIP_ROUTING_PROBE=1 to skip that probe and assume native tools.
+skill_docs:
+  enabled: true
+  roots:
+    - "./skills"          # add "./config/skills" here if preferred
+  session_ttl: 3          # turns a loaded skill stays active before re-routing
+
 models:
   analysis:
     provider: "ollama"
@@ -64,16 +79,32 @@ models:
       enabled: true
       disallowed: ["file_write", "clipboard"]
 
+  # Answer synthesis.  `allowed` is a strict allow-list: the model is offered
+  # ONLY the tools named here (minus anything in `disallowed`).  This is what
+  # lets the model do exact arithmetic (scaling a recipe, totalling a trip)
+  # and exact unit conversion (450F to C, kg to lb) instead of guessing.
+  # Omit `allowed` to opt out entirely — the synthesis model then gets no
+  # tools at all.
+  # While neural-chat is fast, it does not have native tool support and therefore
+  # cannot be assisted by calculate and convert tools. Switching to qwen3.5
+  # View the model profiles in data/model_profiles.json to confirm capabilities.
+  #
+  #   allowed:      allow-list (None/absent = no allow-list, deny-list only)
+  #   disallowed:   deny-list; if a name is in BOTH, it is EXCLUDED
+  #                 ("disallowed wins")
+  #   enabled:      false disables tools for this route entirely
   synthesis:
     provider: "ollama"
-    model: "neural-chat"
+    model: "qwen3.5:latest"
     tier: "standard"
     tools:
-      enabled: false
+      enabled: true
+      allowed: ["calculate", "convert_units"]
 
-  # Tool-aware synthesis — used when the LLM needs to call skill tools
-  # during response generation (intent=action or both).  Defaults to the
-  # analysis model if not configured.
+  # Tool-aware synthesis for SKILL plugins (calendar_ops, email_ops, ...).
+  # Those schemas are passed explicitly by the action pipeline, so this route
+  # deliberately has no `allowed` list — the allow-list only constrains the
+  # plain RAG-answer path above.
   tools:
     provider: "ollama"
     model: "mistral"

@@ -1,4 +1,4 @@
-"""Tests for agent tools — all 16 tools in the registry.
+"""Tests for agent tools — all 18 tools in the registry.
 
 Covers:
 - Tool registration and schema completeness
@@ -49,8 +49,8 @@ from src.llm.agent_tools import (
 # ---------------------------------------------------------------------------
 
 class TestToolRegistry:
-    def test_all_16_tools_registered(self):
-        assert len(_REGISTRY) == 16
+    def test_all_19_tools_registered(self):
+        assert len(_REGISTRY) == 19
 
     def test_expected_tool_names(self):
         expected = {
@@ -58,7 +58,8 @@ class TestToolRegistry:
             "get_file_info", "run_command", "run_python", "query_rag",
             "copy_file", "delete_file", "create_directory",
             "delete_directory", "get_system_info", "clipboard",
-            "screenshot", "ocr_image",
+            "screenshot", "ocr_image", "load_skill", "calculate",
+            "convert_units",
         }
         assert set(_REGISTRY.keys()) == expected
 
@@ -524,12 +525,12 @@ class TestResolveAgentTools:
         assert len(schemas) == 1
         assert schemas[0]["function"]["name"] == "read_file"
 
-    def test_all_16_resolve(self):
+    def test_all_19_resolve(self):
         """Every registered tool can be resolved by name."""
         all_names = list(_REGISTRY.keys())
         schemas, handlers = resolve_agent_tools(all_names)
-        assert len(schemas) == 16
-        assert len(handlers) == 16
+        assert len(schemas) == 19
+        assert len(handlers) == 19
 
 
 # ---------------------------------------------------------------------------

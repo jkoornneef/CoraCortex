@@ -123,6 +123,50 @@ def load_attachments(paths: list[str | Path], ignore_missing: bool = True) -> li
 
     return attachments
 
+# --- Text tool-call support (fallback for models without native tools) ---
+
+def _parse_text_tool_call(content):
+    """Parse a strict JSON tool envelope emitted as plain text.
+
+    Some local models ignore the ``tools`` parameter and reply with a JSON
+    object in ordinary content::
+
+        {"tool_name": "load_skill", "arguments": {"name": "calculator"}}
+
+    The *entire* content must parse to a dict whose keys are exactly
+    ``tool_name`` and ``arguments``.  Partial JSON, extra keys, a non-dict
+    payload, or a bare name are all rejected, so ordinary prose (and the
+    ``format-response`` acknowledgement contract) is never mistaken for a
+    tool call.
+
+    Returns ``(name, arguments)`` or ``None``.
+    """
+    if not content:
+        return None
+    try:
+        call = json.loads(content)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(call, dict) or set(call) != {"tool_name", "arguments"}:
+        return None
+    name, arguments = call["tool_name"], call["arguments"]
+    if not isinstance(name, str) or not isinstance(arguments, dict):
+        return None
+    return name, arguments
+
+
+def _dispatch_tool(name, arguments, handlers):
+    """Look up a handler, call it, and return the JSON-serialised result."""
+    handler = handlers.get(name)
+    if handler is None:
+        return json.dumps({"error": f"No handler registered for tool '{name}'"})
+    try:
+        result = handler(arguments)
+        return json.dumps(result) if not isinstance(result, str) else result
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"error": str(exc)})
+
+
 # --- Core Agent Class ---
 
 class ChatAgent:
@@ -176,7 +220,9 @@ class ChatAgent:
         attachments: list | None = None,
         tools: list | None = None,
         handlers: dict[str, Callable] | None = None,
-        temperature: float = 0.2
+        temperature: float = 0.2,
+        text_tool_calls: bool = False,
+        stop_after_tool_call: bool = False
     ) -> tuple[str, list]:
         
         messages = self._build_payload(prompt, system, history, attachments)
@@ -215,6 +261,30 @@ class ChatAgent:
             messages.append(msg.model_dump(exclude_unset=True))
 
             if not msg.tool_calls:
+                # No native tool call.  When text_tool_calls is enabled,
+                # accept a strict JSON envelope emitted as plain text.
+                if text_tool_calls:
+                    text_call = _parse_text_tool_call(msg.content)
+                    if text_call is not None:
+                        if not handlers:
+                            raise RuntimeError(
+                                "Model requested a text tool call but no handlers provided."
+                            )
+                        fn_name, fn_args = text_call
+                        result = _dispatch_tool(fn_name, fn_args, handlers)
+                        if stop_after_tool_call:
+                            return "", messages
+                        # Feed the result back as a user-role message: a
+                        # synthetic 'tool' message has no matching
+                        # tool_call_id and is rejected by strict endpoints.
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                f"Tool result for {fn_name}: {result}\n"
+                                "Continue the task using this result."
+                            ),
+                        })
+                        continue
                 return msg.content or "", messages
 
             if not handlers:
@@ -222,8 +292,11 @@ class ChatAgent:
 
             for tool in msg.tool_calls:
                 func_name = tool.function.name
-                args = json.loads(tool.function.arguments)
-                
+                try:
+                    args = json.loads(tool.function.arguments)
+                except (json.JSONDecodeError, TypeError):
+                    args = {}
+
                 try:
                     handler = handlers.get(func_name)
                     result = handler(args) if handler else f"Error: Tool {func_name} not found"
@@ -236,6 +309,9 @@ class ChatAgent:
                     "tool_call_id": tool.id,
                     "content": output
                 })
+
+            if stop_after_tool_call:
+                return "", messages
 
         raise RuntimeError("Maximum tool iterations reached.")
 

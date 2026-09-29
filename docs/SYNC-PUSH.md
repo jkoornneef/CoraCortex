@@ -65,6 +65,15 @@ whitelist/assistant-trigger rules as the other providers.
 Runs at startup and every `mail.sync_interval_minutes`
 (`outlook_mail_sync` job).
 
+> **Latency — this interval is the *only* knob for Outlook.** Graph has
+> no push counterpart to Gmail's Pub/Sub watch (see "Deliberately out of
+> scope" below), so worst-case new-mail / chat-reply latency *equals*
+> `mail.sync_interval_minutes`: a message that lands just after a cycle
+> waits the whole interval. Lowering it toward 1 is cheap — a delta round
+> with no changes is a single small GET, against Outlook's ~60
+> requests/min/app/mailbox budget. Sub-minute values aren't supported
+> (`mail_sync_interval_minutes` is minutes-granular).
+
 > Deletions only affect *future* discovery — already-ingested RAG
 > documents are not removed when the source message is deleted (same
 > behavior as the IMAP `.eml` cache).
@@ -189,16 +198,30 @@ keeps running so a config fix takes effect without restart.
 | `gmail.push.project_id` / `topic` / `subscription` | — | Pub/Sub resources (subscription empty → `<topic>-sub`) |
 | `gmail.push.auth_mode` | oauth | `oauth` (needs `pubsub` scope + re-auth) or `service_account` |
 | `gmail.push.poll_interval` | 10 | seconds between Pub/Sub pulls |
-| `mail.sync_interval_minutes` | 5 | Outlook delta catch-up job |
+| `mail.sync_interval_minutes` | 5 | Outlook delta catch-up job **and chat-latency knob** (no push exists for Graph mail) |
 | `calendar.*` / `tasks.sync_interval_minutes` | 15 | unchanged; first cycle now runs at startup |
 
 ---
 
 ## Deliberately out of scope (POC)
 
-- **Microsoft Graph webhooks** — require a public HTTPS endpoint +
-  validation handshake + subscription renewal; do together with the
-  TLS/login backlog. Until then, delta polling covers restart catch-up.
+- **Microsoft Graph webhooks** — there is no Gmail-equivalent for
+  Outlook mail, and the reason is structural, not an oversight. Google's
+  `users.watch()` *also* demands an HTTPS endpoint, but Google will
+  publish to a Cloud Pub/Sub topic that the client then *pulls* — so no
+  inbound port is needed. Graph has no such relay: change notifications
+  (`POST /subscriptions`, `changeType: created` on `/me/messages`)
+  require a **public HTTPS `notificationUrl`** that Microsoft can
+  reach, and you must echo back the `validationToken` sent moments
+  after subscribing. This app is loopback-only (`127.0.0.1:8765` /
+  `:7860`), so it would first need a tunnel (ngrok/Cloudflare) or a
+  real host. Beyond that, `/me/messages` subscriptions **expire** (max
+  ≈ 4230 min ≈ 3 days) and need a renewal job, and each notification
+  carries only a resource id + `changeType` — the body must still be
+  fetched, so webhooks would cut *latency* but not *request volume*.
+  Bundle with the TLS/login backlog. Until then, delta polling
+  (`mail.sync_interval_minutes`) covers both new mail and restart
+  catch-up.
 - **Google Calendar/Drive push** (`events.watch`/`changes.watch`) —
   also webhook-only; polling stays.
 - Deleting already-ingested documents when their source mail/files are

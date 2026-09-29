@@ -152,6 +152,30 @@ pytest --cov=cora --cov-report=html
 pytest -m integration
 ```
 
+### Known-skipped tests
+
+`test_microsoft_tasks_sync.py` and `test_scope_and_routing.py` are **skipped
+during a broad run**. They leak module-level state into each other, so which
+assertions fail depends only on collection order — the same two files give
+`62 passed` in one order and `1 failed, 61 passed` in the other. A full run is
+therefore `1660 passed, 62 skipped, 0 failures`.
+
+Run them on their own (note the order — this one first):
+```
+pytest tests/test_microsoft_tasks_sync.py tests/test_scope_and_routing.py
+```
+Or force them into a full run:
+```
+CORA_RUN_POLLUTED=1 pytest tests          # PowerShell: $env:CORA_RUN_POLLUTED="1"
+```
+
+The real fix is a reset fixture for the shared store; it is not written yet.
+
+> If `OLLAMA_MODEL` is set in your environment,
+> `test_provider_config.py::test_builtin_provider_still_works` will fail.
+> Clear it first: `Remove-Item Env:\OLLAMA_MODEL` (PowerShell) or
+> `unset OLLAMA_MODEL` (bash).
+
 ##Questions?
 * Plugin help? → Check Plugin Development Guide or open a Discussion
 * Architecture unclear? → Read Design Doc or ask in an Issue

@@ -194,6 +194,30 @@ class WebSearchConfig:
             self.failover_order = []
 
 @dataclass
+class SkillDocsConfig:
+    """Configuration for progressive-disclosure skill documents.
+
+    Roots are scanned in order and the first root wins on a duplicate name.
+    Defaults to CoraCortex's own ``./skills`` directory — these are skills for
+    *this* agent, not for a host tool like Copilot or Claude Code.  Add
+    ``./config/skills`` here if you prefer to keep them beside the config.
+
+    This is **not** the top-level ``skills:`` block (which configures web
+    search) — it configures ``SKILL.md`` instruction documents.
+    """
+    enabled: bool = True
+    roots: tuple[str, ...] = ("./skills",)
+    # Turns a loaded skill stays active before the routing phase re-runs.
+    session_ttl: int = 3
+
+    def __post_init__(self):
+        if isinstance(self.roots, list):
+            self.roots = tuple(self.roots)
+        if not self.roots:
+            self.roots = ("./skills",)
+
+
+@dataclass
 class SearchConfig:
     """Configuration for RAG vector search."""
     top_k: int = 10
@@ -449,6 +473,8 @@ class AppConfig:
     locale: LocaleConfig = None
     model_routes: dict[str, ModelRoute] = None
     web_search: WebSearchConfig = None
+    # Progressive-disclosure SKILL.md documents (distinct from web_search)
+    skill_docs: SkillDocsConfig = None
     search: SearchConfig = None
     web_server: WebServerConfig = None
     data_retention: DataRetentionConfig = None
@@ -480,6 +506,8 @@ class AppConfig:
             }
         if self.web_search is None:
             self.web_search = WebSearchConfig()
+        if self.skill_docs is None:
+            self.skill_docs = SkillDocsConfig()
         if self.search is None:
             self.search = SearchConfig()
         if self.web_server is None:
@@ -541,11 +569,15 @@ class AppConfig:
             data = yaml.safe_load(f)
         
         app_data = data.get("app", {})
-        storage = data.get("storage", {})
+        storage = data.get("storage") or {}
         locale_data = data.get("locale", {})
-        models = data.get("models", {})
+        # `models:` with no body parses to None, so `or {}` is required here.
+        models = data.get("models") or {}
         skills_data = data.get("skills", {})
         web_search_data = skills_data.get("web_search", {})
+        # Skill documents are configured under their own top-level key —
+        # NOT under skills:, which belongs to web search.
+        skill_docs_data = data.get("skill_docs", {}) or {}
         web_server_data = data.get("web_server", {})
         retention_data = data.get("data_retention", {})
         plugins_data = data.get("plugins", {})
@@ -598,9 +630,12 @@ class AppConfig:
                 vision_val = bool(vision_val)
             tools_data = values.get("tools")
             tools_enabled = None
+            tools_allowed: tuple[str, ...] | None = None
             tools_disallowed: tuple[str, ...] = ()
             if isinstance(tools_data, dict):
                 tools_enabled = bool(tools_data.get("enabled", True))
+                allowed = tools_data.get("allowed")
+                tools_allowed = tuple(allowed) if allowed else None
                 disallowed = tools_data.get("disallowed", [])
                 tools_disallowed = tuple(disallowed) if disallowed else ()
             elif tools_data is not None:
@@ -617,6 +652,7 @@ class AppConfig:
                 tier=ProcessingTier(tier),
                 vision=vision_val,
                 tools_enabled=tools_enabled,
+                tools_allowed=tools_allowed,
                 tools_disallowed=tools_disallowed,
                 audio=audio_val,
                 tts=tts_val,
@@ -660,6 +696,11 @@ class AppConfig:
                 max_results=web_search_data.get("max_results", 5),
                 timeout=web_search_data.get("timeout", 10),
                 aggressive=web_search_data.get("aggressive", False),
+            ),
+            skill_docs=SkillDocsConfig(
+                enabled=bool(skill_docs_data.get("enabled", True)),
+                roots=tuple(skill_docs_data.get("roots", ["./skills"])),
+                session_ttl=int(skill_docs_data.get("session_ttl", 3)),
             ),
             search=SearchConfig(
                 top_k=data.get("search", {}).get("top_k", 10),

@@ -37,9 +37,35 @@ class ModelRoute:
     # Capability overrides from YAML (None = not specified, True/False = override)
     vision: bool | None = None
     tools_enabled: bool | None = None
+    # Explicit allow-list from YAML.  None = every tool is allowed
+    # (subject to tools_enabled and tools_disallowed).
+    tools_allowed: tuple[str, ...] | None = None
     tools_disallowed: tuple[str, ...] = field(default_factory=tuple)
     audio: bool | None = None
     tts: bool | None = None
+
+    def effective_tools(self) -> tuple[str, ...] | None:
+        """Resolve the allow-list against the deny-list.
+
+        Semantics — **disallowed wins**, matching the existing
+        "disabled wins" rule used for the boolean capability overrides:
+
+        * ``tools_enabled is False``  -> the caller must treat tools as
+          unavailable entirely (enforced by the capability resolver).
+        * ``tools_allowed is None``   -> no allow-list; only the deny-list
+          applies.
+        * both set                   -> the allow-list is narrowed by the
+          deny-list, so a name present in *both* is **excluded**.
+
+        Returns the allow-list to intersect with (None means "no
+        allow-list"); the caller resolves it through the registry.
+        """
+        if self.tools_allowed is None:
+            return None
+        if not self.tools_disallowed:
+            return self.tools_allowed
+        blocked = set(self.tools_disallowed)
+        return tuple(name for name in self.tools_allowed if name not in blocked)
 
 
 @dataclass(frozen=True)
@@ -54,6 +80,9 @@ class ModelCapabilities:
     model: str
     vision: bool = False
     tools: bool = False
+    # Allow-list already narrowed by the deny-list (see
+    # ModelRoute.effective_tools).  None = no allow-list.
+    tools_allowed: tuple[str, ...] | None = None
     tools_disallowed: tuple[str, ...] = field(default_factory=tuple)
     audio: bool = False
     tts: bool = False
@@ -91,6 +120,11 @@ class LLMPermissionRequest:
     disallowed: list[str] | None = None  # caller-level restrictions (e.g. from plugin config)
     audio: bool = False
     tts: bool = False
+    # Per-conversation active-skill state.  When supplied, a skill that is
+    # already loaded skips the routing phase.  ``None`` always routes.
+    # The two-phase skill flow itself is triggered by requesting the
+    # ``load_skill`` tool in ``requested_tools`` — no separate flag.
+    skill_session: Any = None
 
 
 @dataclass(frozen=True)

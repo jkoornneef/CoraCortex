@@ -57,12 +57,19 @@ class RoutedModel:
         tools: list | None = None,
         handlers: dict[str, Callable] | None = None,
         temperature: float = 0.2,
+        text_tool_calls: bool = False,
+        stop_after_tool_call: bool = False,
     ) -> tuple[str, list]:
         """Tool-aware generation that delegates to ChatAgent.run().
 
         Unlike :meth:`generate`, this method passes ``tools`` and
         ``handlers`` through to the LLM so it can issue function calls
         during response generation.
+
+        ``text_tool_calls`` enables parsing a strict JSON tool envelope
+        from plain text (for models without native tool calling), and
+        ``stop_after_tool_call`` returns immediately after the first tool
+        call — both default to off, so existing callers are unaffected.
 
         Returns
         -------
@@ -89,6 +96,8 @@ class RoutedModel:
                     tools=tools,
                     handlers=handlers,
                     temperature=temperature,
+                    text_tool_calls=text_tool_calls,
+                    stop_after_tool_call=stop_after_tool_call,
                 )
             finally:
                 lock.release(task_id=f"model:{self.provider}/{self.model}")
@@ -105,6 +114,8 @@ class RoutedModel:
                 tools=tools,
                 handlers=handlers,
                 temperature=temperature,
+                text_tool_calls=text_tool_calls,
+                stop_after_tool_call=stop_after_tool_call,
             )
 
 class ModelRouter:
@@ -216,6 +227,8 @@ class _FactoryRoutedModel(RoutedModel):
         tools: list | None = None,
         handlers: dict[str, Callable] | None = None,
         temperature: float = 0.2,
+        text_tool_calls: bool = False,
+        stop_after_tool_call: bool = False,
     ) -> tuple[str, list]:
         # Delegate to the factory model which should support tools
         return self._factory(self.provider, self.model).generate_with_tools(
@@ -225,5 +238,7 @@ class _FactoryRoutedModel(RoutedModel):
             tools=tools,
             handlers=handlers,
             temperature=temperature,
+            text_tool_calls=text_tool_calls,
+            stop_after_tool_call=stop_after_tool_call,
         )
     

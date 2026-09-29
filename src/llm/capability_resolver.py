@@ -22,6 +22,11 @@ import httpx
 
 from src.config import LLMProviderConfig
 from src.llm.modality import ModelCapabilities, ModelRoute
+from src.llm.model_profiles import (
+    ModelProfile,
+    ModelProfileStore,
+    detect_profile,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -96,18 +101,34 @@ class CapabilityResolver:
         caps = resolver.get("analysis")      # ModelCapabilities
     """
 
-    def __init__(self, providers: dict[str, LLMProviderConfig] | None = None):
+    def __init__(
+        self,
+        providers: dict[str, LLMProviderConfig] | None = None,
+        profile_store: ModelProfileStore | None = None,
+    ):
         self._providers = providers or {}
         # Cache: route_name → ModelCapabilities
         self._cache: dict[str, ModelCapabilities] = {}
         # Raw reported capabilities: (provider, model) → dict
         self._reported: dict[tuple[str, str], dict[str, bool]] = {}
+        # Routing profiles (native vs. text-envelope tool calls).
+        # A non-persistent store is used by default so existing callers and
+        # tests keep working without touching the filesystem.
+        self._profiles = profile_store or ModelProfileStore(persistent=False)
+        self._profiles.load()
+        # route_name → (routing_fallback, execution_fallback)
+        self._routing: dict[str, tuple[bool, bool]] = {}
 
     # -- Public API --------------------------------------------------------
 
     def resolve_all(self, model_routes: dict[str, ModelRoute]) -> None:
         """Query each unique provider/model pair and resolve capabilities
         for every route.
+
+        ``/api/show`` is queried on **every** call (it is cheap), and its
+        result is merged into the cached routing profile — the file is
+        rewritten when the reported capabilities drift.  The expensive
+        inference probe runs only for models with no stored profile.
 
         Call this once at startup.
         """
@@ -117,6 +138,7 @@ class CapabilityResolver:
                 self._reported[key] = self._fetch_reported(route)
             reported = self._reported[key]
             self._cache[route_name] = self._intersect(route, reported)
+            self._resolve_profile(route_name, route, reported)
             logger.info(
                 "Resolved capabilities for %s (%s/%s): vision=%s tools=%s audio=%s tts=%s",
                 route_name,
@@ -128,6 +150,9 @@ class CapabilityResolver:
                 self._cache[route_name].tts,
             )
 
+        # One write for the whole pass, and only if something changed.
+        self._profiles.save()
+
     def get(self, route_name: str) -> ModelCapabilities | None:
         """Return cached capabilities for a route, or None if not resolved."""
         return self._cache.get(route_name)
@@ -136,7 +161,65 @@ class CapabilityResolver:
         """Return all resolved capabilities."""
         return dict(self._cache)
 
+    def get_routing_flags(self, route_name: str) -> tuple[bool, bool]:
+        """Return ``(text_routing_fallback, text_execution_fallback)`` for a
+        route.  Defaults to ``(False, False)`` (native) when unprobed."""
+        return self._routing.get(route_name, (False, False))
+
     # -- Internals ---------------------------------------------------------
+
+    def _resolve_profile(
+        self,
+        route_name: str,
+        route: ModelRoute,
+        reported: dict[str, bool],
+    ) -> None:
+        """Resolve the routing profile for one route.
+
+        Uses the cached profile when present (refreshing only the
+        ``/api/show`` data); otherwise runs the inference probe and records
+        the result for persistence.
+        """
+        profile = self._profiles.get(f"{route.provider}/{route.model}")
+
+        if profile is None:
+            provider_cfg = self._providers.get(route.provider)
+            base_url = (provider_cfg.base_url if provider_cfg else "") or ""
+            api_key = provider_cfg.resolve_api_key() if provider_cfg else ""
+            profile = detect_profile(
+                route.provider, route.model, base_url, api_key
+            )
+            if profile is None:
+                # Probe failed — default to native and move on.  Startup must
+                # never abort because a model could not be probed.
+                self._routing[route_name] = (False, False)
+                return
+            self._profiles.set(profile)
+            logger.info(
+                "[model_profiles] Probed %s/%s: routing_fallback=%s execution_fallback=%s",
+                route.provider, route.model,
+                profile.text_routing_fallback, profile.text_execution_fallback,
+            )
+        else:
+            # Refresh the cheap /api/show data; rewrite only on drift.
+            if profile.reported_capabilities != reported:
+                self._profiles.set(ModelProfile(
+                    provider=profile.provider,
+                    model=profile.model,
+                    text_routing_fallback=profile.text_routing_fallback,
+                    text_execution_fallback=profile.text_execution_fallback,
+                    reported_capabilities=dict(reported),
+                    probed_at=profile.probed_at,
+                ))
+                logger.info(
+                    "[model_profiles] Updated reported capabilities for %s",
+                    profile.key,
+                )
+
+        self._routing[route_name] = (
+            profile.text_routing_fallback,
+            profile.text_execution_fallback,
+        )
 
     def _fetch_reported(self, route: ModelRoute) -> dict[str, bool]:
         """Query the provider's API for reported capabilities.
@@ -194,6 +277,7 @@ class CapabilityResolver:
             model=route.model,
             vision=vision,
             tools=tools,
+            tools_allowed=route.effective_tools(),
             tools_disallowed=route.tools_disallowed,
             audio=audio,
             tts=tts,

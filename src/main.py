@@ -263,9 +263,36 @@ class PersonalAssistant:
         self.model_router.set_resource_lock(self.llm_lock)
 
         # Resolve model capabilities on startup (queries /api/show, caches results)
-        self.capability_resolver = CapabilityResolver(config.providers)
+        # Also probes each unique model's tool-calling style (native vs. text
+        # JSON envelope) once, persisting to data/model_profiles.json.
+        from src.llm.model_profiles import ModelProfileStore
+        self.capability_resolver = CapabilityResolver(
+            config.providers,
+            profile_store=ModelProfileStore(Path("./data/model_profiles.json")),
+        )
         self.capability_resolver.resolve_all(config.model_routes)
         self.model_router.set_capability_resolver(self.capability_resolver)
+
+        # Discover SKILL.md skill documents (progressive disclosure).
+        # Distinct from the SkillPlugin objects registered further below.
+        from src.llm.agent_tools import set_skill_library
+        from src.skills.library import SkillLibrary
+        self.skill_library = None
+        if config.skill_docs.enabled:
+            self.skill_library = SkillLibrary.discover(
+                [Path(r) for r in config.skill_docs.roots]
+            )
+            if len(self.skill_library):
+                set_skill_library(self.skill_library)
+                logger.info(
+                    "Loaded %d skill document(s): %s",
+                    len(self.skill_library),
+                    ", ".join(self.skill_library.names),
+                )
+            else:
+                logger.info(
+                    "No skill documents found under %s", list(config.skill_docs.roots)
+                )
 
         self.doc_processor = GenericDocumentProcessor(config)
         
@@ -1730,31 +1757,52 @@ class PersonalAssistant:
     def _orchestrator_llm_call(self, prompt: str, system: str = "", *, allow_shutdown: bool = False) -> str:
         """LLM call helper for orchestrators.
 
-        Uses the analysis route (fast/cheap) for extraction and follow-up
-        generation.  Orchestrators call this instead of touching the model
-        router directly.  ``allow_shutdown=True`` lets the final memory
-        review at shutdown make its call even after the flag is raised.
+        Delegates to the canonical :func:`llm_call` entry point so the
+        orchestrator path gets the same capability checks, logging, and
+        retry behaviour as every other call site.
+
+        Tools are deliberately left OFF.  Orchestrator prompts are
+        code-authored structured-extraction tasks ("Respond with JSON
+        only"), not conversational turns, so they must never be offered
+        the agent toolset — and because two-phase skill routing is
+        triggered purely by ``load_skill`` being present in the resolved
+        tool set, an empty tool set makes that flow provably inert here
+        rather than merely unlikely.  Passing ``requested_tools=[]`` is
+        what guarantees that; do not "improve" this by adding tools.
+
+        ``allow_shutdown=True`` lets the final memory review at shutdown
+        make its call even after the flag is raised.
         """
         if is_shutdown_requested() and not allow_shutdown:
             # Abort multi-step orchestrator workflows at their next LLM
             # boundary instead of starting another model call.
             raise RuntimeError("Shutdown requested — aborting orchestrator LLM call")
-        from src.llm.modality import (
-            ExecutionPlan,
-            InputModality,
-            InteractionMode,
-            ProcessingTier,
-        )
 
-        route = self.model_router.get_analysis_route()
-        plan = ExecutionPlan(
-            interaction_mode=InteractionMode.CHAT,
-            input_modality=InputModality.TEXT,
-            processing_tier=ProcessingTier.FAST,
-            model_route=route,
+        from src.llm.llm_call import llm_call
+        from src.llm.modality import LLMPermissionRequest
+
+        request = LLMPermissionRequest(
+            model_category="analysis",
+            # No agent tools.  ``llm_call`` treats an empty list and None
+            # identically (falsy -> the resolution branch is skipped), so
+            # ``resolved_tools`` stays None and ``_pick_load_skill``
+            # cannot find a trigger.  That is what makes the two-phase
+            # flow inert on this path.
+            requested_tools=[],
+            skill_session=None,
         )
-        llm = self.model_router.get_model_for_plan(plan)
-        return llm.generate(prompt, system=system) if system else llm.generate(prompt)
+        response, _history = llm_call(
+            request,
+            prompt=prompt,
+            system=system or None,
+            model_router=self.model_router,
+            capability_resolver=self.capability_resolver,
+            # Orchestrator prompts are structured-extraction tasks, so the
+            # system text ("Respond with JSON only") must stay a real
+            # system message rather than being inlined into the user turn.
+            preserve_system=True,
+        )
+        return response
 
     def run_orchestrator_checkins(self) -> str:
         """Check for due orchestrator check-ins and fire them.

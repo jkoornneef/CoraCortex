@@ -22,6 +22,7 @@ from __future__ import annotations
 import logging
 import os
 import platform
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -265,18 +266,42 @@ def _handle_run_command(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _handle_run_python(args: dict[str, Any]) -> dict[str, Any]:
-    """Execute a Python code snippet in a subprocess and return output."""
+    """Execute a validated, arithmetic-only Python snippet in a subprocess.
+
+    The snippet is checked by :func:`src.llm.safe_eval.validate_snippet`
+    before anything is executed.  Only arithmetic, approved ``math`` /
+    ``statistics`` calls, and plain control flow are permitted — imports of
+    anything else, attribute access outside the approved modules, file
+    access, ``eval``/``exec``, classes, and lambdas are rejected.
+
+    This gate exists because the LLM may be acting on instructions found in
+    ingested content (email, web pages, PDFs), so its output is untrusted.
+    It is defence in depth, not a full sandbox: the child process still runs
+    with the user's permissions, so keep the timeout short.
+    """
     import subprocess
     import tempfile
+
+    from src.llm.safe_eval import ExpressionError, validate_snippet
 
     code = args.get("code", "")
     if not code:
         return {"error": "code is required"}
 
+    # Validate BEFORE writing or executing anything.
+    try:
+        validate_snippet(code)
+    except ExpressionError as exc:
+        logger.warning(
+            "[agent_tools] Rejected Python snippet: %s", exc
+        )
+        return {"error": str(exc), "rejected": True}
+
     timeout = min(args.get("timeout", 30), 120)
 
-    logger.info("[agent_tools] Running Python snippet (%d chars)", len(code))
+    logger.info("[agent_tools] Running validated Python snippet (%d chars)", len(code))
 
+    tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(
             mode="w", suffix=".py", delete=False, encoding="utf-8"
@@ -289,6 +314,10 @@ def _handle_run_python(args: dict[str, Any]) -> dict[str, Any]:
             capture_output=True,
             text=True,
             timeout=timeout,
+            # Do not inherit the environment; a validated snippet needs none
+            # of it, and an empty env shrinks the blast radius further.
+            env={"PATH": os.environ.get("PATH", ""),
+                 "PYTHONIOENCODING": "utf-8"},
         )
         stdout = result.stdout[:_MAX_CMD_OUTPUT]
         stderr = result.stderr[:_MAX_CMD_OUTPUT]
@@ -303,10 +332,115 @@ def _handle_run_python(args: dict[str, Any]) -> dict[str, Any]:
     except Exception as exc:
         return {"error": f"Failed to run Python: {exc}"}
     finally:
-        try:
-            os.unlink(tmp_path)
-        except Exception:
-            pass
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Calculation
+# ---------------------------------------------------------------------------
+
+def _handle_calculate(args: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate an arithmetic expression string.
+
+    Backs the ``calculator`` skill document.  Supports normal operator
+    precedence (BEDMAS), ``**`` for powers, the ``math`` functions and the
+    constants ``pi``/``e``/``tau``.
+
+    Only the ``expression`` form is supported — the older
+    ``operation``/``left``/``right`` form is still accepted for backwards
+    compatibility with the original skill wording.
+    """
+    from src.llm.safe_eval import ExpressionError, evaluate_expression
+
+    expression = args.get("expression")
+    if not expression:
+        # Legacy contract: a single named operation on two numbers.
+        operation = args.get("operation")
+        left, right = args.get("left"), args.get("right")
+        if operation is None or left is None or right is None:
+            return {"error": "expression is required"}
+        symbols = {
+            "add": "+", "subtract": "-", "multiply": "*", "divide": "/",
+        }
+        if operation not in symbols:
+            return {"error": f"unknown operation {operation!r}"}
+        expression = f"({left}) {symbols[operation]} ({right})"
+
+    try:
+        result = evaluate_expression(expression)
+    except ExpressionError as exc:
+        return {"error": str(exc)}
+
+    # Return an int when the value is exactly integral, so 17*6 reads as 102
+    # rather than 102.0.
+    if isinstance(result, float) and result.is_integer() and abs(result) < 1e15:
+        result = int(result)
+    return {"result": result, "expression": expression}
+
+
+# ---------------------------------------------------------------------------
+# Unit conversion
+# ---------------------------------------------------------------------------
+
+def _handle_convert_units(args: dict[str, Any]) -> dict[str, Any]:
+    """Convert a measurement between units.
+
+    Backs unit questions the model would otherwise answer from memory —
+    oven temperatures, imperial/metric masses, distances, volumes.  Uses
+    pint's full registry rather than a lookup table, so offsets (degF) and
+    compound units (km/h) are correct.
+    """
+    from src.llm.units import ConversionError, convert
+
+    # Accept a couple of shapes the model plausibly produces.  The
+    # documented form is value/from_unit/to_unit; the single-string form
+    # ("450 degF to degC") is a common model habit and costs little to
+    # support, but only via an explicit regex — never a loose split.
+    value = args.get("value")
+    from_unit = args.get("from_unit")
+    to_unit = args.get("to_unit")
+
+    if value is None and isinstance(args.get("conversion"), str):
+        parsed = _parse_conversion_phrase(args["conversion"])
+        if parsed is None:
+            return {
+                "error": (
+                    "could not read that conversion — pass value, from_unit "
+                    "and to_unit, or a phrase like '450 degF to degC'"
+                )
+            }
+        value, from_unit, to_unit = parsed
+
+    try:
+        return convert(value, from_unit, to_unit)
+    except ConversionError as exc:
+        return {"error": str(exc)}
+
+
+_CONVERSION_PHRASE = re.compile(
+    r"^\s*(-?\d+(?:\.\d+)?)\s*"
+    r"([A-Za-zµ°%][A-Za-z0-9_µ%]*(?:/[A-Za-zµ°][A-Za-z0-9_µ°]*)*)"
+    r"\s+(?:to|in|->|→)\s+"
+    r"([A-Za-zµ°%][A-Za-z0-9_µ%]*(?:/[A-Za-zµ°][A-Za-z0-9_µ°]*)*)"
+    r"\s*$"
+)
+
+
+def _parse_conversion_phrase(phrase: str) -> tuple[float, str, str] | None:
+    """Parse '450 degF to degC' into (450, 'degF', 'degC').
+
+    Deliberately a strict regex rather than ``str.split``: splitting on
+    whitespace mangles 'km/h' and 'deg F' into the wrong number of parts.
+    """
+    match = _CONVERSION_PHRASE.match(phrase)
+    if not match:
+        return None
+    magnitude, src, dst = match.groups()
+    return float(magnitude), src, dst
 
 
 # ---------------------------------------------------------------------------
@@ -316,6 +450,8 @@ def _handle_run_python(args: dict[str, Any]) -> dict[str, Any]:
 # Late-bound RAG search instance (set via register_rag_search())
 _RAG_SEARCH = None
 _WIKI_STORE = None
+# Injected SkillLibrary for load_skill (see src.skills.library).
+_SKILL_LIBRARY = None
 
 
 def register_rag_search(rag_search, wiki_store=None) -> None:
@@ -323,6 +459,35 @@ def register_rag_search(rag_search, wiki_store=None) -> None:
     global _RAG_SEARCH, _WIKI_STORE
     _RAG_SEARCH = rag_search
     _WIKI_STORE = wiki_store
+
+
+def set_skill_library(library) -> None:
+    """Inject the SkillLibrary backing the ``load_skill`` tool.
+
+    Uses late binding (like :func:`register_rag_search`) so ``agent_tools``
+    does not import :mod:`src.skills` at module load, avoiding a cycle.
+    """
+    global _SKILL_LIBRARY
+    _SKILL_LIBRARY = library
+
+
+def get_skill_library():
+    """Return the injected SkillLibrary, or ``None`` if not initialised."""
+    return _SKILL_LIBRARY
+
+
+def _handle_load_skill(args: dict[str, Any]) -> dict[str, Any]:
+    """Load the full instructions for a listed skill by name."""
+    name = args.get("name")
+    if not isinstance(name, str) or not name:
+        return {"error": "name must be a non-empty string"}
+    if _SKILL_LIBRARY is None:
+        return {"error": "Skill library not initialised — load_skill unavailable"}
+    try:
+        doc = _SKILL_LIBRARY.get(name)
+    except KeyError as exc:
+        return {"error": str(exc)}
+    return {"name": doc.name, "instructions": doc.instructions}
 
 
 def _handle_query_rag(args: dict[str, Any]) -> dict[str, Any]:
@@ -728,13 +893,19 @@ _TOOL_DEFS: list[AgentTool] = [
     ),
     AgentTool(
         name="run_python",
-        description="Execute a Python code snippet and return output",
+        description=(
+            "Execute an arithmetic-only Python snippet and return its output. "
+            "Use for multi-step math that must be exact. Imports of os, sys, "
+            "subprocess, socket and similar are rejected, as are file access, "
+            "eval/exec, and class/lambda definitions. For a single calculation, "
+            "prefer calculate_tool."
+        ),
         parameters={
             "type": "object",
             "properties": {
                 "code": {
                     "type": "string",
-                    "description": "Python code to execute",
+                    "description": "Arithmetic Python code to execute",
                 },
                 "timeout": {
                     "type": "integer",
@@ -745,6 +916,67 @@ _TOOL_DEFS: list[AgentTool] = [
             "required": ["code"],
         },
         handler=_handle_run_python,
+    ),
+    AgentTool(
+        name="calculate",
+        description=(
+            "Evaluate a single arithmetic expression and return the exact "
+            "result. Use whenever a calculation must be correct. Supports "
+            "+ - * / // % ** with normal precedence, parentheses, math "
+            "functions such as sqrt/log/exp/sin/cos, and the constants pi, e, tau. "
+            "Example: expression '12 + 6 * 7' returns 54."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "expression": {
+                    "type": "string",
+                    "description": (
+                        "Arithmetic expression with no variables, e.g. "
+                        "'(3.14159 * 12) ** 2 * 10'"
+                    ),
+                },
+            },
+            "required": ["expression"],
+        },
+        handler=_handle_calculate,
+    ),
+    AgentTool(
+        name="convert_units",
+        description=(
+            "Convert a measurement from one unit to another, using a full "
+            "unit registry rather than guessing. Use this for ANY unit "
+            "conversion: temperature (degF/degC, including offset units), "
+            "weight (kg/lb/oz/g), length (cm/inch/ft/m/km/mile), volume "
+            "(liter/gallon/cup/mL), speed (km/h/mph), and compound units "
+            "like km/h. Never convert units from memory — call this. "
+            "Example: value 450, from_unit 'degF', to_unit 'degC' returns "
+            "232.22."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "value": {
+                    "type": "number",
+                    "description": "The magnitude to convert, e.g. 450",
+                },
+                "from_unit": {
+                    "type": "string",
+                    "description": (
+                        "Source unit, e.g. 'degF', 'kg', 'mile', 'liter', "
+                        "'km/h'. Use pint unit names."
+                    ),
+                },
+                "to_unit": {
+                    "type": "string",
+                    "description": (
+                        "Target unit, e.g. 'degC', 'lb', 'km', 'gallon'."
+                    ),
+                },
+            },
+            "required": ["value", "from_unit", "to_unit"],
+        },
+        handler=_handle_convert_units,
     ),
     # ── Information Tools ───────────────────────────────────────────
     AgentTool(
@@ -896,6 +1128,24 @@ _TOOL_DEFS: list[AgentTool] = [
         },
         handler=_handle_ocr_image,
     ),
+    AgentTool(
+        name="load_skill",
+        description=(
+            "Load the complete instructions for a listed skill by name. "
+            "Call this before performing a task that matches a skill."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "The skill name from the catalog",
+                },
+            },
+            "required": ["name"],
+        },
+        handler=_handle_load_skill,
+    ),
 ]
 
 # Fast lookup: name → AgentTool
@@ -967,6 +1217,7 @@ def resolve_agent_tools(
     requested_tools: list[str] | None,
     *,
     caps_tools: bool = True,
+    caps_allowed: tuple[str, ...] | None = None,
     caps_disallowed: tuple[str, ...] = (),
 ) -> tuple[list[dict[str, Any]], dict[str, Callable[[dict[str, Any]], dict[str, Any]]]]:
     """Resolve requested tool names into OpenAI schemas + handlers.
@@ -979,6 +1230,12 @@ def resolve_agent_tools(
     caps_tools:
         Whether the model supports tool-calling at all (from capabilities).
         If ``False``, returns empty regardless of request.
+    caps_allowed:
+        Allow-list from the model config.  When not ``None``, a requested
+        tool that is not in this list is dropped.  The caller is expected to
+        have already narrowed this against ``caps_disallowed`` (see
+        :meth:`~src.llm.modality.ModelRoute.effective_tools`); the deny-list
+        is still applied here as defence in depth.
     caps_disallowed:
         Tool names the model config explicitly forbids.
 
@@ -993,8 +1250,17 @@ def resolve_agent_tools(
     if not requested_tools or not caps_tools:
         return [], {}
 
-    # Apply model-level disallowed filter
+    # Apply model-level disallowed filter, then the allow-list.
     allowed = filter_disallowed(requested_tools, list(caps_disallowed))
+    if caps_allowed is not None:
+        allow_set = set(caps_allowed)
+        dropped = [name for name in allowed if name not in allow_set]
+        if dropped:
+            logger.debug(
+                "[agent_tools] Dropped tools not in the model allow-list: %s",
+                dropped,
+            )
+        allowed = [name for name in allowed if name in allow_set]
     if not allowed:
         return [], {}
 

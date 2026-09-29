@@ -50,6 +50,7 @@ class FakeModel:
     def generate_with_tools(
         self, prompt: str, *, system=None, history=None,
         tools=None, handlers=None, temperature=0.2,
+        text_tool_calls=False, stop_after_tool_call=False,
     ) -> tuple[str, list]:
         self.prompts.append(prompt)
         self.last_tools = tools
@@ -73,6 +74,7 @@ class FakeToolModel:
     def generate_with_tools(
         self, prompt: str, *, system=None, history=None,
         tools=None, handlers=None, temperature=0.2,
+        text_tool_calls=False, stop_after_tool_call=False,
     ) -> tuple[str, list]:
         self.prompts.append(prompt)
         self.last_tools = tools

@@ -201,7 +201,9 @@ class ResponseGenerator:
             Answer:
             """
         
-        response = llm.generate(prompt)
+        response = self._generate_with_calculate(
+            query, prompt, execution_plan=execution_plan
+        )
         return self._ensure_citations(response, search_results)
     
     def _handle_hybrid_search(self, query: str, 
@@ -237,9 +239,12 @@ class ResponseGenerator:
         Please synthesize both sources to answer the question.
         Cite supporting personal evidence inline using its exact marker.
         When referencing web results, mention the source.
+        If the answer requires any arithmetic, use the calculate tool.
         """
         
-        response = llm.generate(prompt)
+        response = self._generate_with_calculate(
+            query, prompt, execution_plan=execution_plan
+        )
         return self._ensure_citations(response, doc_results)
 
     def _synthesis_model(self, execution_plan: ExecutionPlan | None):
@@ -253,6 +258,154 @@ class ResponseGenerator:
             )
             return self.model_router.get_model_for_plan(synthesis_plan)
         return self.model_router.get_model(TaskCategory.SUMMARIZATION)
+
+    # ── Calculation support ────────────────────────────────────────────
+    #
+    # LLMs are unreliable at multi-step arithmetic (scaling a recipe,
+    # totalling a trip).  The `calculate` tool lets the model offload that.
+    # It is offered on the answer-synthesis paths only — never on the
+    # classifier, the image/vision path, or anywhere a tool call would cost
+    # more than it saves.
+
+    def _synthesis_route(self):
+        """Return the ModelRoute used for answer synthesis.
+
+        This is the route whose ``tools.allowed`` list decides what tools
+        reach the synthesis model.
+        """
+        try:
+            return self.model_router.get_synthesis_route()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[generator] No synthesis route: %s", exc)
+            return None
+
+    def _route_tools(self, route):
+        """Resolve the allow-listed tools for a route.
+
+        Driven by the route's ``tools.allowed`` allow-list rather than a
+        hardcoded name, so which tools reach the synthesis model is decided
+        in ``app.yaml``:
+
+            models:
+              synthesis:
+                tools:
+                  enabled: true
+                  allowed: ["calculate"]
+
+        An empty/missing allow-list means the model is opted out entirely.
+
+        The model must ALSO actually support tool calling.  A YAML
+        ``tools.enabled: true`` cannot grant a capability the model does not
+        have -- Ollama rejects such requests with a 400, and the answer would
+        silently degrade to tool-less generation.  So the resolver's probed
+        capability is required as well; when no resolver is wired (tests,
+        scripts) we optimistically assume support and let the caller's
+        fallback handle a rejection.
+        """
+        if route is None:
+            return [], {}
+        allowed = route.effective_tools()
+        if not allowed:
+            return [], {}
+
+        caps_tools = True
+        resolver = getattr(self.model_router, "_capability_resolver", None)
+        if resolver is not None:
+            try:
+                caps = resolver.get("synthesis")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[generator] Capability lookup failed (%s); "
+                               "assuming tool support.", exc)
+                caps = None
+            if caps is not None and not caps.tools:
+                logger.info(
+                    "[generator] Synthesis model %s does not support tool "
+                    "calling; skipping allow-listed tools %s.",
+                    route.model, list(allowed),
+                )
+                return [], {}
+
+        try:
+            from src.llm.agent_tools import resolve_agent_tools
+            return resolve_agent_tools(
+                list(allowed),
+                caps_tools=caps_tools,
+                caps_disallowed=route.tools_disallowed,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[generator] Could not resolve route tools: %s", exc)
+            return [], {}
+
+    def _generate_with_calculate(
+        self,
+        query: str,
+        prompt: str,
+        *,
+        execution_plan: ExecutionPlan | None = None,
+    ) -> str:
+        """Generate an answer with the route's allowed tools available.
+
+        The tool set comes from the synthesis route's ``tools.allowed``
+        allow-list.  Falls back to a plain one-shot generation when the
+        route allows no tools, they cannot be resolved, or the model does
+        not support tool calling — so behaviour is never worse than before
+        this existed.
+        """
+        route = self._synthesis_route()
+        schemas, handlers = self._route_tools(route)
+        if not schemas or not handlers:
+            return self._synthesis_model(execution_plan).generate(prompt)
+
+        llm = self.model_router._model(route)
+
+        # Some models emit tool calls as plain text (a JSON envelope) rather
+        # than through the native tools channel.  Without this flag the call
+        # is never parsed, the model just prints the JSON as prose, and the
+        # arithmetic it was told to delegate silently happens in-head.
+        execution_fallback = False
+        resolver = getattr(self.model_router, "_capability_resolver", None)
+        if resolver is not None:
+            try:
+                _routing, execution_fallback = resolver.get_routing_flags("synthesis")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[generator] Routing-flag lookup failed (%s); "
+                               "assuming native tool calls.", exc)
+                execution_fallback = False
+
+        tool_names = ", ".join(
+            f"`{s['function']['name']}`" for s in schemas
+        )
+        system = (
+            "You are answering a question from the user's personal "
+            "documents.\n\n"
+            "Tool rules:\n"
+            f"- If answering requires any arithmetic (scaling quantities, "
+            f"totalling costs, converting units), you MUST call the "
+            f"available tool: {tool_names}.\n"
+            "- Never compute a result in your head.\n"
+            "- Do not state a numeric result until the tool has returned it.\n"
+            "- If a tool call fails, say so rather than guessing.\n"
+            "- Keep your usual citation and tone conventions."
+        )
+
+        try:
+            response, _ = llm.generate_with_tools(
+                prompt,
+                system=system,
+                tools=schemas,
+                handlers=handlers,
+                temperature=0.2,
+                text_tool_calls=execution_fallback,
+            )
+            return response
+        except Exception as exc:  # noqa: BLE001
+            # A model without tool support, or a provider that rejects the
+            # tools parameter, must not break the answer.
+            logger.warning(
+                "[generator] Tool-enabled generation failed (%s); "
+                "falling back to plain generation.", exc,
+            )
+            return self._synthesis_model(execution_plan).generate(prompt)
     
     def _handle_web_search(self, query: str,
                            web_results: Optional[List] = None,
@@ -284,11 +437,14 @@ class ResponseGenerator:
         Based on the web search results above, answer the user's question directly.
         Cite the sources when providing information.
         If the results don't contain a clear answer, say so.
+        If the answer requires any arithmetic, use the calculate tool.
         
         Answer:
         """
         
-        return llm.generate(prompt)
+        return self._generate_with_calculate(
+            query, prompt, execution_plan=execution_plan
+        )
     
     def _format_context(self, search_results: list) -> str:
         """Format search results for LLM prompt"""
