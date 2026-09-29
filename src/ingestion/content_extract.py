@@ -16,7 +16,8 @@ payload                 result
 ======================  ==========================================
 txt/md/csv/json/…        decoded as text
 html/htm                ``html_to_md``
-pdf                     ``pdf_to_md`` (embedded text)
+pdf                     ``pdf_to_md`` (embedded text + OCR fallback
+                        when the text layer is thin or absent)
 jpg/png/…               ``exif_to_md`` (camera/date/GPS metadata)
 mp3/m4a/… (+ mp4)       ``audio_tags_to_md``
 eml/msg (rfc822)        ``email_to_md``

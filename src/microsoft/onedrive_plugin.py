@@ -9,7 +9,8 @@ Google Drive ingest:
 
 - Text/Markdown/CSV/HTML — decoded directly (also unknown payloads that
   are plainly text: no NUL bytes)
-- PDF → ``pdf_to_md`` (embedded text; OCR is deferred)
+- PDF → ``pdf_to_md`` (embedded text, plus OCR when the text layer is
+  thin or absent)
 - Images → ``exif_to_md`` (camera/date/GPS metadata as Markdown)
 - Audio → ``audio_tags_to_md``
 - Email (``.eml``) → ``email_to_md``
