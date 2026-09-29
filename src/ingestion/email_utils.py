@@ -18,6 +18,7 @@ from __future__ import annotations
 import email
 import email.message
 import email.policy
+import hashlib
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from email import policy
@@ -26,6 +27,11 @@ from email.utils import parsedate_to_datetime
 from typing import Any
 
 from src.ingestion.binary_io import FileInput, to_stream
+
+#: Part disposition values that mark a MIME part as an *attachment*.
+_ATTACHMENT_DISPOSITION = "attachment"
+#: Disposition value for parts rendered inside the message body.
+_INLINE_DISPOSITION = "inline"
 
 
 @dataclass
@@ -224,6 +230,149 @@ def _check_attachments(msg: email.message.Message) -> tuple[bool, int]:
                 attachment_count += 1
     
     return attachment_count > 0, attachment_count
+
+
+# ---------------------------------------------------------------------------
+# Attachment extraction
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ParsedAttachment:
+    """A single decoded MIME attachment (or inline part) from an email.
+
+    ``payload`` holds the raw bytes; ``sha256`` is the content hash used
+    for content-addressed storage and duplicate detection.  ``is_inline``
+    is ``True`` for parts rendered in the body (signature images, inline
+    logos) — these are still extracted but flagged so the image policy can
+    decide whether they are worth enriching.
+    """
+    filename: str = ""
+    mime_type: str = ""
+    size_bytes: int = 0
+    sha256: str = ""
+    content_id: str = ""
+    is_inline: bool = False
+    payload: bytes = b""
+
+
+def extract_attachments(
+    file_input: FileInput,
+    max_bytes: int = 0,
+    include_inline: bool = True,
+) -> list[ParsedAttachment]:
+    """Extract attachment parts from an email message.
+
+    Parameters
+    ----------
+    file_input:
+        A file path (.eml), raw email bytes, or an open binary stream.
+    max_bytes:
+        When > 0, parts whose *decoded* payload exceeds this size are
+        skipped (oversized binaries such as video or installers).
+    include_inline:
+        When ``True`` (default) inline parts — those referenced by
+        ``Content-ID`` or sent with ``Content-Disposition: inline`` — are
+        returned with ``is_inline=True``.  When ``False`` only true
+        ``attachment`` parts are returned.
+
+    Returns
+    -------
+    list[ParsedAttachment]
+        Attachments in message order, each with decoded payload bytes and
+        a sha256 content hash.  Returns ``[]`` on any parse failure.
+    """
+    try:
+        stream = to_stream(file_input)
+        stream.seek(0)
+        msg = BytesParser(policy=policy.default).parse(stream)
+    except Exception:
+        return []
+
+    return _extract_attachments_from_message(msg, max_bytes, include_inline)
+
+
+def _extract_attachments_from_message(
+    msg: email.message.Message,
+    max_bytes: int,
+    include_inline: bool,
+) -> list[ParsedAttachment]:
+    """Walk a parsed message and return its attachment parts."""
+    attachments: list[ParsedAttachment] = []
+    if not msg.is_multipart():
+        return attachments
+
+    for part in msg.walk():
+        # The container parts carry no payload of their own.
+        if part.get_content_maintype() == "multipart":
+            continue
+        if part.is_multipart():
+            continue
+
+        content_disposition = str(part.get("Content-Disposition", "")).lower()
+        has_content_id = bool(part.get("Content-ID"))
+        is_attachment = _ATTACHMENT_DISPOSITION in content_disposition
+        is_inline = (
+            _INLINE_DISPOSITION in content_disposition
+            or (has_content_id and not is_attachment)
+        )
+
+        if is_attachment:
+            wanted = True
+        elif is_inline and include_inline:
+            wanted = True
+        else:
+            wanted = False
+
+        if not wanted:
+            continue
+
+        payload = _decode_part_bytes(part)
+        if payload is None:
+            continue
+        if max_bytes and len(payload) > max_bytes:
+            continue
+
+        attachments.append(
+            ParsedAttachment(
+                filename=_attachment_filename(part),
+                mime_type=part.get_content_type(),
+                size_bytes=len(payload),
+                sha256=hashlib.sha256(payload).hexdigest(),
+                content_id=str(part.get("Content-ID") or "").strip("<>"),
+                is_inline=is_inline and not is_attachment,
+                payload=payload,
+            )
+        )
+    return attachments
+
+
+def _decode_part_bytes(part: email.message.Message) -> bytes | None:
+    """Decode a MIME part's raw bytes, or ``None`` when it has no payload."""
+    try:
+        payload = part.get_payload(decode=True)
+    except Exception:
+        return None
+    if payload is None:
+        return None
+    if isinstance(payload, str):
+        return payload.encode("utf-8", errors="replace")
+    if isinstance(payload, bytes):
+        return payload
+    return None
+
+
+def _attachment_filename(part: email.message.Message) -> str:
+    """Best-effort attachment filename from the MIME part.
+
+    Falls back to the Content-Type subtype, then to a generic name, so a
+    part without a usable ``filename`` is still addressable on disk.
+    """
+    name = part.get_filename()
+    if name:
+        # get_filename() can return a quoted string; strip quotes/whitespace.
+        return str(name).strip().strip('"')
+    subtype = part.get_content_subtype() or "bin"
+    return f"attachment.{subtype}"
 
 
 def format_recipients(recipients: list[str]) -> str:

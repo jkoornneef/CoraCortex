@@ -21,11 +21,14 @@ pdf                     ``pdf_to_md`` (embedded text + OCR fallback
 jpg/png/…               ``exif_to_md`` (camera/date/GPS metadata)
 mp3/m4a/… (+ mp4)       ``audio_tags_to_md``
 eml/msg (rfc822)        ``email_to_md``
+docx                   ``docx_to_md`` (paragraphs, headings, tables)
+xlsx                   ``xlsx_to_md`` (one Markdown table per sheet)
+pptx                   ``pptx_to_md`` (slide sections, bullets, notes)
 ======================  ==========================================
 
-Formats with no registered converter — Office documents, OneNote,
-video, unknown binaries — return ``None`` so callers can *skip* the file
-instead of indexing a garbage decode.
+Formats with no registered converter — legacy Office (``doc``/``xls``/
+``ppt``), OneNote, video, unknown binaries — return ``None`` so callers
+can *skip* the file instead of indexing a garbage decode.
 """
 
 from __future__ import annotations
@@ -70,7 +73,8 @@ _AUDIO_SUFFIXES = {
 }
 _VIDEO_SUFFIXES = {".mkv", ".avi", ".mov", ".webm", ".m4v"}
 _UNSUPPORTED_SUFFIXES = {
-    ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+    # Legacy binary Office formats have no converter here.
+    ".doc", ".xls", ".ppt",
     ".one", ".onetoc2", ".msg",
     ".zip", ".7z", ".rar", ".gz", ".iso",
 }
@@ -78,13 +82,15 @@ _UNSUPPORTED_MIMES = {
     "application/msword",
     "application/vnd.ms-excel",
     "application/vnd.ms-powerpoint",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     "application/zip",
     "application/x-7z-compressed",
     "application/gzip",
 }
+
+# Office OOXML types with a registered converter.
+_DOCUMENT_SUFFIXES = {".docx"}
+_SPREADSHEET_SUFFIXES = {".xlsx"}
+_PRESENTATION_SUFFIXES = {".pptx"}
 
 
 def classify_payload(
@@ -123,6 +129,21 @@ def classify_payload(
         return ContentType.AUDIO
     if mt == "message/rfc822" or suffix == ".eml":
         return ContentType.EMAIL
+    if (
+        mt == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        or suffix in _DOCUMENT_SUFFIXES
+    ):
+        return ContentType.DOCUMENT
+    if (
+        mt == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        or suffix in _SPREADSHEET_SUFFIXES
+    ):
+        return ContentType.SPREADSHEET
+    if (
+        mt == "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        or suffix in _PRESENTATION_SUFFIXES
+    ):
+        return ContentType.PRESENTATION
 
     # ── known binary formats nobody can turn into text ────────────────
     if mt.startswith("video/") or suffix in _VIDEO_SUFFIXES:
@@ -130,7 +151,7 @@ def classify_payload(
     if mt in _UNSUPPORTED_MIMES or suffix in _UNSUPPORTED_SUFFIXES:
         raise ValueError(
             f"no text converter registered for {suffix or mt} "
-            "(Office/OneNote/archive extraction is not available)"
+            "(legacy Office/OneNote/archive extraction is not available)"
         )
 
     # ── unrecognised — decide from the bytes: real text has no NULs ───

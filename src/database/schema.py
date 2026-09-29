@@ -244,6 +244,103 @@ class DocumentDB:
             (doc_id,)
         )
         return {row[0]: row[1] for row in self.cursor.fetchall()}
+
+    # -- attachment lineage -------------------------------------------------
+    #
+    # Revision history for a logical document (e.g. an offer that arrives,
+    # is countered, and is re-sent with the same filename) is tracked in
+    # ``plugin_metadata`` rather than a new table.  That table is already a
+    # per-document key/value store with a UNIQUE(document_id, key)
+    # constraint, so lineage needs no schema migration and travels with the
+    # document wherever it is read from.
+
+    #: Metadata key holding the logical-document key shared by all revisions.
+    LINEAGE_KEY = "logical_doc_key"
+    #: Metadata key flagging the newest revision in a lineage family.
+    IS_CURRENT_KEY = "is_current"
+    #: Metadata key holding the sha256 of the attachment this doc came from.
+    CONTENT_HASH_KEY = "content_sha256"
+    #: Metadata key holding the sha256/path of the revision this one replaces.
+    SUPERSEDES_KEY = "supersedes"
+
+    @_synchronized
+    def find_lineage(self, logical_doc_key: str) -> list[dict]:
+        """Every document sharing *logical_doc_key*, newest first.
+
+        Ordered by ``documents.id`` descending: because each revision is a
+        distinct content-addressed row inserted when it was seen, the
+        highest id is the most recently ingested revision.
+        """
+        if not logical_doc_key:
+            return []
+        self.cursor.execute(
+            """
+            SELECT d.id, d.file_path, pm.metadata_value
+            FROM documents d
+            JOIN plugin_metadata pm ON pm.document_id = d.id
+            WHERE pm.metadata_key = ? AND pm.metadata_value = ?
+            ORDER BY d.id DESC
+            """,
+            (self.LINEAGE_KEY, logical_doc_key),
+        )
+        return [
+            {"id": row[0], "file_path": row[1], "content_sha256": row[2]}
+            for row in self.cursor.fetchall()
+        ]
+
+    @_synchronized
+    def set_metadata(self, doc_id: int, key: str, value) -> None:
+        """Insert or replace a single plugin-metadata value for a document."""
+        self.cursor.execute(
+            """
+            INSERT OR REPLACE INTO plugin_metadata
+            (document_id, metadata_key, metadata_value)
+            VALUES (?, ?, ?)
+            """,
+            (doc_id, key, str(value)),
+        )
+        self.conn.commit()
+
+    @_synchronized
+    def mark_lineage_current(self, logical_doc_key: str, new_doc_id: int) -> list[int]:
+        """Make *new_doc_id* the current revision of *logical_doc_key*.
+
+        Demotes every sibling to ``is_current=0`` and promotes the new
+        document.  Returns the ids of the demoted revisions so the caller
+        can record which one the new revision ``supersedes``.
+
+        History is deliberately retained — a superseded revision stays
+        indexed and searchable, flagged as not current.  This matches the
+        wiki doctrine in ``src/wiki/SCHEMA.md``: never silently resolve
+        conflicting evidence, record both and cite them.
+        """
+        if not logical_doc_key:
+            return []
+        siblings = self.find_lineage(logical_doc_key)
+        demoted: list[int] = []
+        for sibling in siblings:
+            if sibling["id"] == new_doc_id:
+                continue
+            self.set_metadata(sibling["id"], self.IS_CURRENT_KEY, 0)
+            demoted.append(sibling["id"])
+        self.set_metadata(new_doc_id, self.IS_CURRENT_KEY, 1)
+        return demoted
+
+    @_synchronized
+    def find_by_metadata(self, key: str, value: str) -> list[dict]:
+        """Documents whose *key* metadata equals *value*."""
+        self.cursor.execute(
+            """
+            SELECT d.id, d.file_path
+            FROM documents d
+            JOIN plugin_metadata pm ON pm.document_id = d.id
+            WHERE pm.metadata_key = ? AND pm.metadata_value = ?
+            """,
+            (key, str(value)),
+        )
+        return [
+            {"id": row[0], "file_path": row[1]} for row in self.cursor.fetchall()
+        ]
     
     @_synchronized
     def add_tag(self, doc_id: int, tag: str, source: str = "user"):

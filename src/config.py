@@ -448,6 +448,69 @@ class ImageIngestConfig:
 
 
 @dataclass
+class AttachmentImageConfig:
+    """Image policy for email attachments (app.yaml: ``ingestion.email_attachments.images``).
+
+    Email images fall into three very different buckets, and treating them
+    all the same is what makes an RAG corpus unusable: corporate logos and
+    tracking pixels (noise), screenshots and ad banners carrying *text*
+    (captured cheaply by OCR), and personal photos (only meaningful with a
+    vision "describe" call).  The gate separates them before spending
+    anything.
+
+    Vision model selection:  ``vision_provider`` / ``vision_model`` default
+    to empty, which *inherits* the global ``ingestion.images`` pair
+    (``ollama`` / ``llava:13b`` by default).  Setting them here overrides
+    that for attachments only.
+
+    This is deliberately a separate knob from the ``models.vision`` route.
+    That route is consumed by the **chat** path — ``ModelRouter.get_route``
+    sends it any query mentioning an image/photo/picture/visual — so it can
+    be a strong, slow, accurate model used for "look at this", while
+    ingestion runs continuously in the background and is better served by a
+    smaller, faster model.  They are not required to match.
+    """
+    enabled: bool = True
+    #: Skip images below this size (logos, spacers, tracking pixels).
+    min_bytes: int = 10_000
+    #: Skip images whose smallest dimension is under this (icons, banners).
+    min_dimension: int = 120
+    #: Run cheap OCR to capture text baked into images.
+    ocr: bool = True
+    #: Run a vision "describe" on images that look like personal photos.
+    describe_photos: bool = True
+    #: Minimum longest-edge for a photo to be worth a vision call.
+    describe_min_dimension: int = 640
+    #: Vision model for attachments; empty = inherit ingestion.images.
+    vision_provider: str = ""
+    vision_model: str = ""
+
+
+@dataclass
+class AttachmentIngestConfig:
+    """Email attachment ingestion (app.yaml: ``ingestion.email_attachments``).
+
+    Attachments are extracted from the message, written to a
+    content-addressed store (originals retained), and ingested as their own
+    documents linked back to the parent email.
+    """
+    enabled: bool = True
+    #: Where the retained original bytes live.
+    root: str = "data/email_attachments"
+    #: Skip any single attachment larger than this (0 = unlimited).
+    max_mb: int = 25
+    #: Extract ``Content-Disposition: inline`` parts (signature images).
+    include_inline: bool = True
+    #: Track revisions of the same logical document (supersedes chain).
+    versioning: bool = True
+    images: AttachmentImageConfig = None
+
+    def __post_init__(self):
+        if self.images is None:
+            self.images = AttachmentImageConfig()
+
+
+@dataclass
 class PluginGlobalConfig:
     """Global default settings for a plugin type (e.g. onenote, pdf)."""
     clean_html: bool = True
@@ -490,10 +553,13 @@ class AppConfig:
     resource_lock: ResourceLockConfig = None
     background_sync: BackgroundSyncConfig = None
     image_ingest: ImageIngestConfig = None
+    email_attachments: AttachmentIngestConfig = None
     google_workspace: GoogleWorkspaceConfig = None
     microsoft_graph: MicrosoftGraphConfig = None
     
     def __post_init__(self):
+        if self.email_attachments is None:
+            self.email_attachments = AttachmentIngestConfig()
         if self.locale is None:
             self.locale = LocaleConfig()
         if self.model_routes is None:
@@ -565,7 +631,13 @@ class AppConfig:
             return cls()
         
         print(f"Loading config from: {resolved}")
-        with open(resolved, 'r') as f:
+        # encoding="utf-8" is explicit rather than left to the OS default:
+        # on Windows the default is cp1252, so a config containing any
+        # non-ASCII character (an em-dash in a comment, a currency symbol,
+        # an accented name) raises UnicodeDecodeError. YAML files are UTF-8
+        # by convention, so pin it and fail loudly on a genuinely bad file
+        # rather than on a stray character.
+        with open(resolved, "r", encoding="utf-8") as f:
             data = yaml.safe_load(f)
         
         app_data = data.get("app", {})
@@ -612,6 +684,8 @@ class AppConfig:
         ms_data = data.get("microsoft_graph", {})
         ingestion_data = data.get("ingestion", {}) or {}
         image_ingest_data = ingestion_data.get("images", {}) or {}
+        attach_data = ingestion_data.get("email_attachments", {}) or {}
+        attach_image_data = attach_data.get("images", {}) or {}
 
         def route(name: str, *legacy_names: str) -> ModelRoute:
             values = models.get(name)
@@ -779,6 +853,29 @@ class AppConfig:
                     image_ingest_data.get("vision_model") or "llava:13b"
                 ),
                 vision_prompt=image_ingest_data.get("vision_prompt") or "",
+            ),
+            email_attachments=AttachmentIngestConfig(
+                enabled=bool(attach_data.get("enabled", True)),
+                root=attach_data.get("root") or "data/email_attachments",
+                max_mb=int(attach_data.get("max_mb", 25) or 0),
+                include_inline=bool(attach_data.get("include_inline", True)),
+                versioning=bool(attach_data.get("versioning", True)),
+                images=AttachmentImageConfig(
+                    enabled=bool(attach_image_data.get("enabled", True)),
+                    min_bytes=int(attach_image_data.get("min_bytes", 10_000)),
+                    min_dimension=int(
+                        attach_image_data.get("min_dimension", 120)
+                    ),
+                    ocr=bool(attach_image_data.get("ocr", True)),
+                    describe_photos=bool(
+                        attach_image_data.get("describe_photos", True)
+                    ),
+                    describe_min_dimension=int(
+                        attach_image_data.get("describe_min_dimension", 640)
+                    ),
+                    vision_provider=attach_image_data.get("vision_provider") or "",
+                    vision_model=attach_image_data.get("vision_model") or "",
+                ),
             ),
             google_workspace=GoogleWorkspaceConfig(
                 enabled=gws_data.get("enabled", False),

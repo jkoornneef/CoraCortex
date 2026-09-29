@@ -12,7 +12,9 @@ def print_startup_banner():
         from pathlib import Path
         config_path = Path(__file__).resolve().parent.parent / "config" / "app.yaml"
         if config_path.exists():
-            with open(config_path) as f:
+            # encoding pinned: the OS default (cp1252 on Windows) raises
+            # UnicodeDecodeError on any non-ASCII character in the config.
+            with open(config_path, encoding="utf-8") as f:
                 cfg = yaml.safe_load(f)
             version = cfg.get("app", {}).get("version", "unknown")
     except Exception:

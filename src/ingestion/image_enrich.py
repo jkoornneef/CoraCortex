@@ -129,6 +129,72 @@ class ImageEnrichOptions:
         return {f.name: getattr(self, f.name) for f in fields(self)}
 
 
+def describe_vision_routing(config) -> list[str]:
+    """Describe which vision model each path uses, one line per path.
+
+    There are two independent vision paths, and they read *different* config
+    blocks, so it is easy to configure one and expect the other:
+
+    - **Ingest** (``ingestion.images``) supplies ``vision_provider`` /
+      ``vision_model``, which :func:`describe_image` applies directly — it
+      builds a ``ChatAgent`` and never goes through the model router.
+    - **Chat** (``models.vision``) is the ``ModelRouter`` route used when a
+      *query* mentions an image ("look at this photo").
+    - **Email attachments** resolve their own flags and inherit the ingest
+      model unless they name one.
+
+    They are intentionally separable: ingestion runs continuously in the
+    background and wants a small fast model, while chat is interactive and
+    can afford a stronger one.  Surfacing both at startup removes the "I
+    configured vision and nothing changed" confusion.
+
+    Returns plain strings rather than logging directly so the summary is
+    unit-testable without importing the application entry point (which
+    reconfigures logging and starts schedulers on import).
+    """
+    images = getattr(config, "image_ingest", None)
+    if images is None:
+        return []
+
+    lines = [
+        "Vision routing — INGEST (describe/OCR of ingested images): "
+        f"provider={images.vision_provider} model={images.vision_model} "
+        f"| describe={images.describe} ocr={images.ocr}"
+    ]
+
+    route = (getattr(config, "model_routes", None) or {}).get("vision")
+    if route is not None:
+        tier = getattr(route.tier, "value", route.tier)
+        lines.append(
+            "Vision routing — CHAT (queries mentioning an image): "
+            f"provider={route.provider} model={route.model} tier={tier}"
+        )
+    else:
+        lines.append(
+            "Vision routing — CHAT: no models.vision route configured"
+        )
+
+    attachments = getattr(config, "email_attachments", None)
+    if attachments is not None and getattr(attachments, "enabled", False):
+        image_cfg = getattr(attachments, "images", None)
+        if image_cfg is not None:
+            provider = image_cfg.vision_provider or images.vision_provider
+            model = image_cfg.vision_model or images.vision_model
+            inherited = not (image_cfg.vision_provider or image_cfg.vision_model)
+            lines.append(
+                "Vision routing — EMAIL ATTACHMENTS: "
+                f"provider={provider} model={model} "
+                f"| describe_photos={image_cfg.describe_photos} "
+                f"ocr={image_cfg.ocr}"
+                + (
+                    " (inherited from ingestion.images)"
+                    if inherited
+                    else " (from ingestion.email_attachments.images)"
+                )
+            )
+    return lines
+
+
 class ImageEnrichmentMixin:
     """Shared describe/OCR plumbing for plugins that can enrich images.
 

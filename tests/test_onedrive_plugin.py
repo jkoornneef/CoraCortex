@@ -263,16 +263,23 @@ def test_download_image_routes_through_exif_converter(monkeypatch):
     assert calls == [conversion_module.ContentType.IMAGE]
 
 
-def test_office_file_without_converter_returns_none(monkeypatch):
-    """No docx converter exists — refuse rather than index garbage."""
+def test_unparseable_docx_returns_none(monkeypatch):
+    """A .docx that cannot be opened yields None rather than garbage text.
+
+    .docx now has a converter (``docx_to_md``), so the file is routed to
+    it; these bytes are not a real OOXML package, so the converter returns
+    nothing and the file is skipped as before.
+    """
     from src.ingestion import content_extract
 
     attempted = []
-    monkeypatch.setattr(
-        content_extract,
-        "convert",
-        lambda *a, **k: attempted.append(a),
-    )
+    real_convert = content_extract.convert
+
+    def spy(*a, **k):
+        attempted.append(a)
+        return real_convert(*a, **k)
+
+    monkeypatch.setattr(content_extract, "convert", spy)
     _patch_download(monkeypatch, content=b"PK\x03\x04\x00\x00docx")
 
     plugin = _plugin(graph_client=FakeGraphWithOAuth())
@@ -282,7 +289,12 @@ def test_office_file_without_converter_returns_none(monkeypatch):
         "report.docx",
     )
     assert result is None
-    assert attempted == []
+    # The docx converter was consulted this time (unlike the old
+    # "no converter at all" behaviour).  The spy records the positional
+    # args, so the entry is (input_type, output_type, data).
+    assert len(attempted) == 1
+    assert attempted[0][0] is content_extract.ContentType.DOCUMENT
+    assert attempted[0][1] is content_extract.ContentType.MARKDOWN
 
 
 def test_onenote_file_is_refused_live_mime_is_octet_stream():

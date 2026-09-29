@@ -82,6 +82,16 @@ models:
     tools:
       enabled: true
 
+  # ── Vision (CHAT) ───────────────────────────────────────────────────────
+  # CHAT path only: selected by ModelRouter when a *question* is about an
+  # image ("image", "photo", "picture", "visual" in the query).  Use a
+  # strong, slow model here.
+  #
+  # NOT used when ingesting.  Ingest-time describe/OCR uses the
+  # `ingestion.images` block below (vision_provider / vision_model), which
+  # is applied directly and does NOT go through this router — a smaller,
+  # faster model is usually better for background ingest.  Startup logs
+  # both so it is clear which model is in play.
   vision:
     provider: "google"
     model: "vision-api"
@@ -112,6 +122,10 @@ models:
     tools:
       enabled: false
   
+  # ── OCR ─────────────────────────────────────────────────────────────────
+  # NOT USED — there is no `ocr` model route; this block is parsed but never
+  # consumed.  OCR runs either via the local rapidocr engine (no LLM) or via
+  # the vision model when ingestion.images.ocr is true.  Edit that block.
   ocr:
     provider: "google"
     model: "vision-api"
@@ -294,13 +308,43 @@ data_retention:
 # > these globals — an absent per-source key inherits the global value.
 # The plugin must also have model_requirements.vision: true in
 # config/plugins.json before any vision call is allowed.
+# NOTE — two different vision models, deliberately:
+#   ingestion.images.*  (this block) is the model used to DESCRIBE/OCR
+#                       *ingested* images; it is applied directly and does
+#                       NOT go through the model router.
+#   models.vision       (the `vision:` block ABOVE) is the MODEL ROUTE the
+#                       chat path uses when a *query* mentions an image.
+#   Ingestion runs constantly in the background, so it usually wants a
+#   small fast model (llava:13b); chat is interactive and can afford a
+#   stronger one.  They do not have to match.  Startup logs both.
+#
+# There is no routed OCR: set `ocr: true` here instead.  The dead
+# `models.ocr` block does nothing.
 ingestion:
   images:
     describe: false               # LLM vision description of loose images
     ocr: false                    # transcribe visible text (vision model)
-    vision_provider: "ollama"
+    vision_provider: "ollama"     # ← INGEST vision model (chat uses models.vision)
     vision_model: "llava:13b"
     vision_prompt: ""             # empty = built-in describe prompt
+
+  # ── Email attachments ──────────────────────────────────────────────────
+  # Attachments become their own documents (originals kept in a
+  # content-addressed store), linked back to the parent email, and routed
+  # through the same converters as every other ingest source.
+  email_attachments:
+    enabled: true
+    root: "data/email_attachments"
+    max_mb: 25                    # skip any single attachment larger than this
+    include_inline: true
+    versioning: true
+    images:
+      enabled: true
+      min_bytes: 10000            # gate: drop logos/spacers/tracking pixels
+      min_dimension: 120          # gate: drop icons and thin banners
+      ocr: true                   # capture text baked into images
+      describe_photos: true       # vision describe for likely personal photos
+      describe_min_dimension: 640
 
 # ── Plugins (source connectors & file-type handlers) ────────────────────────
 # Global plugin configuration.  Per-instance overrides live in plugins.json.

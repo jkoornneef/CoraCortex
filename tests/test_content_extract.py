@@ -46,13 +46,44 @@ def test_svg_is_text_not_image():
     assert classify_payload("image/svg+xml", "logo.svg") is None
 
 
+def test_ooxml_office_has_converters():
+    # .docx / .xlsx / .pptx now have registered converters (email attachment
+    # ingestion), so they route to converters rather than being rejected.
+    assert classify_payload(
+        "application/vnd.openxmlformats-officedocument"
+        ".wordprocessingml.document",
+        "report",
+    ) == ContentType.DOCUMENT
+    assert classify_payload(
+        "application/vnd.openxmlformats-officedocument"
+        ".spreadsheetml.sheet",
+        "statement",
+    ) == ContentType.SPREADSHEET
+    assert classify_payload(
+        "application/vnd.openxmlformats-officedocument"
+        ".presentationml.presentation",
+        "deck",
+    ) == ContentType.PRESENTATION
+    # Suffix-only routing (senders mislabel the MIME type).
+    assert classify_payload("application/octet-stream", "report.docx") == (
+        ContentType.DOCUMENT
+    )
+    assert classify_payload("application/octet-stream", "bank.xlsx") == (
+        ContentType.SPREADSHEET
+    )
+    assert classify_payload("application/octet-stream", "deck.pptx") == (
+        ContentType.PRESENTATION
+    )
+
+
 def test_unsupported_formats_raise():
+    # Legacy binary Office formats still have no converter.
     with pytest.raises(ValueError, match="no text converter"):
-        classify_payload(
-            "application/vnd.openxmlformats-officedocument"
-            ".wordprocessingml.document",
-            "report",
-        )
+        classify_payload("application/msword", "report.doc")
+    with pytest.raises(ValueError, match="no text converter"):
+        classify_payload("application/vnd.ms-powerpoint", "old.ppt")
+    with pytest.raises(ValueError, match="no text converter"):
+        classify_payload("application/vnd.ms-excel", "old.xls")
     # Graph reports .one files as application/octet-stream (seen live)
     with pytest.raises(ValueError, match="no text converter"):
         classify_payload("application/octet-stream", "Recipes.one", b"\x00\x01")

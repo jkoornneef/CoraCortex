@@ -323,6 +323,7 @@ class PersonalAssistant:
             self.doc_processor.set_image_enrichment(
                 self._image_enrich_defaults, self.llm_lock
             )
+        self._log_vision_routing(config)
 
         self.knowledge_sources = KnowledgeSourceStore(
             config.data_root / "knowledge_sources.json"
@@ -2150,6 +2151,32 @@ class PersonalAssistant:
             if cache_path:
                 roots[str(cache_path)] = Path(cache_path)
         return list(roots.values())
+
+    def _log_vision_routing(self, config) -> None:
+        """Log which vision model each path actually uses.
+
+        See :func:`src.ingestion.image_enrich.describe_vision_routing` for
+        why ingest, chat, and attachments can use different models.  The
+        summary is built there as plain strings so it can be tested without
+        importing this module; here we only emit it.
+        """
+        from src.ingestion.image_enrich import describe_vision_routing
+
+        for line in describe_vision_routing(config):
+            logger.info(line)
+
+    def _log_vision_routing(self, config) -> None:
+        """Log which vision model each path actually uses.
+
+        See :func:`src.ingestion.image_enrich.describe_vision_routing` for
+        why ingest, chat, and attachments can use different models.  The
+        summary is built there as plain strings so it can be tested without
+        importing this module; here we only emit it.
+        """
+        from src.ingestion.image_enrich import describe_vision_routing
+
+        for line in describe_vision_routing(config):
+            logger.info(line)
 
     def _ensure_email_retention_task(self) -> None:
         """Write/refresh the daily email-retention task from current config."""

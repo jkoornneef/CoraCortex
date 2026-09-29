@@ -214,3 +214,55 @@ def ocr_pdf(
             collected.append("\n".join(lines))
 
     return "\n\n".join(collected)
+
+
+def ocr_image(image_bytes: bytes, max_dimension: int = 2000) -> str:
+    """OCR a standalone image (PNG/JPEG) and return the recognized text.
+
+    Shares the engine and confidence filter with :func:`ocr_pdf`; only the
+    rasterization differs.  Used for text baked into email images —
+    screenshots of receipts, ad banners, scanned notices — where the text
+    is the point but no vision "describe" call is warranted.
+
+    *max_dimension* downscales very large images before OCR: RapidOCR
+    accuracy saturates well below 2000px on the longest edge and huge
+    inputs are the slowest to process.
+    """
+    if not image_bytes or not ocr_available():
+        return ""
+
+    try:
+        import io
+
+        import numpy as np
+        from PIL import Image
+    except ImportError:
+        return ""
+
+    try:
+        engine = _get_engine()
+    except OcrUnavailableError as exc:
+        logger.warning("OCR unavailable: %s", exc)
+        return ""
+
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            img = img.convert("RGB")
+            longest = max(img.size)
+            if longest > max_dimension:
+                scale = max_dimension / float(longest)
+                img = img.resize(
+                    (max(1, int(img.width * scale)), max(1, int(img.height * scale)))
+                )
+            array = np.asarray(img)
+    except Exception as exc:
+        logger.debug("OCR skipped — unreadable image: %s", exc)
+        return ""
+
+    try:
+        result = engine(array)
+    except Exception as exc:
+        logger.debug("OCR failed on image: %s", exc)
+        return ""
+
+    return "\n".join(_extract_lines(result))

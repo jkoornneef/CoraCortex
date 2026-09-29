@@ -57,6 +57,9 @@ class ContentType(str, Enum):
     EXIF = "exif"          # structured metadata extracted from images
     MP3_TAGS = "mp3_tags"  # structured metadata extracted from audio
     EMAIL = "email"        # RFC 5322 email messages
+    DOCUMENT = "document"      # Word .docx
+    SPREADSHEET = "spreadsheet"  # Excel .xlsx
+    PRESENTATION = "presentation"  # PowerPoint .pptx
     # Extensible — add new types as file-type handlers are added.
 
 
@@ -227,6 +230,30 @@ def register_defaults() -> None:
             output_type=ContentType.MARKDOWN,
             handler=email_to_markdown,
             name="email_to_md",
+        )
+    if not registry.has(ContentType.DOCUMENT, ContentType.MARKDOWN):
+        from src.ingestion.docx_to_md import docx_to_markdown
+        registry.register(
+            input_type=ContentType.DOCUMENT,
+            output_type=ContentType.MARKDOWN,
+            handler=docx_to_markdown,
+            name="docx_to_md",
+        )
+    if not registry.has(ContentType.SPREADSHEET, ContentType.MARKDOWN):
+        from src.ingestion.xlsx_to_md import xlsx_to_markdown
+        registry.register(
+            input_type=ContentType.SPREADSHEET,
+            output_type=ContentType.MARKDOWN,
+            handler=xlsx_to_markdown,
+            name="xlsx_to_md",
+        )
+    if not registry.has(ContentType.PRESENTATION, ContentType.MARKDOWN):
+        from src.ingestion.pptx_to_md import pptx_to_markdown
+        registry.register(
+            input_type=ContentType.PRESENTATION,
+            output_type=ContentType.MARKDOWN,
+            handler=pptx_to_markdown,
+            name="pptx_to_md",
         )
 
     # Google Workspace converters (GDoc HTML, GSheet CSV, GSlide text)

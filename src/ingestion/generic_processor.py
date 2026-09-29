@@ -10,7 +10,16 @@ from src.llm.model_router import ModelRouter
 from src.database.schema import DocumentDB
 from src.ingestion.chunking import chunk_text, chunk_email_thread
 from src.ingestion.image_enrich import ImageEnrichOptions, enrich_image_markdown
-from src.ingestion.email_utils import is_email_too_old, parse_email_date, peek_email_date
+from src.ingestion.attachment_images import ImageDisposition, decide_image
+from src.ingestion.attachment_store import build_lineage_key, store_attachment
+from src.ingestion.pdf_ocr import ocr_image
+from src.ingestion.email_utils import (
+    extract_attachments,
+    is_email_too_old,
+    parse_email,
+    parse_email_date,
+    peek_email_date,
+)
 from src.plugins.base import PluginDocument, PluginSkip, DocumentPlugin
 from src.core.shutdown import is_shutdown_requested
 
@@ -47,6 +56,12 @@ _TYPE_MAP: dict[str, list[str]] = {
 for _type, _exts in _TYPE_MAP.items():
     for _ext in _exts:
         _EXTENSION_TO_TYPE[_ext] = _type
+
+# Bitmap image suffixes (SVG is XML text and is not routed here).
+_IMAGE_SUFFIXES = {
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".tiff", ".tif",
+    ".heic", ".bmp",
+}
 
 
 def classify_file_type(file_path: Path, mime_type: str | None = None) -> str:
@@ -101,6 +116,18 @@ def _is_under(path: Path, roots: list[Path]) -> bool:
         except OSError:
             continue
     return False
+
+
+def _is_image_attachment(attachment) -> bool:
+    """True when an attachment part is a bitmap image.
+
+    Checks the declared MIME type first, falling back to the filename
+    extension because some senders mislabel parts (or omit the type
+    entirely, leaving the generic ``application/octet-stream``).
+    """
+    if attachment.mime_type.startswith("image/"):
+        return True
+    return Path(attachment.filename or "").suffix.lower() in _IMAGE_SUFFIXES
 
 
 class GenericDocumentProcessor:
@@ -456,7 +483,332 @@ class GenericDocumentProcessor:
             doc_metadata=doc_metadata,
             plugin_metadata=plugin_document.plugin_metadata,
         )
-        return "changed" if existing else "new"
+        result = "changed" if existing else "new"
+
+        # Attachments are handled after the parent email is stored so the
+        # parent document id exists and can be recorded as provenance.
+        if (
+            classify_file_type(plugin_document.file_path) == "email"
+            and self._attachments_enabled()
+        ):
+            try:
+                self._ingest_attachments(plugin_document)
+            except Exception as exc:  # never fail the email on attachments
+                logger.warning(
+                    "Attachment ingest failed for %s: %s",
+                    plugin_document.file_path, exc,
+                )
+        return result
+
+    # ── Email attachments ────────────────────────────────────────────────
+
+    def _attachments_config(self):
+        """The ``ingestion.email_attachments`` config, or ``None``."""
+        return getattr(self.config, "email_attachments", None)
+
+    def _attachments_enabled(self) -> bool:
+        cfg = self._attachments_config()
+        return bool(cfg is not None and getattr(cfg, "enabled", True))
+
+    def _ingest_attachments(self, plugin_document: PluginDocument) -> dict[str, int]:
+        """Extract, store and ingest the attachments of one email.
+
+        Each attachment becomes its **own document**, routed through the
+        same ``_process_generic`` path used by local folders, Google Drive
+        and OneDrive.  That is deliberate: one conversion path means a new
+        converter (or a policy fix) benefits every ingestion source at
+        once, rather than email needing its own parallel parser.
+
+        Provenance is carried in plugin metadata (``parent_email_*``) so a
+        document can always be traced back to the message it arrived in,
+        and revisions are linked through ``logical_doc_key`` +
+        ``supersedes`` so an offer and its counter-offer stay related.
+        """
+        cfg = self._attachments_config()
+        result = {"ingested": 0, "skipped": 0, "failed": 0, "superseded": 0}
+        if cfg is None:
+            return result
+
+        eml_path = Path(plugin_document.file_path)
+        max_bytes = int(getattr(cfg, "max_mb", 25) or 0) * 1024 * 1024
+        attachments = extract_attachments(
+            eml_path,
+            max_bytes=max_bytes,
+            include_inline=bool(getattr(cfg, "include_inline", True)),
+        )
+        if not attachments:
+            return result
+
+        parent = self._attachment_provenance(plugin_document)
+        root = Path(getattr(cfg, "root", None) or "data/email_attachments")
+        source_type = plugin_document.source_type
+        image_cfg = getattr(cfg, "images", None)
+
+        for attachment in attachments:
+            if is_shutdown_requested():
+                logger.debug("Shutdown requested — stopping attachment ingest")
+                break
+            try:
+                status = self._ingest_one_attachment(
+                    attachment,
+                    root=root,
+                    source_type=source_type,
+                    parent=parent,
+                    image_cfg=image_cfg,
+                    versioning=bool(getattr(cfg, "versioning", True)),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to ingest attachment %s: %s", attachment.filename, exc
+                )
+                result["failed"] += 1
+                continue
+
+            if status == "skipped":
+                result["skipped"] += 1
+            else:
+                result["ingested"] += 1
+                if status == "superseded":
+                    result["superseded"] += 1
+
+        logger.info(
+            "Attachments for %s: %d ingested (%d superseded), %d skipped, %d failed",
+            eml_path.name, result["ingested"], result["superseded"],
+            result["skipped"], result["failed"],
+        )
+        return result
+
+    def _attachment_provenance(self, plugin_document: PluginDocument) -> dict:
+        """Parent-email fields recorded on every attachment document.
+
+        Values are deliberately scalar so they survive the Chroma metadata
+        filter in :meth:`_vector_metadata` and can be used to filter
+        search results (e.g. "show me everything from this thread").
+        """
+        meta = plugin_document.plugin_metadata or {}
+        return {
+            "parent_email_path": str(plugin_document.file_path),
+            "parent_email_message_id": str(
+                meta.get("message_id") or meta.get("Message-ID") or ""
+            ),
+            "parent_email_subject": str(
+                meta.get("subject") or plugin_document.file_name or ""
+            ),
+            "parent_email_sender": str(meta.get("sender") or meta.get("from") or ""),
+            "parent_email_date": str(meta.get("date") or ""),
+        }
+
+    def _ingest_one_attachment(
+        self,
+        attachment,
+        *,
+        root: Path,
+        source_type: str,
+        parent: dict,
+        image_cfg,
+        versioning: bool,
+    ) -> str:
+        """Store and ingest a single attachment; return its status string.
+
+        Returns ``"new"``, ``"unchanged"``, ``"superseded"``, or
+        ``"skipped"``.  Images additionally pass the
+        :mod:`src.ingestion.attachment_images` policy, which may reject the
+        image outright as logo/spacer noise.
+        """
+        # ── Images: policy gate before any work ────────────────────────
+        image_extra = ""
+        if _is_image_attachment(attachment):
+            decision = decide_image(
+                attachment.payload,
+                size_bytes=attachment.size_bytes,
+                is_inline=attachment.is_inline,
+                image_config=image_cfg,
+            )
+            if not decision.should_ingest:
+                logger.debug(
+                    "Skipping image attachment %s — %s",
+                    attachment.filename, decision.reason,
+                )
+                return "skipped"
+            image_extra = self._describe_image_attachment(attachment, decision)
+
+        # ── Persist the original bytes (content-addressed) ─────────────
+        stored = store_attachment(
+            root, attachment.filename, attachment.payload, sha256=attachment.sha256
+        )
+
+        # ── Text extraction via the shared path ────────────────────────
+        raw_text = self._extract_text(stored)
+        if image_extra:
+            raw_text = f"{raw_text}\n\n{image_extra}".strip() if raw_text else image_extra
+        if not raw_text or len(raw_text.strip()) < 50:
+            logger.debug(
+                "Attachment %s produced no usable text — skipping", attachment.filename
+            )
+            return "skipped"
+
+        cleaned = self._clean_text(raw_text)
+
+        # ── Provenance + lineage metadata ──────────────────────────────
+        metadata = dict(parent)
+        metadata.update({
+            "attachment_filename": attachment.filename,
+            "attachment_mime": attachment.mime_type,
+            "attachment_size_bytes": attachment.size_bytes,
+            "content_sha256": attachment.sha256,
+            "attachment_inline": 1 if attachment.is_inline else 0,
+        })
+        lineage_key = ""
+        lineage_status = "new"
+        if versioning:
+            lineage_key = build_lineage_key(
+                attachment.filename, parent.get("parent_email_sender", "")
+            )
+            metadata["logical_doc_key"] = lineage_key
+        metadata["source_email_date"] = parent.get("parent_email_date", "")
+
+        doc_metadata = {
+            "file_path": str(stored),
+            "file_name": attachment.filename,
+            "file_size_bytes": attachment.size_bytes,
+            "source_type": source_type,
+            "source_dir": str(root),
+            "file_type": classify_file_type(stored, attachment.mime_type),
+            "detected_language": self._detect_language(cleaned[:500]),
+            "file_hash": hashlib.md5(cleaned.encode()).hexdigest(),
+            "processed_at": datetime.now().isoformat(),
+            "plugin_id": "email_attachment",
+        }
+
+        existing = self.doc_db.get_document(str(stored))
+        if (
+            existing
+            and existing["file_hash"] == doc_metadata["file_hash"]
+            and self._has_vector_document(existing["id"])
+        ):
+            return "unchanged"
+
+        # Siblings are read *before* this row is written, so the supersedes
+        # pointer is known; the current/superseded flags are applied after,
+        # once the document actually has a row to mark.
+        previous_hash = ""
+        if lineage_key:
+            siblings = self.doc_db.find_lineage(lineage_key)
+            if siblings:
+                previous_hash = siblings[0].get("content_sha256", "")
+                lineage_status = "superseded"
+            if previous_hash:
+                metadata[DocumentDB.SUPERSEDES_KEY] = previous_hash
+
+        self._store_document(
+            content=cleaned, doc_metadata=doc_metadata, plugin_metadata=metadata
+        )
+
+        if lineage_key:
+            self._promote_revision(stored, lineage_key)
+        return lineage_status
+
+    def _promote_revision(self, stored: Path, lineage_key: str) -> None:
+        """Mark the freshly stored attachment as the current revision.
+
+        Must run *after* :meth:`_store_document` — the document row has to
+        exist before its ``is_current`` flag can be written.  Every earlier
+        revision in the family is demoted to ``is_current=0`` but stays
+        indexed and searchable.
+        """
+        doc_id = self._document_id_for_path(str(stored))
+        if doc_id is None:
+            return
+        self.doc_db.mark_lineage_current(lineage_key, doc_id)
+
+    def _document_id_for_path(self, file_path: str) -> Optional[int]:
+        ids = self.doc_db.get_document_by_path(file_path)
+        return ids[0] if ids else None
+
+    def _attachment_enrich_options(self):
+        """Build enrichment options for email *attachments*.
+
+        Attachments deliberately do NOT reuse ``self.image_enrich_options``.
+        Those come from the global ``ingestion.images`` block, which is
+        normally off (``describe: false``); reusing them would make
+        ``email_attachments.images.describe_photos`` a silent no-op, because
+        :func:`enrich_image_markdown` returns early when no enrichment is
+        enabled.
+
+        This resolves the attachment's own ``describe_photos`` / ``ocr``
+        flags, and inherits the *vision model* from the global block unless
+        the attachment block names one — so ingestion can run a small, fast
+        model while ``models.vision`` (the chat route) stays a strong one.
+        """
+        cfg = self._attachments_config()
+        image_cfg = getattr(cfg, "images", None)
+        if image_cfg is None:
+            return None
+
+        base = self.image_enrich_options
+        return ImageEnrichOptions(
+            # Only the *describe* path is a vision call; OCR uses the local
+            # rapidocr engine, so it does not need the vision flags.
+            describe=bool(getattr(image_cfg, "describe_photos", False)),
+            ocr=bool(getattr(image_cfg, "ocr", False)),
+            vision_provider=(
+                getattr(image_cfg, "vision_provider", "")
+                or base.vision_provider
+            ),
+            vision_model=(
+                getattr(image_cfg, "vision_model", "")
+                or base.vision_model
+            ),
+            vision_prompt=base.vision_prompt,
+            scope="email_attachment",
+        )
+
+    def _describe_image_attachment(self, attachment, decision) -> str:
+        """Run OCR and/or a vision describe for one image attachment.
+
+        OCR is cheap, local, and recovers text baked into images
+        (screenshots of receipts, ad banners).  The vision call is the
+        expensive one and only runs when :func:`decide_image` found
+        photographic evidence, so ordinary corporate email never pays for it.
+
+        Returns an empty string when nothing was produced, so the caller
+        falls back to plain EXIF text.
+        """
+        sections: list[str] = []
+        try:
+            if decision.disposition in (
+                ImageDisposition.OCR, ImageDisposition.DESCRIBE
+            ):
+                text = ocr_image(attachment.payload)
+                if text:
+                    sections.append(f"## OCR Text\n\n{text}")
+
+            if decision.disposition is ImageDisposition.DESCRIBE:
+                options = self._attachment_enrich_options()
+                if options is None or not options.enabled:
+                    logger.info(
+                        "Image %s looks like a photo, but attachment vision "
+                        "enrichment is off — set "
+                        "ingestion.email_attachments.images.describe_photos "
+                        "to true to describe attachment photos.",
+                        attachment.filename,
+                    )
+                else:
+                    described = enrich_image_markdown(
+                        "", attachment.payload,
+                        options=options,
+                        lock=self._image_lock,
+                        file_name=attachment.filename,
+                        context=(
+                            f"Email attachment. Subject: {attachment.filename}"
+                        ),
+                        vision_allowed=True,
+                    )
+                    if described:
+                        sections.append(described.strip())
+        except Exception as exc:
+            logger.debug("Image enrichment failed for %s: %s", attachment.filename, exc)
+        return "\n\n".join(section for section in sections if section).strip()
 
     def _is_email_too_old(self, plugin_document: PluginDocument) -> bool:
         """True when an email document exceeds ``email.maximum_age_days``.
