@@ -298,6 +298,87 @@ def test_photo_album_inherits_global_when_key_absent():
     assert plugin.describe_images is True
 
 
+def test_photo_album_can_override_vision_provider():
+    """Regression: ``vision_provider`` was silently ignored in the album's
+    config, so the album could never select anything but the global ingest
+    provider.  A model name is only meaningful relative to its provider, so
+    the two must be overridable independently."""
+    from src.plugins.photos.plugin import PhotoAlbumPlugin
+
+    global_opts = ImageEnrichOptions(
+        vision_provider="ollama", vision_model="llava:13b"
+    )
+
+    # Provider alone.
+    plugin = PhotoAlbumPlugin(
+        {"source_type": "photo", "vision_provider": "google"}
+    )
+    plugin.apply_global_defaults(global_opts)
+    assert plugin.vision_provider == "google"
+    assert plugin.vision_model == "llava:13b"  # model still inherits
+
+    # Provider and model together.
+    plugin = PhotoAlbumPlugin({
+        "source_type": "photo",
+        "vision_provider": "google",
+        "vision_model": "vision-api",
+    })
+    plugin.apply_global_defaults(global_opts)
+    assert plugin.vision_provider == "google"
+    assert plugin.vision_model == "vision-api"
+
+    # Model alone leaves the provider inherited.
+    plugin = PhotoAlbumPlugin({"source_type": "photo", "vision_model": "qwen2.5vl:7b"})
+    plugin.apply_global_defaults(global_opts)
+    assert plugin.vision_provider == "ollama"
+    assert plugin.vision_model == "qwen2.5vl:7b"
+
+
+def test_photo_album_provider_absent_inherits_global():
+    """An absent key must inherit, never reset to the dataclass default."""
+    from src.plugins.photos.plugin import PhotoAlbumPlugin
+
+    plugin = PhotoAlbumPlugin({"source_type": "photo", "describe_images": True})
+    plugin.apply_global_defaults(
+        ImageEnrichOptions(vision_provider="google", vision_model="vision-api")
+    )
+    assert plugin.vision_provider == "google"
+    assert plugin.vision_model == "vision-api"
+
+
+def test_ingest_never_falls_back_to_models_vision_route():
+    """``models.vision`` is a separate router-driven CHAT path.  It is not a
+    fallback for the ingest path — clearing the ingest model falls back to
+    the ImageEnrichOptions default, never to the chat route."""
+    from src.ingestion.image_enrich import describe_vision_routing
+    from src.llm.modality import ModelRoute, ProcessingTier
+
+    class _Cfg:
+        class image_ingest:
+            vision_provider = "ollama"
+            vision_model = "llava:13b"
+            describe = False
+            ocr = False
+            vision_prompt = ""
+
+        email_attachments = None
+        model_routes = {
+            "vision": ModelRoute(
+                provider="google", model="vision-api",
+                tier=ProcessingTier.COMPLEX,
+            )
+        }
+
+    lines = describe_vision_routing(_Cfg())
+    ingest = next(l for l in lines if "INGEST" in l)
+    chat = next(l for l in lines if "CHAT" in l)
+    # The two are reported independently — llava on the ingest side, not the
+    # chat route's google/vision-api.
+    assert "llava:13b" in ingest
+    assert "vision-api" not in ingest
+    assert "vision-api" in chat
+
+
 # ---------------------------------------------------------------------------
 # Loose local files — the global scope covers what no collection claims
 # ---------------------------------------------------------------------------

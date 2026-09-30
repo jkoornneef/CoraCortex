@@ -230,11 +230,11 @@ google_workspace:
   # Gmail — alternative channel and/or ingestion source
   gmail:
     enabled: false
-    channel_enabled: true          # true = use as communication channel
-    ingestion_enabled: true        # true = use as RAG ingestion source
+    channel_enabled: false          # true = use as communication channel
+    ingestion_enabled: false        # true = use as RAG ingestion source
     labels: ["INBOX"]              # Gmail label IDs to monitor
     max_results: 25                 # per-fetch limit (rate-limited)
-    sync_interval_minutes: 1        # cheap historyId catch-up + safety net
+    sync_interval_minutes: 5        # cheap historyId catch-up + safety net
     # Push (Phase 2) — IMAP-IDLE-style Pub/Sub watch; no public endpoint needed.
     # Setup: docs/SYNC-PUSH.md  (topic must live in the OAuth client's GCP project,
     # and "pubsub" must be in google_workspace.scopes + re-authenticate).
@@ -342,6 +342,8 @@ data_retention:
 # LLM describe / OCR for ingested images.  Scopes resolve most-specific-
 # wins: photo_album (plugins.json) > per-source block (onedrive / drive)
 # > these globals — an absent per-source key inherits the global value.
+# Overridable keys at each scope: describe_images / ocr_images (describe,
+# ocr) and vision_provider / vision_model / vision_prompt.
 # The plugin must also have model_requirements.vision: true in
 # config/plugins.json before any vision call is allowed.
 #
@@ -351,7 +353,10 @@ data_retention:
 #                       ingesting; it does NOT go through the model router.
 #   models.vision       (the `vision:` block ABOVE) is the MODEL ROUTE the
 #                       chat path uses when a *query* mentions an image
-#                       ("look at this photo").
+#                       ("look at this photo").  It is NOT a fallback for
+#                       the ingest path — clearing vision_provider/vision_model
+#                       here falls back to ollama/llava:13b, never to this
+#                       route.
 #   Ingestion runs constantly in the background, so it usually wants a
 #   small fast model (llava:13b); chat is interactive and can afford a
 #   stronger one.  They do not have to match.  Startup logs both so it is
