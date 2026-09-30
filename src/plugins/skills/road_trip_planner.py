@@ -89,6 +89,15 @@ class RoadTripPlannerSkill(SkillPlugin):
                         "enum": ["budget", "mid-range", "luxury"],
                         "description": "Preferred hotel type",
                     },
+                    "local_currency": {
+                        "type": "string",
+                        "description": (
+                            "ISO 4217 code for the destination's currency, "
+                            "e.g. 'EUR'. When given, hotel costs are "
+                            "converted into it using published reference "
+                            "rates. Omit to leave costs in the home currency."
+                        ),
+                    },
                     "food_preferences": {
                         "type": "string",
                         "description": "Food preferences (e.g. 'family-friendly', 'vegetarian')",
@@ -140,6 +149,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         hotel_type: str = "mid-range",
         food_preferences: str = "",
         preferences: dict | None = None,
+        local_currency: str = "",
         **_: Any,
     ) -> dict[str, Any]:
         """Create a full road trip plan."""
@@ -161,6 +171,11 @@ class RoadTripPlannerSkill(SkillPlugin):
             plan = self._generate_simple_plan(
                 origin, destination, travel_date, max_drive_hours_per_day,
             )
+
+        # Convert any costed items into the trip's local currency using the
+        # currency skill's public API — a direct call, so this costs no LLM
+        # time and the figures are real rates rather than model guesses.
+        plan = self._localise_costs(plan, local_currency)
 
         self._current_plan = plan
 
@@ -189,6 +204,82 @@ class RoadTripPlannerSkill(SkillPlugin):
             "output": summary,
             "data": plan,
         }
+
+    def _localise_costs(
+        self, plan: dict[str, Any], local_currency: str
+    ) -> dict[str, Any]:
+        """Convert costed items in *plan* into the trip's local currency.
+
+        A **direct call** into the currency skill (:mod:`src.llm.currency`),
+        so a trip budget uses real published rates instead of whatever the
+        planning model invented, and at no LLM cost.
+
+        Failures are non-fatal by design: a trip plan without converted costs
+        is far more useful than no plan because a rate lookup failed, and the
+        original figures are left untouched rather than replaced by a guess.
+        Every conversion records its rate, date, and age so the summary can
+        state that the figures are reference rates.
+        """
+        if not local_currency:
+            return plan
+
+        try:
+            from src.llm.currency import RateError, get_service
+            service = get_service()
+        except Exception as exc:  # skill not configured / import problem
+            logger.warning("Cost localisation unavailable: %s", exc)
+            return plan
+
+        # Copy so a failure part-way cannot leave a half-converted plan.
+        converted = dict(plan)
+        conversions: list[dict[str, Any]] = []
+
+        for hotel in converted.get("hotel_suggestions", []):
+            if not isinstance(hotel, dict):
+                continue
+            # The planner emits costs in the traveller's home currency.
+            # A missing or non-numeric price is skipped rather than
+            # converted — otherwise "price unknown" would silently become a
+            # confident-looking 0.00 in the trip budget.
+            try:
+                nightly = float(hotel.get("nightly_rate"))
+            except (TypeError, ValueError):
+                continue
+            if nightly <= 0:
+                continue
+            try:
+                result = service.convert(nightly, local_currency)
+            except (RateError, ValueError, TypeError) as exc:
+                logger.info("Skipping cost conversion for %r: %s",
+                            hotel.get("name"), exc)
+                continue
+            hotel["nightly_rate_original"] = hotel.get("nightly_rate")
+            hotel["nightly_rate"] = result["result"]
+            hotel["currency"] = local_currency
+            conversions.append({
+                "item": hotel.get("name", "hotel"),
+                "original": hotel["nightly_rate_original"],
+                "converted": result["result"],
+                "currency": local_currency,
+                "rate": result["rate"],
+                "as_of": result.get("as_of", ""),
+                "age_hours": result.get("age_hours", 0.0),
+            })
+
+        if conversions:
+            converted["cost_conversions"] = conversions
+            total = sum(
+                c["converted"] * c.get("nights", 1) for c in conversions
+            )
+            converted["total_lodging_estimate"] = {
+                "amount": round(total, 2),
+                "currency": local_currency,
+                "note": (
+                    "Reference rates, not the rate a card issuer will apply."
+                ),
+            }
+
+        return converted
 
     def _add_stop(
         self,

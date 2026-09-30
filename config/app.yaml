@@ -126,7 +126,8 @@ models:
     tier: "standard"
     tools:
       enabled: true
-      allowed: ["calculate", "convert_units", "load_skill"]
+      allowed: ["calculate", "convert_units", "load_skill",
+                "convert_currency", "get_weather"]
       disallowed: []
 
   # Tool-aware synthesis used when a caller supplies its own tools/handlers
@@ -230,6 +231,61 @@ skills:
       brave:
         enabled: false
         api_key: ""               # Brave Search API key  (2000 free queries/month)
+
+  # ── Currency exchange ────────────────────────────────────────────────
+  # Built-in lookup skill, same shape as convert_units: the model must never
+  # answer a currency question from memory.  Backs the `convert_currency`
+  # tool AND a public API (src.llm.currency) that plugins/orchestrators can
+  # call with no LLM involved.
+  #
+  # These are REFERENCE rates, not real-time.  ECB/market rates publish at
+  # most daily, so the TTL is in HOURS and never seconds — a short TTL would
+  # only hammer the provider for a number that has not moved.
+  currency:
+    enabled: true
+    # Tried in order until one can answer.  A provider that returns 200 OK
+    # but OMITS the requested currency counts as a miss (Frankfurter has ~30
+    # codes, er-api ~160), which is what makes the second entry worth having.
+    failover_order:
+      - frankfurter            # ECB reference rates, weekdays only
+      - er_api                 # ~160 currencies incl. AED/SAR/EGP/NGN/VND
+    cache_ttl_hours: 12          # HOURS, not seconds
+    timeout: 10
+    home_currency: ""            # blank = memory.json["currency"], then locale.currency
+    data_file: "./data/fx_rates.json"
+    providers:
+      frankfurter:
+        enabled: true
+        base_url: "https://api.frankfurter.dev/v1"   # NB: .app redirects — use .dev
+      er_api:
+        enabled: true
+        base_url: "https://open.er-api.com/v6"
+
+  # ── Weather ──────────────────────────────────────────────────────────
+  # Built-in lookup skill.  Backs the `get_weather` tool AND a public API
+  # (src.llm.weather) for plugins/orchestrators.
+  #
+  # current + hourly + daily all come from ONE Open-Meteo request, so a single
+  # fetch refreshes every scope.  The three TTLs below therefore govern how the
+  # age of each scope is REPORTED; the shortest one schedules the refetch.
+  # See docs/CURRENCY-WEATHER-SKILLS.md §7.2.
+  weather:
+    enabled: true
+    base_url: "https://api.open-meteo.com/v1"
+    geocode_url: "https://geocoding-api.open-meteo.com/v1"
+    temperature_unit: "celsius"     # celsius | fahrenheit
+    current_ttl_hours: 1
+    hourly_ttl_hours: 3
+    daily_ttl_hours: 12
+    forecast_days: 7
+    timeout: 10
+    # Blank = memory.json["user_location"] (valid lat/lon used directly),
+    # then fallback_country.  A 0.0/0.0 coordinate is rejected as null island.
+    home_location: ""
+    fallback_country: ""            # last resort, e.g. "CA"
+    data_file: "./data/weather_cache.json"
+    # NOTE: Open-Meteo's free tier is 10,000 calls/day.  At current_ttl_hours: 1
+    # that is ~24 calls per cached location per day — not a practical limit.
 
 # ── Google Workspace ─────────────────────────────────────────────────────────
 # Unified Google OAuth2 integration for Gmail, Calendar, Tasks, Drive.

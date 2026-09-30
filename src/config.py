@@ -193,6 +193,104 @@ class WebSearchConfig:
         if self.failover_order is None:
             self.failover_order = []
 
+
+@dataclass
+class CurrencyConfig:
+    """Configuration for the currency exchange skill (app.yaml: ``skills.currency``).
+
+    Reference rates, **not** real-time.  Rates are published at most daily,
+    so ``cache_ttl_hours`` is expressed in hours and never seconds — a short
+    TTL would only hammer the provider for a number that has not moved.
+
+    Providers are tried in ``failover_order`` until one can actually answer
+    the question.  That second half is deliberate: a provider may respond
+    ``200 OK`` with a table that omits the requested currency (Frankfurter
+    carries ~30 codes, er-api ~160), and that counts as a miss rather than a
+    success.  See ``docs/CURRENCY-WEATHER-SKILLS.md`` §10.
+
+    Parameters
+    ----------
+    enabled:
+        Master switch for the skill.
+    failover_order:
+        Provider names, tried in order.  An empty list disables lookups.
+    cache_ttl_hours:
+        Hours a cached table stays fresh.  ``0`` forces a refetch every call.
+    timeout:
+        Per-request timeout in seconds.
+    home_currency:
+        ISO 4217 code used when the caller does not name a source currency.
+        Empty means: fall back to ``memory.json['currency']``, then
+        ``locale.currency``.
+    data_file:
+        Where the rate table cache is written.
+    providers:
+        Per-provider settings, keyed by name (e.g. ``base_url``).
+    """
+
+    enabled: bool = True
+    failover_order: list = None
+    cache_ttl_hours: float = 12
+    timeout: int = 10
+    home_currency: str = ""
+    data_file: str = "./data/fx_rates.json"
+    providers: dict = None
+
+    def __post_init__(self):
+        if self.failover_order is None:
+            self.failover_order = ["frankfurter", "er_api"]
+        if self.providers is None:
+            self.providers = {}
+
+
+@dataclass
+class WeatherConfig:
+    """Configuration for the weather skill (app.yaml: ``skills.weather``).
+
+    Current, hourly, and daily data all arrive in a **single** Open-Meteo
+    request, so one fetch refreshes every scope.  The three ``*_ttl_hours``
+    settings therefore govern how the age of each scope is *reported* rather
+    than when a refetch is triggered; the shortest one actually schedules the
+    refetch.  See ``docs/CURRENCY-WEATHER-SKILLS.md`` §7.2.
+
+    Parameters
+    ----------
+    enabled:
+        Master switch for the skill.
+    base_url / geocode_url:
+        Open-Meteo forecast and geocoding endpoints.  Override for a
+        self-hosted instance.
+    temperature_unit:
+        ``celsius`` or ``fahrenheit``.
+    current_ttl_hours / hourly_ttl_hours / daily_ttl_hours:
+        Per-scope freshness, in hours.
+    forecast_days:
+        Length of the daily outlook (1-16).
+    timeout:
+        Per-request timeout in seconds.
+    home_location:
+        Place used when no location is supplied.  Empty means: fall back to
+        ``memory.json['user_location']``, then ``fallback_country``.
+    fallback_country:
+        Last resort for the home location, e.g. ``"CA"``.
+    data_file:
+        Where the forecast cache is written.
+    """
+
+    enabled: bool = True
+    base_url: str = "https://api.open-meteo.com/v1"
+    geocode_url: str = "https://geocoding-api.open-meteo.com/v1"
+    temperature_unit: str = "celsius"
+    current_ttl_hours: float = 1
+    hourly_ttl_hours: float = 3
+    daily_ttl_hours: float = 12
+    forecast_days: int = 7
+    timeout: int = 10
+    home_location: str = ""
+    fallback_country: str = ""
+    data_file: str = "./data/weather_cache.json"
+
+
 @dataclass
 class SkillMemoryConfig:
     """Per-skill companion memory for opted-in ``SKILL.md`` documents.
@@ -567,6 +665,11 @@ class AppConfig:
     locale: LocaleConfig = None
     model_routes: dict[str, ModelRoute] = None
     web_search: WebSearchConfig = None
+    # Built-in lookup skills backed by a free external API.  Configured in
+    # app.yaml under `skills:` alongside web_search, and NOT in
+    # config/plugins.json — that file is for document source connectors.
+    currency: CurrencyConfig = None
+    weather: WeatherConfig = None
     # Progressive-disclosure SKILL.md documents (distinct from web_search)
     skill_docs: SkillDocsConfig = None
     search: SearchConfig = None
@@ -603,6 +706,10 @@ class AppConfig:
             }
         if self.web_search is None:
             self.web_search = WebSearchConfig()
+        if self.currency is None:
+            self.currency = CurrencyConfig()
+        if self.weather is None:
+            self.weather = WeatherConfig()
         if self.skill_docs is None:
             self.skill_docs = SkillDocsConfig()
         if self.search is None:
@@ -678,6 +785,11 @@ class AppConfig:
         models = data.get("models") or {}
         skills_data = data.get("skills", {})
         web_search_data = skills_data.get("web_search", {})
+        # Currency and weather are built-in lookup skills — a fact the model
+        # cannot know and must fetch — so they sit beside web_search rather
+        # than under skill_docs (which configures SKILL.md documents).
+        currency_data = skills_data.get("currency", {}) or {}
+        weather_data = skills_data.get("weather", {}) or {}
         # Skill documents are configured under their own top-level key —
         # NOT under skills:, which belongs to web search.
         skill_docs_data = data.get("skill_docs", {}) or {}
@@ -821,6 +933,61 @@ class AppConfig:
                 max_results=web_search_data.get("max_results", 5),
                 timeout=web_search_data.get("timeout", 10),
                 aggressive=web_search_data.get("aggressive", False),
+            ),
+            currency=CurrencyConfig(
+                enabled=bool(currency_data.get("enabled", True)),
+                failover_order=list(
+                    currency_data.get("failover_order")
+                    or ["frankfurter", "er_api"]
+                ),
+                cache_ttl_hours=float(
+                    currency_data.get("cache_ttl_hours", 12)
+                ),
+                timeout=int(currency_data.get("timeout", 10)),
+                home_currency=str(currency_data.get("home_currency", "") or ""),
+                data_file=str(
+                    currency_data.get("data_file", "./data/fx_rates.json")
+                ),
+                providers=currency_data.get("providers") or {},
+            ),
+            weather=WeatherConfig(
+                enabled=bool(weather_data.get("enabled", True)),
+                base_url=str(
+                    weather_data.get(
+                        "base_url", "https://api.open-meteo.com/v1"
+                    )
+                ),
+                geocode_url=str(
+                    weather_data.get(
+                        "geocode_url",
+                        "https://geocoding-api.open-meteo.com/v1",
+                    )
+                ),
+                temperature_unit=str(
+                    weather_data.get("temperature_unit", "celsius")
+                ),
+                current_ttl_hours=float(
+                    weather_data.get("current_ttl_hours", 1)
+                ),
+                hourly_ttl_hours=float(
+                    weather_data.get("hourly_ttl_hours", 3)
+                ),
+                daily_ttl_hours=float(
+                    weather_data.get("daily_ttl_hours", 12)
+                ),
+                forecast_days=int(weather_data.get("forecast_days", 7)),
+                timeout=int(weather_data.get("timeout", 10)),
+                home_location=str(
+                    weather_data.get("home_location", "") or ""
+                ),
+                fallback_country=str(
+                    weather_data.get("fallback_country", "") or ""
+                ),
+                data_file=str(
+                    weather_data.get(
+                        "data_file", "./data/weather_cache.json"
+                    )
+                ),
             ),
             skill_docs=SkillDocsConfig(
                 enabled=bool(skill_docs_data.get("enabled", True)),

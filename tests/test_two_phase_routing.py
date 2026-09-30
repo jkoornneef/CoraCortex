@@ -82,7 +82,10 @@ def _router(model_obj) -> ModelRouter:
 @pytest.fixture
 def library():
     lib = SkillLibrary.discover([__import__("pathlib").Path("skills")])
-    assert len(lib) == 2, "sample skills must be present for these tests"
+    # Assert the skills these tests actually rely on are present, rather
+    # than a total count — new skills (currency, weather) may be added.
+    for required in ("calculator", "format-response"):
+        assert required in lib, f"sample skill {required!r} must be present"
     return lib
 
 

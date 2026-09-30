@@ -26,8 +26,10 @@ def _write(root: Path, dir_name: str, front_name: str, body: str = "Do the thing
 class TestDiscovery:
     def test_discovers_real_sample_skills(self):
         library = SkillLibrary.discover([REAL_SKILLS])
-        assert library.names == ("calculator", "format-response")
-        assert len(library) == 2
+        assert library.names == (
+            "calculator", "currency", "format-response", "weather",
+        )
+        assert len(library) == 4
 
     def test_catalog_contains_metadata_but_not_instructions(self):
         """Progressive disclosure: the catalog must NOT leak instructions."""

@@ -444,6 +444,81 @@ def _parse_conversion_phrase(phrase: str) -> tuple[float, str, str] | None:
 
 
 # ---------------------------------------------------------------------------
+# Currency conversion
+# ---------------------------------------------------------------------------
+
+# Same reasoning as _CONVERSION_PHRASE above: a model often collapses a
+# structured currency call into one string ("250 USD to GBP"), and
+# str.split would mangle "USD/GBP" style input.
+_CURRENCY_PHRASE = re.compile(
+    r"^\s*(-?\d+(?:\.\d+)?)\s*"
+    r"([A-Za-z]{3})\s*"
+    r"(?:to|in|->|→)\s*"
+    r"([A-Za-z]{3})\s*$"
+)
+
+
+def _handle_convert_currency(args: dict[str, Any]) -> dict[str, Any]:
+    """Convert an amount between currencies.
+
+    Backs the ``currency`` skill document.  Rates come from a free provider
+    and are cached for hours — they are published reference rates, not
+    real-time, and the result always reports its own age so the model can be
+    honest about that.
+    """
+    from src.llm.currency import RateError, convert_currency
+
+    amount = args.get("amount")
+    from_currency = args.get("from_currency")
+    to_currency = args.get("to_currency")
+
+    # Accept the collapsed single-string form a model habitually produces.
+    if amount is None and isinstance(args.get("conversion"), str):
+        parsed = _CURRENCY_PHRASE.match(args["conversion"].strip())
+        if parsed:
+            magnitude, src, dst = parsed.groups()
+            amount, from_currency, to_currency = (
+                float(magnitude), src.upper(), dst.upper()
+            )
+
+    if amount is None:
+        return {"error": "amount is required"}
+    if not to_currency:
+        return {"error": "to_currency is required"}
+
+    try:
+        return convert_currency(
+            amount, to_currency, from_currency or None
+        )
+    except RateError as exc:
+        return {"error": str(exc)}
+
+
+# ---------------------------------------------------------------------------
+# Weather
+# ---------------------------------------------------------------------------
+
+
+def _handle_get_weather(args: dict[str, Any]) -> dict[str, Any]:
+    """Fetch current conditions plus forecast for a location.
+
+    Backs the ``weather`` skill document.  A single request yields current
+    conditions, the next 48 hours, and a 7-day outlook; ``scope`` trims the
+    result so a "right now" question does not drag 48 hourly rows into the
+    model's context.
+    """
+    from src.llm.weather import WeatherError, get_forecast
+
+    location = args.get("location")
+    scope = args.get("scope") or "full"
+
+    try:
+        return get_forecast(location or None, scope=scope)
+    except WeatherError as exc:
+        return {"error": str(exc)}
+
+
+# ---------------------------------------------------------------------------
 # Information Tools
 # ---------------------------------------------------------------------------
 
@@ -995,6 +1070,78 @@ _TOOL_DEFS: list[AgentTool] = [
             "required": ["value", "from_unit", "to_unit"],
         },
         handler=_handle_convert_units,
+    ),
+    # ── Currency & Weather (reference-data lookups) ────────────────
+    AgentTool(
+        name="convert_currency",
+        description=(
+            "Convert an amount between currencies using published reference "
+            "rates. Use this for ANY currency conversion — shopping on a "
+            "foreign site, comparing prices, costing a trip. Never estimate "
+            "a rate or convert from memory; call this. Rates are reference "
+            "rates, not real-time: the exact figure a bank or card issuer "
+            "applies will differ. Omit from_currency to use the user's home "
+            "currency. Example: amount 250, to_currency 'GBP' returns "
+            "about 188.72 when the home currency is USD."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "amount": {
+                    "type": "number",
+                    "description": "The amount to convert, e.g. 250",
+                },
+                "to_currency": {
+                    "type": "string",
+                    "description": (
+                        "Target currency as an ISO 4217 code, e.g. 'GBP'."
+                    ),
+                },
+                "from_currency": {
+                    "type": "string",
+                    "description": (
+                        "Source currency as an ISO 4217 code, e.g. 'USD'. "
+                        "Omit to use the user's home currency."
+                    ),
+                },
+            },
+            "required": ["amount", "to_currency"],
+        },
+        handler=_handle_convert_currency,
+    ),
+    AgentTool(
+        name="get_weather",
+        description=(
+            "Get weather conditions and forecast for a location: current "
+            "conditions, an hourly outlook for the next 48 hours, and a "
+            "7-day outlook. Use this for ANY weather question — 'will it "
+            "rain tomorrow', 'what should I pack', 'weather at my "
+            "destination'. Never guess the weather; call this. Pass a "
+            "location whenever the user names a place; omit it to use their "
+            "home location."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "location": {
+                    "type": "string",
+                    "description": (
+                        "Place as 'City' or 'City, CC', e.g. 'Reykjavik, "
+                        "IS'. Omit to use the user's home location."
+                    ),
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["current", "hourly", "daily", "full"],
+                    "default": "full",
+                    "description": (
+                        "current = right now; hourly = next 48 hours; "
+                        "daily = 7-day outlook; full = all of them"
+                    ),
+                },
+            },
+        },
+        handler=_handle_get_weather,
     ),
     # ── Information Tools ───────────────────────────────────────────
     AgentTool(

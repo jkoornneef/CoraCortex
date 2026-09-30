@@ -49,8 +49,8 @@ from src.llm.agent_tools import (
 # ---------------------------------------------------------------------------
 
 class TestToolRegistry:
-    def test_all_19_tools_registered(self):
-        assert len(_REGISTRY) == 19
+    def test_all_21_tools_registered(self):
+        assert len(_REGISTRY) == 21
 
     def test_expected_tool_names(self):
         expected = {
@@ -59,7 +59,7 @@ class TestToolRegistry:
             "copy_file", "delete_file", "create_directory",
             "delete_directory", "get_system_info", "clipboard",
             "screenshot", "ocr_image", "load_skill", "calculate",
-            "convert_units",
+            "convert_units", "convert_currency", "get_weather",
         }
         assert set(_REGISTRY.keys()) == expected
 
@@ -525,12 +525,12 @@ class TestResolveAgentTools:
         assert len(schemas) == 1
         assert schemas[0]["function"]["name"] == "read_file"
 
-    def test_all_19_resolve(self):
+    def test_all_21_resolve(self):
         """Every registered tool can be resolved by name."""
         all_names = list(_REGISTRY.keys())
         schemas, handlers = resolve_agent_tools(all_names)
-        assert len(schemas) == 19
-        assert len(handlers) == 19
+        assert len(schemas) == 21
+        assert len(handlers) == 21
 
 
 # ---------------------------------------------------------------------------
