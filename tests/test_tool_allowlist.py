@@ -4,6 +4,9 @@ Semantics under test, stated once here so the config contract is explicit:
 
 * ``tools_enabled is False``  -> tools unavailable for the route entirely.
 * ``tools_allowed is None``   -> no allow-list; only the deny-list applies.
+* ``tools_allowed == ()``     -> NO tools at all (an explicit ``allowed: []``).
+* ``tools_allowed == ("*",)`` -> every tool, including ones added later;
+  collapses onto the deny-only path, so "disallowed wins" still applies.
 * both set                   -> allow-list narrowed by the deny-list, so a
   name in BOTH is EXCLUDED ("disallowed wins").
 """
@@ -18,17 +21,25 @@ from src.llm.modality import ModelCapabilities, ModelRoute, ProcessingTier
 from src.llm.model_router import ModelRouter
 
 
+# Sentinel so "not passed" is distinguishable from an explicit empty list.
+# Without this, `_models_block(allowed=[])` omits the `allowed:` key entirely
+# and silently tests the absent case instead of the empty-list case.
+_UNSET = object()
+
+
 # ---------------------------------------------------------------------------
 # YAML parsing
 # ---------------------------------------------------------------------------
 
-def _models_block(*, enabled=None, allowed=None, disallowed=None,
+def _models_block(*, enabled=None, allowed=_UNSET, disallowed=_UNSET,
                   raw_tools=None) -> str:
     """Render the body of a `models:` mapping with one `analysis` route.
 
     Exactly one of `raw_tools` (legacy scalar form) or the `enabled`/`allowed`/
-    `disallowed` keyword form is emitted. Returns YAML already indented by two
-    spaces, ready to be appended to a `models:` line.
+    `disallowed` keyword form is emitted.  ``allowed``/``disallowed`` are
+    omitted when left unset, so passing an explicit ``[]`` really does emit
+    ``allowed: []``.  Returns YAML already indented by two spaces, ready to be
+    appended to a `models:` line.
     """
     if raw_tools is not None:
         tools = f"    tools: {raw_tools}\n"
@@ -36,9 +47,9 @@ def _models_block(*, enabled=None, allowed=None, disallowed=None,
         lines = ["    tools:\n"]
         if enabled is not None:
             lines.append(f"      enabled: {str(enabled).lower()}\n")
-        if allowed is not None:
+        if allowed is not _UNSET:
             lines.append(f"      allowed: {allowed!r}\n".replace("'", '"'))
-        if disallowed is not None:
+        if disallowed is not _UNSET:
             lines.append(f"      disallowed: {disallowed!r}\n".replace("'", '"'))
         tools = "".join(lines)
     return "  analysis:\n    model: \"m\"\n" + tools
@@ -82,10 +93,17 @@ class TestConfigParsing:
         routes = _parse_models(tmp_path, _models_block(enabled=True))
         assert routes["analysis"].tools_allowed is None
 
-    def test_empty_allowed_list_is_none(self, tmp_path):
-        """`allowed: []` must behave as "no allow-list", not "allow nothing"."""
+    def test_empty_allowed_list_means_no_tools(self, tmp_path):
+        """`allowed: []` means NO tools at all, not "no allow-list".
+
+        Regression: this used to parse as None (= every tool minus the
+        deny-list) because the parser used a truthiness check.  An explicit
+        empty list is now preserved as an empty tuple, which
+        effective_tools()/resolve_agent_tools() read as "allow nothing".
+        """
         routes = _parse_models(tmp_path, _models_block(allowed=[]))
-        assert routes["analysis"].tools_allowed is None
+        assert routes["analysis"].tools_allowed == ()
+        assert routes["analysis"].effective_tools() == ()
 
     def test_enabled_false_still_parses_allowed(self, tmp_path):
         routes = _parse_models(tmp_path, _models_block(

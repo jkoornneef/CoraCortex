@@ -708,10 +708,28 @@ class AppConfig:
             tools_disallowed: tuple[str, ...] = ()
             if isinstance(tools_data, dict):
                 tools_enabled = bool(tools_data.get("enabled", True))
+                # Distinguish "key absent" (None -> no allow-list, every tool
+                # minus the deny-list) from "key present but empty" (() -> NO
+                # tools at all).  A bare truthiness check would collapse an
+                # explicit ``allowed: []`` into None, silently granting every
+                # tool — the exact opposite of what the user wrote.  A "*"
+                # entry is kept as-is here and normalised by
+                # ModelRoute.effective_tools(), so the logs still distinguish
+                # an explicit wildcard from an unstated allow-list.
+                # Only a real sequence becomes a list; a scalar (e.g. the
+                # legacy ``allowed: true``) is ignored rather than crashing.
                 allowed = tools_data.get("allowed")
-                tools_allowed = tuple(allowed) if allowed else None
+                if allowed is None:
+                    tools_allowed = None
+                elif isinstance(allowed, (list, tuple)):
+                    tools_allowed = tuple(allowed)
+                else:
+                    tools_allowed = None
                 disallowed = tools_data.get("disallowed", [])
-                tools_disallowed = tuple(disallowed) if disallowed else ()
+                if isinstance(disallowed, (list, tuple)):
+                    tools_disallowed = tuple(disallowed)
+                else:
+                    tools_disallowed = ()
             elif tools_data is not None:
                 tools_enabled = bool(tools_data)
             audio_val = values.get("audio")

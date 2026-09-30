@@ -1252,6 +1252,11 @@ def resolve_agent_tools(
 
     # Apply model-level disallowed filter, then the allow-list.
     allowed = filter_disallowed(requested_tools, list(caps_disallowed))
+    # A "*" entry means "every tool, including future ones" and collapses onto
+    # the deny-only path.  ModelRoute.effective_tools() normally does this, but
+    # callers may build ModelCapabilities directly, so honour it here too.
+    if caps_allowed is not None and "*" in caps_allowed:
+        caps_allowed = None
     if caps_allowed is not None:
         allow_set = set(caps_allowed)
         dropped = [name for name in allowed if name not in allow_set]

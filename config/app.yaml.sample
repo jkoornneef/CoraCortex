@@ -56,6 +56,18 @@ providers:
   #   default_model: "mimo-7b"
 
 models:
+  # Every model route declares an explicit tool policy below.  Tool names must
+  # match a registered tool (see src/llm/agent_tools.py `_TOOL_DEFS`) — an
+  # unrecognised name is silently ignored, so a typo makes a deny-list look
+  # like it is working when it is not.
+  #
+  #   allowed:      allow-list.  absent = no allow-list (every tool minus
+  #                 `disallowed`); `["*"]` = every tool INCLUDING ones added
+  #                 later; `[]` = NO tools at all.
+  #   disallowed:   deny-list; a name in BOTH lists is EXCLUDED
+  #                 ("disallowed wins" — including for the ["*"] wildcard).
+  #   enabled:      false disables tools for this route entirely.
+
   analysis:
     provider: "ollama"
     model: "mistral"
@@ -63,7 +75,8 @@ models:
     vision: true
     tools:
       enabled: true
-      disallowed: ["file_write", "clipboard"]
+      allowed: ["*"]                # ingest + classify — future tools included
+      disallowed: ["write_file", "clipboard"]   # read-only
 
   synthesis:
     provider: "ollama"
@@ -71,16 +84,24 @@ models:
     tier: "standard"
     tools:
       enabled: false
+      allowed: []
 
   # Tool-aware synthesis — used when the LLM needs to call skill tools
   # during response generation (intent=action or both).  Defaults to the
   # analysis model if not configured.
+  #
+  # NOTE: a caller that supplies its own tools/handlers bypasses the
+  # allow/deny filter entirely (by design — a plugin declares the tools it
+  # requires, and a user may add extras).  These lists therefore govern only
+  # the calls that go through the normal filter.
   tools:
     provider: "ollama"
     model: "mistral"
     tier: "standard"
     tools:
       enabled: true
+      allowed: ["*"]
+      disallowed: ["write_file", "delete_file"]
 
   # ── Vision (CHAT) ───────────────────────────────────────────────────────
   # CHAT path only: selected by ModelRouter when a *question* is about an
@@ -93,44 +114,29 @@ models:
   # faster model is usually better for background ingest.  Startup logs
   # both so it is clear which model is in play.
   vision:
-    provider: "google"
-    model: "vision-api"
+    provider: "ollama"
+    model: "qwen2.5vl:7b"
     tier: "complex"
     vision: true
+    tools:
+      enabled: false
+      allowed: []
 
   speech:
     provider: "ollama"
     model: "neural-chat"
     tier: "complex"
+    tools:
+      enabled: false
+      allowed: []
 
   video:
     provider: "google"
     model: "video-api"
     tier: "complex"
-
-  intent_detection:
-    provider: "ollama"
-    model: "mistral"
-    tier: "simple"
     tools:
       enabled: false
-  
-  summarization:
-    provider: "ollama"
-    model: "neural-chat"
-    tier: "standard"
-    tools:
-      enabled: false
-  
-  # ── OCR ─────────────────────────────────────────────────────────────────
-  # NOT USED — there is no `ocr` model route; this block is parsed but never
-  # consumed.  OCR runs either via the local rapidocr engine (no LLM) or via
-  # the vision model when ingestion.images.ocr is true.  Edit that block.
-  ocr:
-    provider: "google"
-    model: "vision-api"
-    tier: "complex"
-    vision: true
+      allowed: []
 
 locale:
   country: "CA"

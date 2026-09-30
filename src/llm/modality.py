@@ -38,7 +38,9 @@ class ModelRoute:
     vision: bool | None = None
     tools_enabled: bool | None = None
     # Explicit allow-list from YAML.  None = every tool is allowed
-    # (subject to tools_enabled and tools_disallowed).
+    # (subject to tools_enabled and tools_disallowed).  A ``"*"`` wildcard
+    # entry is also accepted and means "every tool, including ones added in
+    # the future"; :meth:`effective_tools` normalises it to None.
     tools_allowed: tuple[str, ...] | None = None
     tools_disallowed: tuple[str, ...] = field(default_factory=tuple)
     audio: bool | None = None
@@ -54,6 +56,12 @@ class ModelRoute:
           unavailable entirely (enforced by the capability resolver).
         * ``tools_allowed is None``   -> no allow-list; only the deny-list
           applies.
+        * ``tools_allowed == ("*",)`` -> same as None: every tool is allowed
+          (including tools added later), minus the deny-list.  This is the
+          explicit spelling of "no allow-list" for configs that want to state
+          the intent, and it costs no new code path because it collapses onto
+          the existing deny-only branch.
+        * ``tools_allowed == ()``     -> no tools at all.
         * both set                   -> the allow-list is narrowed by the
           deny-list, so a name present in *both* is **excluded**.
 
@@ -61,6 +69,10 @@ class ModelRoute:
         allow-list"); the caller resolves it through the registry.
         """
         if self.tools_allowed is None:
+            return None
+        # A wildcard collapses onto the deny-only path so "disallowed wins"
+        # still applies to it.
+        if "*" in self.tools_allowed:
             return None
         if not self.tools_disallowed:
             return self.tools_allowed

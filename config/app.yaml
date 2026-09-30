@@ -70,6 +70,22 @@ skill_docs:
   session_ttl: 3          # turns a loaded skill stays active before re-routing
 
 models:
+  # Every model route declares an explicit tool policy below.  Tool names must
+  # match a registered tool (see src/llm/agent_tools.py `_TOOL_DEFS`) — an
+  # unrecognised name is silently ignored, so a typo would make a deny-list look
+  # like it is working when it is not.  tests/test_tool_policy_config.py
+  # validates every name here against the registry.
+  #
+  #   allowed:      allow-list.  absent = no allow-list (every tool minus
+  #                 `disallowed`, for backwards compatibility); `["*"]` = every
+  #                 tool INCLUDING ones added later; `[]` = NO tools at all.
+  #   disallowed:   deny-list; if a name is in BOTH, it is EXCLUDED
+  #                 ("disallowed wins").
+  #   enabled:      false disables tools for this route entirely.
+  #
+  # "disallowed wins" holds for `["*"]` too: it collapses onto the deny-only
+  # path, so a wildcard never re-admits a denied tool.
+
   analysis:
     provider: "ollama"
     model: "mistral"
@@ -77,22 +93,18 @@ models:
     vision: true
     tools:
       enabled: true
-      disallowed: ["file_write", "clipboard"]
+      allowed: ["*"]                # ingest + classify — future tools included
+      disallowed: ["write_file", "clipboard"]   # read-only; the file tools are
+                                                # intentionally NOT "file_write"
+                                                # (that name is not a real tool)
 
   # Answer synthesis.  `allowed` is a strict allow-list: the model is offered
   # ONLY the tools named here (minus anything in `disallowed`).  This is what
   # lets the model do exact arithmetic (scaling a recipe, totalling a trip)
   # and exact unit conversion (450F to C, kg to lb) instead of guessing.
-  # Omit `allowed` to opt out entirely — the synthesis model then gets no
-  # tools at all.
   # While neural-chat is fast, it does not have native tool support and therefore
   # cannot be assisted by calculate and convert tools. Switching to qwen3.5
   # View the model profiles in data/model_profiles.json to confirm capabilities.
-  #
-  #   allowed:      allow-list (None/absent = no allow-list, deny-list only)
-  #   disallowed:   deny-list; if a name is in BOTH, it is EXCLUDED
-  #                 ("disallowed wins")
-  #   enabled:      false disables tools for this route entirely
   synthesis:
     provider: "ollama"
     model: "qwen3.5:latest"
@@ -100,53 +112,61 @@ models:
     tools:
       enabled: true
       allowed: ["calculate", "convert_units"]
+      disallowed: []
 
-  # Tool-aware synthesis for SKILL plugins (calendar_ops, email_ops, ...).
-  # Those schemas are passed explicitly by the action pipeline, so this route
-  # deliberately has no `allowed` list — the allow-list only constrains the
-  # plain RAG-answer path above.
+  # Tool-aware synthesis used when a caller supplies its own tools/handlers
+  # (e.g. an orchestrator).  Those caller-supplied tools intentionally BYPASS
+  # the allow/deny filter below — a plugin declares the tools it requires to
+  # operate, and a user may add extras on top.  So the lists here govern only
+  # the calls that go through the normal filter.  Note the `tools=` override
+  # bypass is by design; do not "fix" it by tightening these lists.
   tools:
     provider: "ollama"
     model: "mistral"
     tier: "standard"
     tools:
       enabled: true
+      allowed: ["*"]
+      disallowed: ["write_file", "delete_file"]
 
+  # ── Vision (CHAT) ───────────────────────────────────────────────────────
+  # This route is for the CHAT path only: it is selected by
+  # ModelRouter.get_route() when a *question* is about an image — the query
+  # contains "image", "photo", "picture", or "visual".  Use a strong, slow,
+  # accurate model here; chat is interactive and can afford it.
+  #
+  # NOT used when ingesting.  Describing/OCR-ing images at ingest time uses
+  # a different block — see `ingestion.images` below, which applies
+  # ingestion.images.vision_provider / vision_model directly and does NOT go
+  # through this router.  Ingestion runs continuously in the background, so
+  # it usually wants a smaller, faster model (llava:13b).  The two need not
+  # match.  Startup logs both, so it is always clear which is in play.
+  #
+  # For the ingest-side model, see:  ingestion: → images: → vision_provider
   vision:
-    provider: "google"
-    model: "vision-api"
+    provider: "ollama"
+    model: "qwen2.5vl:7b"
     tier: "complex"
     vision: true
+    tools:
+      enabled: false
+      allowed: []
 
   speech:
     provider: "ollama"
     model: "neural-chat"
     tier: "complex"
+    tools:
+      enabled: false
+      allowed: []
 
   video:
     provider: "google"
     model: "video-api"
     tier: "complex"
-
-  intent_detection:
-    provider: "ollama"
-    model: "mistral"
-    tier: "simple"
     tools:
       enabled: false
-  
-  summarization:
-    provider: "ollama"
-    model: "neural-chat"
-    tier: "standard"
-    tools:
-      enabled: false
-  
-  ocr:
-    provider: "google"
-    model: "vision-api"
-    tier: "complex"
-    vision: true
+      allowed: []
 
 locale:
   country: "CA"
@@ -271,6 +291,10 @@ microsoft_graph:
     ingestion_enabled: false          # true = use as RAG ingestion source
     folder: "inbox"
     max_results: 25
+    # The ONLY new-mail latency knob for Outlook: Graph has no push /
+    # webhook equivalent to Gmail's `gmail.push` block (it would require
+    # a public HTTPS endpoint), so worst-case chat latency = this value.
+    # A no-change delta round is one cheap GET, so 1 is fine. See docs/SYNC-PUSH.md
     sync_interval_minutes: 5
   # Outlook Calendar — bidirectional sync with local CalendarStore
   calendar:
@@ -320,13 +344,58 @@ data_retention:
 # > these globals — an absent per-source key inherits the global value.
 # The plugin must also have model_requirements.vision: true in
 # config/plugins.json before any vision call is allowed.
+#
+# NOTE — two different vision models, deliberately:
+#   ingestion.images.*  (this block) is the model used to DESCRIBE/OCR
+#                       *ingested* images.  It is applied directly when
+#                       ingesting; it does NOT go through the model router.
+#   models.vision       (the `vision:` block ABOVE) is the MODEL ROUTE the
+#                       chat path uses when a *query* mentions an image
+#                       ("look at this photo").
+#   Ingestion runs constantly in the background, so it usually wants a
+#   small fast model (llava:13b); chat is interactive and can afford a
+#   stronger one.  They do not have to match.  Startup logs both so it is
+#   obvious which model is in play.
+#
+# There is no routed OCR: for OCR, use `ocr: true` here, which either runs
+# the local rapidocr engine (no LLM cost) or transcribes via the vision
+# model configured just below.  The dead `models.ocr` block does nothing.
 ingestion:
   images:
     describe: false               # LLM vision description of loose images
     ocr: false                    # transcribe visible text (vision model)
-    vision_provider: "ollama"
+    vision_provider: "ollama"     # ← INGEST vision model (chat uses models.vision)
     vision_model: "llava:13b"
     vision_prompt: ""             # empty = built-in describe prompt
+
+  # ── Email attachments ──────────────────────────────────────────────────
+  # Attachments are extracted from each message, written to a
+  # content-addressed store (originals retained so a better extractor can
+  # re-parse them later), and ingested as their OWN documents routed
+  # through the same conversion path as local folders / Drive / OneDrive.
+  # Each carries parent-email provenance and, when the same logical
+  # document is re-sent, a supersedes link to the revision it replaces.
+  email_attachments:
+    enabled: true
+    root: "data/email_attachments"
+    max_mb: 25                    # skip any single attachment larger than this
+    include_inline: true          # also extract inline parts (signature imgs)
+    versioning: true              # link revisions of the same document
+    images:
+      enabled: true
+      # Gate — applied before any OCR or vision work, so logos, spacer gifs
+      # and tracking pixels are dropped at near-zero cost.
+      min_bytes: 10000            # below this it is almost certainly chrome
+      min_dimension: 120          # icons and thin banners carry no content
+      # Enrichment — applied to whatever survives the gate.
+      ocr: true                   # capture text baked into images (receipts)
+      describe_photos: true       # vision "describe" for likely personal photos
+      describe_min_dimension: 640 # photo must be at least this big to be worth it
+      # Vision model for ATTACHMENTS only.  Leave blank to inherit
+      # ingestion.images (above).  Set these to run a small/fast model for
+      # background ingest while models.vision serves chat with a strong one.
+      vision_provider: ""         # e.g. "ollama"
+      vision_model: ""            # e.g. "llava:13b"
 
 # ── Plugins (source connectors & file-type handlers) ────────────────────────
 # Global plugin configuration.  Per-instance overrides live in plugins.json.

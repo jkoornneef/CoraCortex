@@ -1,0 +1,309 @@
+"""Tests for model-route tool policy.
+
+These guard two related failure modes:
+
+1. **Unrecognised tool names are silently ignored.**  ``resolve_agent_tools``
+   logs and skips an unknown name, so a deny-list containing a typo looks
+   like it is doing something when it excludes nothing.  The real
+   ``file_write`` vs ``write_file`` typo in ``models.analysis`` survived
+   unnoticed for exactly this reason.  :class:`TestToolNamesAreRegistered`
+   is the durable fix — it would have caught it on the day it was written.
+
+2. **Routes with no stated policy.**  An absent ``allowed`` key means "every
+   tool minus the deny-list", so adding a route and forgetting its policy
+   yields a wide-open route.  :class:`TestEveryRouteHasExplicitPolicy`
+   makes that a test failure instead of a silent default.
+
+Also pins the four ``allowed`` semantics, since they are easy to regress:
+absent = all, ``[]`` = none, ``["*"]`` = all (including future tools), and
+a named list = exactly those.  Note that ``allowed: []`` once meant "all"
+because of a truthiness bug in the config parser.
+"""
+
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+
+from src.config import AppConfig
+from src.llm.agent_tools import list_available_tools, resolve_agent_tools
+from src.llm.modality import ModelRoute
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+APP_YAML = REPO_ROOT / "config" / "app.yaml"
+APP_YAML_SAMPLE = REPO_ROOT / "config" / "app.yaml.sample"
+PLUGINS_JSON = REPO_ROOT / "config" / "plugins.json"
+PLUGINS_JSON_SAMPLE = REPO_ROOT / "config" / "plugins.json.sample"
+
+# "*" is a wildcard, not a real registered tool.
+_WILDCARD = "*"
+
+
+def _route(**kwargs) -> ModelRoute:
+    """Build a ModelRoute with harmless defaults."""
+    base = {"provider": "ollama", "model": "test-model"}
+    base.update(kwargs)
+    return ModelRoute(**base)
+
+
+class TestAllowedSemantics:
+    """The four states of ``allowed`` and what each one resolves to."""
+
+    def test_absent_allowed_means_every_tool(self):
+        route = _route(tools_allowed=None)
+        assert route.effective_tools() is None
+
+    def test_empty_allowed_means_no_tools(self):
+        """Regression: ``allowed: []`` used to collapse to None via a
+        truthiness check, granting every tool instead of none."""
+        route = _route(tools_allowed=())
+        assert route.effective_tools() == ()
+        schemas, _ = resolve_agent_tools(
+            list_available_tools(), caps_tools=True, caps_allowed=()
+        )
+        assert schemas == []
+
+    def test_wildcard_means_every_tool(self):
+        route = _route(tools_allowed=(_WILDCARD,))
+        assert route.effective_tools() is None
+
+    def test_named_allowed_means_exactly_those(self):
+        route = _route(tools_allowed=("calculate", "convert_units"))
+        assert route.effective_tools() == ("calculate", "convert_units")
+
+    def test_wildcard_does_not_defeat_disallowed(self):
+        """``disallowed wins`` must hold for the wildcard too — it collapses
+        onto the deny-only path, so a denied tool stays denied."""
+        route = _route(
+            tools_allowed=(_WILDCARD,),
+            tools_disallowed=("write_file", "clipboard"),
+        )
+        assert route.effective_tools() is None
+        schemas, _ = resolve_agent_tools(
+            list_available_tools(),
+            caps_tools=True,
+            caps_allowed=route.effective_tools(),
+            caps_disallowed=("write_file", "clipboard"),
+        )
+        names = {s["function"]["name"] for s in schemas}
+        assert "write_file" not in names
+        assert "clipboard" not in names
+        assert "calculate" in names  # something survived, so the set is real
+
+    def test_name_in_both_lists_is_excluded(self):
+        route = _route(
+            tools_allowed=("calculate", "write_file"),
+            tools_disallowed=("write_file",),
+        )
+        assert route.effective_tools() == ("calculate",)
+
+    def test_wildcard_honoured_by_resolver_directly(self):
+        """``resolve_agent_tools`` also normalises ``*`` for callers that
+        build ModelCapabilities without going through effective_tools()."""
+        schemas, _ = resolve_agent_tools(
+            list_available_tools(),
+            caps_tools=True,
+            caps_allowed=(_WILDCARD,),
+            caps_disallowed=(),
+        )
+        assert len(schemas) == len(list_available_tools())
+
+
+class TestAllowedParsingFromYaml:
+    """The config parser must not collapse ``allowed: []`` into ``None``."""
+
+    @staticmethod
+    def _parse(tmp_path, tools_yaml: str) -> ModelRoute:
+        config_file = tmp_path / "app.yaml"
+        config_file.write_text(
+            "models:\n"
+            "  analysis:\n"
+            '    provider: "ollama"\n'
+            '    model: "m"\n'
+            '    tier: "fast"\n'
+            f"{tools_yaml}",
+            encoding="utf-8",
+        )
+        return AppConfig.from_file(str(config_file)).model_routes["analysis"]
+
+    def test_empty_list_parses_as_empty_tuple(self, tmp_path):
+        route = self._parse(
+            tmp_path,
+            "    tools:\n      enabled: true\n      allowed: []\n",
+        )
+        assert route.tools_allowed == ()
+        assert route.effective_tools() == ()
+
+    def test_wildcard_is_preserved_in_config(self, tmp_path):
+        """``*`` is kept verbatim here so startup logs can distinguish an
+        explicit wildcard from an unstated allow-list; it is expanded later
+        by effective_tools()."""
+        route = self._parse(
+            tmp_path,
+            '    tools:\n      enabled: true\n      allowed: ["*"]\n',
+        )
+        assert route.tools_allowed == (_WILDCARD,)
+        assert route.effective_tools() is None
+
+    def test_absent_key_parses_as_none(self, tmp_path):
+        route = self._parse(tmp_path, "    tools:\n      enabled: true\n")
+        assert route.tools_allowed is None
+
+    def test_legacy_scalar_form_still_works(self, tmp_path):
+        """``tools: true`` sets only tools_enabled and means no allow-list."""
+        route = self._parse(tmp_path, "    tools: true\n")
+        assert route.tools_enabled is True
+        assert route.tools_allowed is None
+
+
+class TestToolNamesAreRegistered:
+    """Every tool name in every config must be a real registered tool.
+
+    This is the durable fix for the ``file_write`` typo class of bug.
+    """
+
+    @staticmethod
+    def _known() -> set:
+        return set(list_available_tools())
+
+    @staticmethod
+    def _model_tool_names(config_path: Path) -> dict:
+        """Map route name -> (allowed, disallowed) from raw YAML."""
+        raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        out = {}
+        for name, spec in (raw.get("models") or {}).items():
+            tools = (spec or {}).get("tools")
+            if not isinstance(tools, dict):
+                continue
+            out[name] = (
+                list(tools.get("allowed") or []),
+                list(tools.get("disallowed") or []),
+            )
+        return out
+
+    @pytest.mark.parametrize(
+        "config_path",
+        [APP_YAML, APP_YAML_SAMPLE],
+        ids=["app.yaml", "app.yaml.sample"],
+    )
+    def test_model_route_tool_names_exist(self, config_path):
+        known = self._known()
+        offenders = []
+        for route, (allowed, disallowed) in self._model_tool_names(config_path).items():
+            for name in list(allowed) + list(disallowed):
+                if name != _WILDCARD and name not in known:
+                    offenders.append(f"{config_path.name}:{route}: {name!r}")
+        assert not offenders, "Unknown tool name(s) in model routes: " + "; ".join(
+            offenders
+        )
+
+    @pytest.mark.parametrize(
+        "config_path",
+        [PLUGINS_JSON, PLUGINS_JSON_SAMPLE],
+        ids=["plugins.json", "plugins.json.sample"],
+    )
+    def test_plugin_tool_names_exist(self, config_path):
+        if not config_path.exists():
+            pytest.skip(f"{config_path.name} not present")
+        known = self._known()
+        raw = json.loads(config_path.read_text(encoding="utf-8")) or {}
+        offenders = []
+        for plugin, spec in raw.items():
+            if not isinstance(spec, dict):
+                continue
+            tools = spec.get("tools")
+            if not isinstance(tools, dict):
+                continue
+            for name in list(tools.get("allowed") or []) + list(
+                tools.get("disallowed") or []
+            ):
+                if name != _WILDCARD and name not in known:
+                    offenders.append(f"{config_path.name}:{plugin}: {name!r}")
+        assert not offenders, "Unknown tool name(s) in plugin config: " + "; ".join(
+            offenders
+        )
+
+    def test_file_write_is_not_mistaken_for_write_file(self):
+        """Named explicitly because this exact typo shipped: ``file_write``
+        is not a tool, so the real tool is ``write_file``."""
+        known = self._known()
+        assert "write_file" in known
+        assert "file_write" not in known
+
+
+class TestEveryRouteHasExplicitPolicy:
+    """A new route must state a policy instead of defaulting to wide open."""
+
+    @pytest.mark.parametrize(
+        "config_path",
+        [APP_YAML, APP_YAML_SAMPLE],
+        ids=["app.yaml", "app.yaml.sample"],
+    )
+    def test_each_route_declares_allowed_or_disallowed(self, config_path):
+        raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        routes = raw.get("models") or {}
+        assert routes, f"{config_path.name} has no models block"
+
+        missing = []
+        for name, spec in routes.items():
+            tools = (spec or {}).get("tools")
+            if not isinstance(tools, dict):
+                missing.append(f"{name} (no tools: mapping)")
+                continue
+            has_allowed = "allowed" in tools
+            has_disallowed = bool(tools.get("disallowed"))
+            if not has_allowed and not has_disallowed:
+                missing.append(name)
+        assert not missing, (
+            f"{config_path.name}: route(s) with no explicit tool policy: "
+            + ", ".join(missing)
+        )
+
+    def test_no_dead_legacy_route_blocks_remain(self):
+        """``intent_detection``, ``summarization`` and ``ocr`` are only ever
+        read as *fallbacks* when the primary name is absent, so with
+        ``analysis``/``synthesis``/``vision`` all defined they were parsed
+        never and enforced nothing."""
+        raw = yaml.safe_load(APP_YAML.read_text(encoding="utf-8")) or {}
+        routes = raw.get("models") or {}
+        for dead in ("intent_detection", "summarization", "ocr", "entity_extraction"):
+            assert dead not in routes, (
+                f"{dead!r} is dead config: it is only consulted when the "
+                f"primary route is missing, so it enforces nothing."
+            )
+
+
+class TestAppYamlRoutePolicies:
+    """Spot-check the intended policy of the routes this project ships."""
+
+    @pytest.fixture(scope="class")
+    @classmethod
+    def config(cls) -> AppConfig:
+        return AppConfig.from_file(str(APP_YAML))
+
+    def test_analysis_is_wildcard_with_file_tools_denied(self, config):
+        route = config.model_routes["analysis"]
+        assert route.tools_enabled is True
+        assert route.tools_allowed == (_WILDCARD,)
+        assert "write_file" in route.tools_disallowed
+        assert "clipboard" in route.tools_disallowed
+
+    def test_synthesis_stays_tight(self, config):
+        """Synthesis formats user-facing answers from retrieved evidence and
+        has no business writing files or running commands.  It is
+        deliberately narrower than ``analysis`` — do not 'harmonise' them."""
+        route = config.model_routes["synthesis"]
+        assert route.tools_allowed == ("calculate", "convert_units")
+
+    def test_tools_route_denies_destructive_file_tools(self, config):
+        route = config.model_routes["tools"]
+        assert route.tools_allowed == (_WILDCARD,)
+        assert "write_file" in route.tools_disallowed
+        assert "delete_file" in route.tools_disallowed
+
+    @pytest.mark.parametrize("route_name", ["vision", "speech", "video"])
+    def test_non_tool_routes_have_tools_disabled(self, config, route_name):
+        route = config.model_routes[route_name]
+        assert route.tools_enabled is False
+        assert route.effective_tools() == ()
