@@ -452,6 +452,8 @@ _RAG_SEARCH = None
 _WIKI_STORE = None
 # Injected SkillLibrary for load_skill (see src.skills.library).
 _SKILL_LIBRARY = None
+# Injected per-skill memory store (see src.skills.memory).  Optional.
+_SKILL_MEMORY_STORE = None
 
 
 def register_rag_search(rag_search, wiki_store=None) -> None:
@@ -474,6 +476,22 @@ def set_skill_library(library) -> None:
 def get_skill_library():
     """Return the injected SkillLibrary, or ``None`` if not initialised."""
     return _SKILL_LIBRARY
+
+
+def set_skill_memory_store(store) -> None:
+    """Inject the per-skill memory store (see :mod:`src.skills.memory`).
+
+    Late-bound for the same reason as :func:`set_skill_library`.  Optional:
+    when unset, skills simply have no memory, which is a supported state —
+    a stateless deployment should not have to configure a directory.
+    """
+    global _SKILL_MEMORY_STORE
+    _SKILL_MEMORY_STORE = store
+
+
+def get_skill_memory_store():
+    """Return the injected skill memory store, or ``None``."""
+    return _SKILL_MEMORY_STORE
 
 
 def _handle_load_skill(args: dict[str, Any]) -> dict[str, Any]:

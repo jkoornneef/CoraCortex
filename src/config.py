@@ -194,6 +194,32 @@ class WebSearchConfig:
             self.failover_order = []
 
 @dataclass
+class SkillMemoryConfig:
+    """Per-skill companion memory for opted-in ``SKILL.md`` documents.
+
+    A skill that repeatedly causes the same failure cannot fix its own
+    ``SKILL.md`` — that file is portable, reviewable, and may live in a
+    root shared with other agent runtimes.  So instead the agent records
+    what it learned about *this* skill here, and the note is injected the
+    next time the skill loads.
+
+    Storage is deliberately **not** beside ``SKILL.md``.  The skills root
+    is read-only input; all learning goes to app-local ``data/``.
+    """
+
+    enabled: bool = True
+    # Directory holding one <skill>.md per opted-in skill.
+    root: str = "./data/skill_memory"
+    # Hard cap per file.  A write that would exceed this is rejected, not
+    # truncated — a half-written note is worse than none.
+    max_chars: int = 4000
+    # Ask the model to review skill memory during the periodic staleness
+    # review.  Independent of `enabled` so memory can be read and injected
+    # without ever being written.
+    capture: bool = True
+
+
+@dataclass
 class SkillDocsConfig:
     """Configuration for progressive-disclosure skill documents.
 
@@ -209,12 +235,17 @@ class SkillDocsConfig:
     roots: tuple[str, ...] = ("./skills",)
     # Turns a loaded skill stays active before the routing phase re-runs.
     session_ttl: int = 3
+    # Opt-in per-skill memory.  A skill participates only when its
+    # SKILL.md frontmatter carries `memory: true`.
+    memory: SkillMemoryConfig = None
 
     def __post_init__(self):
         if isinstance(self.roots, list):
             self.roots = tuple(self.roots)
         if not self.roots:
             self.roots = ("./skills",)
+        if self.memory is None:
+            self.memory = SkillMemoryConfig()
 
 
 @dataclass
@@ -650,6 +681,8 @@ class AppConfig:
         # Skill documents are configured under their own top-level key —
         # NOT under skills:, which belongs to web search.
         skill_docs_data = data.get("skill_docs", {}) or {}
+        # `memory:` nests inside skill_docs (indented under it in YAML).
+        memory_data = skill_docs_data.get("memory", {}) or {}
         web_server_data = data.get("web_server", {})
         retention_data = data.get("data_retention", {})
         plugins_data = data.get("plugins", {})
@@ -793,6 +826,12 @@ class AppConfig:
                 enabled=bool(skill_docs_data.get("enabled", True)),
                 roots=tuple(skill_docs_data.get("roots", ["./skills"])),
                 session_ttl=int(skill_docs_data.get("session_ttl", 3)),
+                memory=SkillMemoryConfig(
+                    enabled=bool(memory_data.get("enabled", True)),
+                    root=str(memory_data.get("root", "./data/skill_memory")),
+                    max_chars=int(memory_data.get("max_chars", 4000)),
+                    capture=bool(memory_data.get("capture", True)),
+                ),
             ),
             search=SearchConfig(
                 top_k=data.get("search", {}).get("top_k", 10),

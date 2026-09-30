@@ -68,6 +68,16 @@ skill_docs:
   roots:
     - "./skills"          # add "./config/skills" here if preferred
   session_ttl: 3          # turns a loaded skill stays active before re-routing
+  # Per-skill memory.  OFF BY DEFAULT PER SKILL: a skill participates only
+  # when its SKILL.md frontmatter carries `memory: true`.  That keeps a
+  # stateless skill (calculator) paying neither prompt tokens nor reflection
+  # cost, and keeps a portable SKILL.md free of machine-local state — the
+  # learning lives here, in app data, not in the shared skills root.
+  memory:
+    enabled: true
+    root: "./data/skill_memory"   # one <skill>.md per opted-in skill
+    max_chars: 4000               # per file; over-cap writes are rejected, not truncated
+    capture: true                 # ask the model to review skill memory during staleness sync
 
 models:
   # Every model route declares an explicit tool policy below.  Tool names must
@@ -105,13 +115,18 @@ models:
   # While neural-chat is fast, it does not have native tool support and therefore
   # cannot be assisted by calculate and convert tools. Switching to qwen3.5
   # View the model profiles in data/model_profiles.json to confirm capabilities.
+  #
+  # `load_skill` is here because SKILL.md documents are progressive-disclosure:
+  # the model must be able to REQUEST a skill in order to ever run one.  It is
+  # stripped again before phase 2 (see src/llm/llm_call.py) so a skill cannot
+  # re-load itself mid-execution.  Requires `enabled: true` above.
   synthesis:
     provider: "ollama"
     model: "qwen3.5:latest"
     tier: "standard"
     tools:
       enabled: true
-      allowed: ["calculate", "convert_units"]
+      allowed: ["calculate", "convert_units", "load_skill"]
       disallowed: []
 
   # Tool-aware synthesis used when a caller supplies its own tools/handlers

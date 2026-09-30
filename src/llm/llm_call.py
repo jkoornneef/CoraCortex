@@ -94,6 +94,16 @@ def _get_skill_library():
     return get_skill_library()
 
 
+def _get_skill_memory_store():
+    """Return the injected per-skill memory store, or ``None``.
+
+    ``None`` is a supported state, not an error: it means no skill memory
+    was configured, and every skill simply runs without one.
+    """
+    from src.llm.agent_tools import get_skill_memory_store
+    return get_skill_memory_store()
+
+
 LOAD_SKILL = "load_skill"
 
 
@@ -414,14 +424,51 @@ def llm_call(
         if skill_session is not None:
             skill_session.consume_turn()
 
+        # ── Per-skill memory ───────────────────────────────────────────
+        # Read fresh each turn rather than caching at startup: these files
+        # are small and are rewritten by the reflection pass, so freshness
+        # matters more than avoiding a stat.  Gated on the skill's own
+        # `memory: true` opt-in, and on a store having been injected — a
+        # stateless skill or an unconfigured deployment pays nothing.
+        #
+        # The library is re-fetched rather than reusing the `library`
+        # local: the fast path above (skill already active) never binds it.
+        #
+        # Read errors are swallowed by SkillMemoryStore.read() itself,
+        # which returns "" rather than raising: a memory problem must
+        # never break skill execution.
+        skill_memory = ""
+        memory_opted_in = False
+        memory_store = _get_skill_memory_store()
+        if memory_store is not None and skill_name:
+            mdoc = None
+            mem_library = _get_skill_library()
+            if mem_library is not None:
+                try:
+                    mdoc = mem_library.get(skill_name)
+                except (KeyError, TypeError, AttributeError):
+                    mdoc = None
+            if mdoc is not None and mdoc.memory:
+                memory_opted_in = True
+                skill_memory = memory_store.read(skill_name)
+                if skill_memory and memory_store.is_skill_newer(
+                    skill_name, mdoc.path
+                ):
+                    logger.warning(
+                        "[skilldocs] SKILL.md for %r is newer than its memory — "
+                        "the stored corrections may be stale", skill_name,
+                    )
+
         logger.info(
-            "[skilldocs] Executing skill %r via %s",
+            "[skilldocs] Executing skill %r via %s%s",
             skill_name, route_name,
+            " (with memory)" if skill_memory else "",
         )
+        exec_prompt = execution_system_prompt(skill_instructions, skill_memory)
         if exec_tools and exec_handlers:
             response, history_out = routed_model.generate_with_tools(
                 prompt,
-                system=execution_system_prompt(skill_instructions),
+                system=exec_prompt,
                 history=history,
                 tools=exec_tools,
                 handlers=exec_handlers,
@@ -430,9 +477,17 @@ def llm_call(
             )
         else:
             response = routed_model.generate(
-                f"{execution_system_prompt(skill_instructions)}\n\n{prompt}"
+                f"{exec_prompt}\n\n{prompt}"
             )
             history_out = history or []
+        # Recorded so the periodic staleness review knows which skill ran
+        # and can ask it what (if anything) is worth keeping.  Only opted-in
+        # skills are recorded: the buffer exists solely to drive skill
+        # memory, so queueing a skill that has none would make the review
+        # pass skip it every time.
+        if memory_opted_in:
+            from src.skills.usage import get_usage_recorder
+            get_usage_recorder().record(skill_name)
         return response, history_out
 
     # ── Single-phase (default) ───────────────────────────────────────────

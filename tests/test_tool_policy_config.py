@@ -292,9 +292,28 @@ class TestAppYamlRoutePolicies:
     def test_synthesis_stays_tight(self, config):
         """Synthesis formats user-facing answers from retrieved evidence and
         has no business writing files or running commands.  It is
-        deliberately narrower than ``analysis`` — do not 'harmonise' them."""
+        deliberately narrower than ``analysis`` — do not 'harmonise' them.
+
+        Asserted as a property (no mutating tools) rather than as a frozen
+        list, so adding a capability is a deliberate edit here instead of a
+        test failure.  The two structural tools are pinned separately
+        because losing them silently reintroduces the "computed 17x6 from
+        memory" class of bug.
+        """
         route = config.model_routes["synthesis"]
-        assert route.tools_allowed == ("calculate", "convert_units")
+        allowed = set(route.tools_allowed)
+        assert {"calculate", "convert_units"} <= allowed
+        # load_skill is how a SKILL.md document is ever requested at all
+        # (progressive disclosure), so synthesis must be able to call it.
+        assert "load_skill" in allowed
+        # Nothing that writes, deletes, or reaches outside the process.
+        forbidden = {
+            "write_file", "delete_file", "run_command", "clipboard",
+            "search_web", "send_email", "search_kb",
+        }
+        assert not (allowed & forbidden), (
+            f"synthesis gained mutating tools: {sorted(allowed & forbidden)}"
+        )
 
     def test_tools_route_denies_destructive_file_tools(self, config):
         route = config.model_routes["tools"]

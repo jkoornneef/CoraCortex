@@ -61,13 +61,29 @@ class SkillDoc:
     description: str
     instructions: str
     path: Path
+    # Opt-in for per-skill memory.  When True this skill gets a companion
+    # prose file under data/skill_memory/ that is injected alongside the
+    # instructions and refreshed by the reflection pass.  Default False
+    # so a stateless skill (calculator, format-response) pays neither the
+    # prompt tokens nor the reflection cost.
+    memory: bool = False
 
     def to_dict(self) -> dict[str, str]:
+        # Deliberately excludes `memory`: this is the catalog surface the
+        # router sees, and the catalog must leak nothing but name +
+        # description (tests/test_skills_library.py asserts bodies never
+        # appear here).
         return {
             "name": self.name,
             "description": self.description,
             "instructions": self.instructions,
         }
+
+
+# Frontmatter values that mean "yes".  Anything else — including a typo —
+# leaves the flag False, so a malformed opt-in never silently enables a
+# feature the author did not ask for.
+_TRUTHY = frozenset({"true", "yes", "1"})
 
 
 def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
@@ -233,4 +249,5 @@ def _load_skill_doc(skill_dir: Path, manifest: Path) -> SkillDoc:
         description=description,
         instructions=body,
         path=manifest,
+        memory=meta.get("memory", "").strip().lower() in _TRUTHY,
     )

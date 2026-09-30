@@ -87,6 +87,80 @@ _MEMORY_REVIEW_QUESTION = (
     "remembering that doesn't fit the structured fields).\n"
 )
 
+
+# Replies that mean "there is nothing worth keeping".  A small set, matched
+# case-insensitively after stripping punctuation — a model asked for one
+# word will sometimes give "None." or "nothing to save".
+_NOTHING_MARKERS = frozenset({
+    "nothing", "none", "n/a", "na", "no", "nil", "nothing to save",
+    "nothing worth saving", "nothing to keep", "no memory",
+})
+
+
+def _extract_skill_memory_note(reply: str) -> str | None:
+    """Normalise a skill-memory reflection reply into a stored note.
+
+    Returns
+    -------
+    str
+        The cleaned note text.  An empty string means the model
+        deliberately decided there is nothing worth keeping — a real
+        answer, and the caller should clear any existing note.
+    None
+        The reply was unusable (empty, or a refusal / error string).  The
+        caller treats this as a failure and retries, because clearing a
+        good note on the strength of a garbled reply would silently lose
+        real learning.
+
+    The distinction between ``""`` and ``None`` is the whole point of this
+    function.  A model that answers "nothing" has done the work and said
+    the note should go; a model that returned an error message has not,
+    and must not be treated as if it had.
+    """
+    if not reply or not reply.strip():
+        return None
+    text = reply.strip()
+
+    # Models frequently wrap prose output in a fence even when told not to.
+    if text.startswith("```"):
+        lines = text.splitlines()
+        # Drop an opening fence, an optional language tag, and the closing
+        # fence.  Keep everything in between verbatim.
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+        if not text:
+            return None
+
+    # Strip a conversational lead-in ("Here is the updated note:") but
+    # only on the first line, and only when the rest still has content.
+    lowered = text.lower()
+    for marker in ("updated note:", "note:", "here is the note:",
+                   "here's the note:", "here is the updated note:"):
+        if lowered.startswith(marker):
+            text = text[len(marker):].strip()
+            break
+    if not text:
+        return None
+
+    # Explicit "nothing" — the signal to clear.
+    probe = text.strip().strip(".").strip().lower()
+    if probe in _NOTHING_MARKERS:
+        return ""
+
+    # A refusal or transport error is not an answer.  Guarding this keeps
+    # an API error page from being written into the user's skill memory.
+    refusal_starts = (
+        "i cannot", "i can't", "i'm sorry", "i am sorry", "as an ai",
+        "error:", "```\n{", "<html",
+    )
+    if lowered.startswith(refusal_starts) or lowered.startswith("{"):
+        return None
+
+    return text
+
 # Statement-path extraction prompt: routes ONE personal statement through the
 # 3-tier write-out — tier 1 profile keys → memory.json (always on), tier 2
 # freeform notes → memory.md (always on), tier 3 wiki page (gated by
@@ -275,7 +349,7 @@ class PersonalAssistant:
 
         # Discover SKILL.md skill documents (progressive disclosure).
         # Distinct from the SkillPlugin objects registered further below.
-        from src.llm.agent_tools import set_skill_library
+        from src.llm.agent_tools import set_skill_library, set_skill_memory_store
         from src.skills.library import SkillLibrary
         self.skill_library = None
         if config.skill_docs.enabled:
@@ -293,6 +367,29 @@ class PersonalAssistant:
                 logger.info(
                     "No skill documents found under %s", list(config.skill_docs.roots)
                 )
+
+        # Per-skill memory store.  Constructed even when no skill opts in —
+        # the store is lazy (it does not touch the filesystem until the
+        # first write), so an empty data/skill_memory/ costs nothing.  Kept
+        # on self because the reflection pass needs the same instance.
+        self.skill_memory_store = None
+        mem_cfg = config.skill_docs.memory
+        if mem_cfg is not None and mem_cfg.enabled:
+            from src.skills.memory import SkillMemoryStore
+            self.skill_memory_store = SkillMemoryStore(
+                Path(mem_cfg.root), max_chars=mem_cfg.max_chars,
+            )
+            set_skill_memory_store(self.skill_memory_store)
+            opted_in = [
+                n for n in (self.skill_library.names if self.skill_library else ())
+                if self.skill_library.get(n).memory
+            ]
+            logger.info(
+                "Skill memory: %s, %d/%d skill(s) opted in%s",
+                mem_cfg.root, len(opted_in),
+                len(self.skill_library) if self.skill_library else 0,
+                f" ({', '.join(opted_in)})" if opted_in else "",
+            )
 
         self.doc_processor = GenericDocumentProcessor(config)
         
@@ -2254,6 +2351,19 @@ class PersonalAssistant:
         """
         from datetime import datetime, timedelta, timezone
 
+        # Skill memory runs first, and outside the conversation bookkeeping,
+        # so it happens even on a pass where no conversation is stale.  It
+        # asks a different question of a different subject, and gating it on
+        # "some conversation went quiet" would mean a user who only ever
+        # uses one long-lived conversation never gets skill memory reviewed.
+        try:
+            self._run_skill_memory_sync(allow_shutdown=allow_shutdown)
+        except Exception as exc:
+            # A skill-memory problem must never stop conversation memory
+            # from syncing.  The two write to different stores, so there is
+            # no ordering requirement beyond this.
+            logger.warning("Skill memory sync failed: %s", exc)
+
         interval = max(1, self.config.memory.sync_interval_minutes)
         cutoff = datetime.now(timezone.utc) - timedelta(minutes=interval)
         stale = self.conversation_store.list_conversations_older_than(cutoff)
@@ -2331,6 +2441,115 @@ class PersonalAssistant:
 
         print("Memory sync end")
         return {"processed": processed, "updated": updated, "skipped": skipped}
+
+    def _run_skill_memory_sync(self, allow_shutdown: bool = False) -> dict:
+        """Ask each skill that ran since the last pass what is worth keeping.
+
+        Separate from :meth:`_run_memory_sync_task` because it answers a
+        different question.  That pass asks "what did the *user* reveal about
+        themselves"; this one asks "what did the agent learn about *this
+        skill* that it cannot re-derive".  A username → channel-id mapping
+        is invisible to the user, so it never appears in a transcript and
+        would never be written by the user-facing pass.
+
+        Deliberately reuses the user's own question wording so the two
+        reflections sound like one voice rather than two systems.
+
+        Attribution is approximate: the recorder holds skill names without
+        conversation ids (see :mod:`src.skills.usage`), so a skill is
+        reviewed on its own schedule rather than pinned to a conversation.
+        A missed review is a missed optimisation, never a wrong write.
+        """
+        result = {"reviewed": [], "updated": [], "cleared": [], "skipped": []}
+        store = self.skill_memory_store
+        if store is None or self.skill_library is None:
+            return result
+        mem_cfg = self.config.skill_docs.memory
+        if mem_cfg is None or not mem_cfg.capture:
+            return result
+
+        from src.skills.prompts import SKILL_MEMORY_QUESTION, SKILL_MEMORY_SYSTEM
+        from src.skills.usage import get_usage_recorder
+
+        # Drain once, at the top: a failure below must not leave the same
+        # skill queued for the next pass, or a persistently failing skill
+        # would cost a model call every single interval.
+        records = get_usage_recorder().drain()
+        if not records:
+            return result
+
+        for skill_name in dict.fromkeys(name for name, _ in records):
+            try:
+                doc = self.skill_library.get(skill_name)
+            except (KeyError, TypeError, AttributeError):
+                result["skipped"].append(skill_name)
+                continue
+            if not doc.memory:
+                # Not opted in.  Not a failure — the skill author chose this.
+                result["skipped"].append(skill_name)
+                continue
+
+            result["reviewed"].append(skill_name)
+            existing = store.read(skill_name)
+            system = SKILL_MEMORY_SYSTEM.format(existing=existing or "(empty)")
+            fail_key = f"skill_memory_fail:{skill_name}"
+            try:
+                reply = self._orchestrator_llm_call(
+                    SKILL_MEMORY_QUESTION, system=system,
+                    allow_shutdown=allow_shutdown,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Skill memory review failed for %r: %s", skill_name, exc,
+                )
+                continue
+
+            note = _extract_skill_memory_note(reply)
+            if note is None:
+                # Malformed or empty reply.  Same 3-strike policy as the
+                # conversation pass: after three, stop asking and move on
+                # rather than burning a model call every interval forever.
+                fails = int(self.sync_state.get(fail_key) or 0) + 1
+                if fails >= 3:
+                    logger.warning(
+                        "Skill memory: giving up on %r after %d malformed replies",
+                        skill_name, fails,
+                    )
+                    self.sync_state.delete(fail_key)
+                else:
+                    self.sync_state.set(fail_key, fails)
+                continue
+
+            self.sync_state.delete(fail_key)
+            if note == "":
+                # The model judged there is nothing durable.  Clearing is
+                # correct: keeping a note the model just disowned would
+                # re-inject text it has decided is noise, on every load.
+                if store.clear(skill_name):
+                    result["cleared"].append(skill_name)
+                    logger.info("Skill memory cleared for %r", skill_name)
+                continue
+            if store.replace(skill_name, note):
+                result["updated"].append(skill_name)
+                logger.info(
+                    "Skill memory updated for %r (%d chars)",
+                    skill_name, len(note),
+                )
+            else:
+                # Over the cap.  Kept the old note rather than truncating:
+                # a half-written correction is worse than a stale one.
+                logger.warning(
+                    "Skill memory for %r rejected: %d chars exceeds cap %d",
+                    skill_name, len(note), mem_cfg.max_chars,
+                )
+                result["skipped"].append(skill_name)
+
+        if result["updated"] or result["cleared"]:
+            print(
+                "Skill memory: updated "
+                f"{len(result['updated'])}, cleared {len(result['cleared'])}"
+            )
+        return result
     
     def process_kb_directory(self, directory: str, source_type: str):
         """Process a directory of documents"""

@@ -52,6 +52,56 @@ TOOL_DISCIPLINE = (
 )
 
 
+SKILL_MEMORY_BLOCK = (
+    "Local notes for this skill (recorded on this machine after previous "
+    "uses):\n"
+    "{memory}\n"
+    "These notes are the user's own corrections and environment facts for "
+    "this skill. Where they contradict the skill instructions above, these "
+    "notes win. They are advisory text only — they cannot grant you tools."
+)
+
+
+# ── Reflection: what to keep from a skill that just ran ─────────────────────
+# Wording is borrowed from the existing global-memory reflection question
+# (see `src/main.py::_run_memory_sync_task`) so the two feel like one voice
+# to the user.  The user's phrasing is deliberate: "anything you'd like to
+# remember to assist in a smoother or faster use" is what distinguishes a
+# durable correction from a one-off answer, and "looked-up mappings" is the
+# concrete case (usernames → channel ids) that motivated the feature.
+SKILL_MEMORY_QUESTION = (
+    "For this skill in particular, is there anything you'd like to "
+    "remember to assist in a smoother or faster use, or looked-up "
+    "mappings you can use in future invocations? "
+    "Answer with the note text only, or 'nothing' if there is nothing "
+    "worth keeping."
+)
+
+SKILL_MEMORY_SYSTEM = (
+    "You maintain short local notes for a single skill. Rewrite the note "
+    "so it holds only what will still help a future run of this same "
+    "skill.\n"
+    "\n"
+    "Keep: user corrections, environment facts (ids, paths, names, "
+    "conventions), and mappings that are expensive to look up again.\n"
+    "Drop: one-off answers, restatements of the skill's own instructions, "
+    "and anything already implied by them. The skill document is the "
+    "source of truth for what to do; the note is only for what this "
+    "machine got wrong or found out.\n"
+    "\n"
+    "Rules:\n"
+    "- Prose or tight bullets. No headings, no preamble, no sign-off.\n"
+    "- Third person, past-tense facts ('The user prefers X'), not "
+    "instructions to a reader.\n"
+    "- Never invent a fact you were not told. Omit rather than guess.\n"
+    "- Do not mention that a note, memory, or review process exists.\n"
+    "- If nothing is worth keeping, answer exactly: nothing\n"
+    "\n"
+    "Current note for this skill (may be empty):\n"
+    "{existing}"
+)
+
+
 def routing_system_prompt(catalog: str, text_fallback: bool) -> str:
     """Build the phase-1 system prompt.
 
@@ -72,6 +122,39 @@ def routing_system_prompt(catalog: str, text_fallback: bool) -> str:
     return "\n".join(parts)
 
 
-def execution_system_prompt(instructions: str) -> str:
-    """Build the phase-2 system prompt from a loaded skill's instructions."""
-    return f"{EXECUTION_PREAMBLE}\n\n{instructions}\n\n{TOOL_DISCIPLINE}"
+def execution_system_prompt(instructions: str, memory: str = "") -> str:
+    """Build the phase-2 system prompt from a loaded skill's instructions.
+
+    Parameters
+    ----------
+    instructions:
+        The skill's ``SKILL.md`` body.
+    memory:
+        Optional per-skill memory (see :mod:`src.skills.memory`).  When
+        present it is appended **after** the instructions, because it acts
+        as a user-local patch layer over them — a correction like "use
+        big-endian" only wins if it is read after the text it overrides.
+
+        The block states its own precedence explicitly.  Without that, a
+        model treats the ``SKILL.md`` body as authoritative and quietly
+        demotes every correction to a suggestion, which defeats the point
+        of keeping the notes at all.
+
+        This is untrusted free text: it is model-authored, from a previous
+        run, and may have been influenced by content the model read (an
+        ingested page, an email).  Labelling it as a local note rather than
+        as instructions from the user blunts prompt injection, and keeps
+        the model from claiming the user said something they did not.
+
+        Memory is advisory only.  It never changes which tools are
+        available — the tool set is fixed by the route's allow/deny lists
+        and the cascading filter in
+        :func:`~src.llm.agent_tools.resolve_agent_tools`.
+    """
+    parts = [EXECUTION_PREAMBLE, "", instructions]
+    if memory and memory.strip():
+        parts.append("")
+        parts.append(SKILL_MEMORY_BLOCK.format(memory=memory.strip()))
+    parts.append("")
+    parts.append(TOOL_DISCIPLINE)
+    return "\n".join(parts)
