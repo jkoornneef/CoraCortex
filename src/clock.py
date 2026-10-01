@@ -48,6 +48,7 @@ from datetime import datetime, timezone
 _mode: str = "real"           # "real" | "offset" | "freeze"
 _mock_ts: float = 0.0         # timestamp of the mock origin
 _real_at_set: float = 0.0     # ``time.time()`` when mock was set
+_real_at_mono_set: float = 0.0  # ``time.monotonic()`` when mock was set
 
 
 # ---------------------------------------------------------------------------
@@ -94,12 +95,13 @@ def set_mock_time(dt: datetime) -> None:
     dt:
         The mock "now" — must be timezone-aware (typically UTC).
     """
-    global _mode, _mock_ts, _real_at_set
+    global _mode, _mock_ts, _real_at_set, _real_at_mono_set
     if dt.tzinfo is None:
         raise ValueError("dt must be timezone-aware")
     _mode = "offset"
     _mock_ts = dt.timestamp()
     _real_at_set = _time.time()
+    _real_at_mono_set = _time.monotonic()
 
 
 def freeze_time(dt: datetime) -> None:
@@ -119,10 +121,58 @@ def freeze_time(dt: datetime) -> None:
 
 def use_real_time() -> None:
     """Restore the clock to real time."""
-    global _mode, _mock_ts, _real_at_set
+    global _mode, _mock_ts, _real_at_set, _real_at_mono_set
     _mode = "real"
     _mock_ts = 0.0
     _real_at_set = 0.0
+    _real_at_mono_set = 0.0
+
+
+def monotonic() -> float:
+    """Monotonic seconds for measuring elapsed durations.
+
+    Distinct from wall time on purpose: wall time (:func:`now`) can jump
+    when NTP adjusts the system clock or daylight saving shifts, so it is
+    only safe for *display*.  Durations must be measured against this.
+
+    Honours the active mode so a frozen clock reports **no** elapsed time
+    rather than leaking real elapsed seconds into a test:
+
+    * **real** — ``time.monotonic()`` (never goes backwards).
+    * **offset** — seconds since the mock origin (so a test can assert a
+      non-zero gap after doing work).
+    * **freeze** — ``0.0``, constant.  Time genuinely does not pass.
+    """
+    if _mode == "freeze":
+        return 0.0
+    if _mode == "offset":
+        return _time.monotonic() - _real_at_mono_set
+    return _time.monotonic()
+
+
+def sleep(seconds: float) -> None:
+    """Pause for *seconds*, advancing the clock in non-real modes.
+
+    Under **freeze** this is a no-op that does **not** sleep the process:
+    a frozen clock cannot advance, so honouring the sleep would hang a
+    caller for real wall time that the clock never sees.  Under **offset**
+    the elapsed time is *simulated* (the mock jumps forward) without a
+    real sleep either.  Only **real** mode actually blocks.
+
+    That makes ``wait``-style tools instant under test, which is exactly
+    the behaviour the offset/freeze modes exist to provide.
+    """
+    global _mock_ts, _real_at_mono_set
+    if _mode == "freeze":
+        return
+    if _mode == "offset":
+        # Advance the simulated origin so now() jumps forward, but do not
+        # block.  The monotonic base moves too so elapsed time agrees.
+        delta = max(0.0, seconds)
+        _mock_ts += delta
+        _real_at_mono_set -= delta
+        return
+    _time.sleep(max(0.0, seconds))
 
 
 def is_frozen() -> bool:

@@ -8,6 +8,7 @@
   "user_children": [{"name":"", "nickname": "", "pronouns":"", "DOB":""}],
   "user_pet": [{"name":"", "type":""}],
   "user_location": {"text":"", "latitude": 0.0, "longitude": 0.0, "postal_code":""},
-  "currency": ""
+  "currency": "",
+  "timezone": ""
 
 }

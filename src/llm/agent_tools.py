@@ -374,6 +374,44 @@ def _handle_calculate(args: dict[str, Any]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Time
+# ---------------------------------------------------------------------------
+
+def _handle_get_current_time(args: dict[str, Any]) -> dict[str, Any]:
+    """Return the current date and time in both local and UTC.
+
+    The model has no clock of its own: its only sense of "now" is its
+    training cutoff.  This reports the **machine's** local time (the
+    authoritative zone — a user-reported timezone must never shift it)
+    alongside an unambiguous UTC reference, so the model never has to
+    convert between zones.
+
+    Only ``timezone`` is accepted, and only as an IANA name used for
+    *display*; it does not change what the system believes the time is.
+    """
+    from src.clock import now
+
+    try:
+        tz_name = str(args.get("timezone") or "UTC").strip() or "UTC"
+    except Exception:  # noqa: BLE001 — defensive: args is model-supplied
+        tz_name = "UTC"
+
+    from src.llm.time_awareness import _tzinfo_for
+
+    now_utc = now()
+    local = now_utc.astimezone(_tzinfo_for(tz_name))
+    return {
+        "local": local.isoformat(timespec="seconds"),
+        "local_readable": local.strftime("%A, %B %d, %Y %H:%M:%S"),
+        "timezone": tz_name,
+        "utc": now_utc.isoformat(timespec="seconds"),
+        "weekday": f"{local:%A}",
+        "date": f"{local:%Y-%m-%d}",
+        "time": f"{local:%H:%M:%S}",
+    }
+
+
+# ---------------------------------------------------------------------------
 # Unit conversion
 # ---------------------------------------------------------------------------
 
@@ -1061,6 +1099,32 @@ _TOOL_DEFS: list[AgentTool] = [
             "required": ["value", "from_unit", "to_unit"],
         },
         handler=_handle_convert_units,
+    ),
+    AgentTool(
+        name="get_current_time",
+        description=(
+            "Return the current date and time on this machine, in both local "
+            "time and UTC. Use this for ANY question about what the date or "
+            "time is now — never answer from memory, your training data is "
+            "out of date. Also use it to confirm today's date before doing "
+            "date arithmetic. The 'timezone' argument is an IANA name used "
+            "only for display and defaults to the machine's own zone. "
+            "Example: calling this with no arguments returns the current "
+            "local time, its weekday, and the matching UTC timestamp."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "timezone": {
+                    "type": "string",
+                    "description": (
+                        "Optional IANA timezone name for display, e.g. "
+                        "'America/Toronto'. Omit to use the machine's zone."
+                    ),
+                },
+            },
+        },
+        handler=_handle_get_current_time,
     ),
     # ── Currency & Weather (reference-data lookups) ────────────────
     AgentTool(

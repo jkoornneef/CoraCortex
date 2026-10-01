@@ -8,6 +8,7 @@
   "user_children": [{"name":"Jack", "nickname": "", "pronouns":"he/him", "DOB":""},{"name":"Jillian", "nickname": "Jill", "pronouns":"", "DOB":"06/07/2010"}],
   "user_pet": [{"name":"Spot", "type":"dog"},{"name":"Poly", "type":"parrot"},{"name":"Esther", "type":"parrot"}],
   "user_location": {"text":"405 Dundas St W, Whitby, ON, Canada ", "latitude": 43.87826024277004, "longitude": -78.94617837941719, "postal_code":"L1N 6A1"}, 
-  "currency": "CAD"
+  "currency": "CAD",
+  "timezone": ""
 
 }
