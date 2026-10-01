@@ -159,11 +159,18 @@ class GenericDocumentProcessor:
         # an album's own setting covers its own files, this covers the rest).
         self.image_enrich_options = ImageEnrichOptions()
         self._image_lock = None
+        # Optional SubagentRunner.  When set, image enrichment runs as a
+        # NEW subagent (fresh state, no memory writes) instead of a bare
+        # llm_call.  None keeps the previous behaviour.
+        self._subagents = None
 
-    def set_image_enrichment(self, options: ImageEnrichOptions, lock=None) -> None:
-        """Install the global describe/OCR options and the LLM lock."""
+    def set_image_enrichment(self, options: ImageEnrichOptions, lock=None,
+                             subagents=None) -> None:
+        """Install the global describe/OCR options, LLM lock, and subagent runner."""
         self.image_enrich_options = options
         self._image_lock = lock
+        if subagents is not None:
+            self._subagents = subagents
 
     def close(self) -> None:
         """Release resources owned by the processor."""
@@ -374,6 +381,7 @@ class GenericDocumentProcessor:
                 lock=self._image_lock,
                 file_name=file_path.name,
                 vision_allowed=True,
+                subagents=getattr(self, "_subagents", None),
             )
             raw_text = enriched or raw_text
         # context.md/context.txt are small metadata files — always index them
@@ -803,6 +811,7 @@ class GenericDocumentProcessor:
                             f"Email attachment. Subject: {attachment.filename}"
                         ),
                         vision_allowed=True,
+                        subagents=getattr(self, "_subagents", None),
                     )
                     if described:
                         sections.append(described.strip())

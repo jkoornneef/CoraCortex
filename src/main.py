@@ -24,6 +24,7 @@ from src.channels.email_idle import EmailIdleService
 from src.mail.operations import EmailOperations
 from src.conversation import ConversationService, ConversationStore
 from src.conversation.state import ConversationRegistry
+from src.conversation.subagent import Relation, SubagentRunner
 from src.scheduler import TaskScheduler
 from src.tasks import TaskDefinition, TaskStore
 from src.wiki import WikiStore
@@ -348,6 +349,26 @@ class PersonalAssistant:
         self.capability_resolver.resolve_all(config.model_routes)
         self.model_router.set_capability_resolver(self.capability_resolver)
 
+        # ── Subagents ─────────────────────────────────────────────────────
+        # One runner, injected into orchestrators and plugins that ask for
+        # it.  Held on the app rather than exposed via a module-level
+        # accessor: construction is the grant, so code that was never handed
+        # a runner cannot reach one.  See src/conversation/subagent.py for
+        # what the CONTINUES / SIDE / NEW relations actually guarantee.
+        #
+        # Built here, right after the resolver, because the image-enrichment
+        # plugins are wired further down and need it.  ``memory_reader`` is
+        # attached after the memory store exists; reading memory is always
+        # allowed, and *writing* needs an explicit per-call grant that this
+        # runner deliberately does not carry.
+        from src.llm.llm_call import llm_call as _llm_call_entry
+        self.subagents = SubagentRunner(
+            llm_call=_llm_call_entry,
+            model_router=self.model_router,
+            capability_resolver=self.capability_resolver,
+            time_awareness=config.time_awareness,
+        )
+
         # Discover SKILL.md skill documents (progressive disclosure).
         # Distinct from the SkillPlugin objects registered further below.
         from src.llm.agent_tools import set_skill_library, set_skill_memory_store
@@ -427,6 +448,11 @@ class PersonalAssistant:
             photo_plugin.set_model_router(
                 self.model_router, self.capability_resolver
             )
+        if photo_plugin and hasattr(photo_plugin, "set_subagents"):
+            # …and as a NEW subagent when a runner exists, so image
+            # enrichment cannot advance an interactive conversation's
+            # clock or consume its skill TTL.
+            photo_plugin.set_subagents(self.subagents)
         if photo_plugin and hasattr(photo_plugin, "apply_global_defaults"):
             # Collection scope wins over the global default
             photo_plugin.apply_global_defaults(self._image_enrich_defaults)
@@ -434,7 +460,7 @@ class PersonalAssistant:
         # collection plugin claims (e.g. images dropped into the KB).
         if hasattr(self.doc_processor, "set_image_enrichment"):
             self.doc_processor.set_image_enrichment(
-                self._image_enrich_defaults, self.llm_lock
+                self._image_enrich_defaults, self.llm_lock, self.subagents
             )
         self._log_vision_routing(config)
 
@@ -497,6 +523,11 @@ class PersonalAssistant:
             getattr(config.time_awareness, "timezone", ""),
             memory_store=self.memory_store,
         )
+
+        # The runner was built before the memory store existed; give it the
+        # reader now.  Reading is unrestricted — it is writing that needs a
+        # per-call grant.
+        self.subagents.set_memory_reader(self.memory_store)
 
         self.web_chat = WebChatAdapter(self.conversation_service, profile_id="owner",
                                         resource_lock=self.llm_lock)
@@ -957,6 +988,8 @@ class PersonalAssistant:
                         drive_plugin.set_model_router(
                             self.model_router, self.capability_resolver
                         )
+                        if hasattr(drive_plugin, "set_subagents"):
+                            drive_plugin.set_subagents(self.subagents)
                         print("✓ Google Drive ingestion plugin activated")
                         # Phase 1 catch-up — runs once at startup, then every
                         # drive_sync_interval_minutes (was previously parsed
@@ -1595,6 +1628,8 @@ class PersonalAssistant:
                         onedrive_plugin.set_model_router(
                             self.model_router, self.capability_resolver
                         )
+                        if hasattr(onedrive_plugin, "set_subagents"):
+                            onedrive_plugin.set_subagents(self.subagents)
                         print("✓ OneDrive ingestion plugin activated")
                         # Scheduled catch-up — runs once at startup
                         # ("fetch on restart"), then every
@@ -1646,10 +1681,22 @@ class PersonalAssistant:
         if active_orch and active_orch.can_handle(query, history or []):
             logger.info("Orchestrator %s handling message", active_orch.name)
             try:
+                # CONTINUES: this is the same user turn, so the
+                # orchestrator shares the conversation's skill session and
+                # clock.  Bound as a partial so the orchestrator's existing
+                # llm_call= signature is unchanged and other relations stay
+                # available to it.
+                from functools import partial
+
+                orch_llm = partial(
+                    self._orchestrator_llm_call,
+                    relation=Relation.CONTINUES,
+                    conversation=conversation,
+                )
                 response = active_orch.handle_message(
                     query,
                     history or [],
-                    llm_call=self._orchestrator_llm_call,
+                    llm_call=orch_llm,
                     rag_search=self.rag_search.search,
                     skill_registry=self.registry.skill_registry,
                     now_iso=_now_iso(),
@@ -1683,10 +1730,17 @@ class PersonalAssistant:
                 # Re-route this message through the orchestrator
                 try:
                     from src.clock import now_iso as _now_iso
+                    from functools import partial
+
+                    orch_llm = partial(
+                        self._orchestrator_llm_call,
+                        relation=Relation.CONTINUES,
+                        conversation=conversation,
+                    )
                     response = orch.handle_message(
                         query,
                         history or [],
-                        llm_call=self._orchestrator_llm_call,
+                        llm_call=orch_llm,
                         rag_search=self.rag_search.search,
                         skill_registry=self.registry.skill_registry,
                         now_iso=_now_iso(),
@@ -1927,12 +1981,16 @@ class PersonalAssistant:
 
         return response
 
-    def _orchestrator_llm_call(self, prompt: str, system: str = "", *, allow_shutdown: bool = False) -> str:
+    def _orchestrator_llm_call(
+        self, prompt: str, system: str = "", *, allow_shutdown: bool = False,
+        relation=None, conversation=None, label: str = "",
+    ) -> str:
         """LLM call helper for orchestrators.
 
-        Delegates to the canonical :func:`llm_call` entry point so the
-        orchestrator path gets the same capability checks, logging, and
-        retry behaviour as every other call site.
+        Delegates to the canonical :func:`llm_call` entry point via a
+        :class:`SubagentRunner`, so the orchestrator path gets the same
+        capability checks, logging, and retry behaviour as every other
+        call site.
 
         Tools are deliberately left OFF.  Orchestrator prompts are
         code-authored structured-extraction tasks ("Respond with JSON
@@ -1943,6 +2001,20 @@ class PersonalAssistant:
         rather than merely unlikely.  Passing ``requested_tools=[]`` is
         what guarantees that; do not "improve" this by adding tools.
 
+        The default relation is ``CONTINUES``: the orchestrator is
+        answering the *same* user turn, so it shares the conversation's
+        skill session and clock.  This used to hardcode
+        ``skill_session=None, time_state=None``, which was neither
+        CONTINUES nor NEW but an unnamed third thing — indistinguishable,
+        from a reader's side, from "nobody wired this up".  Sharing the
+        clock is what makes the ``[now: ...]`` header honest: a fresh
+        ``TimeState`` has no previous turn, so elapsed could never be
+        reported at all.
+
+        ``relation`` and ``conversation`` are parameters so the scheduled
+        check-in path can pass ``SIDE`` with no conversation — it is not
+        answering a user turn and must not advance one.
+
         ``allow_shutdown=True`` lets the final memory review at shutdown
         make its call even after the flag is raised.
         """
@@ -1951,39 +2023,48 @@ class PersonalAssistant:
             # boundary instead of starting another model call.
             raise RuntimeError("Shutdown requested — aborting orchestrator LLM call")
 
-        from src.llm.llm_call import llm_call
-        from src.llm.modality import LLMPermissionRequest
+        from src.conversation.subagent import Relation
 
-        request = LLMPermissionRequest(
-            model_category="analysis",
-            # No agent tools.  ``llm_call`` treats an empty list and None
-            # identically (falsy -> the resolution branch is skipped), so
-            # ``resolved_tools`` stays None and ``_pick_load_skill``
-            # cannot find a trigger.  That is what makes the two-phase
-            # flow inert on this path.
-            requested_tools=[],
-            skill_session=None,
-            # Time awareness: stamp the [now: ...] header but with NO
-            # conversation session, so it carries `now` only and never
-            # fabricates an elapsed value.  The header is still valuable
-            # here — orchestrator extraction frequently depends on
-            # "today"/"this week", which the model would otherwise guess
-            # from its training cutoff.
-            time_state=None,
-            time_awareness=self.config.time_awareness,
-        )
-        response, _history = llm_call(
-            request,
-            prompt=prompt,
+        runner = getattr(self, "subagents", None)
+        if runner is None:
+            # No runner wired (tests, scripts).  Fall back to a bare call
+            # rather than failing: the relation semantics are an
+            # improvement, not a new requirement.
+            from src.llm.llm_call import llm_call
+            from src.llm.modality import LLMPermissionRequest
+
+            request = LLMPermissionRequest(
+                model_category="analysis",
+                requested_tools=[],
+                time_awareness=self.config.time_awareness,
+            )
+            response, _ = llm_call(
+                request,
+                prompt=prompt,
+                system=system or None,
+                model_router=self.model_router,
+                capability_resolver=self.capability_resolver,
+                preserve_system=True,
+            )
+            return response
+
+        return runner.run(
+            prompt,
+            relation=relation or Relation.CONTINUES,
+            conversation=conversation,
+            route_name="analysis",
             system=system or None,
-            model_router=self.model_router,
-            capability_resolver=self.capability_resolver,
+            # No agent tools — see the docstring.  ``tools=[]`` rather than
+            # None keeps the rights-resolution branch skipped, which is
+            # what makes two-phase skill routing inert on this path.
+            tools=[],
             # Orchestrator prompts are structured-extraction tasks, so the
             # system text ("Respond with JSON only") must stay a real
             # system message rather than being inlined into the user turn.
             preserve_system=True,
-        )
-        return response
+            label=label or "orchestrator",
+        ).text
+
 
     def run_orchestrator_checkins(self) -> str:
         """Check for due orchestrator check-ins and fire them.
@@ -2007,8 +2088,19 @@ class PersonalAssistant:
             return f"Orchestrator '{orch.name}' does not support check-ins."
 
         try:
+            from functools import partial
+
             response = orch.check_in(
-                llm_call=self._orchestrator_llm_call,
+                # SIDE: a scheduled check-in is not answering a user turn.
+                # It must not advance any conversation's turn counter or
+                # consume a skill TTL, so it gets fresh state and no
+                # conversation at all.
+                llm_call=partial(
+                    self._orchestrator_llm_call,
+                    relation=Relation.SIDE,
+                    conversation=None,
+                    label=f"{orch.name}:check-in",
+                ),
                 rag_search=self.rag_search.search,
                 skill_registry=self.registry.skill_registry,
                 now_iso=_now_iso(),

@@ -288,6 +288,7 @@ class OneDrivePlugin(ImageEnrichmentMixin, DocumentPlugin):
                     file_name=name,
                     context=f"OneDrive folder: {self.folder_path}",
                     vision_allowed=self.tool_policy.model_vision,
+                    subagents=getattr(self, "_subagents", None),
                 )
 
             if content is None or not content.strip():

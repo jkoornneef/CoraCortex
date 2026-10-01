@@ -199,7 +199,13 @@ class ImageEnrichmentMixin:
     """Shared describe/OCR plumbing for plugins that can enrich images.
 
     Provides ``set_resource_lock`` / ``set_enrich_options`` / ``set_model_router``
-    plus the slots every enrichment call reads from.
+    / ``set_subagents`` plus the slots every enrichment call reads from.
+
+    ``set_subagents`` is optional.  With it, enrichment becomes a ``NEW``
+    subagent: a named relation with fresh state, rather than an unnamed
+    one-shot completion.  Without it the mixin still works exactly as
+    before via :func:`_call_via_llm_call` — ingestion plugins must not
+    break merely because the app was wired without a subagent runner.
     """
 
     enrich_options: ImageEnrichOptions = ImageEnrichOptions()
@@ -209,6 +215,8 @@ class ImageEnrichmentMixin:
     # they fall back to a direct ChatAgent.
     _model_router: Any = None
     _capability_resolver: Any = None
+    # Optional SubagentRunner.  See set_subagents.
+    _subagents: Any = None
 
     def set_resource_lock(self, lock: Any) -> None:
         """Inject the LLM resource lock (called by main.py at startup)."""
@@ -223,10 +231,54 @@ class ImageEnrichmentMixin:
         self._model_router = model_router
         self._capability_resolver = capability_resolver
 
+    def set_subagents(self, subagents: Any) -> None:
+        """Inject the subagent runner (optional).
+
+        Enrichment is relation ``NEW``: it is not part of any user's turn, it
+        must not advance a conversation's clock, and it gets its own skill
+        routing so a long ingest cannot exhaust an interactive session's
+        skill TTL.  It also gets no memory writer — a description of an
+        untrusted third-party image must never be able to write durable
+        state, which is why the runner is called without one.
+        """
+        self._subagents = subagents
+
 
 # ---------------------------------------------------------------------------
 # The single vision call
 # ---------------------------------------------------------------------------
+
+def _call_via_subagent(
+    prompt: str,
+    attachment: dict,
+    *,
+    subagents: Any,
+    label: str = "image-enrich",
+) -> str | None:
+    """Vision call as a ``NEW`` subagent.
+
+    Preferred over :func:`_call_via_llm_call` once a runner is available,
+    because the relation is then explicit rather than implied by a set of
+    ``None`` fields.  Behaviourally identical for enrichment — fresh state,
+    no tools, no history, no memory writes — but it is one call shape
+    instead of two, so the "what state does this see?" question has a
+    single answer to point at.
+    """
+    from src.conversation.subagent import Relation
+
+    result = subagents.run(
+        prompt,
+        relation=Relation.NEW,
+        route_name="vision",
+        vision=True,
+        # Enrichment must never be handed the agent toolset: it runs over
+        # untrusted third-party images (email attachments, Drive files).
+        tools=[],
+        attachments=[attachment],
+        label=label,
+    )
+    return (result.text or "").strip() or None
+
 
 def _call_via_llm_call(
     prompt: str,
@@ -271,6 +323,7 @@ def describe_image(
     vision_allowed: bool = True,
     model_router: Any = None,
     capability_resolver: Any = None,
+    subagents: Any = None,
 ) -> str | None:
     """Call the vision model on *image* and return its text (or ``None``).
 
@@ -289,6 +342,11 @@ def describe_image(
     ``model_router`` is optional so callers that have not been wired yet
     (and tests) keep working; they take the direct path and log a debug
     line rather than failing.
+
+    ``subagents`` takes priority over ``model_router`` when both are given:
+    a ``NEW`` subagent is the named form of the same call, and preferring it
+    means there is one code path in production instead of two that differ
+    only in which state fields they happen to set.
     """
     if not vision_allowed:
         logger.debug(
@@ -306,6 +364,16 @@ def describe_image(
         }
 
         def _call() -> str | None:
+            # Preferred: an explicit NEW subagent.  Falls back to the bare
+            # llm_call shape when no runner was injected, so an unwired
+            # plugin behaves exactly as it did before.
+            if subagents is not None:
+                return _call_via_subagent(
+                    prompt,
+                    attachment,
+                    subagents=subagents,
+                    label=task_id or "image-enrich",
+                )
             if model_router is not None:
                 return _call_via_llm_call(
                     prompt,
@@ -359,6 +427,7 @@ def enrich_image_markdown(
     vision_allowed: bool = True,
     model_router: Any = None,
     capability_resolver: Any = None,
+    subagents: Any = None,
 ) -> str:
     """Append describe/OCR sections to *content* (usually EXIF markdown).
 
@@ -384,6 +453,7 @@ def enrich_image_markdown(
             vision_allowed=vision_allowed,
             model_router=model_router,
             capability_resolver=capability_resolver,
+            subagents=subagents,
         )
         if description:
             sections.append(("Description", description))
@@ -399,6 +469,7 @@ def enrich_image_markdown(
             vision_allowed=vision_allowed,
             model_router=model_router,
             capability_resolver=capability_resolver,
+            subagents=subagents,
         )
         if text and text.strip() and text.strip().upper() != "NONE":
             sections.append(("Text in image (OCR)", text))

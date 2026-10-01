@@ -71,27 +71,33 @@ class ResponseGenerator:
         ``[now: ...]`` can report a real elapsed gap).  ``None`` preserves
         the old behaviour: a now-only header and a fresh skill route every
         turn.
+
+        The conversation is threaded explicitly through the handler chain
+        rather than stashed on ``self``.  ``ResponseGenerator`` is a single
+        app-level instance, so an instance attribute would be shared by
+        every concurrent caller — two overlapping ``generate()`` calls (a
+        live chat turn and a subagent, say) would read each other's
+        ``SkillSession`` and ``TimeState``, and the ``[now: ...]`` header
+        would report the wrong conversation's elapsed gap.
         """
-        self._conversation = conversation
-        
         if search_type == "web_search":
-            return self._handle_web_search(query, web_results, history, execution_plan, memory_context)
-        
+            return self._handle_web_search(query, web_results, history, execution_plan, memory_context, conversation)
+
         elif search_type == "document_search":
-            answer = self._handle_document_search(query, search_results, history, execution_plan, memory_context)
+            answer = self._handle_document_search(query, search_results, history, execution_plan, memory_context, conversation)
             # RAG-first: offer web search when personal results are light
             if suggest_web_search and len(search_results) < 2:
                 answer += "\n\n*I can also search the web for more information if you'd like.*"
             return answer
-        
+
         elif search_type == "hybrid":
-            return self._handle_hybrid_search(query, search_results, web_results=web_results, history=history, execution_plan=execution_plan, memory_context=memory_context)
+            return self._handle_hybrid_search(query, search_results, web_results=web_results, history=history, execution_plan=execution_plan, memory_context=memory_context, conversation=conversation)
 
         elif search_type == "none":
             return self._handle_statement(query, history, execution_plan, memory_context)
 
         # Fallback — unknown search type
-        return self._handle_document_search(query, search_results, history, execution_plan, memory_context)
+        return self._handle_document_search(query, search_results, history, execution_plan, memory_context, conversation)
 
     @staticmethod
     def _format_memory(memory_context: str | None) -> str:
@@ -133,7 +139,8 @@ class ResponseGenerator:
     def _handle_document_search(self, query: str, search_results: list,
                                 history: list[dict[str, str]] | None = None,
                                 execution_plan: ExecutionPlan | None = None,
-                                memory_context: str | None = None) -> str:
+                                memory_context: str | None = None,
+                                conversation: Any = None) -> str:
         """
         Given search results from personal docs + skill results,
         use LLM to extract the answer.
@@ -224,7 +231,7 @@ class ResponseGenerator:
             """
         
         response = self._generate_with_calculate(
-            query, prompt, execution_plan=execution_plan
+            query, prompt, execution_plan=execution_plan, conversation=conversation
         )
         return self._ensure_citations(response, search_results)
     
@@ -233,7 +240,8 @@ class ResponseGenerator:
                               web_results: Optional[List] = None,
                               history: list[dict[str, str]] | None = None,
                               execution_plan: ExecutionPlan | None = None,
-                              memory_context: str | None = None) -> str:
+                              memory_context: str | None = None,
+                              conversation: Any = None) -> str:
         """Handle queries needing both personal + web data"""
         
         llm = self._synthesis_model(execution_plan)
@@ -265,7 +273,7 @@ class ResponseGenerator:
         """
         
         response = self._generate_with_calculate(
-            query, prompt, execution_plan=execution_plan
+            query, prompt, execution_plan=execution_plan, conversation=conversation
         )
         return self._ensure_citations(response, doc_results)
 
@@ -382,6 +390,7 @@ class ResponseGenerator:
         prompt: str,
         *,
         execution_plan: ExecutionPlan | None = None,
+        conversation: Any = None,
     ) -> str:
         """Generate an answer with the route's allowed tools available.
 
@@ -427,8 +436,8 @@ class ResponseGenerator:
         # Per-conversation state, when the caller supplied it.  Without it a
         # skill re-routes every turn and the time header carries no elapsed
         # value; with it, a follow-up reuses the active skill until its TTL
-        # expires.
-        conversation = getattr(self, "_conversation", None)
+        # expires.  Passed down the call chain rather than read off
+        # ``self``: this generator is a single shared instance.
         skill_session = getattr(conversation, "skill_session", None)
         time_state = getattr(conversation, "time_state", None)
 
@@ -543,7 +552,8 @@ class ResponseGenerator:
                            web_results: Optional[List] = None,
                            history: list[dict[str, str]] | None = None,
                            execution_plan: ExecutionPlan | None = None,
-                           memory_context: str | None = None) -> str:
+                           memory_context: str | None = None,
+                           conversation: Any = None) -> str:
         """Handle queries that need web search results."""
         
         if not web_results:
@@ -575,7 +585,7 @@ class ResponseGenerator:
         """
         
         return self._generate_with_calculate(
-            query, prompt, execution_plan=execution_plan
+            query, prompt, execution_plan=execution_plan, conversation=conversation
         )
     
     def _format_context(self, search_results: list) -> str:

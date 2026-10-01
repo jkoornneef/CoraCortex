@@ -464,6 +464,7 @@ class GoogleDrivePlugin(ImageEnrichmentMixin, DocumentPlugin):
                 file_name=file_name,
                 context=f"Google Drive path: {file_name}",
                 vision_allowed=self.tool_policy.model_vision,
+                subagents=getattr(self, "_subagents", None),
             )
 
         if content is None or not content.strip():

@@ -3,6 +3,7 @@
 from .service import ConversationService
 from .state import Conversation, ConversationRegistry, TurnContext
 from .store import ConversationRecord, ConversationStore
+from .subagent import MemoryWriter, Relation, SubagentResult, SubagentRunner
 
 __all__ = [
     "ConversationService",
@@ -11,4 +12,8 @@ __all__ = [
     "Conversation",
     "ConversationRegistry",
     "TurnContext",
+    "Relation",
+    "SubagentRunner",
+    "SubagentResult",
+    "MemoryWriter",
 ]
