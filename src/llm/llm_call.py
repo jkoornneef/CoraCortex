@@ -447,6 +447,119 @@ def _check_capabilities(
     return problems
 
 
+#: Keys a chat-completions message may carry.  Everything else in a history
+#: entry is CoraCortex bookkeeping and is stripped here — this is the single
+#: choke point every history passes through, and an unrecognised key is a 400
+#: from the API, not a warning.
+_HISTORY_API_KEYS = frozenset({
+    "role", "content", "tool_calls", "tool_call_id", "name",
+})
+
+
+def _model_key(route) -> str:
+    """``"provider/model"`` for a route — the identity reconciliation uses.
+
+    Matches the format the store records, so a stored model column and a
+    live route compare equal.  Empty on a malformed route rather than
+    raising: an unusable key must not block the call.
+    """
+    provider = getattr(route, "provider", "") or ""
+    model = getattr(route, "model", "") or ""
+    return f"{provider}/{model}" if provider and model else ""
+
+
+def _prepare_history(history: list | None, model: str | None) -> list | None:
+    """Strip private keys and reconcile tool turns across a model switch.
+
+    Two jobs, both only possible here:
+
+    * **Stripping.**  History carries ``_model`` bookkeeping that the API
+      would reject outright.
+    * **Reconciling.**  This is the one place that knows which model is about
+      to answer, which is exactly what a switch is defined against.  Tool
+      turns the *incoming* model produced itself are still interpretable and
+      are kept; turns from a different model are not.
+
+    The rules are the store's, applied here because the store cannot see the
+    incoming model.  Keeping them in one implementation matters: two copies
+    of "what counts as a switch" would drift, and the drift would only show
+    up as a protocol error at some provider.
+    """
+    if not history:
+        return history
+
+    prepared = [
+        {k: v for k, v in entry.items() if k in _HISTORY_API_KEYS}
+        for entry in history
+        if isinstance(entry, dict)
+    ]
+    if len(prepared) != len(history):
+        logger.warning(
+            "[history] Dropped %d non-dict history entr(ies)", len(history) - len(prepared)
+        )
+
+    if not model:
+        return prepared
+
+    return _reconcile_tool_turns(prepared, history, model)
+
+
+def _reconcile_tool_turns(
+    prepared: list[dict],
+    original: list,
+    model: str,
+) -> list[dict]:
+    """Drop tool turns produced by a model other than *model*.
+
+    Mirrors ``ConversationStore._reconcile``; kept separate so the history a
+    caller hands to ``llm_call`` is governed the same way as history loaded
+    from the store.
+    """
+    # Pair each cleaned entry with the model that produced it, so the two
+    # lists stay aligned even if an entry was dropped as malformed.
+    models = [
+        entry.get("_model") if isinstance(entry, dict) else None
+        for entry in original
+    ][: len(prepared)]
+
+    stale_ids: set[str] = set()
+    for entry, produced_by in zip(prepared, models):
+        if not produced_by or produced_by == model:
+            continue
+        if entry.get("role") == "tool":
+            call_id = entry.get("tool_call_id")
+            if call_id:
+                stale_ids.add(call_id)
+        for call in entry.get("tool_calls") or ():
+            if isinstance(call, dict) and call.get("id"):
+                stale_ids.add(call["id"])
+
+    if not stale_ids:
+        return prepared
+
+    cleaned: list[dict] = []
+    dropped = 0
+    for entry in prepared:
+        if entry.get("role") == "tool" and entry.get("tool_call_id") in stale_ids:
+            dropped += 1
+            continue
+        calls = entry.get("tool_calls")
+        if calls and any(
+            isinstance(c, dict) and c.get("id") in stale_ids for c in calls
+        ):
+            # Keep the model's own words; drop only the call it cannot answer.
+            entry = {k: v for k, v in entry.items() if k != "tool_calls"}
+            dropped += 1
+        cleaned.append(entry)
+
+    logger.info(
+        "[history] Model %s cannot interpret %d tool message(s) from an "
+        "earlier model; stripped before sending.",
+        model, dropped,
+    )
+    return cleaned
+
+
 def _stamp_time_header(
     prompt: str,
     time_state: Any = None,
@@ -657,6 +770,12 @@ def llm_call(
                 f"does not have ({', '.join(sorted(proven))}), so the answer "
                 f"below may be incomplete."
             )
+
+    # History is prepared *after* the route is final, so reconciliation
+    # compares against the model that will actually answer — including one
+    # installed by substitution above.  Doing it earlier would reconcile
+    # against a model we already decided not to use.
+    history = _prepare_history(history, _model_key(route))
 
     # Resolve agent tools from the request's requested_tools list.
     # Cascading filter: caller/plugin disallowed → model disallowed.

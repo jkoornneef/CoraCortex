@@ -502,6 +502,13 @@ class PersonalAssistant:
             self.conversation_store, self._answer, state_registry=self.conversation_state
         )
         self.conversation_service.set_resource_lock(self.llm_lock)
+        # Attribute each stored message to the model that produced it, so a
+        # later model switch can be detected and reconciled.  Channels cannot
+        # know this — the route is chosen inside the pipeline.
+        synthesis_route = self.model_router.get_synthesis_route()
+        self.conversation_service.set_answering_model(
+            f"{synthesis_route.provider}/{synthesis_route.model}"
+        )
 
         # Shared structured (memory.json) + freeform (memory.md) memory —
         # code reads/writes keys directly (e.g. a "Logged in: {name}" banner);
@@ -1668,7 +1675,27 @@ class PersonalAssistant:
         thread.  It is optional because ``ConversationService`` detects the
         responder's arity: a 2-argument responder (older plugins, tests)
         simply does not receive it and keeps the previous behaviour.
+
+        This wrapper exists so the tool exchange can be reported back to the
+        conversation store without threading it through the ~20 return
+        points of :meth:`_answer_impl`.  ``llm_call`` returns a structured
+        ``history_out`` that used to be discarded here, which is why a
+        follow-up turn could never see what the tools had returned.
         """
+        answer = self._answer_impl(query, history, conversation)
+        # Read immediately after the call — the generator is shared and this
+        # value is overwritten by the next generate().
+        generator = self.response_generator
+        exchange = list(getattr(generator, "last_history_out", ()) or ())
+        if exchange:
+            self.conversation_service.note_tool_exchange(
+                exchange, getattr(generator, "last_model", "") or None,
+            )
+        return answer
+
+    def _answer_impl(self, query: str, history: list[dict[str, str]] | None = None,
+                     conversation=None) -> str:
+        """The actual pipeline.  See :meth:`_answer` for the wrapper."""
         from src.core.contracts import EvidenceType
         from src.clock import now_iso as _now_iso
 

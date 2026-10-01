@@ -53,6 +53,29 @@ class ResponseGenerator:
         # TimeAwarenessConfig or None.  Optional: None means "use defaults",
         # which still stamps a `now`-only header.  Set by the caller.
         self.time_awareness = None
+
+        #: Structured messages from the last tool-enabled call, including the
+        #: assistant ``tool_calls`` envelope and the ``tool`` results that
+        #: answered it.  Set by ``_generate_with_calculate`` for the caller to
+        #: persist.
+        #:
+        #: This is instance state on a shared object, which is normally the
+        #: wrong shape — and it was.  It is kept deliberately for one reason:
+        #: ``generate()`` returns a bare ``str`` because every existing caller
+        #: and test expects that, so there is nowhere else to put it.  A caller
+        #: that wants the exchange must therefore read it *immediately* after
+        #: ``generate()`` returns and before any other call.  Making
+        #: ``generate()`` return a tuple is the real fix and is left for a
+        #: change that can move all the callers at once.
+        #:
+        #: Never read this to make a *decision*; it is a record, not state.
+        self.last_history_out: list = []
+
+        #: ``"provider/model"`` that produced the last answer, or "".  Recorded
+        #: alongside ``last_history_out`` so the store can attribute each
+        #: message and reconciliation can spot a switch.  Same read-immediately
+        #: caveat.
+        self.last_model: str = ""
     
     def generate(self, query: str, search_results: list,
                  search_type: str, history: list[dict[str, str]] | None = None,
@@ -231,7 +254,8 @@ class ResponseGenerator:
             """
         
         response = self._generate_with_calculate(
-            query, prompt, execution_plan=execution_plan, conversation=conversation
+            query, prompt, execution_plan=execution_plan, conversation=conversation,
+            history=history,
         )
         return self._ensure_citations(response, search_results)
     
@@ -273,7 +297,8 @@ class ResponseGenerator:
         """
         
         response = self._generate_with_calculate(
-            query, prompt, execution_plan=execution_plan, conversation=conversation
+            query, prompt, execution_plan=execution_plan, conversation=conversation,
+            history=history,
         )
         return self._ensure_citations(response, doc_results)
 
@@ -391,6 +416,7 @@ class ResponseGenerator:
         *,
         execution_plan: ExecutionPlan | None = None,
         conversation: Any = None,
+        history: list | None = None,
     ) -> str:
         """Generate an answer with the route's allowed tools available.
 
@@ -519,11 +545,22 @@ class ResponseGenerator:
                 time_state=time_state,
                 time_awareness=getattr(self, "time_awareness", None),
             )
-            response, _ = llm_call(
+            response, history_out = llm_call(
                 request,
                 prompt=prompt,
                 system=system,
-                history=None,
+                # Structured history, not a flattened prompt block.  This
+                # used to hardcode None, which meant the model saw no prior
+                # turns at all -- the "Recent conversation:" text in the
+                # prompt template was the only history it got, and that is a
+                # lossy summary truncated to 6 messages x 500 chars.  Passing
+                # the real list also restores prompt caching: the [now: ...]
+                # header is already placed to preserve the prefix, and a
+                # changing summary block was defeating it.
+                #
+                # llm_call strips the private _model key and reconciles tool
+                # turns against the route it resolves.
+                history=history,
                 tools=schemas,
                 handlers=handlers,
                 temperature=0.2,
@@ -537,6 +574,13 @@ class ResponseGenerator:
                 # _SYNTHESIS_GROUNDING exists.
                 skill_routing_done=True,
             )
+            # Captured so the caller can persist the tool exchange.  Without
+            # this the assistant's tool_calls envelope and the tool results
+            # that answered it are discarded at the end of every call, which
+            # is why a follow-up turn could never see what the tools
+            # returned.
+            self.last_history_out = list(history_out or ())
+            self.last_model = f"{route.provider}/{route.model}"
             return response
         except Exception as exc:  # noqa: BLE001
             # A model without tool support, a provider that rejects the tools
@@ -585,7 +629,8 @@ class ResponseGenerator:
         """
         
         return self._generate_with_calculate(
-            query, prompt, execution_plan=execution_plan, conversation=conversation
+            query, prompt, execution_plan=execution_plan, conversation=conversation,
+            history=history,
         )
     
     def _format_context(self, search_results: list) -> str:
