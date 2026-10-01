@@ -74,6 +74,17 @@ class ModelProfile:
     # Raw /api/show capabilities: vision / tools / audio / tts.
     reported_capabilities: dict[str, bool] = field(default_factory=dict)
     probed_at: str | None = None
+    # Ollama's content digest for the installed model, when the provider
+    # reports one.  This is the cheap "did the model change?" signal: it
+    # changes on `ollama pull` or a re-tag, and lets the expensive routing
+    # probe be skipped when nothing has moved.
+    digest: str = ""
+    # True when the last probe attempt failed (bad credentials, model
+    # rejects tool calls, provider unreachable).  The record is still
+    # written, with native-tool routing as the safe default, so a model
+    # that reliably fails is retried on the normal schedule instead of on
+    # every single startup.  See CapabilityResolver._resolve_profile.
+    probe_failed: bool = False
 
     @property
     def key(self) -> str:
@@ -88,6 +99,8 @@ class ModelProfile:
             "text_execution_fallback": self.text_execution_fallback,
             "reported_capabilities": dict(self.reported_capabilities),
             "probed_at": self.probed_at,
+            "digest": self.digest,
+            "probe_failed": self.probe_failed,
         }
 
     @classmethod
@@ -100,6 +113,8 @@ class ModelProfile:
             text_execution_fallback=bool(data.get("text_execution_fallback", False)),
             reported_capabilities={k: bool(v) for k, v in caps.items()},
             probed_at=data.get("probed_at"),
+            digest=str(data.get("digest", "") or ""),
+            probe_failed=bool(data.get("probe_failed", False)),
         )
 
 

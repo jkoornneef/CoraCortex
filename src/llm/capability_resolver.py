@@ -16,6 +16,9 @@ Results are cached so we never query the same model twice.
 from __future__ import annotations
 
 import logging
+import time
+from dataclasses import replace
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -34,50 +37,195 @@ logger = logging.getLogger(__name__)
 # Ollama /api/show query
 # ---------------------------------------------------------------------------
 
-_OLLAMA_SHOW_TIMEOUT = 5  # seconds
+# Retry budget for the startup capability probe.
+#
+# This runs once, during startup, before the app is usable, so failing fast
+# turns a slow Ollama boot into a dead app.  The retry exists to cover the
+# common race where CoraCortex starts a moment before the model server begins
+# accepting connections.
+#
+# The budget is **wall-clock, not attempt-counted**, and that is deliberate.
+# On Windows the OS-level connect to a dead local port can overrun the httpx
+# timeout before it fires (measured ~3.9s for a 1.5s budget), so "N attempts"
+# is not a predictable bound.  A deadline is: whatever the per-attempt cost
+# turns out to be, the probe still finishes within _SHOW_TOTAL_BUDGET.
+#
+# Only connection/transport failures are retried.  A 404 for a model that is
+# not pulled will not fix itself by waiting, and retrying would add latency
+# to every startup for no benefit.
+_SHOW_CONNECT_TIMEOUT = 1.5   # seconds, per connection attempt
+_SHOW_TOTAL_BUDGET = 8.0     # seconds, wall clock across all attempts
+_SHOW_BACKOFF_SECONDS = (0.4, 1.0, 1.75)  # waits before attempts 2, 3, 4
+_SHOW_MAX_ATTEMPTS = 4       # hard cap, so a fast-failing server still ends
+
+# /api/tags returns EVERY model, so it is a much larger payload than the
+# single-model probe and gets a more generous read budget.
+_TAGS_READ_TIMEOUT = 15.0
+
+# How long a routing-probe result stays trusted when the model bytes have
+# not changed.  This is the bound that eventually notices an **Ollama
+# upgrade** — upgrades add capabilities without altering any digest, so the
+# digest check alone would never fire.  See CapabilityResolver._resolve_profile.
+_PROBE_MAX_AGE_DAYS = 30
 
 
-def _query_ollama_show(base_url: str, model: str) -> dict[str, Any] | None:
-    """Query the Ollama ``/api/show`` endpoint for model info.
+def _query_ollama_tags(base_url: str) -> dict[str, dict[str, Any]] | None:
+    """Fetch every installed model's capabilities in **one** call.
+
+    Returns ``{model_name: {"capabilities": [...], "digest": str}}``, or
+    ``None`` if the query failed.
+
+    Why ``/api/tags`` rather than ``/api/show`` per model: the per-model
+    endpoint costs a full round-trip *each* (measured ~2.6s apiece, so a
+    five-route config spent ~30s at startup), and the only field used from it
+    is ``capabilities`` — which ``/api/tags`` already returns for every model
+    in a single request (measured 2.7s for 11 models).  Both endpoints were
+    verified to report identical capabilities.
+
+    The digest comes along free and is what lets the expensive routing probe
+    notice an ``ollama pull`` or a re-tag.
 
     Parameters
     ----------
     base_url:
-        Provider base URL (e.g. ``http://localhost:11434/v1``).
-        We strip the ``/v1`` suffix to hit the native Ollama API.
-    model:
-        Model name (e.g. ``"mistral"``).
+        Provider base URL (e.g. ``http://localhost:11434/v1``).  The ``/v1``
+        suffix is stripped to reach the native Ollama API.
 
     Returns
     -------
-    The parsed JSON response, or *None* if the query failed.
+    Mapping of model name to its metadata, or *None* on failure.
     """
-    # Ollama native API is at /api/show, not /v1/api/show
-    # Strip /v1 suffix if present
     base = base_url.rstrip("/")
     if base.endswith("/v1"):
         base = base[:-3]
-    url = f"{base}/api/show"
+    url = f"{base}/api/tags"
 
-    try:
-        with httpx.Client(timeout=_OLLAMA_SHOW_TIMEOUT) as client:
-            resp = client.post(url, json={"name": model})
-            resp.raise_for_status()
-            return resp.json()
-    except Exception as exc:
-        logger.debug("Could not query %s for model %r: %s", url, model, exc)
-        return None
+    last_error: str = "unknown error"
+    deadline = time.monotonic() + _SHOW_TOTAL_BUDGET
+
+    for attempt in range(1, _SHOW_MAX_ATTEMPTS + 1):
+        if attempt > 1 and time.monotonic() >= deadline:
+            logger.warning(
+                "Ollama at %s did not come up within %.1fs; giving up "
+                "with capabilities disabled", url, _SHOW_TOTAL_BUDGET,
+            )
+            break
+        try:
+            with httpx.Client(
+                timeout=httpx.Timeout(
+                    _TAGS_READ_TIMEOUT, connect=_SHOW_CONNECT_TIMEOUT
+                )
+            ) as client:
+                resp = client.get(url)
+                resp.raise_for_status()
+                payload = resp.json()
+
+            if not isinstance(payload, dict):
+                raise ValueError("response was not an object")
+
+            models = payload.get("models")
+            if not isinstance(models, list) or not models:
+                raise ValueError("response carried no models")
+
+            catalogue: dict[str, dict[str, Any]] = {}
+            for entry in models:
+                if not isinstance(entry, dict):
+                    continue
+                name = str(
+                    entry.get("name") or entry.get("model") or ""
+                ).strip()
+                if not name:
+                    continue
+                record = {
+                    "capabilities": entry.get("capabilities") or [],
+                    "digest": str(entry.get("digest") or ""),
+                }
+                catalogue[name] = record
+                # Register the alias forms a config may use, so a route
+                # written as "mistral" resolves against "mistral:latest".
+                stem = name.split(":", 1)[0]
+                if stem and stem not in catalogue:
+                    catalogue[stem] = record
+                if ":" in name and f"{name}:latest" not in catalogue:
+                    catalogue[f"{name}:latest"] = record
+
+            if not catalogue:
+                raise ValueError("no usable model entries")
+            logger.info(
+                "Ollama listed %d model(s) in one call", len(catalogue)
+            )
+            return catalogue
+
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            # Both are caught because they are SIBLINGS under TransportError,
+            # not parent/child: a refused local port surfaces as ConnectError
+            # on some platforms but as ConnectTimeout once the connect budget
+            # is short, and catching only one silently disables the retry.
+            last_error = str(exc)
+            if attempt < _SHOW_MAX_ATTEMPTS:
+                delay = _SHOW_BACKOFF_SECONDS[
+                    min(attempt - 1, len(_SHOW_BACKOFF_SECONDS) - 1)
+                ]
+                logger.info(
+                    "Ollama not reachable at %s (attempt %d/%d); retrying "
+                    "in %.1fs", url, attempt, _SHOW_MAX_ATTEMPTS, delay,
+                )
+                time.sleep(delay)
+                continue
+            logger.warning(
+                "Could not reach Ollama at %s after %d attempts: %s",
+                url, _SHOW_MAX_ATTEMPTS, exc,
+            )
+            return None
+
+        except httpx.HTTPStatusError as exc:
+            logger.debug(
+                "Ollama returned %s for %s: %s",
+                exc.response.status_code, url, exc,
+            )
+            return None
+
+        except httpx.ReadTimeout as exc:
+            last_error = str(exc)
+            if attempt < _SHOW_MAX_ATTEMPTS:
+                delay = _SHOW_BACKOFF_SECONDS[
+                    min(attempt - 1, len(_SHOW_BACKOFF_SECONDS) - 1)
+                ]
+                logger.info(
+                    "Ollama slow to list models (attempt %d/%d); retrying "
+                    "in %.1fs", attempt, _SHOW_MAX_ATTEMPTS, delay,
+                )
+                time.sleep(delay)
+                continue
+            logger.warning(
+                "Ollama did not list models after %d attempts: %s",
+                _SHOW_MAX_ATTEMPTS, exc,
+            )
+            return None
+
+        except Exception as exc:
+            logger.warning("Could not read %s: %s", url, exc)
+            return None
+
+    logger.warning(
+        "Could not read Ollama tags at %s after %d attempts: %s",
+        url, _SHOW_MAX_ATTEMPTS, last_error,
+    )
+    return None
 
 
 def _extract_reported_capabilities(info: dict[str, Any]) -> dict[str, bool]:
-    """Extract capability booleans from an Ollama /api/show response.
+    """Extract capability booleans from an Ollama model entry.
 
-    Ollama reports capabilities in the ``capabilities`` list field.
+    Works on either an ``/api/show`` response or one entry from the
+    ``/api/tags`` catalogue — both carry the same ``capabilities`` list.
     Known values: ``"vision"``, ``"tools"``, ``"audio"``.
     """
     caps_list = info.get("capabilities", [])
     if isinstance(caps_list, str):
         caps_list = [caps_list]
+    if not isinstance(caps_list, (list, tuple, set)):
+        caps_list = []
     return {
         "vision": "vision" in caps_list,
         "tools": "tools" in caps_list,
@@ -111,6 +259,12 @@ class CapabilityResolver:
         self._cache: dict[str, ModelCapabilities] = {}
         # Raw reported capabilities: (provider, model) → dict
         self._reported: dict[tuple[str, str], dict[str, bool]] = {}
+        # Content digest per (provider, model), when the provider reports one.
+        # Used to tell "the model changed" from "we already asked".
+        self._digests: dict[tuple[str, str], str] = {}
+        # provider → {model: {...}} from one /api/tags call.  ``None`` marks
+        # a provider that could not be reached, so it is not retried per route.
+        self._catalogues: dict[str, dict[str, dict[str, Any]] | None] = {}
         # Routing profiles (native vs. text-envelope tool calls).
         # A non-persistent store is used by default so existing callers and
         # tests keep working without touching the filesystem.
@@ -125,20 +279,36 @@ class CapabilityResolver:
         """Query each unique provider/model pair and resolve capabilities
         for every route.
 
-        ``/api/show`` is queried on **every** call (it is cheap), and its
-        result is merged into the cached routing profile — the file is
-        rewritten when the reported capabilities drift.  The expensive
-        inference probe runs only for models with no stored profile.
+        Each **provider** is queried at most once: Ollama is read with a
+        single ``/api/tags`` call that returns every installed model's
+        capabilities, replacing what used to be one ``/api/show`` round-trip
+        per route (~2.6s each, ~30s for a five-route config; now ~2.7s
+        total).  That result is merged into the cached routing profile and
+        the profile file is rewritten only when something drifted.
+
+        The expensive inference probe (real model calls) runs only when a
+        profile is missing, its digest changed, or its probe is older than
+        ``_PROBE_MAX_AGE_DAYS``.  See :meth:`_resolve_profile`.
 
         Call this once at startup.
         """
+        # One metadata read per provider, reused across that provider's routes.
+        for provider_name in {
+            route.provider for route in model_routes.values()
+        }:
+            self._warm_catalogue(provider_name)
+
         for route_name, route in model_routes.items():
             key = (route.provider, route.model)
             if key not in self._reported:
                 self._reported[key] = self._fetch_reported(route)
+                self._digests[key] = self._fetch_digest(route)
+
             reported = self._reported[key]
             self._cache[route_name] = self._intersect(route, reported)
-            self._resolve_profile(route_name, route, reported)
+            self._resolve_profile(
+                route_name, route, reported, self._digests.get(key, "")
+            )
             logger.info(
                 "Resolved capabilities for %s (%s/%s): vision=%s tools=%s audio=%s tts=%s",
                 route_name,
@@ -168,19 +338,91 @@ class CapabilityResolver:
 
     # -- Internals ---------------------------------------------------------
 
+    @staticmethod
+    def _probe_is_stale(profile: Any, digest: str) -> bool:
+        """True when *profile*'s routing probe can no longer be trusted.
+
+        Two triggers, and deliberately only two:
+
+        * **The model bytes changed.**  ``digest`` is the provider's content
+          hash; a new value means ``ollama pull`` or a re-tag, so the model
+          that was probed is not the model installed now.
+        * **The probe has aged out.**  Older than
+          ``_PROBE_MAX_AGE_DAYS``, which is what catches an Ollama upgrade
+          that changed capability reporting without touching any digest.
+
+        A provider that reports no digest at all is treated as *unchanged*
+        by the digest test, leaving the age bound as the only trigger — the
+        safe default, since re-probing every boot would cost ~14s for no
+        information.
+
+        A **missing or unparseable** ``probed_at`` is deliberately treated as
+        *trustworthy*, not stale.  Two reasons: a profile written by an older
+        CoraCortex has no timestamp at all, and re-probing the entire fleet
+        once after an upgrade would cost ~14s of startup; and a corrupt
+        timestamp is not evidence that the routing answer is wrong.  The
+        digest test still applies, so a genuinely replaced model is caught.
+        """
+        # Digest comparison only applies when BOTH sides know a digest;
+        # otherwise there is nothing to compare and age decides.
+        if digest and getattr(profile, "digest", "") \
+                and digest != profile.digest:
+            return True
+
+        stamp = getattr(profile, "probed_at", None)
+        if not stamp:
+            return False
+        try:
+            probed = datetime.fromisoformat(str(stamp))
+        except (TypeError, ValueError):
+            return False
+        if probed.tzinfo is None:
+            probed = probed.replace(tzinfo=timezone.utc)
+
+        age_days = (datetime.now(timezone.utc) - probed).total_seconds() / 86400.0
+        return age_days > _PROBE_MAX_AGE_DAYS
+
     def _resolve_profile(
         self,
         route_name: str,
         route: ModelRoute,
         reported: dict[str, bool],
+        digest: str = "",
     ) -> None:
         """Resolve the routing profile for one route.
 
-        Uses the cached profile when present (refreshing only the
-        ``/api/show`` data); otherwise runs the inference probe and records
-        the result for persistence.
+        Runs the expensive inference probe (real model calls) only when the
+        stored profile is missing, stale, or refers to different model
+        bytes.  Otherwise the cached routing flags are reused.
+
+        The gate is deliberately asymmetric — **digest change OR age**, and
+        never "capabilities look different":
+
+        * A digest change (``ollama pull``, a re-tag) means the weights are
+          different, so the old routing answer may no longer hold.
+        * The age bound re-probes periodically, which is what eventually
+          picks up an **Ollama upgrade** that teaches a model new
+          capabilities.  Upgrades change reported capabilities without
+          changing any digest, so digest alone would never notice.
+        * Conversely, nothing reprobes *because* capabilities changed.  An
+          upgrade mostly *adds* capabilities (vision, tools), and the user
+          has already configured models for the jobs they actually run — so
+          a newly-capable model stays unused until it is deliberately
+          reassigned.  Waiting up to 30 days for that is harmless, whereas
+          reprobing on every boot costs ~14s every time.
+
+        Delete ``data/model_profiles.json`` to force a full reprobe.
         """
         profile = self._profiles.get(f"{route.provider}/{route.model}")
+
+        if profile is not None and self._probe_is_stale(profile, digest):
+            logger.info(
+                "[model_profiles] Re-probing %s: %s",
+                profile.key,
+                "model changed" if profile.digest != digest
+                else f"probe older than {_PROBE_MAX_AGE_DAYS}d",
+            )
+            profile = None
 
         if profile is None:
             provider_cfg = self._providers.get(route.provider)
@@ -190,10 +432,33 @@ class CapabilityResolver:
                 route.provider, route.model, base_url, api_key
             )
             if profile is None:
-                # Probe failed — default to native and move on.  Startup must
-                # never abort because a model could not be probed.
+                # Probe failed.  Record the failure so it is retried on the
+                # normal schedule (digest change or 30 days) rather than on
+                # every startup — a model with a bad API key, or one that
+                # rejects tool calls, would otherwise be re-probed forever.
+                # Native routing is the safe default.  Startup must never
+                # abort because a model could not be probed.
+                self._profiles.set(ModelProfile(
+                    provider=route.provider,
+                    model=route.model,
+                    reported_capabilities=dict(reported),
+                    probed_at=datetime.now(timezone.utc).isoformat(
+                        timespec="seconds"),
+                    digest=digest,
+                    probe_failed=True,
+                ))
                 self._routing[route_name] = (False, False)
                 return
+            # Carry the digest across so the next boot can compare against
+            # it.  Guarded because a test may stub detect_profile with a
+            # non-dataclass, and attaching the digest is best-effort.
+            try:
+                profile = replace(profile, digest=digest)
+            except TypeError:
+                logger.debug(
+                    "[model_profiles] Could not attach digest to probe "
+                    "result for %s/%s", route.provider, route.model,
+                )
             self._profiles.set(profile)
             logger.info(
                 "[model_profiles] Probed %s/%s: routing_fallback=%s execution_fallback=%s",
@@ -201,8 +466,14 @@ class CapabilityResolver:
                 profile.text_routing_fallback, profile.text_execution_fallback,
             )
         else:
-            # Refresh the cheap /api/show data; rewrite only on drift.
-            if profile.reported_capabilities != reported:
+            # Refresh the cheap metadata; rewrite only on drift.  The digest
+            # is always carried forward, so a provider that reports one later
+            # does not look like a spurious "changed" on every boot.  The
+            # probe_failed marker is carried too, so refreshing reported
+            # capabilities does not turn a cached failure into a fresh
+            # (expensive) probe on the next startup.
+            if (profile.reported_capabilities != reported
+                    or profile.digest != digest):
                 self._profiles.set(ModelProfile(
                     provider=profile.provider,
                     model=profile.model,
@@ -210,6 +481,8 @@ class CapabilityResolver:
                     text_execution_fallback=profile.text_execution_fallback,
                     reported_capabilities=dict(reported),
                     probed_at=profile.probed_at,
+                    digest=digest,
+                    probe_failed=profile.probe_failed,
                 ))
                 logger.info(
                     "[model_profiles] Updated reported capabilities for %s",
@@ -221,29 +494,58 @@ class CapabilityResolver:
             profile.text_execution_fallback,
         )
 
-    def _fetch_reported(self, route: ModelRoute) -> dict[str, bool]:
-        """Query the provider's API for reported capabilities.
+    def _warm_catalogue(self, provider: str) -> dict[str, dict[str, Any]]:
+        """Fetch (once) and cache the model catalogue for *provider*.
 
-        Falls back to all-False if the query fails (e.g. non-Ollama provider
-        or Ollama not running).
+        This is the single-call optimisation: every route on a provider
+        shares one ``/api/tags`` response, so resolving five routes costs one
+        HTTP request instead of five.
         """
-        provider_cfg = self._providers.get(route.provider)
+        if provider in self._catalogues:
+            return self._catalogues[provider] or {}
+
+        provider_cfg = self._providers.get(provider)
         if provider_cfg is None:
             logger.debug(
-                "No provider config for %r, assuming no capabilities",
-                route.provider,
+                "No provider config for %r, assuming no capabilities", provider
             )
-            return {"vision": False, "tools": False, "audio": False, "tts": False}
+            self._catalogues[provider] = None
+            return {}
 
         base_url = provider_cfg.base_url or ""
         if not base_url:
-            return {"vision": False, "tools": False, "audio": False, "tts": False}
+            self._catalogues[provider] = None
+            return {}
 
-        info = _query_ollama_show(base_url, route.model)
-        if info is None:
-            return {"vision": False, "tools": False, "audio": False, "tts": False}
+        catalogue = _query_ollama_tags(base_url)
+        self._catalogues[provider] = catalogue or {}
+        return self._catalogues[provider] or {}
 
-        return _extract_reported_capabilities(info)
+    def _entry_for(self, route: ModelRoute) -> dict[str, Any] | None:
+        """Return the catalogue entry for *route*'s model, or ``None``."""
+        return self._warm_catalogue(route.provider).get(route.model)
+
+    def _fetch_reported(self, route: ModelRoute) -> dict[str, bool]:
+        """Reported capabilities for *route*'s model.
+
+        Reads the provider catalogue already fetched by
+        :meth:`_warm_catalogue`, so this is a dict lookup rather than a
+        round-trip.  Falls back to all-False when the model is unknown or the
+        provider could not be reached.
+        """
+        entry = self._entry_for(route)
+        if entry is None:
+            return {"vision": False, "tools": False, "audio": False, "tts": False}
+        return _extract_reported_capabilities(entry)
+
+    def _fetch_digest(self, route: ModelRoute) -> str:
+        """Content digest for *route*'s model, or ``""`` if unavailable.
+
+        Empty means "the provider tells us nothing", which the staleness
+        check treats as *unchanged* rather than as a forced re-probe.
+        """
+        entry = self._entry_for(route)
+        return str(entry.get("digest", "")) if entry else ""
 
     @staticmethod
     def _intersect(

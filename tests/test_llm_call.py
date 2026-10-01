@@ -20,7 +20,7 @@ from src.config import AppConfig
 from src.llm.capability_resolver import (
     CapabilityResolver,
     _extract_reported_capabilities,
-    _query_ollama_show,
+    _query_ollama_tags,
 )
 from src.llm.modality import (
     LLMPermissionRequest,
@@ -184,59 +184,95 @@ class TestExtractReportedCapabilities:
 # Tests: _query_ollama_show
 # ---------------------------------------------------------------------------
 
-class TestQueryOllamaShow:
-    """Test the Ollama /api/show HTTP query."""
+class TestQueryOllamaTags:
+    """Test the single-call Ollama /api/tags query."""
+
+    @staticmethod
+    def _client(payload):
+        """Build a mock httpx.Client returning *payload* from GET."""
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = payload
+        mock_resp.raise_for_status = MagicMock()
+        client = MagicMock()
+        client.get.return_value = mock_resp
+        client.__enter__ = MagicMock(return_value=client)
+        client.__exit__ = MagicMock(return_value=False)
+        return client
 
     def test_strips_v1_suffix(self):
         """Should strip /v1 from the base URL to hit native Ollama API."""
+        payload = {"models": [{"name": "mistral:latest",
+                               "capabilities": ["vision"],
+                               "digest": "abc123"}]}
         with patch("src.llm.capability_resolver.httpx.Client") as MockClient:
-            mock_resp = MagicMock()
-            mock_resp.json.return_value = {"capabilities": ["vision"]}
-            mock_resp.raise_for_status = MagicMock()
-            mock_client = MagicMock()
-            mock_client.post.return_value = mock_resp
-            mock_client.__enter__ = MagicMock(return_value=mock_client)
-            mock_client.__exit__ = MagicMock(return_value=False)
-            MockClient.return_value = mock_client
+            client = self._client(payload)
+            MockClient.return_value = client
 
-            result = _query_ollama_show("http://localhost:11434/v1", "mistral")
+            result = _query_ollama_tags("http://localhost:11434/v1")
 
-            assert result == {"capabilities": ["vision"]}
-            mock_client.post.assert_called_once_with(
-                "http://localhost:11434/api/show",
-                json={"name": "mistral"},
+            client.get.assert_called_once_with(
+                "http://localhost:11434/api/tags",
             )
+            assert result["mistral:latest"]["capabilities"] == ["vision"]
+            assert result["mistral:latest"]["digest"] == "abc123"
+
+    def test_registers_alias_forms(self):
+        """A config saying 'mistral' must resolve against 'mistral:latest'."""
+        payload = {"models": [{"name": "mistral:latest",
+                               "capabilities": ["tools"],
+                               "digest": "d1"}]}
+        with patch("src.llm.capability_resolver.httpx.Client") as MockClient:
+            MockClient.return_value = self._client(payload)
+            result = _query_ollama_tags("http://localhost:11434")
+
+        assert "mistral" in result            # bare stem
+        assert "mistral:latest" in result     # exact name
+        assert result["mistral"]["digest"] == "d1"
 
     def test_no_v1_suffix(self):
         """Should use the base URL as-is when no /v1 suffix."""
+        payload = {"models": [{"name": "m", "capabilities": []}]}
         with patch("src.llm.capability_resolver.httpx.Client") as MockClient:
-            mock_resp = MagicMock()
-            mock_resp.json.return_value = {"capabilities": []}
-            mock_resp.raise_for_status = MagicMock()
-            mock_client = MagicMock()
-            mock_client.post.return_value = mock_resp
-            mock_client.__enter__ = MagicMock(return_value=mock_client)
-            mock_client.__exit__ = MagicMock(return_value=False)
-            MockClient.return_value = mock_client
+            client = self._client(payload)
+            MockClient.return_value = client
 
-            result = _query_ollama_show("http://localhost:11434", "mistral")
+            _query_ollama_tags("http://localhost:11434")
 
-            mock_client.post.assert_called_once_with(
-                "http://localhost:11434/api/show",
-                json={"name": "mistral"},
+            client.get.assert_called_once_with(
+                "http://localhost:11434/api/tags",
             )
+
+    def test_one_call_covers_many_models(self):
+        """The point of /api/tags: every model in a single request."""
+        payload = {"models": [
+            {"name": "a:latest", "capabilities": ["tools"], "digest": "1"},
+            {"name": "b:latest", "capabilities": ["vision"], "digest": "2"},
+            {"name": "c:latest", "capabilities": [], "digest": "3"},
+        ]}
+        with patch("src.llm.capability_resolver.httpx.Client") as MockClient:
+            client = self._client(payload)
+            MockClient.return_value = client
+            result = _query_ollama_tags("http://localhost:11434")
+
+        client.get.assert_called_once()
+        assert len({v["digest"] for v in result.values()}) == 3
 
     def test_returns_none_on_failure(self):
         """Should return None when the HTTP call fails."""
         with patch("src.llm.capability_resolver.httpx.Client") as MockClient:
-            mock_client = MagicMock()
-            mock_client.post.side_effect = Exception("connection refused")
-            mock_client.__enter__ = MagicMock(return_value=mock_client)
-            mock_client.__exit__ = MagicMock(return_value=False)
-            MockClient.return_value = mock_client
+            client = MagicMock()
+            client.get.side_effect = Exception("connection refused")
+            client.__enter__ = MagicMock(return_value=client)
+            client.__exit__ = MagicMock(return_value=False)
+            MockClient.return_value = client
 
-            result = _query_ollama_show("http://localhost:11434/v1", "mistral")
-            assert result is None
+            assert _query_ollama_tags("http://localhost:11434/v1") is None
+
+    def test_returns_none_on_empty_model_list(self):
+        """An empty catalogue is a failure, not an empty success."""
+        with patch("src.llm.capability_resolver.httpx.Client") as MockClient:
+            MockClient.return_value = self._client({"models": []})
+            assert _query_ollama_tags("http://localhost:11434") is None
 
 
 # ---------------------------------------------------------------------------

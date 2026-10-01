@@ -6,11 +6,14 @@ The inference probe is always mocked — these tests never touch a provider.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from src.llm import capability_resolver as cr
 from src.llm.capability_resolver import CapabilityResolver
 from src.llm.modality import ModelRoute
 from src.llm.model_profiles import (
@@ -224,16 +227,22 @@ class TestResolverIntegration:
             resolver2.resolve_all({"analysis": _route("brand-new")})
         detect2.assert_not_called()
 
-    def test_failed_probe_writes_nothing(self, tmp_path):
+    def test_failed_probe_records_a_negative_cache(self, tmp_path):
+        """A failure is cached (so it is not retried every boot).
+
+        The routing result is unchanged: native fallback, so the app still
+        starts.  What changed is that the failure is now remembered — see
+        ``TestProbeFailureIsCached`` — rather than being re-probed forever.
+        """
         resolver = self._resolver(tmp_path)
         with patch.object(resolver, "_fetch_reported", return_value=ALL_FALSE), \
              patch(
                  "src.llm.capability_resolver.detect_profile", return_value=None
              ):
             resolver.resolve_all({"analysis": _route("unknown-model")})
-        assert not (tmp_path / "model_profiles.json").exists()
-        # Falls back to native so the app still starts.
         assert resolver.get_routing_flags("analysis") == (False, False)
+        profile = resolver._profiles.get("ollama/unknown-model")
+        assert profile is not None and profile.probe_failed is True
 
     def test_fallback_flags_surface_per_route(self, tmp_path):
         resolver = self._resolver(tmp_path)
@@ -296,3 +305,256 @@ class TestResolverIntegration:
         resolver = CapabilityResolver({})
         with patch.object(resolver, "_fetch_reported", return_value=ALL_FALSE):
             resolver.resolve_all({"analysis": _route("m")})
+
+
+# ---------------------------------------------------------------------------
+# Probe staleness gate (digest change or 30-day age)
+# ---------------------------------------------------------------------------
+
+def _profile_aged(days: float, digest: str = "") -> ModelProfile:
+    """A profile stamped *days* ago, as ISO-8601 UTC."""
+    when = datetime.now(timezone.utc) - timedelta(days=days)
+    return ModelProfile(
+        provider="ollama", model="m", probed_at=when.isoformat(), digest=digest,
+    )
+
+
+class TestProbeStaleness:
+    """The gate that decides whether to spend ~14s on a routing probe."""
+
+    def test_fresh_profile_is_not_stale(self):
+        assert CapabilityResolver._probe_is_stale(_profile_aged(1), "abc") is False
+
+    def test_profile_older_than_max_age_is_stale(self):
+        stale = _profile_aged(cr._PROBE_MAX_AGE_DAYS + 1)
+        assert CapabilityResolver._probe_is_stale(stale, "") is True
+
+    def test_profile_just_under_max_age_is_not_stale(self):
+        fresh = _profile_aged(cr._PROBE_MAX_AGE_DAYS - 1)
+        assert CapabilityResolver._probe_is_stale(fresh, "") is False
+
+    def test_digest_change_forces_reprobe_regardless_of_age(self):
+        """`ollama pull` replaces the weights, so the old answer may not hold."""
+        recent = _profile_aged(0, digest="old-digest")
+        assert CapabilityResolver._probe_is_stale(recent, "new-digest") is True
+
+    def test_same_digest_does_not_force_reprobe(self):
+        same = _profile_aged(0, digest="same-digest")
+        assert CapabilityResolver._probe_is_stale(same, "same-digest") is False
+
+    def test_no_digest_on_either_side_defers_to_age(self):
+        """A provider reporting no digest must not re-probe every boot."""
+        profile = _profile_aged(1, digest="")
+        assert CapabilityResolver._probe_is_stale(profile, "") is False
+
+    def test_missing_probed_at_is_trusted_not_reprobed(self):
+        """A profile from an older CoraCortex has no timestamp.
+
+        Re-probing the whole fleet on upgrade would cost ~14s of startup for
+        no information, so an absent stamp defers to the digest test alone.
+        """
+        undated = ModelProfile(provider="ollama", model="m")
+        assert CapabilityResolver._probe_is_stale(undated, "") is False
+
+    def test_digest_present_on_only_one_side_is_not_a_mismatch(self):
+        """No stored digest means "nothing to compare", not "it changed".
+
+        On the first boot after this change every stored profile lacks a
+        digest.  Treating that as a mismatch would mark the whole fleet
+        stale and trigger exactly the ~14s re-probe storm we are removing.
+        """
+        undated = ModelProfile(provider="ollama", model="m")  # digest ""
+        assert CapabilityResolver._probe_is_stale(undated, "brand-new") is False
+
+    def test_unparseable_probed_at_is_trusted(self):
+        corrupt = ModelProfile(
+            provider="ollama", model="m", probed_at="not-a-date"
+        )
+        assert CapabilityResolver._probe_is_stale(corrupt, "") is False
+
+
+class TestDigestPersistence:
+    def test_digest_is_written_to_the_profile_file(self, tmp_path):
+        """The digest must survive a restart, or 'changed' can never be seen."""
+        path = tmp_path / "model_profiles.json"
+        store = ModelProfileStore(path)
+        store.set(ModelProfile(
+            provider="ollama", model="m",
+            text_routing_fallback=True, digest="digest-123",
+        ))
+        store.save()
+
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        assert stored["models"]["ollama/m"]["digest"] == "digest-123"
+
+    def test_digest_round_trips_through_from_dict(self):
+        original = ModelProfile(provider="ollama", model="m", digest="d9")
+        restored = ModelProfile.from_dict(
+            "ollama", "m", original.to_dict()
+        )
+        assert restored.digest == "d9"
+
+    def test_old_file_without_digest_loads_as_empty(self):
+        """Forward compatibility: a pre-digest file must still load."""
+        restored = ModelProfile.from_dict(
+            "ollama", "m", {"text_routing_fallback": True}
+        )
+        assert restored.digest == ""
+
+    def test_changed_digest_triggers_reprobe_on_next_boot(self, tmp_path):
+        """End to end: a digest change must cause detect_profile to run."""
+        path = tmp_path / "model_profiles.json"
+        store = ModelProfileStore(path)
+        store.set(_profile_aged(0, digest="old"))
+        store.save()
+
+        resolver = CapabilityResolver(
+            {"ollama": MagicMock(base_url="http://localhost:11434/v1")},
+            profile_store=ModelProfileStore(path),
+        )
+        resolver._digests[("ollama", "m")] = "new"
+        with patch.object(resolver, "_fetch_reported", return_value=ALL_FALSE), \
+             patch.object(resolver, "_fetch_digest", return_value="new"), \
+             patch(
+                 "src.llm.capability_resolver.detect_profile",
+                 return_value=ModelProfile("ollama", "m"),
+             ) as detect:
+            resolver.resolve_all({"analysis": _route("m")})
+        detect.assert_called_once()
+
+
+class TestProbeFailureIsCached:
+    """A probe that fails must not be retried on every startup.
+
+    Without a negative cache, a model with a bad API key or one that
+    rejects tool calls is re-probed forever — costing real time on every
+    boot and never converging.  The failure is recorded instead, and
+    retried on the normal schedule.
+    """
+
+    def test_failed_probe_writes_a_record(self, tmp_path):
+        path = tmp_path / "model_profiles.json"
+        store = ModelProfileStore(path)
+
+        resolver = CapabilityResolver(
+            {"ollama": MagicMock(base_url="http://localhost:11434/v1")},
+            profile_store=store,
+        )
+        with patch.object(resolver, "_fetch_reported", return_value=ALL_FALSE), \
+             patch.object(resolver, "_fetch_digest", return_value="abc"), \
+             patch(
+                 "src.llm.capability_resolver.detect_profile", return_value=None,
+             ):
+            resolver.resolve_all({"analysis": _route("m")})
+
+        stored = store.get("ollama/m")
+        assert stored is not None, "a failed probe must still be recorded"
+        assert stored.probe_failed is True
+        assert stored.digest == "abc"
+        assert stored.probed_at, "a failure needs a stamp for the age gate"
+
+    def test_cached_failure_is_not_reprobed(self, tmp_path):
+        path = tmp_path / "model_profiles.json"
+        store = ModelProfileStore(path)
+        store.set(replace(
+            _profile_aged(0, digest="abc"),  # fresh, matching digest
+            probe_failed=True,
+        ))
+        store.save()
+
+        resolver = CapabilityResolver(
+            {"ollama": MagicMock(base_url="http://localhost:11434/v1")},
+            profile_store=ModelProfileStore(path),
+        )
+        with patch.object(resolver, "_fetch_reported", return_value=ALL_FALSE), \
+             patch.object(resolver, "_fetch_digest", return_value="abc"), \
+             patch(
+                 "src.llm.capability_resolver.detect_profile",
+                 return_value=ModelProfile("ollama", "m"),
+             ) as detect:
+            resolver.resolve_all({"analysis": _route("m")})
+        detect.assert_not_called()
+
+    def test_failed_probe_defaults_to_native_routing(self, tmp_path):
+        """A probe failure must not silently enable text fallbacks."""
+        store = ModelProfileStore(tmp_path / "model_profiles.json")
+        resolver = CapabilityResolver(
+            {"ollama": MagicMock(base_url="http://localhost:11434/v1")},
+            profile_store=store,
+        )
+        with patch.object(resolver, "_fetch_reported", return_value=ALL_FALSE), \
+             patch.object(resolver, "_fetch_digest", return_value="abc"), \
+             patch(
+                 "src.llm.capability_resolver.detect_profile", return_value=None,
+             ):
+            resolver.resolve_all({"analysis": _route("m")})
+        assert resolver.get_routing_flags("analysis") == (False, False)
+
+    def test_old_failure_is_reprobed_after_max_age(self, tmp_path):
+        path = tmp_path / "model_profiles.json"
+        store = ModelProfileStore(path)
+        store.set(replace(
+            _profile_aged(cr._PROBE_MAX_AGE_DAYS + 1, digest="abc"),
+            probe_failed=True,
+        ))
+        store.save()
+
+        resolver = CapabilityResolver(
+            {"ollama": MagicMock(base_url="http://localhost:11434/v1")},
+            profile_store=ModelProfileStore(path),
+        )
+        with patch.object(resolver, "_fetch_reported", return_value=ALL_FALSE), \
+             patch.object(resolver, "_fetch_digest", return_value="abc"), \
+             patch(
+                 "src.llm.capability_resolver.detect_profile",
+                 return_value=ModelProfile("ollama", "m"),
+             ) as detect:
+            resolver.resolve_all({"analysis": _route("m")})
+        detect.assert_called_once()
+
+    def test_recovery_clears_the_failure_marker(self, tmp_path):
+        """Once the probe succeeds the marker must not linger."""
+        store = ModelProfileStore(tmp_path / "model_profiles.json")
+        resolver = CapabilityResolver(
+            {"ollama": MagicMock(base_url="http://localhost:11434/v1")},
+            profile_store=store,
+        )
+        with patch.object(resolver, "_fetch_reported", return_value=ALL_FALSE), \
+             patch.object(resolver, "_fetch_digest", return_value="abc"), \
+             patch(
+                 "src.llm.capability_resolver.detect_profile", return_value=None,
+             ):
+            resolver.resolve_all({"analysis": _route("m")})
+        assert store.get("ollama/m").probe_failed is True
+
+        # Next boot, digest changed -> probe runs again and now succeeds.
+        # A fresh resolver, because digest/reported results are memoised
+        # per (provider, model) for the lifetime of one instance.
+        store2 = ModelProfileStore(tmp_path / "model_profiles.json")
+        resolver2 = CapabilityResolver(
+            {"ollama": MagicMock(base_url="http://localhost:11434/v1")},
+            profile_store=store2,
+        )
+        with patch.object(resolver2, "_fetch_reported", return_value=ALL_FALSE), \
+             patch.object(resolver2, "_fetch_digest", return_value="def"), \
+             patch(
+                 "src.llm.capability_resolver.detect_profile",
+                 return_value=ModelProfile("ollama", "m"),
+             ):
+            resolver2.resolve_all({"analysis": _route("m")})
+        assert store2.get("ollama/m").probe_failed is False
+
+    def test_probe_failed_round_trips_through_the_file(self, tmp_path):
+        path = tmp_path / "model_profiles.json"
+        store = ModelProfileStore(path)
+        store.set(replace(_profile_aged(0, digest="abc"), probe_failed=True))
+        store.save()
+        assert ModelProfileStore(path).get("ollama/m").probe_failed is True
+
+    def test_old_file_defaults_probe_failed_to_false(self, tmp_path):
+        """A file written before this field existed must still load."""
+        path = tmp_path / "model_profiles.json"
+        path.write_text(json.dumps({"models": {
+            "ollama/m": {"probed_at": "2026-01-01T00:00:00+00:00"},
+        }}), encoding="utf-8")
+        assert ModelProfileStore(path).get("ollama/m").probe_failed is False
