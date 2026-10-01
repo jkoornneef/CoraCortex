@@ -8,6 +8,7 @@ Handles reply threading, deduplication, and outbound response via smtplib.
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
 from typing import Any
 
 from src.channels.base import ChannelAdapter
@@ -41,9 +42,38 @@ class EmailAdapter(ChannelAdapter):
         conversation_service: ConversationService,
         profile_id: str,
         config: EmailConfig | None = None,
+        resource_lock=None,
     ) -> None:
         super().__init__(conversation_service, profile_id)
         self.config = config
+        self._resource_lock = resource_lock
+
+    @contextmanager
+    def _user_priority(self):
+        """Mark this thread as serving a user turn for the LLM lock.
+
+        An email reply is a user turn exactly as much as a web one: the
+        lock's user-active flag is global, so an email turn that never
+        claimed priority would be treated as background — it would neither
+        defer to a web user nor be protected from background work, and a
+        scheduled ingest could hold the LLM while the reply waited.
+
+        ``claim_user_priority`` also exempts the calling thread from the
+        lock's own user-active gate, so the turn does not block on the flag
+        it just raised.  ``clear_user_priority`` in the ``finally``
+        un-marks the thread afterwards; the IDLE service reuses its worker
+        for polling, and a poller must not stay privileged.
+
+        A no-op when no lock is wired (tests, scripts).
+        """
+        if self._resource_lock is None:
+            yield
+            return
+        self._resource_lock.claim_user_priority(task_id="chat:email")
+        try:
+            yield
+        finally:
+            self._resource_lock.clear_user_priority()
 
     def handle(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Process an inbound email message.
@@ -66,13 +96,14 @@ class EmailAdapter(ChannelAdapter):
             "external_message_id"
         )
 
-        result = self.conversation_service.handle_message(
-            profile_id=self.profile_id,
-            channel=self.channel,
-            channel_conversation_id=str(payload["conversation_id"]),
-            content=str(payload["message"]),
-            external_message_id=external_message_id,
-        )
+        with self._user_priority():
+            result = self.conversation_service.handle_message(
+                profile_id=self.profile_id,
+                channel=self.channel,
+                channel_conversation_id=str(payload["conversation_id"]),
+                content=str(payload["message"]),
+                external_message_id=external_message_id,
+            )
 
         # Send reply via smtplib if config is available
         if self.config and not result.get("duplicate", False):

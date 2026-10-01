@@ -13,6 +13,12 @@ serve one request at a time.  The lock ensures:
    tasks resume.  This gives the user time to read the response and type
    a follow-up.
 
+Priority is scoped to the *caller*, not just the clock.  The thread that
+calls ``claim_user_priority()`` is marked as a user thread and is exempt
+from the user-active gate; every other thread is treated as background and
+defers.  Without that distinction a user turn blocks on the very flag it
+raised, and stalls for the full idle timeout before its first LLM call.
+
 The same lock pattern can protect **OCR engines**, **TTS/speech
 recognition**, or any other single-instance resource.  Use
 ``resource_name`` to label each lock instance for logging and metrics.
@@ -20,8 +26,9 @@ recognition**, or any other single-instance resource.  Use
 Thread-safety
 -------------
 All public methods are safe to call from any thread.  Background
-ingestion threads call ``acquire()`` / ``release()``; the web-chat
-or email-chat path calls ``claim_user_priority()``.
+ingestion threads call ``acquire()`` / ``release()``; the user-chat
+path (web or email) calls ``claim_user_priority()`` on the thread that
+will run the turn.
 """
 
 from __future__ import annotations
@@ -62,9 +69,11 @@ class ResourceLock:
     1. **Normal mode** — ``acquire(task_id)`` blocks until the resource
        is free, then returns a context-manager-like token.  The caller
        does its work and calls ``release(task_id)``.
-    2. **User priority claimed** — ``claim_user_priority(task_id)`` sets
-       a flag that tells waiting ``acquire()`` calls to back off.  The
-       current holder is *not* interrupted.
+    2. **User priority claimed** — ``claim_user_priority(task_id)`` marks
+       the calling thread as a user thread and sets a flag that tells
+       *other* (background) ``acquire()`` calls to back off.  The current
+       holder is *not* interrupted, and the claiming thread is *not* made
+       to wait on its own flag.
     3. **Idle timeout fires** — after ``idle_timeout`` seconds with no
        new ``claim_user_priority()`` call, the flag clears and
        background tasks resume.
@@ -76,13 +85,16 @@ class ResourceLock:
         # Background ingestion thread
         def ingest_one_file(path):
             with lock.guard("ingest"):
-                # LLM call here
+                # LLM call here — defers while a user turn is active
                 ...
 
         # Web-chat handler (called on every user message)
         def handle_user_message(msg):
             lock.claim_user_priority("chat")
-            ...  # LLM call runs immediately (user has priority)
+            try:
+                ...  # LLM call runs immediately (this thread is exempt)
+            finally:
+                lock.clear_user_priority()
     """
 
     def __init__(self, config: ResourceLockConfig | None = None):
@@ -93,6 +105,14 @@ class ResourceLock:
         self._user_active = threading.Event()
         self._idle_timer: threading.Timer | None = None
         self._held_by: str | None = None
+        #: Marks the *calling thread* as serving a user turn.  Set by
+        #: ``claim_user_priority``; consulted by ``acquire`` so a user turn
+        #: does not wait on the very flag it raised.  Thread-local because
+        #: a user turn runs entirely on one request thread (the Gradio
+        #: worker, the ``ThreadingHTTPServer`` handler, the email poller)
+        #: and its subagents run inline on that same thread, whereas
+        #: background work runs on unrelated threads that must still defer.
+        self._local = threading.local()
         self._stats = {
             "total_acquisitions": 0,
             "user_priority_claims": 0,
@@ -103,6 +123,17 @@ class ResourceLock:
 
     def acquire(self, task_id: str = "", timeout: float | None = None) -> bool:
         """Block until the resource is free and no user priority is active.
+
+        A thread that has claimed user priority is exempt from the
+        user-active gate: it *is* the priority, so making it wait on
+        ``_user_active`` would have it block on its own signal until the
+        idle timer fired — a self-inflicted stall of ``idle_timeout``
+        seconds on every user turn.  Such a thread still takes the
+        ``_resource_free`` mutex, so it queues normally against other LLM
+        calls; it simply is not asked to defer to background pausing.
+
+        Background threads — those that never claimed user priority — are
+        unaffected and still wait while a user is active.
 
         Parameters
         ----------
@@ -119,11 +150,12 @@ class ResourceLock:
         if not self.config.enabled:
             return True
 
+        is_user = getattr(self._local, "is_user", False)
         deadline = time.monotonic() + timeout if timeout else None
 
         while True:
-            # If user is active, wait
-            if self._user_active.is_set():
+            # If user is active, wait -- unless this thread IS the user.
+            if self._user_active.is_set() and not is_user:
                 self._stats["background_waits"] += 1
                 logger.debug(
                     "[%s] %s waiting — user is active",
@@ -138,7 +170,9 @@ class ResourceLock:
             # Try to acquire the resource
             if self._resource_free.wait(timeout=0.1):
                 with self._lock:
-                    if not self._user_active.is_set():
+                    # A user thread may take the resource even while the
+                    # user-active flag is set; a background thread may not.
+                    if is_user or not self._user_active.is_set():
                         self._resource_free.clear()
                         self._held_by = task_id or "task"
                         self._stats["total_acquisitions"] += 1
@@ -170,10 +204,16 @@ class ResourceLock:
 
         This does *not* interrupt a running LLM call; it only prevents
         new background acquisitions.  The idle timer is reset on each call.
+
+        The calling thread is marked as a user thread so ``acquire`` can
+        tell it apart from background work.  Without that marker the user
+        turn would be indistinguishable from a background task and would
+        block on the flag it had just raised.
         """
         if not self.config.enabled:
             return
 
+        self._local.is_user = True
         self._stats["user_priority_claims"] += 1
         self._user_active.set()
         logger.debug(
@@ -182,6 +222,18 @@ class ResourceLock:
             task_id,
         )
         self._reset_idle_timer()
+
+    def clear_user_priority(self) -> None:
+        """Un-mark the calling thread as a user thread.
+
+        Call this at the end of a user turn.  Not strictly required — a
+        pooled request thread is re-marked by the next
+        ``claim_user_priority`` — but it keeps a thread that has finished
+        serving a user from bypassing the gate while it goes on to do
+        background work, which is exactly the deferral the lock exists to
+        provide.
+        """
+        self._local.is_user = False
 
     def release_user_priority(self) -> None:
         """Immediately release user priority (e.g. after explicit idle)."""
@@ -240,6 +292,7 @@ class ResourceLock:
         self._user_active.clear()
         self._resource_free.set()
         self._held_by = None
+        self._local.is_user = False
 
 
 class _ResourceGuard:

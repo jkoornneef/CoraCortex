@@ -547,6 +547,7 @@ class PersonalAssistant:
             self.conversation_service,
             profile_id="owner",
             config=config.ingest_email,
+            resource_lock=self.llm_lock,
         )
         self.registry.register_channel("email", self.email_adapter)
 
@@ -556,6 +557,7 @@ class PersonalAssistant:
                 self.conversation_service,
                 profile_id="owner",
                 config=config.chat_email,
+                resource_lock=self.llm_lock,
             )
             self.registry.register_channel("email_chat", self.email_chat_adapter)
         else:
