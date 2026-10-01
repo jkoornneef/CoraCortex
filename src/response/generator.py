@@ -1,6 +1,6 @@
 # src/response/generator.py
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import logging
 import re
@@ -41,6 +41,38 @@ class WikiWriteProposal:
     confidence: float
     tags: tuple[str, ...] = ()
 
+@dataclass
+class ToolExchange:
+    """Per-call sink for the structured tool exchange a synthesis turn produced.
+
+    Created by the caller, threaded down through ``generate()``, and
+    populated by ``_generate_with_calculate``.  A caller that wants the
+    exchange owns the object, so the value belongs to *that* turn.
+
+    This replaced ``ResponseGenerator.last_history_out`` /
+    ``last_model``, which were instance attributes on a single app-level
+    generator shared by every concurrent caller.  A reader could pick up
+    another turn's tool results and write them into the wrong
+    conversation.  Because the vulnerable read happened *after*
+    ``generate()`` returned, mutual exclusion of the LLM call could not
+    prevent it — even perfect serialisation let turn A read the value turn B
+    had just overwritten.  The data has to travel with the call, not on the
+    object.
+
+    Left unpopulated when no tools ran, or when the tool path failed and
+    fell back to plain generation.
+    """
+
+    #: Structured messages from the tool-enabled call: the assistant
+    #: ``tool_calls`` envelope plus the ``tool`` results that answered it.
+    history_out: list = field(default_factory=list)
+
+    #: ``"provider/model"`` that produced the answer, or "".  The store uses
+    #: it to attribute each message and to spot a model switch when it
+    #: reconciles history.
+    model: str = ""
+
+
 class ResponseGenerator:
     """
     Use LLM to reason over search results.
@@ -53,29 +85,6 @@ class ResponseGenerator:
         # TimeAwarenessConfig or None.  Optional: None means "use defaults",
         # which still stamps a `now`-only header.  Set by the caller.
         self.time_awareness = None
-
-        #: Structured messages from the last tool-enabled call, including the
-        #: assistant ``tool_calls`` envelope and the ``tool`` results that
-        #: answered it.  Set by ``_generate_with_calculate`` for the caller to
-        #: persist.
-        #:
-        #: This is instance state on a shared object, which is normally the
-        #: wrong shape — and it was.  It is kept deliberately for one reason:
-        #: ``generate()`` returns a bare ``str`` because every existing caller
-        #: and test expects that, so there is nowhere else to put it.  A caller
-        #: that wants the exchange must therefore read it *immediately* after
-        #: ``generate()`` returns and before any other call.  Making
-        #: ``generate()`` return a tuple is the real fix and is left for a
-        #: change that can move all the callers at once.
-        #:
-        #: Never read this to make a *decision*; it is a record, not state.
-        self.last_history_out: list = []
-
-        #: ``"provider/model"`` that produced the last answer, or "".  Recorded
-        #: alongside ``last_history_out`` so the store can attribute each
-        #: message and reconciliation can spot a switch.  Same read-immediately
-        #: caveat.
-        self.last_model: str = ""
     
     def generate(self, query: str, search_results: list,
                  search_type: str, history: list[dict[str, str]] | None = None,
@@ -83,7 +92,8 @@ class ResponseGenerator:
                  web_results: Optional[List] = None,
                  suggest_web_search: bool = False,
                  memory_context: str | None = None,
-                 conversation: Any = None) -> str:
+                 conversation: Any = None,
+                 exchange: ToolExchange | None = None) -> str:
         """
         Route query based on search_type.
         Use STANDARD or SIMPLE model to reason over results.
@@ -102,25 +112,32 @@ class ResponseGenerator:
         live chat turn and a subagent, say) would read each other's
         ``SkillSession`` and ``TimeState``, and the ``[now: ...]`` header
         would report the wrong conversation's elapsed gap.
+
+        ``exchange`` is an optional :class:`ToolExchange` sink.  Pass one to
+        receive the structured tool exchange for *this* call; leave it
+        ``None`` (the default, and what every existing caller does) to
+        discard it.  A sink is owned by the caller and written exactly once,
+        so concurrent turns cannot read each other's exchange.  The
+        ``_handle_statement`` path runs no tools and never writes it.
         """
         if search_type == "web_search":
-            return self._handle_web_search(query, web_results, history, execution_plan, memory_context, conversation)
+            return self._handle_web_search(query, web_results, history, execution_plan, memory_context, conversation, exchange=exchange)
 
         elif search_type == "document_search":
-            answer = self._handle_document_search(query, search_results, history, execution_plan, memory_context, conversation)
+            answer = self._handle_document_search(query, search_results, history, execution_plan, memory_context, conversation, exchange=exchange)
             # RAG-first: offer web search when personal results are light
             if suggest_web_search and len(search_results) < 2:
                 answer += "\n\n*I can also search the web for more information if you'd like.*"
             return answer
 
         elif search_type == "hybrid":
-            return self._handle_hybrid_search(query, search_results, web_results=web_results, history=history, execution_plan=execution_plan, memory_context=memory_context, conversation=conversation)
+            return self._handle_hybrid_search(query, search_results, web_results=web_results, history=history, execution_plan=execution_plan, memory_context=memory_context, conversation=conversation, exchange=exchange)
 
         elif search_type == "none":
             return self._handle_statement(query, history, execution_plan, memory_context)
 
         # Fallback — unknown search type
-        return self._handle_document_search(query, search_results, history, execution_plan, memory_context, conversation)
+        return self._handle_document_search(query, search_results, history, execution_plan, memory_context, conversation, exchange=exchange)
 
     @staticmethod
     def _format_memory(memory_context: str | None) -> str:
@@ -163,7 +180,8 @@ class ResponseGenerator:
                                 history: list[dict[str, str]] | None = None,
                                 execution_plan: ExecutionPlan | None = None,
                                 memory_context: str | None = None,
-                                conversation: Any = None) -> str:
+                                conversation: Any = None,
+                                exchange: ToolExchange | None = None) -> str:
         """
         Given search results from personal docs + skill results,
         use LLM to extract the answer.
@@ -198,7 +216,10 @@ class ResponseGenerator:
             )
         
         context = self._format_context(doc_results) if doc_results else ""
-        conversation = self._format_history(history)
+        # See the note in ``_handle_hybrid_search``. This handler had the
+        # same shadowing: the formatted history string was left in
+        # ``conversation`` and passed onward as the conversation object.
+        history_text = self._format_history(history)
         memory = self._format_memory(memory_context)
         
         if skill_block and not context:
@@ -210,7 +231,7 @@ class ResponseGenerator:
             {memory}
 
             Recent conversation:
-            {conversation}
+            {history_text}
             {skill_block}
             Confirm the action to the user. Be concise. Mention what was done.
             """
@@ -223,7 +244,7 @@ class ResponseGenerator:
             {memory}
 
             Recent conversation:
-            {conversation}
+            {history_text}
             {skill_block}
             Additional context from personal documents:
             {context}
@@ -239,7 +260,7 @@ class ResponseGenerator:
             {memory}
 
             Recent conversation:
-            {conversation}
+            {history_text}
             
             I searched your personal documents and found these relevant sections:
             
@@ -255,7 +276,7 @@ class ResponseGenerator:
         
         response = self._generate_with_calculate(
             query, prompt, execution_plan=execution_plan, conversation=conversation,
-            history=history,
+            history=history, exchange=exchange,
         )
         return self._ensure_citations(response, search_results)
     
@@ -265,14 +286,22 @@ class ResponseGenerator:
                               history: list[dict[str, str]] | None = None,
                               execution_plan: ExecutionPlan | None = None,
                               memory_context: str | None = None,
-                              conversation: Any = None) -> str:
+                              conversation: Any = None,
+                              exchange: ToolExchange | None = None) -> str:
         """Handle queries needing both personal + web data"""
         
         llm = self._synthesis_model(execution_plan)
         
         doc_context = self._format_context(doc_results)
         web_context = self._format_web_context(web_results) if web_results else "(no web results)"
-        conversation = self._format_history(history)
+        # Named ``history_text``, not ``conversation``: the prompt variable
+        # used to shadow the ``conversation`` parameter, so the formatted
+        # string was passed onward as the conversation and
+        # ``_generate_with_calculate`` got a ``str`` where it expected a
+        # ``Conversation``.  ``getattr(str, "skill_session", None)`` is
+        # ``None``, so hybrid turns silently lost the skill session and
+        # time state.
+        history_text = self._format_history(history)
         memory = self._format_memory(memory_context)
         
         prompt = f"""
@@ -282,7 +311,7 @@ class ResponseGenerator:
         {memory}
 
         Recent conversation:
-        {conversation}
+        {history_text}
         
         From your personal documents, I found:
         {doc_context}
@@ -298,7 +327,7 @@ class ResponseGenerator:
         
         response = self._generate_with_calculate(
             query, prompt, execution_plan=execution_plan, conversation=conversation,
-            history=history,
+            history=history, exchange=exchange,
         )
         return self._ensure_citations(response, doc_results)
 
@@ -417,6 +446,7 @@ class ResponseGenerator:
         execution_plan: ExecutionPlan | None = None,
         conversation: Any = None,
         history: list | None = None,
+        exchange: ToolExchange | None = None,
     ) -> str:
         """Generate an answer with the route's allowed tools available.
 
@@ -425,6 +455,10 @@ class ResponseGenerator:
         route allows no tools, they cannot be resolved, or the model does
         not support tool calling — so behaviour is never worse than before
         this existed.
+
+        When the tool path runs, the structured exchange is written to
+        ``exchange`` (the caller's own :class:`ToolExchange`), never to
+        instance state.  A caller that passes ``None`` simply discards it.
         """
         route = self._synthesis_route()
         schemas, handlers = self._route_tools(route)
@@ -578,9 +612,12 @@ class ResponseGenerator:
             # this the assistant's tool_calls envelope and the tool results
             # that answered it are discarded at the end of every call, which
             # is why a follow-up turn could never see what the tools
-            # returned.
-            self.last_history_out = list(history_out or ())
-            self.last_model = f"{route.provider}/{route.model}"
+            # returned.  Written to the caller's sink, not to ``self``: the
+            # generator is one shared instance, so an attribute here would be
+            # read by whichever turn happened to be reading it.
+            if exchange is not None:
+                exchange.history_out = list(history_out or ())
+                exchange.model = f"{route.provider}/{route.model}"
             return response
         except Exception as exc:  # noqa: BLE001
             # A model without tool support, a provider that rejects the tools
@@ -597,7 +634,8 @@ class ResponseGenerator:
                            history: list[dict[str, str]] | None = None,
                            execution_plan: ExecutionPlan | None = None,
                            memory_context: str | None = None,
-                           conversation: Any = None) -> str:
+                           conversation: Any = None,
+                           exchange: ToolExchange | None = None) -> str:
         """Handle queries that need web search results."""
         
         if not web_results:
@@ -605,7 +643,10 @@ class ResponseGenerator:
         
         llm = self._synthesis_model(execution_plan)
         web_context = self._format_web_context(web_results)
-        conversation = self._format_history(history)
+        # See the note in ``_handle_hybrid_search``: this used to shadow the
+        # ``conversation`` parameter with the formatted history string, so
+        # web turns lost the skill session and time state the same way.
+        history_text = self._format_history(history)
         memory = self._format_memory(memory_context)
         
         prompt = f"""
@@ -615,7 +656,7 @@ class ResponseGenerator:
         {memory}
 
         Recent conversation:
-        {conversation}
+        {history_text}
         
         Web search results:
         {web_context}
@@ -630,7 +671,7 @@ class ResponseGenerator:
         
         return self._generate_with_calculate(
             query, prompt, execution_plan=execution_plan, conversation=conversation,
-            history=history,
+            history=history, exchange=exchange,
         )
     
     def _format_context(self, search_results: list) -> str:

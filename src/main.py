@@ -15,7 +15,7 @@ from src.ingestion.generic_processor import GenericDocumentProcessor
 from src.rag.search import RAGSearch
 from src.query.analyzer import QueryAnalyzer
 from src.query.action_classifier import ActionClassifier
-from src.response.generator import ResponseGenerator
+from src.response.generator import ResponseGenerator, ToolExchange
 from src.llm.model_router import ModelRouter
 from src.llm.capability_resolver import CapabilityResolver
 from src.channels.web import WebChatAdapter
@@ -1681,20 +1681,26 @@ class PersonalAssistant:
         points of :meth:`_answer_impl`.  ``llm_call`` returns a structured
         ``history_out`` that used to be discarded here, which is why a
         follow-up turn could never see what the tools had returned.
+
+        The exchange travels on a per-call :class:`ToolExchange` owned by
+        this turn, created here and handed to :meth:`_answer_impl`.  It used
+        to be read back off the shared ``ResponseGenerator`` after
+        ``_answer_impl`` returned — but the generator is one app-level
+        instance reached concurrently by the Gradio worker, the threaded web
+        API, and the email channel, so one turn could read and persist
+        another turn's tool results into the wrong conversation.  A
+        per-call object makes that impossible.
         """
-        answer = self._answer_impl(query, history, conversation)
-        # Read immediately after the call — the generator is shared and this
-        # value is overwritten by the next generate().
-        generator = self.response_generator
-        exchange = list(getattr(generator, "last_history_out", ()) or ())
-        if exchange:
+        exchange = ToolExchange()
+        answer = self._answer_impl(query, history, conversation, exchange=exchange)
+        if exchange.history_out:
             self.conversation_service.note_tool_exchange(
-                exchange, getattr(generator, "last_model", "") or None,
+                exchange.history_out, exchange.model or None,
             )
         return answer
 
     def _answer_impl(self, query: str, history: list[dict[str, str]] | None = None,
-                     conversation=None) -> str:
+                     conversation=None, exchange=None) -> str:
         """The actual pipeline.  See :meth:`_answer` for the wrapper."""
         from src.core.contracts import EvidenceType
         from src.clock import now_iso as _now_iso
@@ -1950,6 +1956,7 @@ class PersonalAssistant:
                 web_results=web_results,
                 suggest_web_search=action_plan.suggest_web_search,
                 memory_context=self.memory_store.context_block(),
+                exchange=exchange,
             )
         else:
             # Standard synthesis (no tool calls)
@@ -1972,6 +1979,7 @@ class PersonalAssistant:
                 web_results=web_results,
                 suggest_web_search=action_plan.suggest_web_search,
                 memory_context=self.memory_store.context_block(),
+                exchange=exchange,
             )
 
         self.last_grounded_interaction = {
