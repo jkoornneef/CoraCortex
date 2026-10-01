@@ -350,25 +350,16 @@ def _handle_calculate(args: dict[str, Any]) -> dict[str, Any]:
     precedence (BEDMAS), ``**`` for powers, the ``math`` functions and the
     constants ``pi``/``e``/``tau``.
 
-    Only the ``expression`` form is supported — the older
-    ``operation``/``left``/``right`` form is still accepted for backwards
-    compatibility with the original skill wording.
+    Only the ``expression`` form is accepted.  The older
+    ``operation``/``left``/``right`` shape is gone: nothing produced it any
+    more once the skill document was rewritten to the expression-only
+    wording, so accepting it only masked a malformed call.
     """
     from src.llm.safe_eval import ExpressionError, evaluate_expression
 
     expression = args.get("expression")
     if not expression:
-        # Legacy contract: a single named operation on two numbers.
-        operation = args.get("operation")
-        left, right = args.get("left"), args.get("right")
-        if operation is None or left is None or right is None:
-            return {"error": "expression is required"}
-        symbols = {
-            "add": "+", "subtract": "-", "multiply": "*", "divide": "/",
-        }
-        if operation not in symbols:
-            return {"error": f"unknown operation {operation!r}"}
-        expression = f"({left}) {symbols[operation]} ({right})"
+        return {"error": "expression is required"}
 
     try:
         result = evaluate_expression(expression)
@@ -991,7 +982,7 @@ _TOOL_DEFS: list[AgentTool] = [
             "Use for multi-step math that must be exact. Imports of os, sys, "
             "subprocess, socket and similar are rejected, as are file access, "
             "eval/exec, and class/lambda definitions. For a single calculation, "
-            "prefer calculate_tool."
+            "prefer calculate."
         ),
         parameters={
             "type": "object",

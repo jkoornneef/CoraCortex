@@ -7,6 +7,7 @@ These tests cover the flow end to end with a fake ModelRouter — no network.
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -481,3 +482,111 @@ class TestOrchestratorNoTools:
         call = model.calls[0]
         assert call["system"] is None
         assert call["prompt"] == "Respond with JSON only.\n\ngo"
+
+
+# ---------------------------------------------------------------------------
+# Excluded skills never reach the routing probe
+# ---------------------------------------------------------------------------
+
+class TestExcludeFromRouting:
+    """A skill withheld from the catalog is never selected.
+
+    The built-in tool-backed skills (calculator/currency/weather) are
+    excluded by default in config/app.yaml: their bodies restate the tool
+    description, so routing to one spends a model round-trip to learn
+    nothing the schema did not already say every turn.
+    """
+
+    @staticmethod
+    def _library(exclude):
+        from src.skills.library import SkillLibrary
+        return SkillLibrary.discover(
+            [Path("skills")], exclude_from_routing=exclude
+        )
+
+    @staticmethod
+    def _inject(library, monkeypatch):
+        from src.llm import agent_tools
+        monkeypatch.setattr(
+            agent_tools, "_SKILL_LIBRARY", library, raising=False
+        )
+        return library
+
+    def test_probe_is_skipped_when_every_skill_is_excluded(self, monkeypatch):
+        """No routable skill -> no routing call at all.
+
+        FakeRouted raises AssertionError on an extra call, so a regression
+        that re-enabled the probe fails loudly here.
+        """
+        self._inject(
+            self._library([
+                "calculator", "currency", "weather", "format-response",
+            ]),
+            monkeypatch,
+        )
+        model = FakeRouted([("tools", "plain answer")])
+        response, _ = llm_call(
+            _req(),
+            prompt="What is 2+2?",
+            model_router=_router(model),
+            capability_resolver=_resolver(),
+        )
+        assert response == "plain answer"
+        # Exactly one call: no routing probe preceded it.  The tool set is
+        # still live (read_file + load_skill were requested), which is what
+        # makes the missing probe meaningful rather than incidental.
+        assert len(model.calls) == 1
+        assert model.calls[0]["kind"] == "tools"
+        names = {
+            t["function"]["name"] for t in model.calls[0]["tools"]
+        }
+        assert "load_skill" in names
+
+    def test_excluded_skill_is_not_in_the_offered_catalog(self):
+        """The menu handed to the routing phase omits excluded names."""
+        library = self._library(["calculator", "currency", "weather"])
+        assert library.routable_names == ("format-response",)
+        catalog = library.catalog_prompt()
+        assert "format-response:" in catalog
+        assert "calculator:" not in catalog
+        assert "currency:" not in catalog
+        assert "weather:" not in catalog
+
+    def test_excluded_skill_is_still_loadable_by_name(self):
+        """Exclusion is a routing concern, not a removal."""
+        library = self._library(["calculator", "currency", "weather"])
+        doc = library.get("calculator")
+        assert "`calculate`" in doc.instructions
+
+    def test_routable_skill_still_routes_with_exclusions_active(
+        self, monkeypatch
+    ):
+        """Excluding some skills must not disable routing for the rest."""
+        self._inject(
+            self._library(["calculator", "currency", "weather"]), monkeypatch
+        )
+        model = FakeRouted([
+            ("tools", ""),              # phase 1: routing
+            ("tools", "ACKNOWLEDGED."),  # phase 2: execution
+        ])
+        original = model.generate_with_tools
+
+        def side_effect(prompt, **kwargs):
+            if kwargs.get("stop_after_tool_call"):
+                kwargs["handlers"]["load_skill"]({"name": "format-response"})
+            return original(prompt, **kwargs)
+
+        model.generate_with_tools = side_effect
+        response, _ = llm_call(
+            _req(),
+            prompt="Acknowledge this.",
+            model_router=_router(model),
+            capability_resolver=_resolver(),
+        )
+        assert response == "ACKNOWLEDGED."
+        assert len(model.calls) == 2
+        # Phase 1 saw only the non-excluded catalog.
+        assert "format-response:" in model.calls[0]["system"]
+        assert "calculator:" not in model.calls[0]["system"]
+        # Phase 2 ran with the skill's instructions.
+        assert "ACKNOWLEDGED:" in model.calls[1]["system"]

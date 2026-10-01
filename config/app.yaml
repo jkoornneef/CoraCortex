@@ -68,6 +68,24 @@ skill_docs:
   roots:
     - "./skills"          # add "./config/skills" here if preferred
   session_ttl: 3          # turns a loaded skill stays active before re-routing
+  # Skills withheld from the ROUTING catalog.  They stay discoverable and
+  # loadable via `load_skill` — this only removes them from the menu the
+  # routing model chooses from.
+  #
+  # Why these three: their bodies only restate what the tool DESCRIPTION
+  # already says ("never convert from memory", "never estimate a rate").
+  # Routing to one costs an extra model round-trip to choose it, and then
+  # its prompt would sit alongside the synthesis grounding rules.  The tool
+  # description is read on every turn anyway; the skill body is not.
+  # `format-response` stays routable — it is the built-in that is genuinely
+  # prose (no tool to describe), so it is the right thing to exercise the
+  # mechanism.  User-authored skills in ./skills are routable by default.
+  #
+  # A name here that matches no discovered skill is logged as a warning at
+  # startup, so a typo cannot leave this list looking effective when it is
+  # not.  If the router should have no menu at all, list every skill: the
+  # probe is then skipped entirely.
+  exclude_from_routing: ["calculator", "currency", "weather"]
   # Per-skill memory.  OFF BY DEFAULT PER SKILL: a skill participates only
   # when its SKILL.md frontmatter carries `memory: true`.  That keeps a
   # stateless skill (calculator) paying neither prompt tokens nor reflection

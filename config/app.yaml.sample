@@ -68,6 +68,9 @@ skill_docs:
   roots:
     - "./skills"          # add "./config/skills" here if preferred
   session_ttl: 3          # turns a loaded skill stays active before re-routing
+  # Withheld from the ROUTING catalog; still loadable via `load_skill`.
+  # See app.yaml for the full rationale.
+  exclude_from_routing: ["calculator", "currency", "weather"]
   # Per-skill memory.  OFF BY DEFAULT PER SKILL: a skill participates only
   # when its SKILL.md frontmatter carries `memory: true`.  That keeps a
   # stateless skill (calculator) paying neither prompt tokens nor reflection
@@ -126,7 +129,8 @@ models:
     tier: "standard"
     tools:
       enabled: true
-      allowed: ["calculate", "convert_units", "load_skill"]
+      allowed: ["calculate", "convert_units", "load_skill",
+                "convert_currency", "get_weather"]
       disallowed: []
 
   # Tool-aware synthesis used when a caller supplies its own tools/handlers

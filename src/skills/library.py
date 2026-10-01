@@ -20,12 +20,12 @@ A ``SKILL.md`` file has YAML frontmatter followed by instructions::
 
     ---
     name: calculator
-    description: Calculate arithmetic using the calculate_tool.
+    description: Calculate arithmetic using the calculate tool.
     ---
 
     # Calculator
 
-    For every result, call `calculate_tool` before answering.
+    For every result, call `calculate` before answering.
 
 Progressive disclosure
 ----------------------
@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -127,15 +128,40 @@ class SkillLibrary:
         library.names              # ("calculator", "format-response")
         library.catalog_prompt()   # metadata only — no instructions
         doc = library.get("calculator")
+
+    Pass ``exclude_from_routing`` to withhold names from the routing catalog
+    while keeping them loadable::
+
+        library = SkillLibrary.discover(
+            [Path("./skills")], exclude_from_routing=["calculator"]
+        )
+        library.routable_names     # catalog menu, minus "calculator"
+        library.get("calculator")  # still works
     """
 
-    def __init__(self, docs: dict[str, SkillDoc]):
+    def __init__(
+        self,
+        docs: dict[str, SkillDoc],
+        exclude_from_routing: Iterable[str] = (),
+    ):
         self._docs = dict(docs)
+        # Skills withheld from the ROUTING catalog.  They remain fully
+        # discoverable and loadable through ``load_skill`` — exclusion only
+        # removes them from the menu the routing model chooses from, so the
+        # probe cannot spend a call selecting one whose instructions merely
+        # restate its tool description.  A typo in this list is warned about
+        # at startup rather than silently ignored, because a silently
+        # ineffective exclusion looks exactly like a working one.
+        self._excluded = frozenset(exclude_from_routing or ())
 
     # -- discovery ---------------------------------------------------------
 
     @classmethod
-    def discover(cls, roots: list[Path] | tuple[Path, ...]) -> "SkillLibrary":
+    def discover(
+        cls,
+        roots: list[Path] | tuple[Path, ...],
+        exclude_from_routing: Iterable[str] = (),
+    ) -> "SkillLibrary":
         """Scan each root for ``*/SKILL.md``.
 
         Roots are scanned in order and the **first** root wins on a
@@ -144,6 +170,9 @@ class SkillLibrary:
         A file with malformed frontmatter or a name that disagrees with its
         directory is skipped with a warning rather than aborting discovery —
         one bad file must not disable every other skill.
+
+        ``exclude_from_routing`` withholds those names from the routing
+        catalog only; see :meth:`__init__`.
         """
         docs: dict[str, SkillDoc] = {}
         for root in roots:
@@ -171,7 +200,28 @@ class SkillLibrary:
                     continue
                 docs[doc.name] = doc
                 logger.debug("[skilldocs] Loaded %r from %s", doc.name, manifest)
-        return cls(docs)
+        library = cls(docs, exclude_from_routing)
+        library._warn_on_unknown_exclusions()
+        return library
+
+    def _warn_on_unknown_exclusions(self) -> None:
+        """Flag exclusion names that match no discovered skill.
+
+        An unmatched entry means a typo or a stale config.  It is harmless
+        but almost certainly wrong, and a silently ignored exclusion list
+        reads exactly like a working one — the same failure shape as a
+        misspelled tool in a route deny-list.
+        """
+        unknown = sorted(
+            n for n in self._excluded if n not in self._docs
+        )
+        if unknown:
+            logger.warning(
+                "[skilldocs] exclude_from_routing names no known skill: %s "
+                "(known: %s)",
+                ", ".join(repr(n) for n in unknown),
+                ", ".join(self.names) or "(none)",
+            )
 
     # -- accessors ---------------------------------------------------------
 
@@ -179,6 +229,16 @@ class SkillLibrary:
     def names(self) -> tuple[str, ...]:
         """Discovered skill names, sorted."""
         return tuple(sorted(self._docs))
+
+    @property
+    def routable_names(self) -> tuple[str, ...]:
+        """Names offered to the routing phase, sorted."""
+        return tuple(n for n in self.names if n not in self._excluded)
+
+    @property
+    def excluded_names(self) -> tuple[str, ...]:
+        """Names withheld from routing, sorted."""
+        return tuple(sorted(self._excluded))
 
     def get(self, name: str) -> SkillDoc:
         """Return a skill document by name.
@@ -203,11 +263,15 @@ class SkillLibrary:
         Includes names and descriptions but deliberately **excludes**
         instruction bodies — that is the progressive-disclosure property.
         Full instructions are retrieved on demand via ``load_skill``.
+
+        Names in ``exclude_from_routing`` are omitted here and only here:
+        they stay loadable, they just never appear on the menu.
         """
-        if not self._docs:
+        routable = self.routable_names
+        if not routable:
             return "(no skills available)"
         lines = ["Available skills:"]
-        for name in self.names:
+        for name in routable:
             lines.append(f"- {name}: {self._docs[name].description}")
         return "\n".join(lines)
 

@@ -354,7 +354,8 @@ class PersonalAssistant:
         self.skill_library = None
         if config.skill_docs.enabled:
             self.skill_library = SkillLibrary.discover(
-                [Path(r) for r in config.skill_docs.roots]
+                [Path(r) for r in config.skill_docs.roots],
+                exclude_from_routing=config.skill_docs.exclude_from_routing,
             )
             if len(self.skill_library):
                 set_skill_library(self.skill_library)
@@ -363,6 +364,14 @@ class PersonalAssistant:
                     len(self.skill_library),
                     ", ".join(self.skill_library.names),
                 )
+                if self.skill_library.excluded_names:
+                    # Worth its own line: an excluded skill is invisible in
+                    # the catalog, so without this there is no way to tell
+                    # "not routed" from "not discovered".
+                    logger.info(
+                        "  not routed (still loadable via load_skill): %s",
+                        ", ".join(self.skill_library.excluded_names),
+                    )
             else:
                 logger.info(
                     "No skill documents found under %s", list(config.skill_docs.roots)

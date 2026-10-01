@@ -5,7 +5,7 @@ Why this exists
 The LLM needs help holding numbers in its head — it reliably fumbles
 multi-step arithmetic and unit conversion.  Two tools rely on this module:
 
-* :func:`evaluate_expression` backs the ``calculate_tool`` agent tool.
+* :func:`evaluate_expression` backs the ``calculate`` agent tool.
 * :func:`validate_snippet` is the gate on ``run_python``.
 
 Both face the same threat: the LLM may be acting on instructions found in
@@ -47,7 +47,7 @@ class ExpressionError(ValueError):
 
 
 # ---------------------------------------------------------------------------
-# Expression evaluation (calculate_tool)
+# Expression evaluation (calculate tool)
 # ---------------------------------------------------------------------------
 
 # Numeric functions the model may call.  Deliberately excludes anything that

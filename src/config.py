@@ -333,6 +333,13 @@ class SkillDocsConfig:
     roots: tuple[str, ...] = ("./skills",)
     # Turns a loaded skill stays active before the routing phase re-runs.
     session_ttl: int = 3
+    # Skills withheld from the ROUTING catalog.  They remain discoverable
+    # and loadable via ``load_skill``; exclusion only removes them from the
+    # menu the routing model picks from.  Use it for skills whose body only
+    # restates its tool description — the probe would spend a call to choose
+    # one, and loading it would replace the synthesis grounding prompt.
+    # Names matching no discovered skill are warned about at startup.
+    exclude_from_routing: tuple[str, ...] = ()
     # Opt-in per-skill memory.  A skill participates only when its
     # SKILL.md frontmatter carries `memory: true`.
     memory: SkillMemoryConfig = None
@@ -342,6 +349,14 @@ class SkillDocsConfig:
             self.roots = tuple(self.roots)
         if not self.roots:
             self.roots = ("./skills",)
+        if isinstance(self.exclude_from_routing, list):
+            self.exclude_from_routing = tuple(self.exclude_from_routing)
+        elif isinstance(self.exclude_from_routing, str):
+            # A bare string would iterate character-by-character.
+            self.exclude_from_routing = (self.exclude_from_routing,)
+        self.exclude_from_routing = tuple(
+            n.strip() for n in self.exclude_from_routing if str(n).strip()
+        )
         if self.memory is None:
             self.memory = SkillMemoryConfig()
 
@@ -993,6 +1008,9 @@ class AppConfig:
                 enabled=bool(skill_docs_data.get("enabled", True)),
                 roots=tuple(skill_docs_data.get("roots", ["./skills"])),
                 session_ttl=int(skill_docs_data.get("session_ttl", 3)),
+                exclude_from_routing=tuple(
+                    skill_docs_data.get("exclude_from_routing", []) or []
+                ),
                 memory=SkillMemoryConfig(
                     enabled=bool(memory_data.get("enabled", True)),
                     root=str(memory_data.get("root", "./data/skill_memory")),

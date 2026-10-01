@@ -26,7 +26,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from src.config import AppConfig
+from src.config import AppConfig, SkillDocsConfig
 from src.llm.agent_tools import list_available_tools, resolve_agent_tools
 from src.llm.modality import ModelRoute
 
@@ -302,10 +302,20 @@ class TestAppYamlRoutePolicies:
         """
         route = config.model_routes["synthesis"]
         allowed = set(route.tools_allowed)
+        # The two structural tools are pinned by name: losing either
+        # silently reintroduces the "computed 17x6 from memory" bug.
         assert {"calculate", "convert_units"} <= allowed
         # load_skill is how a SKILL.md document is ever requested at all
         # (progressive disclosure), so synthesis must be able to call it.
         assert "load_skill" in allowed
+        # run_python is a subprocess that runs with the user's permissions —
+        # safe_eval calls itself "defence in depth, not a full sandbox".  It
+        # stays OFF the user-facing answer route unless deliberately granted;
+        # `analysis` (allowed: ["*"]) covers real snippet execution needs.
+        assert "run_python" not in allowed, (
+            "synthesis gained run_python — subprocess execution on the "
+            "user-facing answer path needs a deliberate decision"
+        )
         # Nothing that writes, deletes, or reaches outside the process.
         forbidden = {
             "write_file", "delete_file", "run_command", "clipboard",
@@ -326,3 +336,60 @@ class TestAppYamlRoutePolicies:
         route = config.model_routes[route_name]
         assert route.tools_enabled is False
         assert route.effective_tools() == ()
+
+
+class TestSkillDocsRoutingExclusions:
+    """`skill_docs.exclude_from_routing` is parsed and names real skills.
+
+    Same silent-failure shape as tool names: an exclusion that matches
+    nothing is inert, so the list would look effective while routing the
+    very skills it claims to suppress.
+    """
+
+    @pytest.fixture(scope="class")
+    @classmethod
+    def config(cls) -> AppConfig:
+        return AppConfig.from_file(str(APP_YAML))
+
+    def test_exclusions_parse_from_app_yaml(self, config):
+        excluded = config.skill_docs.exclude_from_routing
+        assert isinstance(excluded, tuple)
+        assert set(excluded) == {"calculator", "currency", "weather"}
+
+    def test_format_response_stays_routable(self, config):
+        """It is the one built-in that is genuinely prose, not a tool restatement."""
+        assert "format-response" not in config.skill_docs.exclude_from_routing
+
+    def test_every_excluded_name_matches_a_real_skill(self, config):
+        from src.skills.library import SkillLibrary
+
+        library = SkillLibrary.discover(
+            list(config.skill_docs.roots),
+            exclude_from_routing=config.skill_docs.exclude_from_routing,
+        )
+        known = set(library.names)
+        unknown = set(config.skill_docs.exclude_from_routing) - known
+        assert not unknown, (
+            f"exclude_from_routing names no known skill: {sorted(unknown)} "
+            f"(known: {sorted(known)})"
+        )
+
+    def test_exclusion_leaves_a_non_empty_menu(self, config):
+        """All-excluded would skip the probe entirely — a silent opt-out."""
+        from src.skills.library import SkillLibrary
+
+        library = SkillLibrary.discover(
+            list(config.skill_docs.roots),
+            exclude_from_routing=config.skill_docs.exclude_from_routing,
+        )
+        assert library.routable_names, (
+            "every skill is excluded from routing, so user-authored skills "
+            "could never be reached"
+        )
+
+    def test_defaults_to_empty_when_key_absent(self, tmp_path):
+        cfg = SkillDocsConfig()
+        assert cfg.exclude_from_routing == ()
+        # A bare string must not iterate character-by-character.
+        cfg = SkillDocsConfig(exclude_from_routing="calculator")
+        assert cfg.exclude_from_routing == ("calculator",)

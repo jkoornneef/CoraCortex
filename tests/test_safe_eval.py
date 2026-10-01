@@ -197,16 +197,22 @@ class TestCalculateTool:
         out = _handle_calculate({"expression": "10 / 4"})
         assert out["result"] == 2.5
 
-    def test_legacy_operation_form_still_works(self):
-        """Backwards compat with the original skill wording."""
+    def test_legacy_operation_form_is_rejected(self):
+        """The operation/left/right shape was removed.
+
+        Nothing produced it once the skill document moved to the
+        expression-only wording, so accepting it only masked a malformed
+        call.  Pin the strict contract so it cannot creep back in.
+        """
         out = _handle_calculate(
             {"operation": "multiply", "left": 17, "right": 6}
         )
-        assert out["result"] == 102
+        assert out["error"] == "expression is required"
+        assert "result" not in out
 
-    def test_legacy_divide(self):
-        out = _handle_calculate({"operation": "divide", "left": 9, "right": 2})
-        assert out["result"] == 4.5
+    def test_missing_expression_errors(self):
+        out = _handle_calculate({})
+        assert out["error"] == "expression is required"
 
     def test_errors_are_returned_not_raised(self):
         out = _handle_calculate({"expression": "1/0"})

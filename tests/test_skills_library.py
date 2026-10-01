@@ -156,3 +156,103 @@ class TestValidation:
             library = SkillLibrary.discover([Path(tmp)])
             assert library.names == ("quoted",)
             assert library.get("quoted").description == "Quoted description."
+
+
+class TestExcludeFromRouting:
+    """`exclude_from_routing` withholds a skill from the ROUTING menu only.
+
+    The distinction that matters: an excluded skill is still discovered and
+    still loadable via `load_skill`.  Exclusion removes it from the choice
+    the routing model is offered so the probe does not spend a call
+    selecting a body that merely restates its own tool description.
+    """
+
+    def test_no_exclusion_means_everything_is_routable(self):
+        """Default behaviour — nothing is withheld unless configured."""
+        library = SkillLibrary.discover([REAL_SKILLS])
+        assert library.routable_names == library.names
+        assert library.excluded_names == ()
+
+    def test_excluded_name_is_absent_from_catalog_but_still_loadable(self):
+        library = SkillLibrary.discover(
+            [REAL_SKILLS],
+            exclude_from_routing=["calculator", "currency", "weather"],
+        )
+        assert library.routable_names == ("format-response",)
+        catalog = library.catalog_prompt()
+        assert "format-response:" in catalog
+        assert "calculator:" not in catalog
+        assert "currency:" not in catalog
+        assert "weather:" not in catalog
+        # Still fully available to load_skill.
+        assert library.get("calculator").name == "calculator"
+        assert "`calculate`" in library.get("calculator").instructions
+
+    def test_excluded_skill_stays_in_names(self):
+        """Discovery is unchanged — exclusion is a routing concern only."""
+        library = SkillLibrary.discover(
+            [REAL_SKILLS], exclude_from_routing=["calculator"]
+        )
+        assert len(library) == 4
+        assert "calculator" in library
+        assert library.names == (
+            "calculator", "currency", "format-response", "weather",
+        )
+
+    def test_excluding_everything_yields_empty_menu(self):
+        library = SkillLibrary.discover(
+            [REAL_SKILLS],
+            exclude_from_routing=[
+                "calculator", "currency", "weather", "format-response",
+            ],
+        )
+        assert library.routable_names == ()
+        assert library.catalog_prompt() == "(no skills available)"
+        # Still loadable by name.
+        assert library.get("weather").name == "weather"
+
+    def test_catalog_still_hides_instructions_when_filtering(self):
+        """Exclusion must not become a channel for leaking skill bodies."""
+        library = SkillLibrary.discover(
+            [REAL_SKILLS], exclude_from_routing=["currency", "weather"]
+        )
+        catalog = library.catalog_prompt()
+        assert "exact arithmetic result" in catalog
+        assert "do not do the arithmetic in your head" not in catalog
+        assert "reference rates, not real-time" not in catalog
+
+    def test_unknown_exclusion_is_warned_not_silently_ignored(self,
+                                                              caplog):
+        """A typo must be visible.
+
+        Same failure shape as a misspelled tool in a route deny-list: the
+        list looks like it is working while doing nothing.
+        """
+        with caplog.at_level("WARNING"):
+            library = SkillLibrary.discover(
+                [REAL_SKILLS], exclude_from_routing=["calc"]
+            )
+        assert "no known skill" in caplog.text
+        assert "'calc'" in caplog.text
+        # The typo matched nothing, so nothing was withheld.
+        assert library.routable_names == library.names
+
+    def test_empty_and_none_exclusions_are_tolerated(self):
+        for value in ((), [], None, ""):
+            library = SkillLibrary.discover(
+                [REAL_SKILLS], exclude_from_routing=value
+            )
+            assert library.routable_names == library.names
+
+    def test_direct_construction_accepts_exclusions(self):
+        """`SkillLibrary({...}, ...)` is used directly by tests."""
+        with tempfile.TemporaryDirectory() as tmp:
+            _write(Path(tmp), "alpha", "alpha")
+            _write(Path(tmp), "beta", "beta")
+            root = Path(tmp)
+            docs = {
+                n: SkillLibrary.discover([root]).get(n) for n in ("alpha", "beta")
+            }
+            library = SkillLibrary(docs, ["alpha"])
+            assert library.routable_names == ("beta",)
+            assert library.get("alpha").name == "alpha"

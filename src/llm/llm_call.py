@@ -198,6 +198,133 @@ def _route_skill(
     return loaded[0]
 
 
+def resolve_skill_for_prompt(
+    routed_model: RoutedModel,
+    prompt: str,
+    *,
+    library,
+    schemas: list[dict] | None,
+    handlers: dict[str, Callable] | None,
+    text_fallback: bool,
+    session=None,
+    route_name: str = "?",
+) -> tuple[str | None, str | None]:
+    """Select a skill for *prompt* and return ``(name, system_prompt)``.
+
+    Returns ``(None, None)`` whenever no skill applies: no ``load_skill`` in
+    the already-filtered tool set, no library, no active session, or a
+    routing miss.  A miss is never an error — the caller falls back to
+    ordinary single-phase generation.
+
+    This is the single implementation of skill selection, shared by
+    :func:`llm_call` and the synthesis response path
+    (``src.response.generator``) so the two cannot drift.  Callers keep
+    responsibility for their own phase-2 concerns (stripping ``load_skill``
+    from the execution tool set, session turn accounting).
+
+    Parameters
+    ----------
+    session:
+        Optional :class:`~src.skills.session.SkillSession`.  When a skill is
+        already active the routing probe is skipped entirely and the cached
+        instructions are reused.  Omit it (``None``) on paths with no
+        turn-scoped state, such as per-answer synthesis.
+    """
+    from src.skills.prompts import execution_system_prompt
+
+    load_schema, load_handler = _pick_load_skill(schemas, handlers)
+    if load_schema is None or load_handler is None:
+        return None, None
+
+    # Fast path: a skill is already active — skip the routing phase and
+    # go straight to execution with the cached instructions.
+    if session is not None and session.is_active:
+        logger.debug(
+            "[skilldocs] Skill routing skipped — %s still active", session.active,
+        )
+        return session.active, execution_system_prompt(
+            session.instructions, _skill_memory_for(session.active, library)
+        )
+
+    if library is None or len(library) == 0:
+        logger.debug("[skilldocs] No skill library available — single-phase")
+        return None, None
+
+    # Every discovered skill may be excluded from routing.  Skip the probe
+    # rather than offering an empty menu: the routing call costs a full
+    # model round-trip and can only ever return nothing here.
+    routable = getattr(library, "routable_names", None)
+    if routable is not None and not routable:
+        logger.debug(
+            "[skilldocs] No routable skills (all %d excluded) — single-phase",
+            len(library),
+        )
+        return None, None
+
+    name = _route_skill(
+        routed_model, prompt,
+        library=library, text_fallback=text_fallback,
+        schema=load_schema, handler=load_handler,
+    )
+    if name is None:
+        return None, None
+
+    try:
+        doc = library.get(name)
+    except KeyError as exc:
+        logger.warning("[skilldocs] %s", exc)
+        return None, None
+
+    if session is not None:
+        session.activate(name, doc.instructions)
+
+    memory = _skill_memory_for(name, library)
+    logger.info(
+        "[skilldocs] Executing skill %r via %s%s",
+        name, route_name, " (with memory)" if memory else "",
+    )
+
+    # Recorded so the periodic staleness review knows which skill ran and
+    # can ask it what (if anything) is worth keeping.  Only opted-in skills
+    # are recorded: the buffer exists solely to drive skill memory, so
+    # queueing a skill that has none would make the review pass skip it
+    # every time.
+    if doc.memory:
+        from src.skills.usage import get_usage_recorder
+        get_usage_recorder().record(name)
+
+    return name, execution_system_prompt(doc.instructions, memory)
+
+
+def _skill_memory_for(name: str | None, library) -> str:
+    """Return this skill's local memory note, or ``""``.
+
+    Reads fresh rather than caching: these files are small and are rewritten
+    wholesale by the reflection pass, so freshness matters more than saving a
+    stat.  Gated on the skill's own ``memory: true`` opt-in, so a stateless
+    skill or an unconfigured deployment pays nothing.
+
+    Every failure mode degrades to ``""``: a missing store, an unknown skill,
+    or a read error.  A memory problem must never break skill execution —
+    ``SkillMemoryStore.read`` already swallows I/O problems, and this widens
+    that to the surrounding lookups.
+    """
+    if not name:
+        return ""
+    store = _get_skill_memory_store()
+    if store is None:
+        return ""
+    if library is None:
+        return ""
+    try:
+        doc = library.get(name)
+    except (KeyError, TypeError, AttributeError):
+        return ""
+    if not doc.memory:
+        return ""
+    return store.read(name) or ""
+
+
 def _check_capabilities(
     request: LLMPermissionRequest,
     caps: ModelCapabilities | None,
@@ -365,47 +492,22 @@ def llm_call(
     # Because that set has already passed the cascading filter (caller
     # disallowed → model tools_disallowed → model tool support), a policy that
     # forbids load_skill disables skill routing with no extra plumbing.
+    #
+    # The selection itself lives in resolve_skill_for_prompt, shared with
+    # the synthesis response path so both route skills identically.
     skill_session = request.skill_session
-    skill_instructions: str | None = None
-    skill_name: str | None = None
+    skill_name, exec_prompt = resolve_skill_for_prompt(
+        routed_model, prompt,
+        library=_get_skill_library(),
+        schemas=resolved_tools,
+        handlers=resolved_handlers,
+        text_fallback=routing_fb,
+        session=skill_session,
+        route_name=route_name,
+    )
 
-    load_schema, load_handler = _pick_load_skill(resolved_tools, resolved_handlers)
-    if load_schema is not None and load_handler is not None:
-        # Fast path: a skill is already active — skip the routing phase and
-        # go straight to execution with the cached instructions.
-        if skill_session is not None and skill_session.is_active:
-            skill_instructions = skill_session.instructions
-            skill_name = skill_session.active
-            logger.debug(
-                "[skilldocs] Skill routing skipped — %s still active", skill_name,
-            )
-        else:
-            library = _get_skill_library()
-            if library is None or len(library) == 0:
-                logger.debug("[skilldocs] No skill library available — single-phase")
-            else:
-                skill_name = _route_skill(
-                    routed_model, prompt,
-                    library=library,
-                    text_fallback=routing_fb,
-                    schema=load_schema,
-                    handler=load_handler,
-                )
-                if skill_name is not None:
-                    try:
-                        doc = library.get(skill_name)
-                    except KeyError as exc:
-                        logger.warning("[skilldocs] %s", exc)
-                        skill_name = None
-                    else:
-                        skill_instructions = doc.instructions
-                        if skill_session is not None:
-                            skill_session.activate(skill_name, doc.instructions)
-
-    if skill_instructions:
+    if exec_prompt:
         # ── Phase 2: execute the loaded skill ─────────────────────────────
-        from src.skills.prompts import execution_system_prompt
-
         # load_skill belongs to the routing phase only — drop it from the
         # execution tool set so the model does not re-load a skill it already
         # has.  resolved_tools may be None (no tools requested).
@@ -424,47 +526,6 @@ def llm_call(
         if skill_session is not None:
             skill_session.consume_turn()
 
-        # ── Per-skill memory ───────────────────────────────────────────
-        # Read fresh each turn rather than caching at startup: these files
-        # are small and are rewritten by the reflection pass, so freshness
-        # matters more than avoiding a stat.  Gated on the skill's own
-        # `memory: true` opt-in, and on a store having been injected — a
-        # stateless skill or an unconfigured deployment pays nothing.
-        #
-        # The library is re-fetched rather than reusing the `library`
-        # local: the fast path above (skill already active) never binds it.
-        #
-        # Read errors are swallowed by SkillMemoryStore.read() itself,
-        # which returns "" rather than raising: a memory problem must
-        # never break skill execution.
-        skill_memory = ""
-        memory_opted_in = False
-        memory_store = _get_skill_memory_store()
-        if memory_store is not None and skill_name:
-            mdoc = None
-            mem_library = _get_skill_library()
-            if mem_library is not None:
-                try:
-                    mdoc = mem_library.get(skill_name)
-                except (KeyError, TypeError, AttributeError):
-                    mdoc = None
-            if mdoc is not None and mdoc.memory:
-                memory_opted_in = True
-                skill_memory = memory_store.read(skill_name)
-                if skill_memory and memory_store.is_skill_newer(
-                    skill_name, mdoc.path
-                ):
-                    logger.warning(
-                        "[skilldocs] SKILL.md for %r is newer than its memory — "
-                        "the stored corrections may be stale", skill_name,
-                    )
-
-        logger.info(
-            "[skilldocs] Executing skill %r via %s%s",
-            skill_name, route_name,
-            " (with memory)" if skill_memory else "",
-        )
-        exec_prompt = execution_system_prompt(skill_instructions, skill_memory)
         if exec_tools and exec_handlers:
             response, history_out = routed_model.generate_with_tools(
                 prompt,
@@ -480,14 +541,9 @@ def llm_call(
                 f"{exec_prompt}\n\n{prompt}"
             )
             history_out = history or []
-        # Recorded so the periodic staleness review knows which skill ran
-        # and can ask it what (if anything) is worth keeping.  Only opted-in
-        # skills are recorded: the buffer exists solely to drive skill
-        # memory, so queueing a skill that has none would make the review
-        # pass skip it every time.
-        if memory_opted_in:
-            from src.skills.usage import get_usage_recorder
-            get_usage_recorder().record(skill_name)
+        # Usage recording for the memory reflection pass happens inside
+        # resolve_skill_for_prompt, which is also where the `memory: true`
+        # opt-in is known.
         return response, history_out
 
     # ── Single-phase (default) ───────────────────────────────────────────

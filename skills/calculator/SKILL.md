@@ -27,5 +27,6 @@ Available:
 Break a long calculation into steps when that is easier to reason about, and
 show the intermediate results in your answer.
 
-For a calculation needing several statements, averages, or iteration, use
-`run_python` instead — it executes an arithmetic-only Python snippet.
+For a calculation needing several statements, averages, or iteration, call
+`calculate` more than once — once per expression — and report the steps.
+`run_python` exists but is not available on this route; do not attempt it.

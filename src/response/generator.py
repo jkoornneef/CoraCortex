@@ -18,6 +18,16 @@ _SAFE_WIKI_PAGE_TYPE = "reference"
 _MAX_WIKI_TITLE_LENGTH = 200
 _MAX_WIKI_CONTENT_LENGTH = 20_000
 
+# Answer-shaping rules that apply to EVERY synthesis answer, whether or not a
+# skill was routed.  Defined once and appended to both prompt paths so the
+# routed and un-routed variants cannot drift — a skill prompt that REPLACES
+# these loses the grounding and citation conventions the RAG path depends on.
+_SYNTHESIS_GROUNDING = (
+    "You are answering a question from the user's personal documents. "
+    "Ground your answer in the provided context and keep your usual "
+    "citation and tone conventions."
+)
+
 
 @dataclass(frozen=True)
 class WikiWriteProposal:
@@ -372,21 +382,65 @@ class ResponseGenerator:
                                "assuming native tool calls.", exc)
                 execution_fallback = False
 
-        tool_names = ", ".join(
-            f"`{s['function']['name']}`" for s in schemas
+        # ── Skill routing (phase 1) ────────────────────────────────────
+        # A SKILL.md document is how both the built-in tool-backed skills and
+        # user-authored procedural skills reach the model.  Selection is
+        # delegated to resolve_skill_for_prompt — the same function llm_call
+        # uses — so this path and llm_call cannot drift on which skill applies
+        # or how its per-skill memory is injected.  On a routing miss (no
+        # load_skill in the route, no library, or the probe did not select
+        # one) it returns (None, None) and we fall through to the generic
+        # tool-discipline prompt below.
+        from src.llm.agent_tools import get_skill_library
+        from src.llm.llm_call import resolve_skill_for_prompt
+
+        skill_name, skill_prompt = resolve_skill_for_prompt(
+            llm, prompt,
+            library=get_skill_library(),
+            schemas=schemas,
+            handlers=handlers,
+            text_fallback=execution_fallback,
+            route_name="synthesis",
         )
-        system = (
-            "You are answering a question from the user's personal "
-            "documents.\n\n"
-            "Tool rules:\n"
-            f"- If answering requires any arithmetic (scaling quantities, "
-            f"totalling costs, converting units), you MUST call the "
-            f"available tool: {tool_names}.\n"
-            "- Never compute a result in your head.\n"
-            "- Do not state a numeric result until the tool has returned it.\n"
-            "- If a tool call fails, say so rather than guessing.\n"
-            "- Keep your usual citation and tone conventions."
-        )
+
+        if skill_prompt:
+            # The loaded skill's execution prompt (instructions + any local
+            # memory + tool discipline) is APPENDED to the shared grounding
+            # rules, not substituted for them: the skill supplies how to do
+            # the task, the grounding supplies how the answer is framed.
+            # Replacing wholesale would silently drop citation and
+            # document-grounding on every routed answer.
+            system = f"{skill_prompt}\n\n{_SYNTHESIS_GROUNDING}"
+            # A skill must not re-load itself mid-execution.
+            schemas = [
+                s for s in schemas
+                if s.get("function", {}).get("name") != "load_skill"
+            ]
+            handlers = {
+                k: v for k, v in handlers.items() if k != "load_skill"
+            }
+            logger.debug("[generator] Routed to skill %r", skill_name)
+        else:
+            # Generic tool-discipline prompt.  Advertise only the *computation*
+            # tools here — load_skill is never the answer to an arithmetic
+            # question, and naming it here would tell the model to call it for
+            # sums.
+            compute_names = ", ".join(
+                f"`{s['function']['name']}`" for s in schemas
+                if s["function"]["name"] != "load_skill"
+            )
+            system = (
+                "You are answering a question from the user's personal "
+                "documents.\n\n"
+                "Tool rules:\n"
+                f"- If answering requires any arithmetic (scaling quantities, "
+                f"totalling costs, converting units), you MUST call the "
+                f"available tool: {compute_names}.\n"
+                "- Never compute a result in your head.\n"
+                "- Do not state a numeric result until the tool has returned it.\n"
+                "- If a tool call fails, say so rather than guessing.\n"
+                f"- {_SYNTHESIS_GROUNDING}"
+            )
 
         try:
             response, _ = llm.generate_with_tools(
@@ -399,8 +453,9 @@ class ResponseGenerator:
             )
             return response
         except Exception as exc:  # noqa: BLE001
-            # A model without tool support, or a provider that rejects the
-            # tools parameter, must not break the answer.
+            # A model without tool support, a provider that rejects the tools
+            # parameter, or a failed skill-routing probe must not break the
+            # answer.
             logger.warning(
                 "[generator] Tool-enabled generation failed (%s); "
                 "falling back to plain generation.", exc,
