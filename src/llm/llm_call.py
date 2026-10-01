@@ -82,10 +82,11 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable
 
-from src.llm.agent_tools import filter_disallowed, resolve_agent_tools
+from src.llm.agent_tools import list_available_tools, resolve_agent_tools
 from src.llm.capability_resolver import CapabilityResolver
 from src.llm.modality import LLMPermissionRequest, ModelCapabilities, ModelRoute
 from src.llm.model_router import ModelRouter, RoutedModel
+from src.llm.rights import RightsRequest, resolve_rights
 
 logger = logging.getLogger(__name__)
 
@@ -533,17 +534,37 @@ def llm_call(
         caps_allowed = caps.tools_allowed if caps else None
         caps_disallowed = caps.tools_disallowed if caps else ()
 
-        # Level 1: caller/plugin-level disallowed
-        allowed = filter_disallowed(request.requested_tools, request.disallowed)
+        # The single authority for what may be offered.  ``needs`` is the
+        # caller's declared set, which acts as a hard ceiling: config can
+        # remove a tool but never introduce one the code never asked for.
+        # This replaces the ad-hoc filter_disallowed() + resolve_agent_tools()
+        # pairing, which could disagree about wildcard and empty-list
+        # semantics depending on which layer you asked.
+        rights = resolve_rights(RightsRequest(
+            needs=request.requested_tools,
+            grants=caps_allowed,
+            denies=tuple(caps_disallowed) + tuple(request.disallowed or ()),
+            caps_allowed=None,          # already folded into grants above
+            caps_tools=caps_tools,
+            available=list_available_tools(),
+        ))
+        if rights.degraded:
+            # Already logged per-tool inside resolve_rights; this line makes
+            # the degradation attributable to this call.
+            logger.info(
+                "Tool rights reduced for %s: %d of %d requested",
+                route_name, len(rights.effective), len(request.requested_tools),
+            )
 
-        # Level 2: model-level allow-list + disallowed (inside
-        # resolve_agent_tools).  The allow-list was already narrowed against
-        # the deny-list by ModelRoute.effective_tools().
+        allowed = list(rights.effective)
+
+        # resolve_agent_tools turns names into schemas + handlers.  The
+        # allow-list has already been applied by resolve_rights above.
         resolved_tools, resolved_handlers = resolve_agent_tools(
             allowed,
-            caps_tools=caps_tools,
-            caps_allowed=caps_allowed,
-            caps_disallowed=caps_disallowed,
+            caps_tools=True,             # already checked by resolve_rights
+            caps_allowed=None,
+            caps_disallowed=(),
         )
         if not resolved_tools:
             # All requested tools were unknown/disallowed — fall through to
