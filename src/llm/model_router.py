@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import os
 from typing import Any, Callable
 
 from src.config import AppConfig, TaskCategory
 from src.llm.modality import ExecutionPlan, InputModality, InteractionMode, ModelRoute, ProcessingTier
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -132,6 +135,10 @@ class ModelRouter:
         self._provider_configs = config.providers if config.providers else None
         # LLM resource lock (injected by main.py)
         self._resource_lock = None
+        # Capability resolver (injected by main.py). Absent means
+        # selection cannot be capability-aware; it falls back to the
+        # first route on the provider rather than refusing to select.
+        self._capability_resolver = None
 
     def set_resource_lock(self, lock) -> None:
         """Inject the LLM resource lock for serialised access."""
@@ -156,6 +163,117 @@ class ModelRouter:
         return ModelRoute(
             os.getenv("CORA_MODEL_PROVIDER", "ollama"),
             os.getenv("CORA_MODEL", os.getenv("OLLAMA_MODEL", "llama3.1")),
+        )
+
+    # -- Capability-aware selection (Phase 4) -----------------------------
+    def find_route_for(
+        self,
+        *,
+        provider: str | None = None,
+        exclude: tuple[str, str] | None = None,
+        needs: dict[str, bool] | None = None,
+        needs_vision: bool = False,
+        needs_tools: bool = False,
+        needs_audio: bool = False,
+        needs_tts: bool = False,
+    ) -> ModelRoute | None:
+        """Find a route whose capabilities satisfy the request.
+
+        Walks ``app.yaml:models`` in declaration order, considering only
+        routes on *provider*, and returns the first that satisfies every
+        requirement.  ``None`` means nothing on that provider can do it.
+
+        ``exclude`` is a ``(provider, model)`` pair to skip.  It exists
+        because of a verified trap in the real config: ``analysis`` and
+        ``tools`` are both ``ollama/mistral``, so a fallback that did not
+        skip the failing pair would pick the *same model* and report
+        success without changing anything.
+
+        A capability that was never probed counts as satisfying the
+        request.  That is deliberate: this runs at selection time, before
+        any call, and a failed probe says nothing about whether the model
+        can actually do the work.  Refusing to select on an unknown would
+        mean an unreachable Ollama disables every fallback, which is the
+        opposite of what you want when a provider is having trouble.
+        ``_check_capabilities`` still reports the unknown afterwards, so
+        it surfaces rather than being silently ignored.
+
+        Without a resolver (tests, scripts) this returns the first route
+        on the provider, which preserves the old two-line-lookup
+        behaviour exactly.
+        """
+        resolver = self._capability_resolver
+        wanted = {
+            "vision": needs_vision, "tools": needs_tools,
+            "audio": needs_audio, "tts": needs_tts,
+        }
+        wanted.update({k: v for k, v in (needs or {}).items() if v})
+        wanted = {k: v for k, v in wanted.items() if v}
+        for name, route in self.config.model_routes.items():
+            if provider is not None and route.provider != provider:
+                continue
+            if exclude is not None and (route.provider, route.model) == exclude:
+                logger.debug(
+                    "[router] Skipping %s (%s/%s): same as the failing model",
+                    name, route.provider, route.model,
+                )
+                continue
+            if resolver is None:
+                return route
+            caps = resolver.get(name)
+            if caps is None:
+                # Not resolved — treat as usable rather than unusable.
+                return route
+            unsatisfied = [
+                capability
+                for capability, required in wanted.items()
+                if caps.supports(capability) is False
+            ]
+            if unsatisfied:
+                logger.debug(
+                    "[router] Route %s (%s/%s) lacks %s",
+                    name, route.provider, route.model, ", ".join(unsatisfied),
+                )
+                continue
+            logger.info(
+                "[router] Selected %s (%s/%s) for provider=%s",
+                name, route.provider, route.model, provider,
+            )
+            return route
+        return None
+
+    def describe_selection(
+        self,
+        route_name: str,
+        **needs: bool,
+    ) -> str:
+        """Explain what selection did — for logs and error messages."""
+        route = self._configured_route(route_name)
+        excluding = (route.provider, route.model)
+        wanted = {k: v for k, v in needs.items() if v}
+        if not wanted:
+            return f"route '{route_name}' ({route.provider}/{route.model})"
+        fallback = self.find_route_for(
+            provider=route.provider,
+            exclude=excluding,
+            needs=wanted,
+        )
+        if fallback is None:
+            available = sorted(
+                r.provider for r in self.config.model_routes.values()
+            )
+            return (
+                f"route '{route_name}' ({route.provider}/{route.model}) "
+                f"cannot satisfy {', '.join(sorted(wanted))}, and no other "
+                f"route on provider '{route.provider}' can either "
+                f"(routes exist on: {', '.join(available)}). Note that "
+                f"fallback stays within one provider, so a route on another "
+                f"provider cannot be reached."
+            )
+        return (
+            f"route '{route_name}' ({route.provider}/{route.model}) "
+            f"cannot satisfy {', '.join(sorted(wanted))}; using "
+            f"{fallback.provider}/{fallback.model} instead"
         )
 
     def _model(self, route: ModelRoute) -> RoutedModel:
@@ -191,7 +309,94 @@ class ModelRouter:
         return self._configured_route("synthesis")
 
     def get_model_for_plan(self, plan: ExecutionPlan):
-        return self._model(plan.model_route or self.get_route(plan.interaction_mode, plan.input_modality, plan.processing_tier))
+        """Select a model for ``plan``, weighing what the plan actually needs.
+
+        Previously this was ``plan.model_route or get_route(...)`` — a
+        two-line lookup that weighed nothing.  An ``ExecutionPlan`` says
+        what it needs (an image needs vision, audio needs audio) but
+        nothing checked that, so a plan asking to read a photo could land
+        on a text-only model and get a confident description of nothing.
+
+        The plan's explicit ``model_route`` still wins: the caller knows
+        something the plan's enums do not express, and overriding a
+        deliberate choice would be worse than honouring it.  What changes
+        is that a route that *cannot* satisfy the plan's needs is now
+        reported rather than silently used, and a route that never
+        declared the capability is not mistaken for one that lacks it.
+        """
+        route = plan.model_route
+        if route is None:
+            route = self.get_route(
+                plan.interaction_mode, plan.input_modality, plan.processing_tier,
+            )
+
+        needs = self.needs_for_plan(plan)
+        if needs and self._capability_resolver is not None:
+            problems = self._route_problems(route, needs, route_name=None)
+            if problems:
+                logger.warning(
+                    "[router] Selected %s/%s for a plan needing %s: %s",
+                    route.provider, route.model,
+                    ", ".join(sorted(needs)), "; ".join(problems),
+                )
+        return self._model(route)
+
+    @staticmethod
+    def needs_for_plan(plan: ExecutionPlan) -> dict[str, bool]:
+        """What capabilities ``plan`` needs, as ``{capability: wanted}``.
+
+        Only capabilities the plan *positively* implies are listed.  A
+        text chat plan implies nothing, so selection is left alone —
+        that is the common case and must not start shuffling models.
+        """
+        return {
+            "vision": (
+                plan.input_modality == InputModality.IMAGE
+                or plan.interaction_mode == InteractionMode.VISION
+            ),
+            "audio": (
+                plan.input_modality == InputModality.AUDIO
+                or plan.interaction_mode == InteractionMode.SPEECH
+            ),
+            "video": (
+                plan.input_modality == InputModality.VIDEO
+                or plan.interaction_mode == InteractionMode.VIDEO
+            ),
+        }
+
+    def _route_problems(
+        self,
+        route: ModelRoute,
+        needs: dict[str, bool],
+        route_name: str | None,
+    ) -> list[str]:
+        """Which of ``needs`` this ``route`` provably cannot satisfy.
+
+        Only *known-absent* capabilities count.  A capability that was
+        never probed, or one the resolver has not seen for this route,
+        yields no problem — an unprobed model is not a broken one.
+        """
+        resolver = self._capability_resolver
+        if resolver is None:
+            return []
+        caps = resolver.get(route_name) if route_name else self._caps_for(route)
+        if caps is None:
+            return []
+        return [
+            f"{capability} is not available on {route.provider}/{route.model}"
+            for capability, wanted in needs.items()
+            if wanted and caps.supports(capability) is False
+        ]
+
+    def _caps_for(self, route: ModelRoute):
+        """Resolve capabilities for a route that has no name of its own."""
+        resolver = self._capability_resolver
+        if resolver is None:
+            return None
+        for name, configured in self.config.model_routes.items():
+            if (configured.provider, configured.model) == (route.provider, route.model):
+                return resolver.get(name)
+        return None
     
     def route_query(self, query: str, task: TaskCategory):
         """Execute task with appropriate model"""

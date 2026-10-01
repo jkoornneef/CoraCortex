@@ -332,46 +332,119 @@ def _skill_memory_for(name: str | None, library) -> str:
     return store.read(name) or ""
 
 
+def _with_capability_notice(response: str, notice: str) -> str:
+    """Prefix the reply with the capability limitation, if there was one.
+
+    Deliberately does not touch an empty response: a failed call already
+    returns empty, and adding prose to it would disguise the failure as
+    an answer.
+    """
+    if not notice or not response:
+        return response
+    return f"{notice}\n\n{response}"
+
+
+def _proven_absences(
+    request: LLMPermissionRequest,
+    caps: ModelCapabilities | None,
+) -> dict[str, bool]:
+    """Capabilities this request needs that the model *provably* lacks.
+
+    Only ``False`` counts.  ``None`` (never probed) and "no resolved
+    capabilities at all" both mean we do not know, and neither may move a
+    request to a different model.
+    """
+    if caps is None:
+        return {}
+    return {
+        capability: True
+        for wanted, capability in (
+            (request.vision, "vision"),
+            (request.tools, "tools"),
+            (request.audio, "audio"),
+            (request.tts, "tts"),
+        )
+        if wanted and caps.supports(capability) is False
+    }
+
+
+def _route_name_for(model_router, route: ModelRoute) -> str | None:
+    """Name the configured route that uses ``route``, if any.
+
+    Capabilities are cached per route *name*, so substituting a model
+    whose name we cannot recover would leave us reading the original
+    model's cached profile — reporting the problem we just fixed.
+    """
+    for name, configured in model_router.config.model_routes.items():
+        if (configured.provider, configured.model) == (route.provider, route.model):
+            return name
+    return None
+
+
 def _check_capabilities(
     request: LLMPermissionRequest,
     caps: ModelCapabilities | None,
     route_name: str,
-) -> None:
-    """Log warnings for capability mismatches.  Does NOT raise — the
-    caller continues regardless (basic step per spec).
+) -> list[str]:
+    """Report capability mismatches.  Does NOT raise.
+
+    Returns a list of human-readable problems so the caller can surface
+    them to the user rather than only writing a log line the user never
+    sees.  The old behaviour logged ERROR and continued, which meant a
+    tool-less model produced a confidently tool-less answer behind a
+    single log entry.
+
+    Unknown is reported separately from absent (Phase 4.4).  "The probe
+    could not reach this model" and "this model cannot do that" call for
+    different responses: the first is a configuration problem, the
+    second is a real limitation worth substituting around.
     """
     if caps is None:
-        logger.warning(
-            "[%s] No resolved capabilities — cannot validate request. Continuing.",
-            route_name,
+        message = (
+            f"route '{route_name}' has no resolved capabilities — cannot "
+            f"validate this request"
         )
-        return
+        logger.warning("[%s] %s. Continuing.", route_name, message)
+        return [message]
 
     mismatches: list[str] = []
+    unknown: list[str] = []
 
-    if request.vision and not caps.vision:
-        mismatches.append(
-            f"request requires vision but model {caps.model} does not support it"
+    for wanted, capability in (
+        (request.vision, "vision"),
+        (request.tools, "tools"),
+        (request.audio, "audio"),
+        (request.tts, "tts"),
+    ):
+        if not wanted:
+            continue
+        state = caps.supports(capability)
+        if state is None:
+            unknown.append(capability)
+        elif state is False:
+            mismatches.append(
+                f"requires {capability} but {caps.provider}/{caps.model} "
+                f"does not support it"
+            )
+
+    problems = list(mismatches)
+    if unknown:
+        problems.append(
+            f"requires {', '.join(unknown)} but the capability probe for "
+            f"{caps.provider}/{caps.model} never reported on it — treated "
+            f"as unavailable, which may be wrong"
         )
-    if request.tools and not caps.tools:
-        mismatches.append(
-            f"request requires tools but model {caps.model} does not support them"
-        )
-    if request.audio and not caps.audio:
-        mismatches.append(
-            f"request requires audio but model {caps.model} does not support it"
-        )
-    if request.tts and not caps.tts:
-        mismatches.append(
-            f"request requires tts but model {caps.model} does not support it"
+        logger.warning(
+            "[%s] Capability probe incomplete for %s/%s: unknown %s",
+            route_name, caps.provider, caps.model, ", ".join(unknown),
         )
 
-    if mismatches:
+    if problems:
         logger.error(
-            "[%s] Capability mismatches (continuing anyway): %s",
-            route_name,
-            "; ".join(mismatches),
+            "[%s] Capability problems (continuing anyway): %s",
+            route_name, "; ".join(problems),
         )
+    return problems
 
 
 def _stamp_time_header(
@@ -496,6 +569,16 @@ def llm_call(
     route_name = request.model_category
     caps: ModelCapabilities | None = None
 
+    # Resolve the model first.  Capability checking and the tool-rights
+    # ceiling below both key off which model we actually got, and if a
+    # substitution happens the *substituted* model's capabilities are the
+    # ones that matter — checking the original would report a problem the
+    # substitution already solved, and gating tools on the original's
+    # allow-list would strip tools the replacement can legitimately run.
+    route = model_router._configured_route(route_name)
+    routed_model = model_router._model(route)
+    capability_notice = ""
+
     # ── Time awareness ───────────────────────────────────────────────
     # Prefix the user message with a [now: ...] header so the model has a
     # clock.  Done here — a single choke point before any branch — so every
@@ -514,10 +597,66 @@ def llm_call(
         or bool(getattr(request.time_awareness, "enabled", True))
     )
 
-    # Check capabilities if resolver is available
+    # Check capabilities, then try to make the mismatch go away (Phase 4.3).
+    #
+    # The ordering matters: an unknown capability must NOT trigger a
+    # substitution.  "We never found out" is not "the model cannot", and
+    # swapping models on a failed probe would mean an unreachable Ollama
+    # silently reroutes every request.  Only a *proven* absence — or the
+    # complete absence of resolved capabilities — justifies moving.
     if capability_resolver is not None:
         caps = capability_resolver.get(route_name)
         _check_capabilities(request, caps, route_name)
+        # Only the proven-absence half justifies substituting; the unknown
+        # half is a probe problem, logged above but not acted on.
+        proven = _proven_absences(request, caps)
+        if proven:
+            substitute = model_router.find_route_for(
+                provider=route.provider,
+                exclude=(route.provider, route.model),   # the same-model trap
+                needs=proven,
+            )
+            if substitute is not None:
+                logger.warning(
+                    "[%s] %s/%s cannot %s — substituting %s/%s",
+                    route_name, route.provider, route.model,
+                    ", ".join(sorted(proven)),
+                    substitute.provider, substitute.model,
+                )
+                route = substitute
+                routed_model = model_router._model(route)
+                # Re-read capabilities for the model we actually chose, and
+                # recompute the gap.  Leaving ``proven`` pointing at the
+                # original model would report a problem the substitution
+                # just solved — telling the user their answer "may be
+                # incomplete" when the whole point was that it isn't.
+                caps = capability_resolver.get(
+                    _route_name_for(model_router, substitute)
+                ) or caps
+                proven = _proven_absences(request, caps)
+                _check_capabilities(request, caps, route_name)
+            else:
+                logger.error(
+                    "[%s] No alternative on provider '%s' can %s",
+                    route_name, route.provider, ", ".join(sorted(proven)),
+                )
+        if proven:
+            # Phase 4.3: the user asked for something this stack provably
+            # cannot do.  A log line nobody reads is not "loud" — say so in
+            # the reply, ahead of whatever the model went on to say.
+            #
+            # Only proven absences reach the user.  An *unknown* capability
+            # is deliberately kept to the log: it means the probe has not
+            # run, which is a setup condition, not something the reader of
+            # this reply can act on.  Telling a user "I could not fully use
+            # the capability this needed" every turn, on a machine where
+            # nothing has ever been probed, is noise that trains people to
+            # ignore the notice that would have mattered.
+            capability_notice = (
+                "Note: this request needed a capability the selected model "
+                f"does not have ({', '.join(sorted(proven))}), so the answer "
+                f"below may be incomplete."
+            )
 
     # Resolve agent tools from the request's requested_tools list.
     # Cascading filter: caller/plugin disallowed → model disallowed.
@@ -579,8 +718,9 @@ def llm_call(
         resolved_handlers = handlers
 
     # Get the RoutedModel for this category
-    route = model_router._configured_route(route_name)
-    routed_model = model_router._model(route)
+    # (route and routed_model were resolved near the top, before the
+    # capability check, so that a substitution would be picked up by
+    # everything downstream.)
 
     # Per-route text-envelope flags from the model profile probe.
     if text_tool_calls is None and capability_resolver is not None:
@@ -653,7 +793,7 @@ def llm_call(
         # Usage recording for the memory reflection pass happens inside
         # resolve_skill_for_prompt, which is also where the `memory: true`
         # opt-in is known.
-        return response, history_out
+        return _with_capability_notice(response, capability_notice), history_out
 
     # ── Single-phase (default) ───────────────────────────────────────────
     # Decide whether to use tool-aware generation.
@@ -692,4 +832,4 @@ def llm_call(
             response = routed_model.generate(full_prompt)
         history_out = history or []
 
-    return response, history_out
+    return _with_capability_notice(response, capability_notice), history_out

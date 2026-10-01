@@ -708,7 +708,62 @@ class TestLLMCall:
 
         assert response == "hello"
         # Should have logged about missing capabilities
-        assert any("No resolved capabilities" in r.message for r in caplog.records)
+        assert any(
+            "no resolved capabilities" in r.message for r in caplog.records
+        )
+
+    def test_capability_mismatch_returns_actionable_problems(self):
+        """Phase 4.3: a mismatch must be reportable, not only logged.
+
+        The old code logged ERROR and returned None, so a tool-less model
+        produced a confidently tool-less answer behind a log line nobody
+        reads. ``_check_capabilities`` now returns the problems so the
+        caller can surface them.
+        """
+        from src.llm.llm_call import _check_capabilities
+        from src.llm.modality import ModelCapabilities
+
+        caps = ModelCapabilities(
+            provider="ollama", model="m",
+            vision=False, tools=False,
+            probed=frozenset({"vision", "tools"}),   # known-absent
+        )
+        req = LLMPermissionRequest(model_category="synthesis", tools=True)
+        problems = _check_capabilities(req, caps, "synthesis")
+        assert problems, "a known-absent capability must be reported"
+        assert "does not support" in problems[0]
+
+    def test_unknown_capability_is_distinguished_from_absent(self):
+        """Phase 4.4: 'never probed' must not read as 'does not support'."""
+        from src.llm.llm_call import _check_capabilities
+        from src.llm.modality import ModelCapabilities
+
+        unknown = ModelCapabilities(
+            provider="ollama", model="m",
+            vision=False, tools=False,
+            probed=frozenset(),                     # probe failed
+        )
+        req = LLMPermissionRequest(model_category="synthesis", tools=True)
+        problems = _check_capabilities(req, unknown, "synthesis")
+        assert problems
+        assert "never reported" in problems[0]
+        assert "does not support" not in problems[0]
+
+    def test_tri_state_supports_accessor(self):
+        from src.llm.modality import ModelCapabilities
+
+        known = ModelCapabilities(
+            provider="p", model="m", vision=True, tools=False,
+            probed=frozenset({"vision", "tools"}),
+        )
+        assert known.supports("vision") is True
+        assert known.supports("tools") is False
+        assert known.supports("audio") is None      # never probed
+        assert known.is_known("vision") is True
+        assert known.is_known("audio") is False
+        assert known.probe_failed is False
+
+        assert ModelCapabilities(provider="p", model="m").probe_failed is True
 
     def test_no_resolver_still_works(self):
         """llm_call works without a capability resolver."""
@@ -944,4 +999,154 @@ class TestRoutingFlagRouting:
         )
 
         assert model.generate_with_tools.call_args.kwargs["text_tool_calls"] is False
+
+
+# ---------------------------------------------------------------------------
+# Phase 4.3 — substitution, and telling the user when we cannot
+# ---------------------------------------------------------------------------
+
+class TestCapabilitySubstitution:
+    """A proven capability gap should change the model, or change the answer.
+
+    The old behaviour for every case here was identical: log, then carry on
+    with the same model.  So a request for a tool the model cannot call
+    produced a fluent, confident, tool-free answer — the failure was real
+    but invisible at the only place it mattered.
+    """
+
+    def _router(self):
+        config = _config(model_routes={
+            "analysis": _route(provider="test", model="quick"),
+            "synthesis": _route(provider="test", model="strong"),
+        })
+        router = ModelRouter(config)
+        router.set_capability_resolver(self._resolver())
+        return router
+
+    def _resolver(self, analysis_tools=False, analysis_probed=True):
+        resolver = MagicMock()
+        probed = frozenset({"tools"}) if analysis_probed else frozenset()
+        resolver.get.side_effect = lambda name: (
+            ModelCapabilities(
+                provider="test", model="quick" if name == "analysis" else "strong",
+                vision=False,
+                # The sibling is tools-capable — that is what makes it a
+                # candidate.  Only `analysis` is meant to be tool-less.
+                tools=analysis_tools if name == "analysis" else True,
+                probed=probed,
+            )
+            if name in {"analysis", "synthesis"}
+            else None
+        )
+        # Native routing and execution: no text envelope needed.
+        resolver.get_routing_flags.return_value = (False, False)
+        return resolver
+
+    def _fake(self, router):
+        model = MagicMock()
+        model.generate.return_value = "answer"
+        model.generate_with_tools.return_value = ("answer", [])
+        router.fake_models = {
+            ("test", "quick"): model,
+            ("test", "strong"): model,
+        }
+        return model
+
+    def test_substitutes_a_capable_sibling(self):
+        """tools=False on analysis must move the call to synthesis."""
+        from src.llm.llm_call import llm_call
+
+        router = self._router()
+        router.set_capability_resolver(
+            self._resolver(analysis_tools=False, analysis_probed=True)
+        )
+        self._fake(router)
+
+        req = LLMPermissionRequest(
+            model_category="analysis", tools=True, requested_tools=(),
+        )
+        response, _ = llm_call(
+            req, prompt="hi", model_router=router,
+            capability_resolver=router._capability_resolver,
+        )
+
+        assert response == "answer"
+        # The capable sibling was used, so nothing is wrong to report.
+        assert not response.startswith("Note:")
+
+    def test_no_sibling_leaves_a_visible_notice(self):
+        """With nothing to fall back to, the user must be told."""
+        from src.llm.llm_call import llm_call
+
+        router = ModelRouter(_config(model_routes={
+            "analysis": _route(provider="test", model="quick"),
+        }))
+        resolver = self._resolver(analysis_tools=False, analysis_probed=True)
+        router.set_capability_resolver(resolver)
+        self._fake(router)
+
+        req = LLMPermissionRequest(
+            model_category="analysis", tools=True, requested_tools=(),
+        )
+        response, _ = llm_call(
+            req, prompt="hi", model_router=router,
+            capability_resolver=resolver,
+        )
+
+        assert response.startswith("Note:")
+        assert "tools" in response
+        assert "answer" in response, "the model's own answer still comes through"
+
+    def test_unknown_capability_does_not_notify_the_user(self, caplog):
+        """An unprobed capability is a setup gap, not a broken request.
+
+        Surfacing this would prepend a warning to every single reply on a
+        machine that has never run the probe, which trains the reader to
+        ignore the notice that would actually have mattered.
+        """
+        from src.llm.llm_call import llm_call
+
+        router = ModelRouter(_config(model_routes={
+            "analysis": _route(provider="test", model="quick"),
+        }))
+        resolver = self._resolver(analysis_tools=False, analysis_probed=False)
+        router.set_capability_resolver(resolver)
+        self._fake(router)
+
+        req = LLMPermissionRequest(
+            model_category="analysis", tools=True, requested_tools=(),
+        )
+        with caplog.at_level("WARNING"):
+            response, _ = llm_call(
+                req, prompt="hi", model_router=router,
+                capability_resolver=resolver,
+            )
+
+        assert response == "answer"
+        assert "never reported" in caplog.text
+
+    def test_no_resolver_leaves_the_response_untouched(self):
+        """No capability knowledge at all means no complaint."""
+        from src.llm.llm_call import llm_call
+
+        router = ModelRouter(_config(model_routes={
+            "analysis": _route(provider="test", model="quick"),
+        }))
+        self._fake(router)
+
+        req = LLMPermissionRequest(
+            model_category="analysis", tools=True, requested_tools=(),
+        )
+        response, _ = llm_call(
+            req, prompt="hi", model_router=router, capability_resolver=None,
+        )
+
+        assert response == "answer"
+
+    def test_empty_response_is_not_dressed_up_with_a_notice(self):
+        """A failed call stays empty; prose would disguise it as an answer."""
+        from src.llm.llm_call import _with_capability_notice
+
+        assert _with_capability_notice("", "Note: something") == ""
+        assert _with_capability_notice("real", "") == "real"
 

@@ -9,7 +9,7 @@ from typing import Any, Callable, List, Optional
 from src.llm.model_router import ModelRouter
 from src.config import TaskCategory
 from src.rag.search import RAGSearch
-from src.llm.modality import ExecutionPlan, ProcessingTier
+from src.llm.modality import ExecutionPlan
 from src.core.contracts import SkillSchema
 
 logger = logging.getLogger(__name__)
@@ -270,15 +270,33 @@ class ResponseGenerator:
         return self._ensure_citations(response, doc_results)
 
     def _synthesis_model(self, execution_plan: ExecutionPlan | None):
-        if execution_plan is not None and hasattr(self.model_router, "get_model_for_plan"):
-            synthesis_plan = ExecutionPlan(
-                interaction_mode=execution_plan.interaction_mode,
-                input_modality=execution_plan.input_modality,
-                processing_tier=ProcessingTier.STANDARD,
-                model_route=self.model_router.get_synthesis_route(),
-                search_type=execution_plan.search_type,
-            )
-            return self.model_router.get_model_for_plan(synthesis_plan)
+        """Return the RoutedModel that will actually answer.
+
+        Thin wrapper over :meth:`_synthesis_route` so there is exactly one
+        place that decides which route synthesises an answer.  These used
+        to be separate lookups — ``_synthesis_model`` built an
+        ``ExecutionPlan`` and went through ``get_model_for_plan``, while
+        ``_synthesis_route`` returned the route directly.  In
+        ``_generate_with_calculate`` the tool schemas came from one and the
+        model from the other, so a plan carrying a non-synthesis
+        ``model_route`` would resolve ``calculate``'s allow-list against
+        the synthesis route and then call a different model.
+
+        The fallbacks below serve callers that pass a stub rather than a
+        real router.  They gate on ``isinstance(ModelRouter)`` rather than
+        ``hasattr``: a ``MagicMock`` answers ``hasattr`` for *every*
+        attribute, so duck-typing here sends every stub-routed call down the
+        real branch and hands back a mock instead of the fake model the
+        caller installed.
+        """
+        from src.llm.model_router import ModelRouter
+
+        if isinstance(self.model_router, ModelRouter):
+            return self.model_router._model(self._synthesis_route())
+        if execution_plan is not None:
+            model = self.model_router.get_model_for_plan(execution_plan)
+            if model is not None:
+                return model
         return self.model_router.get_model(TaskCategory.SUMMARIZATION)
 
     # ── Calculation support ────────────────────────────────────────────

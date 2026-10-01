@@ -306,6 +306,11 @@ class CapabilityResolver:
 
             reported = self._reported[key]
             self._cache[route_name] = self._intersect(route, reported)
+            # _resolve_profile runs the expensive inference probe and may
+            # discover the model does NOT have a capability the cheap
+            # /api/tags metadata claimed.  When it does, narrow probed and
+            # the booleans together so "known absent" and "never found out"
+            # stay distinguishable (Phase 4.4).
             self._resolve_profile(
                 route_name, route, reported, self._digests.get(key, "")
             )
@@ -448,6 +453,27 @@ class CapabilityResolver:
                     probe_failed=True,
                 ))
                 self._routing[route_name] = (False, False)
+                # Nothing was actually observed, so every capability is
+                # UNKNOWN rather than absent. The booleans fail closed as
+                # before; clearing ``probed`` is what lets a caller see the
+                # difference and warn instead of silently degrading.
+                cached = self._cache.get(route_name)
+                if cached is not None:
+                    self._cache[route_name] = replace(
+                        cached,
+                        vision=False,
+                        tools=False,
+                        audio=False,
+                        tts=False,
+                        probed=frozenset(),
+                    )
+                    logger.warning(
+                        "[model_profiles] Probe failed for %s/%s — "
+                        "capabilities are UNKNOWN, not absent. Falling back "
+                        "to the safe default (no vision/tools) until a "
+                        "later probe succeeds.",
+                        route.provider, route.model,
+                    )
                 return
             # Carry the digest across so the next boot can compare against
             # it.  Guarded because a test may stub detect_profile with a
@@ -557,7 +583,16 @@ class CapabilityResolver:
         Rule: **disabled wins**.  A capability is enabled only if:
         1. The model reports it, AND
         2. The YAML override doesn't disable it.
+
+        ``probed`` records which names were actually present in
+        ``reported``.  A missing key is UNKNOWN, not False — see
+        ``ModelCapabilities``.  The booleans still fail closed (unknown
+        -> False) so nothing that depends on them changes behaviour; the
+        tri-state is available to callers that need to tell the
+        difference, chiefly the fallback walk.
         """
+        probed = frozenset(reported)
+
         # Vision
         yaml_vision = route.vision  # None / True / False
         vision = reported.get("vision", False) and yaml_vision is not False
@@ -583,4 +618,5 @@ class CapabilityResolver:
             tools_disallowed=route.tools_disallowed,
             audio=audio,
             tts=tts,
+            probed=probed,
         )

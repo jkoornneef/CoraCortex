@@ -87,6 +87,21 @@ class ModelCapabilities:
 
     The rule is: **disabled wins**.  If either the model doesn't report
     a capability or the YAML override disables it, the result is disabled.
+
+    ``probed`` is the tri-state fix (Phase 4.4).  A boolean cannot tell
+    *"the provider said no"* from *"we never found out"* — and those
+    demand opposite responses.  An unreachable Ollama and a text-only
+    model both produced ``vision=False``, so a misconfiguration was
+    indistinguishable from a genuine limitation, and fallback decisions
+    made on that data were wrong in ways that were hard to diagnose.
+
+    ``probed`` holds the capability names whose value was actually
+    observed.  A name absent from it is **unknown**, not false:
+
+        * known and False -> a real limitation; substitute a different
+          model rather than retrying.
+        * unknown         -> the probe failed or never ran; warn, and keep
+          failing closed, which is the safe default.
     """
     provider: str
     model: str
@@ -98,6 +113,33 @@ class ModelCapabilities:
     tools_disallowed: tuple[str, ...] = field(default_factory=tuple)
     audio: bool = False
     tts: bool = False
+    #: Capability names actually observed by a probe.  Empty means the
+    #: probe failed or never ran, so every capability is UNKNOWN.
+    probed: frozenset[str] = frozenset()
+
+    def is_known(self, capability: str) -> bool:
+        """True when *capability* was actually probed.
+
+        ``False`` means unknown — which is not the same as the capability
+        being absent.  See the class docstring.
+        """
+        return capability in self.probed
+
+    def supports(self, capability: str) -> bool | None:
+        """Tri-state support: True, False, or None for unknown.
+
+        The single accessor callers should use.  Returning ``None`` for
+        unknown is what stops an unreachable provider from being
+        indistinguishable from a model that genuinely lacks the feature.
+        """
+        if capability not in self.probed:
+            return None
+        return bool(getattr(self, capability, False))
+
+    @property
+    def probe_failed(self) -> bool:
+        """True when nothing was successfully probed."""
+        return not self.probed
 
 
 @dataclass(frozen=True)
