@@ -251,7 +251,7 @@ class _FakeModel:
 
     def generate_with_tools(self, prompt, *, system=None, history=None, tools=None,
                             handlers=None, temperature=0.2, text_tool_calls=False,
-                            stop_after_tool_call=False):
+                            stop_after_tool_call=False, time_awareness=True):
         self.seen_tools = [t["function"]["name"] for t in (tools or [])]
         return "with tools", []
 

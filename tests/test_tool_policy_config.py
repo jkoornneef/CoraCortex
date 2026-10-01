@@ -282,17 +282,36 @@ class TestAppYamlRoutePolicies:
     def config(cls) -> AppConfig:
         return AppConfig.from_file(str(APP_YAML))
 
-    def test_analysis_is_wildcard_with_file_tools_denied(self, config):
+    def test_analysis_has_no_tools(self, config):
+        """Analysis (the FAST-tier classification/extraction route) must NOT
+        offer the agent toolset.
+
+        Every live caller of this route is a structured-extraction task:
+        the intent classifier calls plain ``llm.generate()``, and the
+        orchestrator/memory-sync helpers pass ``requested_tools=[]`` so that
+        two-phase skill routing is provably inert on that path.  A wildcard
+        here would place the whole toolset -- including ``run_command`` --
+        on the component that first sees raw user input, which is the one
+        most exposed to prompt injection from ingested documents.
+
+        Vision is deliberately still enabled: analysis may receive image
+        input, and that is handled by modality rather than by the toolset.
+
+        Changed 2026-10-01, from ``allowed: ["*"]`` minus the file tools.
+        See notes/llm_model_refactor.md Part 9.
+        """
         route = config.model_routes["analysis"]
-        assert route.tools_enabled is True
-        assert route.tools_allowed == (_WILDCARD,)
-        assert "write_file" in route.tools_disallowed
-        assert "clipboard" in route.tools_disallowed
+        assert route.tools_enabled is False
+        assert route.tools_allowed == ()
+        assert route.vision is True
 
     def test_synthesis_stays_tight(self, config):
         """Synthesis formats user-facing answers from retrieved evidence and
-        has no business writing files or running commands.  It is
-        deliberately narrower than ``analysis`` — do not 'harmonise' them.
+        has no business writing files or running commands.  It is the ONLY
+        route that offers the agent toolset at all -- ``analysis`` now has
+        tools off entirely (see test_analysis_has_no_tools) -- so this list
+        is the whole of what the model can reach.  Do not widen it to
+        'harmonise' with anything.
 
         Asserted as a property (no mutating tools) rather than as a frozen
         list, so adding a capability is a deliberate edit here instead of a
@@ -324,12 +343,6 @@ class TestAppYamlRoutePolicies:
         assert not (allowed & forbidden), (
             f"synthesis gained mutating tools: {sorted(allowed & forbidden)}"
         )
-
-    def test_tools_route_denies_destructive_file_tools(self, config):
-        route = config.model_routes["tools"]
-        assert route.tools_allowed == (_WILDCARD,)
-        assert "write_file" in route.tools_disallowed
-        assert "delete_file" in route.tools_disallowed
 
     @pytest.mark.parametrize("route_name", ["vision", "speech", "video"])
     def test_non_tool_routes_have_tools_disabled(self, config, route_name):

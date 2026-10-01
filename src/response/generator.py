@@ -11,6 +11,7 @@ from src.config import TaskCategory
 from src.rag.search import RAGSearch
 from src.llm.modality import ExecutionPlan, ProcessingTier
 from src.core.contracts import SkillSchema
+from src.llm.llm_call import _stamp_time_header
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +51,9 @@ class ResponseGenerator:
     def __init__(self, model_router: ModelRouter, rag_search: RAGSearch):
         self.model_router = model_router
         self.rag_search = rag_search
+        # TimeAwarenessConfig or None.  Optional: None means "use defaults",
+        # which still stamps a `now`-only header.  Set by the caller.
+        self.time_awareness = None
     
     def generate(self, query: str, search_results: list,
                  search_type: str, history: list[dict[str, str]] | None = None,
@@ -403,6 +407,18 @@ class ResponseGenerator:
             route_name="synthesis",
         )
 
+        # ── Time awareness ────────────────────────────────────────────
+        # This path bypasses llm_call, so it needs its own header.  There
+        # is no conversation session here (the generator is called
+        # per-answer), so the header carries `now` only and never fabricates
+        # a "since last turn" with no anchor.
+        prompt, _ = _stamp_time_header(
+            prompt, None, getattr(self, "time_awareness", None)
+        )
+        _time_enabled = (
+            getattr(self, "time_awareness", None) is None
+            or bool(getattr(self.time_awareness, "enabled", True))
+        )
         if skill_prompt:
             # The loaded skill's execution prompt (instructions + any local
             # memory + tool discipline) is APPENDED to the shared grounding
@@ -450,6 +466,7 @@ class ResponseGenerator:
                 handlers=handlers,
                 temperature=0.2,
                 text_tool_calls=execution_fallback,
+                time_awareness=_time_enabled,
             )
             return response
         except Exception as exc:  # noqa: BLE001
@@ -704,111 +721,6 @@ class ResponseGenerator:
             tags=list(proposal.tags),
             metadata={"confidence": proposal.confidence},
         )
-
-    # ------------------------------------------------------------------
-    # Tool-aware synthesis (Phase B)
-    # ------------------------------------------------------------------
-
-    def generate_with_tools(
-        self,
-        query: str,
-        search_results: list,
-        *,
-        skill_schemas: list[SkillSchema],
-        handlers: dict[str, Callable[[dict], Any]],
-        history: list[dict[str, str]] | None = None,
-        execution_plan: ExecutionPlan | None = None,
-        memory_context: str | None = None,
-    ) -> str:
-        """Synthesize a response that can invoke skill tools.
-
-        This method collects evidence from search results, builds a
-        system prompt listing available tools, and delegates to the
-        synthesis model via :meth:`RoutedModel.generate_with_tools`.
-
-        The LLM may issue one or more tool calls during generation.
-        Each call is executed via *handlers* and the results are fed
-        back into the conversation until the LLM produces a final text
-        answer.
-
-        Parameters
-        ----------
-        query:
-            The user's original question.
-        search_results:
-            Evidence dicts from RAG, wiki, context providers, etc.
-        skill_schemas:
-            Tool schemas for skills the LLM is allowed to invoke.
-        handlers:
-            ``{skill_name: handler}`` mapping for executing tool calls.
-        history:
-            Recent conversation turns.
-        execution_plan:
-            The plan from the action classifier (used for model routing).
-
-        Returns
-        -------
-        The final answer text from the LLM.
-        """
-        # Tool-aware synthesis uses the dedicated tools route
-        # (typically the analysis model which has tools enabled).
-        tools_route = self.model_router.get_tools_route()
-        llm = self.model_router._model(tools_route)
-        context = self._format_context(search_results)
-        conversation = self._format_history(history)
-        memory = self._format_memory(memory_context)
-        tool_list = "\n".join(
-            f"- {s.name}: {s.description}" for s in skill_schemas
-        )
-        today = _today_iso()
-
-        system = (
-            "You are a personal AI assistant with access to the user's "
-            "calendar, to-do list, and other tools.\n"
-            f"Today's date: {today}\n\n"
-            "Available tools:\n"
-            f"{tool_list}\n\n"
-            "RULES:\n"
-            "- Use tools when the user asks you to create, update, delete, "
-            "list, or search calendar events or to-do items.\n"
-            "- When answering questions, first check relevant context "
-            "(calendar events, to-dos) using the tools, then synthesize.\n"
-            "- If you use a tool, incorporate its result into your answer.\n"
-            "- Always cite evidence markers from personal documents when "
-            "referencing them, e.g. [7:2].\n"
-            "- Be concise and helpful.\n"
-        )
-
-        evidence_block = ""
-        if context.strip():
-            evidence_block = (
-                "\nRelevant personal information:\n"
-                f"{context}\n"
-            )
-
-        prompt = (
-            f"User Query: \"{query}\"\n\n"
-            f"Known memory:\n{memory}\n\n"
-            f"Recent conversation:\n{conversation}\n"
-            f"{evidence_block}\n"
-            "Answer the user's query. Use tools as needed.\n"
-        )
-
-        tools_openai = [s.to_openai_tool() for s in skill_schemas]
-
-        response_text, _ = llm.generate_with_tools(
-            prompt,
-            system=system,
-            history=None,
-            tools=tools_openai if tools_openai else None,
-            handlers=handlers if handlers else None,
-            temperature=0.2,
-        )
-
-        # Add citations if we have search results but LLM forgot
-        if search_results:
-            return self._ensure_citations(response_text, search_results)
-        return response_text
 
 
 def _today_iso() -> str:

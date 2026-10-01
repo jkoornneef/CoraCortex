@@ -70,14 +70,16 @@ class SkillDoc:
     memory: bool = False
 
     def to_dict(self) -> dict[str, str]:
-        # Deliberately excludes `memory`: this is the catalog surface the
-        # router sees, and the catalog must leak nothing but name +
-        # description (tests/test_skills_library.py asserts bodies never
-        # appear here).
+        # The catalog surface: metadata only.  This deliberately drops
+        # BOTH ``memory`` (machine-local state that must not travel with a
+        # portable SKILL.md) and ``instructions`` (the skill body — leaking
+        # it here would defeat progressive disclosure, since the routing
+        # phase must choose a skill before paying to load one).
+        # tests/test_skills_library.py asserts bodies never appear in the
+        # catalog; ``get(name)`` is how you read the instructions.
         return {
             "name": self.name,
             "description": self.description,
-            "instructions": self.instructions,
         }
 
 

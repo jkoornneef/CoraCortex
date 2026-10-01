@@ -42,9 +42,10 @@ class DocumentPlugin(ABC):
     
     Subclasses that make LLM calls should use
     :meth:`tool_policy.to_permission_request` to build an
-    ``LLMPermissionRequest``, or use the generic
-    :func:`src.llm.llm_call.plugin_llm_call` wrapper which applies
-    the policy automatically.
+    ``LLMPermissionRequest`` and pass it to
+    :func:`src.llm.llm_call.llm_call`.  The policy's ``disallowed`` and
+    ``requested_tools`` are carried ON the request, so the single
+    entry point enforces them — there is no separate wrapper.
     """
     
     name: str  # e.g., "onenote", "obsidian", "google_workspace"

@@ -212,8 +212,7 @@ RoutedModel.generate()             ← Resource lock + provider routing
 RoutedModel.generate_with_tools()  ← Tool-aware generation
   ↑ used by
 llm_call()                         ← Model resolution + capability checks + tool filtering
-  ↑ used by
-plugin_llm_call()                  ← Plugin tool policy applied first
+                                      (plugin policy rides on the request itself)
 ```
 
 ### Resource Lock
@@ -240,9 +239,7 @@ Level 5: Model YAML tools.enabled    →  model kill switch
 Level 6: Model capabilities.tools    →  runtime capability check
 ```
 
-**For plugin developers:** Always use `plugin_llm_call()` or build an
-`LLMPermissionRequest` via `PluginToolPolicy.to_permission_request()`.
-This ensures Levels 2-3 are applied automatically.
+**For plugin developers:** Build the request with `tool_policy.to_permission_request()` and pass it to `llm_call()` — the policy's fields travel on the request, so that is where Levels 2-3 are enforced. There is no separate plugin entry point. See `docs/PLUGIN-GUIDE.md`.
 
 ## Model Routing
 
@@ -285,7 +282,7 @@ All subsystems communicate through stable data contracts defined in
 | `src/plugins/tool_policy.py` | `PluginToolPolicy` — per-plugin tool/capability control |
 | `src/plugins/skills/base.py` | `SkillPlugin` ABC |
 | `src/plugins/skills/registry.py` | `SkillRegistry` — skill discovery + handler wrapping |
-| `src/llm/llm_call.py` | `llm_call()` + `plugin_llm_call()` — unified LLM entry points |
+| `src/llm/llm_call.py` | `llm_call()` — the single LLM entry point (model resolution, capability checks, tool filtering) |
 | `src/llm/agent_tools.py` | 16 built-in agent tools with OpenAI schemas |
 | `src/llm/model_router.py` | `ModelRouter` + `RoutedModel` — model selection + resource lock |
 | `src/llm/capability_resolver.py` | Model capability resolution (vision, tools, audio) |

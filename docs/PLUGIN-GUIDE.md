@@ -121,20 +121,22 @@ def _generate_description(self, file_path: Path) -> str | None:
         requested_tools=["read_file"],
     )
 
-    # Use plugin_llm_call (recommended) or RoutedModel directly
-    from src.llm.llm_call import plugin_llm_call
-    response, _ = plugin_llm_call(
+    # The policy's disallowed / requested_tools ride ON the request, so
+    # llm_call is the single point where they are enforced.
+    from src.llm.llm_call import llm_call
+    response, _ = llm_call(
         request,
         prompt=f"Describe this file: {file_path}",
         model_router=self._model_router,
         capability_resolver=self._resolver,
-        plugin_id=self.name,
     )
     return response
 ```
 
 **Never create `ChatAgent` directly** — it bypasses the resource lock
-and tool policy. Always use `RoutedModel` or `plugin_llm_call()`.
+and tool policy. Always build a request from `policy.to_permission_request`
+and pass it to `llm_call()` (or use `RoutedModel` directly when you
+genuinely need no policy at all).
 
 ---
 
@@ -276,27 +278,34 @@ response, _ = llm_call(
 )
 ```
 
-### Rule 2: Plugins Must Use plugin_llm_call
+### Rule 2: Plugins Must Build Their Request From the Policy
 
 ```python
-# ❌ WRONG — bypasses plugin tool policy
+# ❌ WRONG — invents its own request, so the plugin's tools.disallowed
+#             is never consulted
 from src.llm.llm_call import llm_call
-llm_call(request, prompt=prompt, ...)
+llm_call(LLMPermissionRequest(model_category="analysis", ...), ...)
 
-# ✅ CORRECT — applies plugin tool policy (Levels 2-3)
-from src.llm.llm_call import plugin_llm_call
+# ✅ CORRECT — the policy's disallowed / requested_tools are carried ON
+#             the request, and llm_call is where they are enforced
+from src.llm.llm_call import llm_call
 request = self.tool_policy.to_permission_request(
     model_category="analysis",
     requested_tools=["read_file"],
 )
-plugin_llm_call(
+llm_call(
     request,
     prompt=prompt,
     model_router=router,
     capability_resolver=resolver,
-    plugin_id=self.name,
 )
 ```
+
+There is no separate plugin entry point: **the request is the policy.**
+Previously there was a `plugin_llm_call()` wrapper that read the policy,
+logged it, and then delegated without enforcing anything — so it looked
+like the enforcement point while doing nothing. `llm_call()` is now the
+only LLM entry point, and the policy travels on the request.
 
 ### Rule 3: Acquire the Resource Lock for Long Operations
 
@@ -447,7 +456,7 @@ Before submitting a new plugin:
 - [ ] Implements the correct ABC (`DocumentPlugin` or `SkillPlugin`)
 - [ ] Has `name`, `description`, and `version` attributes
 - [ ] `execute()` returns a JSON-serialisable dict
-- [ ] LLM calls go through `RoutedModel` or `plugin_llm_call()`
+- [ ] LLM calls go through `llm_call()` with a request built from `tool_policy.to_permission_request()`
 - [ ] Long-running LLM operations acquire the resource lock
 - [ ] `plugins.json` entry has appropriate `tools` and `model_requirements`
 - [ ] Only requests the tools it actually needs

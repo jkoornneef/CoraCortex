@@ -372,6 +372,127 @@ class TestChatAgentToolLoop:
         content = tool_msgs[0]["content"]
         assert "not found" in content
 
+    def test_tool_result_carries_timing_block(self):
+        """The native tool loop attaches _timing, like the text path does."""
+        agent = self._make_agent()
+
+        agent.client.chat.completions.create.side_effect = [
+            _make_tool_call_message("read_file", {"file_path": "/a.txt"}),
+            _make_text_message("Done"),
+        ]
+
+        _, history = agent.run(
+            prompt="read it",
+            tools=[READ_FILE_SCHEMA],
+            handlers={"read_file": _fake_read_file_handler},
+        )
+
+        tool_msgs = [m for m in history if m.get("role") == "tool"]
+        payload = json.loads(tool_msgs[0]["content"])
+        # Sibling injection: the tool's own keys stay where they were.
+        assert payload["content"].startswith("Contents of /a.txt")
+        assert payload["_timing"]["tool"] == "read_file"
+        assert "duration" in payload["_timing"]
+
+    def test_no_timing_block_when_time_awareness_off(self):
+        agent = self._make_agent()
+
+        agent.client.chat.completions.create.side_effect = [
+            _make_tool_call_message("read_file", {"file_path": "/a.txt"}),
+            _make_text_message("Done"),
+        ]
+
+        _, history = agent.run(
+            prompt="read it",
+            tools=[READ_FILE_SCHEMA],
+            handlers={"read_file": _fake_read_file_handler},
+            time_awareness=False,
+        )
+
+        tool_msgs = [m for m in history if m.get("role") == "tool"]
+        payload = json.loads(tool_msgs[0]["content"])
+        assert list(payload) == ["content"]
+        assert payload["content"].startswith("Contents of /a.txt")
+
+    def test_timing_failure_does_not_destroy_the_tool_result(self, monkeypatch):
+        """Timing is metadata — a bug in it must never eat a real result."""
+        import src.llm.time_awareness as ta
+
+        def boom(*a, **kw):
+            raise RuntimeError("timing is broken")
+
+        monkeypatch.setattr(ta, "attach_timing", boom)
+
+        agent = self._make_agent()
+        agent.client.chat.completions.create.side_effect = [
+            _make_tool_call_message("read_file", {"file_path": "/a.txt"}),
+            _make_text_message("Done"),
+        ]
+
+        _, history = agent.run(
+            prompt="read it",
+            tools=[READ_FILE_SCHEMA],
+            handlers={"read_file": _fake_read_file_handler},
+        )
+
+        tool_msgs = [m for m in history if m.get("role") == "tool"]
+        payload = json.loads(tool_msgs[0]["content"])
+        # Untimed, but the real data survived.
+        assert payload["content"].startswith("Contents of /a.txt")
+        assert "_timing" not in payload
+
+    def test_handler_error_is_still_timed(self):
+        """A tool that failed fast should look fast to the model."""
+        agent = self._make_agent()
+
+        def broken_handler(args):
+            raise ValueError("Handler broke!")
+
+        agent.client.chat.completions.create.side_effect = [
+            _make_tool_call_message("read_file", {"file_path": "/x.txt"}),
+            _make_text_message("There was an error."),
+        ]
+
+        _, history = agent.run(
+            prompt="Read x.txt",
+            tools=[READ_FILE_SCHEMA],
+            handlers={"read_file": broken_handler},
+        )
+
+        tool_msgs = [m for m in history if m.get("role") == "tool"]
+        payload = json.loads(tool_msgs[0]["content"])
+        assert payload["error"] == "Handler broke!"
+        assert payload["_timing"]["tool"] == "read_file"
+
+    def test_unknown_tool_name_still_uses_path_specific_wording(self):
+        """Guards the deliberate split between the two dispatch paths.
+
+        The native loop says "not found"; ``_dispatch_tool`` has always said
+        "No handler registered".  They were deliberately NOT unified, so
+        this pins both so a future refactor doesn't silently change either
+        user-visible string.
+        """
+        from src.llm.llmrequest import _dispatch_tool
+
+        agent = self._make_agent()
+        agent.client.chat.completions.create.side_effect = [
+            _make_tool_call_message("nonexistent_tool", {"x": 1}),
+            _make_text_message("OK"),
+        ]
+        _, history = agent.run(
+            prompt="do something",
+            tools=[READ_FILE_SCHEMA],
+            handlers={"read_file": _fake_read_file_handler},
+        )
+        native = next(m for m in history if m.get("role") == "tool")["content"]
+        assert "not found" in native
+
+        # ...whereas the text-envelope path has always said something else.
+        assert "not found" not in _dispatch_tool(
+            "nonexistent_tool", {"x": 1},
+            {"read_file": _fake_read_file_handler},
+        )
+
     def test_no_handlers_with_tools_raises(self):
         """If tools are provided but no handlers, RuntimeError."""
         agent = self._make_agent()

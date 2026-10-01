@@ -59,6 +59,7 @@ class RoutedModel:
         temperature: float = 0.2,
         text_tool_calls: bool = False,
         stop_after_tool_call: bool = False,
+        time_awareness: bool = True,
     ) -> tuple[str, list]:
         """Tool-aware generation that delegates to ChatAgent.run().
 
@@ -98,6 +99,7 @@ class RoutedModel:
                     temperature=temperature,
                     text_tool_calls=text_tool_calls,
                     stop_after_tool_call=stop_after_tool_call,
+                    time_awareness=time_awareness,
                 )
             finally:
                 lock.release(task_id=f"model:{self.provider}/{self.model}")
@@ -116,6 +118,7 @@ class RoutedModel:
                 temperature=temperature,
                 text_tool_calls=text_tool_calls,
                 stop_after_tool_call=stop_after_tool_call,
+                time_awareness=time_awareness,
             )
 
 class ModelRouter:
@@ -187,20 +190,6 @@ class ModelRouter:
     def get_synthesis_route(self) -> ModelRoute:
         return self._configured_route("synthesis")
 
-    def get_tools_route(self) -> ModelRoute:
-        """Return the model route for tool-aware synthesis.
-
-        Falls back to the analysis route when no dedicated ``tools``
-        route is configured, since the analysis model typically has
-        tool-calling enabled.
-        """
-        route = self._configured_route("tools")
-        # If the configured tools route has no provider override it
-        # means it fell through to the default — use analysis instead.
-        if route.provider == "ollama" and route.model == "llama3.1":
-            return self.get_analysis_route()
-        return route
-
     def get_model_for_plan(self, plan: ExecutionPlan):
         return self._model(plan.model_route or self.get_route(plan.interaction_mode, plan.input_modality, plan.processing_tier))
     
@@ -229,6 +218,7 @@ class _FactoryRoutedModel(RoutedModel):
         temperature: float = 0.2,
         text_tool_calls: bool = False,
         stop_after_tool_call: bool = False,
+        time_awareness: bool = True,
     ) -> tuple[str, list]:
         # Delegate to the factory model which should support tools
         return self._factory(self.provider, self.model).generate_with_tools(
@@ -240,5 +230,6 @@ class _FactoryRoutedModel(RoutedModel):
             temperature=temperature,
             text_tool_calls=text_tool_calls,
             stop_after_tool_call=stop_after_tool_call,
+            time_awareness=time_awareness,
         )
     

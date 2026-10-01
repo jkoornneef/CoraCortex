@@ -155,16 +155,30 @@ def _parse_text_tool_call(content):
     return name, arguments
 
 
-def _dispatch_tool(name, arguments, handlers):
-    """Look up a handler, call it, and return the JSON-serialised result."""
+def _dispatch_tool(name, arguments, handlers, *, time_awareness=True):
+    """Look up a handler, call it, and return the tool-message content.
+
+    With ``time_awareness`` off this is exactly the historical behaviour:
+    dict results are JSON-encoded, string results are passed through
+    untouched.  With it on, a ``_timing`` block is attached to the payload.
+    """
     handler = handlers.get(name)
     if handler is None:
         return json.dumps({"error": f"No handler registered for tool '{name}'"})
+    from src.clock import monotonic, now
+    started = now()
+    t0 = monotonic()
     try:
         result = handler(arguments)
-        return json.dumps(result) if not isinstance(result, str) else result
     except Exception as exc:  # noqa: BLE001
-        return json.dumps({"error": str(exc)})
+        result = {"error": str(exc)}
+    elapsed = monotonic() - t0
+    if time_awareness:
+        from src.llm.time_awareness import attach_timing
+        result = attach_timing(
+            name, result, started=started, elapsed_s=elapsed
+        )
+    return json.dumps(result) if not isinstance(result, str) else result
 
 
 # --- Core Agent Class ---
@@ -222,7 +236,8 @@ class ChatAgent:
         handlers: dict[str, Callable] | None = None,
         temperature: float = 0.2,
         text_tool_calls: bool = False,
-        stop_after_tool_call: bool = False
+        stop_after_tool_call: bool = False,
+        time_awareness: bool = True,
     ) -> tuple[str, list]:
         
         messages = self._build_payload(prompt, system, history, attachments)
@@ -271,7 +286,10 @@ class ChatAgent:
                                 "Model requested a text tool call but no handlers provided."
                             )
                         fn_name, fn_args = text_call
-                        result = _dispatch_tool(fn_name, fn_args, handlers)
+                        result = _dispatch_tool(
+                            fn_name, fn_args, handlers,
+                            time_awareness=time_awareness,
+                        )
                         if stop_after_tool_call:
                             return "", messages
                         # Feed the result back as a user-role message: a
@@ -297,12 +315,34 @@ class ChatAgent:
                 except (json.JSONDecodeError, TypeError):
                     args = {}
 
+                # Kept separate from _dispatch_tool rather than sharing it:
+                # this path has its own "not found" wording, and folding the
+                # two together would silently change that user-visible string.
+                from src.clock import monotonic, now
+                started = now()
+                t0 = monotonic()
                 try:
                     handler = handlers.get(func_name)
                     result = handler(args) if handler else f"Error: Tool {func_name} not found"
                     output = json.dumps(result) if not isinstance(result, str) else result
                 except Exception as e:
-                    output = json.dumps({"error": str(e)})
+                    result = {"error": str(e)}
+                    output = json.dumps(result)
+
+                # Timing is applied *after* the try, so that a bug in
+                # attach_timing can never replace a real tool result with a
+                # misleading error.  Timing is metadata, not behaviour.
+                if time_awareness:
+                    try:
+                        from src.llm.time_awareness import attach_timing
+                        result = attach_timing(
+                            func_name, result,
+                            started=started,
+                            elapsed_s=monotonic() - t0,
+                        )
+                        output = json.dumps(result)
+                    except Exception:  # noqa: BLE001
+                        pass  # keep the untimed result
 
                 messages.append({
                     "role": "tool",
@@ -335,63 +375,3 @@ def run_turn(user_message: str, **kwargs) -> tuple[str, list]:
         max_retries=kwargs.pop("max_retries", _DEFAULT_MAX_RETRIES),
     )
     return agent.run(user_message, **kwargs)
-
-# ---------------------------------------------------------------------------
-# Stateful conversation session
-# ---------------------------------------------------------------------------
-
-class Conversation:
-    """Manages the state of a single chat session."""
-    
-    def __init__(self, agent: ChatAgent, system_prompt: str | None = None):
-        self.agent = agent
-        self.system_prompt = system_prompt
-        self.history: list[dict] = []
-
-    def add_message(self, role: str, content: str):
-        """Manually add a message to history (e.g. from a DB)."""
-        self.history.append({"role": role, "content": content})
-
-    def say(
-        self, 
-        user_message: str, 
-        attachments: list[dict] | None = None,
-        **kwargs
-    ) -> str:
-        """Sends a message and updates internal history automatically."""
-        response, updated_history = self.agent.run(
-            prompt=user_message,
-            system=self.system_prompt,
-            history=self.history,
-            attachments=attachments,
-            **kwargs
-        )
-        
-        # Update our internal state with the new turns (user message + tool calls + assistant response)
-        # We only take the new parts of the history
-        new_entries = updated_history[len(self.history) + (1 if self.system_prompt and not self.history else 0):]
-        self.history.extend(new_entries)
-        
-        return response
-
-    def clear(self):
-        self.history = []
-
-    @property
-    def last_response(self) -> str | None:
-        for msg in reversed(self.history):
-            if msg["role"] == "assistant" and msg.get("content"):
-                return msg["content"]
-        return None
-
-
-# # Setup
-# agent = ChatAgent(provider="openai")
-# chat = Conversation(agent, system_prompt="You are a helpful assistant.")
-# 
-# # Loop
-# while True:
-#     user_input = input("> ")
-#     # The 'history' is updated automatically inside the class
-#     answer = chat.say(user_input) 
-#     print(f"AI: {answer}")

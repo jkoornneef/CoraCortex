@@ -51,6 +51,7 @@ class FakeModel:
         self, prompt: str, *, system=None, history=None,
         tools=None, handlers=None, temperature=0.2,
         text_tool_calls=False, stop_after_tool_call=False,
+        time_awareness=True,
     ) -> tuple[str, list]:
         self.prompts.append(prompt)
         self.last_tools = tools
@@ -75,6 +76,7 @@ class FakeToolModel:
         self, prompt: str, *, system=None, history=None,
         tools=None, handlers=None, temperature=0.2,
         text_tool_calls=False, stop_after_tool_call=False,
+        time_awareness=True,
     ) -> tuple[str, list]:
         self.prompts.append(prompt)
         self.last_tools = tools
@@ -290,62 +292,6 @@ class TestRoutedModelGenerateWithTools:
 
         result, _ = routed.generate_with_tools("prompt")
         assert result == "no tools"
-
-
-# ---------------------------------------------------------------------------
-# ResponseGenerator.generate_with_tools tests
-# ---------------------------------------------------------------------------
-
-class TestResponseGeneratorGenerateWithTools:
-    def test_basic_tool_synthesis(self):
-        """Test that generate_with_tools passes schemas and handlers to the LLM."""
-        fake = FakeModel("I created your event.")
-        config = _routed_config()
-        router = ModelRouter(config, fake_models={
-            ("fake", "quick"): fake,
-            ("fake", "strong"): fake,
-        })
-
-        schema = SkillSchema(
-            name="calendar_ops",
-            description="Manage calendar events",
-            parameters={"type": "object", "properties": {"action": {"type": "string"}}},
-        )
-        handler_called = {"called": False}
-        def handler(args):
-            handler_called["called"] = True
-            return {"success": True}
-
-        gen = ResponseGenerator(router, rag_search=None)
-        response = gen.generate_with_tools(
-            "I have a haircut tomorrow",
-            search_results=[],
-            skill_schemas=[schema],
-            handlers={"calendar_ops": handler},
-        )
-
-        assert isinstance(response, str)
-        assert len(response) > 0
-
-    def test_tool_synthesis_with_evidence(self):
-        """Test that search results are included as evidence."""
-        fake = FakeModel("Based on your documents...")
-        config = _routed_config()
-        router = ModelRouter(config, fake_models={
-            ("fake", "quick"): fake,
-            ("fake", "strong"): fake,
-        })
-
-        gen = ResponseGenerator(router, rag_search=None)
-        evidence = [{"evidence_id": "doc:1", "content": "Trip to Aruba in 2024", "source_path": "notes/aruba.md"}]
-        response = gen.generate_with_tools(
-            "When did I visit Aruba?",
-            search_results=evidence,
-            skill_schemas=[],
-            handlers={},
-        )
-
-        assert isinstance(response, str)
 
 
 # ---------------------------------------------------------------------------

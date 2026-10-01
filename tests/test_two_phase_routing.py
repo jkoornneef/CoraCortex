@@ -51,6 +51,7 @@ class FakeRouted:
     def generate_with_tools(
         self, prompt, *, system=None, history=None, tools=None, handlers=None,
         temperature=0.2, text_tool_calls=False, stop_after_tool_call=False,
+        time_awareness=True,
     ):
         self.calls.append({
             "kind": "tools",
@@ -60,6 +61,7 @@ class FakeRouted:
             "handlers": handlers,
             "text_tool_calls": text_tool_calls,
             "stop_after_tool_call": stop_after_tool_call,
+            "time_awareness": time_awareness,
         })
         kind, value = self._next()
         assert kind == "tools", f"expected tools, got {kind}"
@@ -139,6 +141,24 @@ def _resolver(routing=(False, False), caps=None):
 def _load_skill_event(name: str):
     """Build a load_skill handler that records the call, like _route_skill."""
     return {"name": name}
+
+
+def _without_time_header(prompt: str) -> str:
+    """Remove ``[now: ...]`` (and any ``[note: ...]``) lines from *prompt*.
+
+    Time awareness is a cross-cutting concern; tests about other subjects
+    use this so they stay focused rather than duplicating header assertions.
+
+    The header is normally the first line, but the inline-system path
+    (``preserve_system=False``) prepends the system directive first, so the
+    header can appear a few lines in.  Removing every header/note line
+    handles both shapes.
+    """
+    out = [
+        line for line in prompt.split("\n")
+        if not (line.startswith("[now:") or line.startswith("[note:"))
+    ]
+    return "\n".join(out)
 
 
 # ---------------------------------------------------------------------------
@@ -455,7 +475,12 @@ class TestOrchestratorNoTools:
 
     def test_preserve_system_keeps_real_system_message(self):
         """preserve_system=True keeps the role directive in a system
-        message instead of inlining it into the user turn."""
+        message instead of inlining it into the user turn.
+
+        The [now: ...] time header is a separate concern and is asserted
+        elsewhere; here we only check the system/prompt split, so the
+        header is stripped before comparing.
+        """
         model = FakeRouted([("generate", "ok")])
         llm_call(
             LLMPermissionRequest(model_category="analysis", requested_tools=[]),
@@ -467,7 +492,7 @@ class TestOrchestratorNoTools:
         )
         call = model.calls[0]
         assert call["system"] == "Respond with JSON only."
-        assert call["prompt"] == "go"
+        assert _without_time_header(call["prompt"]) == "go"
 
     def test_default_still_inlines_system(self):
         """Default behaviour is unchanged: system is prepended to the prompt."""
@@ -481,7 +506,39 @@ class TestOrchestratorNoTools:
         )
         call = model.calls[0]
         assert call["system"] is None
-        assert call["prompt"] == "Respond with JSON only.\n\ngo"
+        assert _without_time_header(call["prompt"]) == "Respond with JSON only.\n\ngo"
+
+    def test_time_header_is_present_by_default(self):
+        """Time awareness stamps every outgoing prompt unless disabled.
+
+        This is the cross-cutting invariant that the two tests above strip
+        out to stay focused on their own subject.
+        """
+        model = FakeRouted([("generate", "ok")])
+        llm_call(
+            LLMPermissionRequest(model_category="analysis", requested_tools=[]),
+            prompt="go",
+            model_router=_router(model),
+            capability_resolver=_resolver(),
+        )
+        assert model.calls[0]["prompt"].startswith("[now:")
+
+    def test_time_header_can_be_disabled(self):
+        from src.config import TimeAwarenessConfig
+        model = FakeRouted([("generate", "ok")])
+        llm_call(
+            LLMPermissionRequest(
+                model_category="analysis",
+                requested_tools=[],
+                time_awareness=TimeAwarenessConfig(enabled=False),
+            ),
+            prompt="go",
+            model_router=_router(model),
+            capability_resolver=_resolver(),
+        )
+        assert model.calls[0]["prompt"] == "go", (
+            "disabled time awareness must leave the prompt untouched"
+        )
 
 
 # ---------------------------------------------------------------------------

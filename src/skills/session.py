@@ -29,23 +29,57 @@ convention — see the docstring on ``_orchestrator_llm_call``.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
+
+logger = logging.getLogger(__name__)
 
 # Turns a loaded skill stays active before the routing phase runs again.
 # Long enough to cover a follow-up exchange, short enough that a genuinely
 # new task re-routes.  Deliberately small — a stale skill is worse than one
-# wasted generation.
+# wasted generation.  Overridable per deploy via ``skill_docs.session_ttl``
+# in app.yaml; build sessions with ``SkillSession.from_config`` so that key
+# is honoured rather than silently ignored.
 DEFAULT_TTL = 3
 
 
 @dataclass
 class SkillSession:
-    """Tracks the skill currently loaded for one conversation."""
+    """Tracks the skill currently loaded for one conversation.
+
+    Construct one per conversation and pass it as
+    ``LLMPermissionRequest.skill_session`` so a follow-up turn can skip
+    the routing phase while the skill is still active.  Build it with
+    :meth:`from_config` so ``skill_docs.session_ttl`` in app.yaml is the
+    single source of the TTL rather than the ``DEFAULT_TTL`` constant.
+    """
 
     ttl: int = DEFAULT_TTL
     active: str | None = None
     turns_remaining: int = 0
     _instructions: str = field(default="", repr=False)
+
+    @classmethod
+    def from_config(cls, skill_docs_config: object = None) -> "SkillSession":
+        """Build a session whose TTL comes from ``skill_docs.session_ttl``.
+
+        Accepts a ``SkillDocsConfig`` or anything with a ``session_ttl``
+        attribute; ``None`` (or a config without the key) falls back to
+        ``DEFAULT_TTL``.  A non-positive or non-numeric TTL is ignored
+        rather than producing a session that expires immediately.
+        """
+        ttl = DEFAULT_TTL
+        raw = getattr(skill_docs_config, "session_ttl", None)
+        if isinstance(raw, bool):
+            raw = None          # a bool here is a config mistake, not a TTL
+        if isinstance(raw, int) and raw > 0:
+            ttl = raw
+        elif raw is not None:
+            logger.warning(
+                "[skills] Ignoring invalid skill_docs.session_ttl=%r; "
+                "using default %d", raw, DEFAULT_TTL,
+            )
+        return cls(ttl=ttl)
 
     @property
     def is_active(self) -> bool:

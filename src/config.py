@@ -292,6 +292,34 @@ class WeatherConfig:
 
 
 @dataclass
+class TimeAwarenessConfig:
+    """Give the LLM a clock it can read.
+
+    An LLM has no clock of its own — its only sense of "now" is its
+    training cutoff — so the framework supplies it.  See
+    ``src/llm/time_awareness.py``.
+
+    Attributes
+    ----------
+    enabled:
+        Master switch.  When on, every outgoing user message is prefixed
+        with a ``[now: ...]`` header carrying local **and** UTC time.
+    stale_after_s:
+        Silence beyond which the header warns the model that earlier
+        observations may be out of date.
+    timezone:
+        Blank means: use ``memory.json['timezone']``, then the machine's
+        own zone, then UTC.  The machine's zone is authoritative and the
+        LLM never changes it — a message claiming another zone must not
+        shift the header.
+    """
+
+    enabled: bool = True
+    stale_after_s: int = 15 * 60
+    timezone: str = ""
+
+
+@dataclass
 class SkillMemoryConfig:
     """Per-skill companion memory for opted-in ``SKILL.md`` documents.
 
@@ -687,6 +715,8 @@ class AppConfig:
     weather: WeatherConfig = None
     # Progressive-disclosure SKILL.md documents (distinct from web_search)
     skill_docs: SkillDocsConfig = None
+    # Per-turn [now: ...] header so the model has a clock
+    time_awareness: TimeAwarenessConfig = None
     search: SearchConfig = None
     web_server: WebServerConfig = None
     data_retention: DataRetentionConfig = None
@@ -810,6 +840,8 @@ class AppConfig:
         skill_docs_data = data.get("skill_docs", {}) or {}
         # `memory:` nests inside skill_docs (indented under it in YAML).
         memory_data = skill_docs_data.get("memory", {}) or {}
+        # Time awareness — its own top-level key, distinct from skill_docs.
+        time_data = data.get("time_awareness", {}) or {}
         web_server_data = data.get("web_server", {})
         retention_data = data.get("data_retention", {})
         plugins_data = data.get("plugins", {})
@@ -933,7 +965,9 @@ class AppConfig:
             model_routes={
                 "analysis": route("analysis", "intent_detection"),
                 "synthesis": route("synthesis", "summarization", "entity_extraction"),
-                "tools": route("tools"),
+                # No ``tools`` route: the only consumer was
+                # ``ResponseGenerator.generate_with_tools``, which is gone.
+                # Tool-aware synthesis runs on ``synthesis``.
                 "vision": route("vision", "ocr"),
                 "speech": route("speech"),
                 "video": route("video"),
@@ -1017,6 +1051,11 @@ class AppConfig:
                     max_chars=int(memory_data.get("max_chars", 4000)),
                     capture=bool(memory_data.get("capture", True)),
                 ),
+            ),
+            time_awareness=TimeAwarenessConfig(
+                enabled=bool(time_data.get("enabled", True)),
+                stale_after_s=int(time_data.get("stale_after_s", 15 * 60)),
+                timezone=str(time_data.get("timezone", "") or ""),
             ),
             search=SearchConfig(
                 top_k=data.get("search", {}).get("top_k", 10),

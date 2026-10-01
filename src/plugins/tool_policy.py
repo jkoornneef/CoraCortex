@@ -4,14 +4,26 @@ Encapsulates the ``tools`` and ``model_requirements`` blocks from
 ``plugins.json`` and provides methods to filter tool requests and
 produce ``LLMPermissionRequest`` objects.
 
-Cascading filter pipeline (top-down, earlier levels win)::
+There is no separate plugin LLM entry point.  A plugin builds a request
+with :meth:`PluginToolPolicy.to_permission_request` and passes it to
+:func:`src.llm.llm_call.llm_call`; the policy's ``disallowed`` and
+``requested_tools`` travel *on the request*, so ``llm_call`` is the one
+place they are enforced.
+
+Effective tool set, in the order it is narrowed::
 
     1. Plugin code requests tools (e.g. ``["read_file", "write_file"]``)
-    2. Plugin ``tools.disallowed`` removes specific tools          ← THIS MODULE
-    3. Plugin ``tools.enabled`` master kill-switch                 ← THIS MODULE
-    4. Model YAML ``tools.disallowed`` removes more tools          (llm_call)
-    5. Model YAML ``tools.enabled`` kill-switch                    (llm_call)
-    6. Model abilities (``ModelCapabilities.tools``)               (llm_call)
+    2. Plugin ``tools.allowed: []``  -> no tools                   ← THIS MODULE
+    3. Plugin ``tools.enabled: false``-> no tools (kill switch)    ← THIS MODULE
+    4. Plugin ``tools.disallowed``    -> removes named tools       ← THIS MODULE
+    5. Plugin ``tools.allowed``       -> restricts to a subset     ← THIS MODULE
+    6. Route YAML ``tools.disallowed``-> removes more              (llm_call)
+    7. Route YAML ``tools.enabled``   -> model kill switch         (llm_call)
+    8. Resolved capabilities ``.tools``                            (llm_call)
+
+This used to be described as a "6-level cascade" but listed only five
+filters under two different numbering schemes, and counted the plugin's
+own request as a level.  The order above is what the code actually does.
 """
 
 from __future__ import annotations
@@ -47,11 +59,19 @@ class PluginToolPolicy:
         Tool names this plugin forbids.  These are stripped *before*
         the model-level disallowed list is applied.
     tools_allowed:
-        Optional whitelist.  When non-empty, only these tools survive
-        even if the plugin code requests others.  ``None`` or empty
-        list means "all tools" (the default) — this is effectively a
-        placebo because tools are on by default, but we parse it
-        without error for forward-compatibility.
+        Optional allow-list, with the SAME semantics as the model layer
+        (``ModelRoute.tools_allowed``) so one config means one thing:
+
+        * ``None`` (key absent) -> no allow-list; everything the plugin
+          requests survives, minus ``tools_disallowed``.
+        * ``[]`` (present but empty) -> **no tools at all**.
+        * ``["*"]`` -> every tool, minus ``tools_disallowed``.
+
+        These three were previously collapsed: an empty list and a wildcard
+        both became ``None``, so ``allowed: []`` granted everything — the
+        exact opposite of what the user wrote.  ``filter_tools`` also never
+        ran in production, which is how the "placebo" wording survived; it is
+        now wired via ``to_permission_request`` and enforced.
     model_vision:
         Whether this plugin needs vision capability.
     model_tools:
@@ -64,7 +84,8 @@ class PluginToolPolicy:
 
     tools_enabled: bool = True
     tools_disallowed: list[str] = field(default_factory=list)
-    tools_allowed: list[str] | None = None  # None = all tools allowed (default)
+    # None = no allow-list (default); [] = no tools; ["*"] = every tool.
+    tools_allowed: list[str] | None = None
     model_vision: bool = False
     model_tools: bool = True
     model_audio: bool = False
@@ -106,9 +127,13 @@ class PluginToolPolicy:
         return cls(
             tools_enabled=tools_block.get("enabled", True),
             tools_disallowed=list(tools_block.get("disallowed", [])),
+            # Mirror the model layer exactly: absent -> None, present ->
+            # the list verbatim (including [] and ["*"]).  Truthiness here
+            # would silently turn "no tools" into "all tools".
             tools_allowed=(
                 list(tools_block["allowed"])
-                if "allowed" in tools_block and tools_block["allowed"]
+                if "allowed" in tools_block
+                and isinstance(tools_block["allowed"], (list, tuple))
                 else None
             ),
             model_vision=mr_block.get("vision", False),
@@ -147,6 +172,16 @@ class PluginToolPolicy:
             )
             return []
 
+        # ``allowed: []`` means NO tools — checked before the requested list
+        # so an explicitly empty allow-list wins even over a non-empty
+        # request.  (The model layer treats () the same way.)
+        if self.tools_allowed is not None and not self.tools_allowed:
+            logger.debug(
+                "[PluginToolPolicy] tools.allowed=[] — "
+                "no tools permitted for this plugin"
+            )
+            return []
+
         allowed = list(requested_tools)
 
         # Level 2: plugin-level disallowed
@@ -163,8 +198,10 @@ class PluginToolPolicy:
                     self.tools_disallowed,
                 )
 
-        # Placebo: tools.allowed whitelist (non-empty = restrict to subset)
-        if self.tools_allowed:
+        # Plugin-level allow-list.  A wildcard collapses onto "no
+        # allow-list" so "disallowed wins" still applies to it — the same
+        # rule ModelRoute.effective_tools() uses.
+        if self.tools_allowed and "*" not in self.tools_allowed:
             allowed_set = set(self.tools_allowed)
             before = len(allowed)
             allowed = [t for t in allowed if t in allowed_set]
@@ -172,7 +209,7 @@ class PluginToolPolicy:
             if removed:
                 logger.debug(
                     "[PluginToolPolicy] Filtered %d tool(s) via "
-                    "plugin allowed whitelist: %s",
+                    "plugin allowed list: %s",
                     removed,
                     self.tools_allowed,
                 )

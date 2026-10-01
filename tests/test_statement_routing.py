@@ -179,7 +179,6 @@ class TestFallback:
 class TestGradioPersistence:
     def _assistant_with_store(self, tmp_path, answer):
         assistant = object.__new__(PersonalAssistant)
-        assistant.chat_history = []
         store = ConversationStore(tmp_path / "conversations.db")
         assistant.conversation_service = ConversationService(store, answer)
         return assistant, store
@@ -206,12 +205,10 @@ class TestGradioPersistence:
             "role": "user",
             "content": "Hi there, my name is Jim",
         }
-        assert assistant.chat_history == [
-            {
-                "query": "Hi there, my name is Jim",
-                "response": "echo:Hi there, my name is Jim",
-            }
-        ]
+        # The ConversationStore is the single record of the transcript.
+        # There is deliberately no assistant-level in-memory copy: a
+        # `chat_history` list used to be appended to here and never read,
+        # so it could silently disagree with what was persisted.
 
     def test_chat_ignores_blank_queries(self, tmp_path):
         assistant, store = self._assistant_with_store(

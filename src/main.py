@@ -456,6 +456,10 @@ class PersonalAssistant:
             orchestrator_registry=self.registry.orchestrator_registry,
         )
         self.response_generator = ResponseGenerator(self.model_router, self.rag_search)
+        # Time awareness for the synthesis answer path.  This path bypasses
+        # llm_call, so it needs its own config to stamp the [now: ...]
+        # header (now-only; the generator has no conversation session).
+        self.response_generator.time_awareness = config.time_awareness
         self.conversation_store = ConversationStore(config.conversation_db_path)
         self.conversation_service = ConversationService(self.conversation_store, self._answer)
         self.conversation_service.set_resource_lock(self.llm_lock)
@@ -679,7 +683,6 @@ class PersonalAssistant:
         # registered before the first (immediate) catch-up tick.
         self._init_local_sync()
 
-        self.chat_history = []
         self.last_grounded_interaction = None
     
     def chat(self, query: str, history: list) -> str:
@@ -700,9 +703,10 @@ class PersonalAssistant:
             channel_conversation_id="gradio-main",
             content=str(query),
         )
-        response = result["answer"]
-        self.chat_history.append({"query": query, "response": response})
-        return response
+        # History is owned by ConversationService (persisted per
+        # conversation); there is no app-level copy.  A ``self.chat_history``
+        # list used to be appended to here and never read.
+        return result["answer"]
 
     @property
     def email_operations(self) -> EmailOperations:
@@ -1018,6 +1022,9 @@ class PersonalAssistant:
         * ``system_event_tick`` — fires due ``scope='system'`` events every
           ``background_sync.system_event_tick_seconds``; the startup run is the
           downtime catch-up (missed events are simply still unfired).
+        * ``orchestrator_checkins`` — same cadence, gives active orchestrators
+          a chance to run a due ``check_in()``.  No startup run: a check-in
+          costs an LLM call, so firing one on every restart would be noise.
         """
         from src.scheduler.push_router import PushRouter
         from src.scheduler.system_events import SystemEventRunner
@@ -1048,6 +1055,21 @@ class PersonalAssistant:
             self.system_event_runner.tick,
             None,
             run_immediately=True,  # downtime catch-up at startup
+            interval_seconds=tick_seconds,
+        )
+
+        # Orchestrator check-ins ride the same tick rather than getting
+        # their own job: they are already due-date driven internally (the
+        # orchestrator decides whether a check-in is due), so a separate
+        # scheduler entry would only duplicate the cadence.  NOT run at
+        # startup — a check-in asks the LLM a question, and firing one on
+        # every restart would be noise; the first tick after a minute
+        # covers it.
+        self._schedule_google_sync(
+            "orchestrator_checkins",
+            self.run_orchestrator_checkins,
+            None,
+            run_immediately=False,
             interval_seconds=tick_seconds,
         )
 
@@ -1897,6 +1919,14 @@ class PersonalAssistant:
             # flow inert on this path.
             requested_tools=[],
             skill_session=None,
+            # Time awareness: stamp the [now: ...] header but with NO
+            # conversation session, so it carries `now` only and never
+            # fabricates an elapsed value.  The header is still valuable
+            # here — orchestrator extraction frequently depends on
+            # "today"/"this week", which the model would otherwise guess
+            # from its training cutoff.
+            time_state=None,
+            time_awareness=self.config.time_awareness,
         )
         response, _history = llm_call(
             request,
@@ -1914,8 +1944,9 @@ class PersonalAssistant:
     def run_orchestrator_checkins(self) -> str:
         """Check for due orchestrator check-ins and fire them.
 
-        Called by the scheduler (e.g., daily cron job) to process any
-        pending check-ins from active orchestrators.
+        Scheduled on the same cadence as the system-event tick (see
+        ``_init_local_sync``); the orchestrator itself decides whether a
+        check-in is due, so this only supplies the clock.
 
         Returns a summary of what was checked.
         """

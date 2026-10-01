@@ -33,6 +33,34 @@ class TestTTL:
         assert DEFAULT_TTL == 3
         assert SkillSession().ttl == 3
 
+    def test_from_config_honours_session_ttl(self):
+        """``skill_docs.session_ttl`` must actually reach the session.
+
+        The key is parsed in config.py but was read by nobody, so the
+        effective TTL was always DEFAULT_TTL no matter what app.yaml said.
+        """
+
+        class Cfg:
+            session_ttl = 7
+
+        assert SkillSession.from_config(Cfg()).ttl == 7
+
+    def test_from_config_falls_back_when_absent_or_invalid(self):
+        """None config, a missing key, or junk all land on DEFAULT_TTL."""
+        assert SkillSession.from_config(None).ttl == DEFAULT_TTL
+        assert SkillSession.from_config(object()).ttl == DEFAULT_TTL
+        # A bool is a config mistake, not a TTL of 1.
+        assert SkillSession.from_config(type("C", (), {"session_ttl": True})).ttl \
+            == DEFAULT_TTL
+        # Zero/negative would make the session expire immediately.
+        assert SkillSession.from_config(type("C", (), {"session_ttl": 0})).ttl \
+            == DEFAULT_TTL
+        assert SkillSession.from_config(type("C", (), {"session_ttl": -2})).ttl \
+            == DEFAULT_TTL
+        # Non-numeric junk is ignored rather than crashing startup.
+        assert SkillSession.from_config(type("C", (), {"session_ttl": "x"})).ttl \
+            == DEFAULT_TTL
+
     def test_expires_exactly_at_ttl(self):
         s = SkillSession()
         s.activate("calculator", "body")

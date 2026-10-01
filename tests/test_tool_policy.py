@@ -6,8 +6,7 @@ Covers:
 - filter_tools() — Levels 2-3 of the cascading pipeline
 - to_permission_request() — building LLMPermissionRequest from policy
 - PluginRegistry integration — policy loading from plugins.json
-- plugin_llm_call wrapper
-- Edge cases: empty/disabled/unknown tools, placebo allowed list
+- Edge cases: empty/disabled/unknown tools, allow-list semantics
 """
 
 from __future__ import annotations
@@ -75,19 +74,38 @@ class TestFromConfig:
         })
         assert policy.tools_disallowed == ["write_file", "clipboard"]
 
-    def test_tools_allowed_placebo(self):
-        """Allowed list parsed but treated as placebo."""
+    def test_tools_allowed_restricts_to_subset(self):
+        """A named allow-list restricts the requested set."""
         policy = PluginToolPolicy.from_config({
             "tools": {"allowed": ["read_file"]}
         })
         assert policy.tools_allowed == ["read_file"]
 
-    def test_tools_allowed_empty_list_is_none(self):
-        """Empty allowed list treated as None (all allowed)."""
+    def test_tools_allowed_absent_is_none(self):
+        """No ``allowed`` key at all means no allow-list (all permitted)."""
+        policy = PluginToolPolicy.from_config({"tools": {"enabled": True}})
+        assert policy.tools_allowed is None
+
+    def test_tools_allowed_empty_list_is_no_tools(self):
+        """``allowed: []`` means NO tools — not "all tools".
+
+        This was inverted: an empty list collapsed to ``None`` (no
+        allow-list), so a config written to say "this plugin gets no
+        tools" granted every tool.  The model layer already treated
+        ``[]`` as "none", so the two layers disagreed on the same key.
+        """
         policy = PluginToolPolicy.from_config({
             "tools": {"allowed": []}
         })
-        assert policy.tools_allowed is None
+        assert policy.tools_allowed == []
+        assert policy.filter_tools(["read_file", "write_file"]) == []
+
+    def test_tools_allowed_wildcard_is_all_tools(self):
+        """``["*"]`` means every tool, minus the disallowed list."""
+        policy = PluginToolPolicy.from_config({
+            "tools": {"allowed": ["*"], "disallowed": ["write_file"]}
+        })
+        assert policy.filter_tools(["read_file", "write_file"]) == ["read_file"]
 
     def test_model_requirements(self):
         """Model requirements parsed from config."""
@@ -207,8 +225,8 @@ class TestFilterTools:
         result = policy.filter_tools(["read_file"])
         assert result == ["read_file"]
 
-    def test_allowed_whitelist_placebo(self):
-        """tools.allowed restricts to subset (but default is all)."""
+    def test_allowed_whitelist_restricts_subset(self):
+        """tools.allowed restricts to subset (absent = all)."""
         policy = PluginToolPolicy(
             tools_allowed=["read_file", "web_search"],
         )
@@ -383,74 +401,6 @@ class TestRegistryToolPolicy:
         plugin = registry.get_plugin("music_collection")
         assert plugin is not None
         assert plugin.tool_policy.tools_disallowed == ["write_file"]
-
-
-# ---------------------------------------------------------------------------
-# plugin_llm_call wrapper
-# ---------------------------------------------------------------------------
-
-class TestPluginLlmCall:
-    def test_delegates_to_llm_call(self):
-        """plugin_llm_call passes through to llm_call."""
-        from src.llm.llm_call import plugin_llm_call
-
-        mock_request = LLMPermissionRequest(
-            model_category="analysis",
-            tools=True,
-            requested_tools=["read_file"],
-            disallowed=["write_file"],
-        )
-
-        with patch("src.llm.llm_call.llm_call") as mock_llm:
-            mock_llm.return_value = ("response", [])
-            result = plugin_llm_call(
-                mock_request,
-                prompt="test prompt",
-                model_router=MagicMock(),
-                plugin_id="test_plugin",
-            )
-            mock_llm.assert_called_once()
-            assert result == ("response", [])
-
-    def test_logs_disallowed_tools(self):
-        """plugin_llm_call logs when disallowed tools are present."""
-        from src.llm.llm_call import plugin_llm_call
-
-        mock_request = LLMPermissionRequest(
-            model_category="analysis",
-            tools=True,
-            requested_tools=["read_file"],
-            disallowed=["write_file", "clipboard"],
-        )
-
-        with patch("src.llm.llm_call.llm_call") as mock_llm:
-            mock_llm.return_value = ("ok", [])
-            plugin_llm_call(
-                mock_request,
-                prompt="test",
-                model_router=MagicMock(),
-                plugin_id="my_plugin",
-            )
-            # Should not raise
-            assert mock_llm.called
-
-    def test_logs_when_tools_disabled(self):
-        """plugin_llm_call logs when tools are disabled."""
-        from src.llm.llm_call import plugin_llm_call
-
-        mock_request = LLMPermissionRequest(
-            model_category="analysis",
-            tools=False,
-        )
-
-        with patch("src.llm.llm_call.llm_call") as mock_llm:
-            mock_llm.return_value = ("ok", [])
-            plugin_llm_call(
-                mock_request,
-                prompt="test",
-                model_router=MagicMock(),
-            )
-            assert mock_llm.called
 
 
 # ---------------------------------------------------------------------------

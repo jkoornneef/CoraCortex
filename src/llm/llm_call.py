@@ -29,8 +29,10 @@ Usage::
         capability_resolver=resolver,
     )
 
-    # Plugin-level call — policy is applied automatically
-    from src.llm.llm_call import plugin_llm_call
+    # Plugin-level call — build the request from the plugin's policy, then
+    # call llm_call directly.  The policy's `disallowed` / `requested_tools`
+    # are carried ON the request, so llm_call applies them; there is no
+    # separate plugin wrapper.
     from src.plugins.tool_policy import PluginToolPolicy
 
     policy = PluginToolPolicy(tools_enabled=True, tools_disallowed=["write_file"])
@@ -38,10 +40,9 @@ Usage::
         model_category="vision",
         requested_tools=["read_file"],
     )
-    result = plugin_llm_call(
+    result = llm_call(
         request,
         prompt="Describe this image",
-        policy=policy,
         model_router=router,
         capability_resolver=resolver,
     )
@@ -70,9 +71,10 @@ registry (only the named subset — not the full 30-40 toolset), and
 delegates to the existing ``RoutedModel.generate()`` or
 ``RoutedModel.generate_with_tools()``.
 
-Plugin-level calls via :func:`plugin_llm_call` additionally apply the
-plugin's :class:`PluginToolPolicy` (Levels 2-3 of the cascading filter)
-before delegating to :func:`llm_call` (Levels 4-6).
+Plugin-level policy is applied by carrying the plugin's
+:class:`PluginToolPolicy` fields ON the request (see
+``PluginToolPolicy.to_permission_request``) — the request *is* the
+policy, so there is no separate wrapper and no second code path.
 """
 
 from __future__ import annotations
@@ -180,6 +182,10 @@ def _route_skill(
             temperature=0.0,
             text_tool_calls=text_fallback,
             stop_after_tool_call=True,
+            # No _timing on the routing probe: the model only selects a
+            # skill here, it never reads this result, so a timing block
+            # would be pure noise.
+            time_awareness=False,
         )
     except Exception as exc:
         # Routing is best-effort — never fail the call because of it.
@@ -367,6 +373,51 @@ def _check_capabilities(
         )
 
 
+def _stamp_time_header(
+    prompt: str,
+    time_state: Any = None,
+    cfg: Any = None,
+) -> tuple[str, Any]:
+    """Prefix *prompt* with a ``[now: ...]`` header when time awareness is on.
+
+    Returns ``(prompt, time_state)``.  Degrades to the prompt unchanged if
+    anything is unavailable — a missing clock must never break an LLM call.
+
+    ``time_state`` is the per-conversation :class:`TimeState`.  When
+    present, the turn is begun (producing an elapsed value and turn number)
+    and ended, so the next turn can report its gap.  When absent, the header
+    carries ``now`` only and never fabricates a "since last turn" with no
+    anchor.
+    """
+    try:
+        if cfg is not None and not getattr(cfg, "enabled", True):
+            return prompt, time_state
+        from src.llm.time_awareness import stamp_prompt, resolve_local_tz
+
+        tz_name = (getattr(cfg, "timezone", "") or "").strip()
+        if not tz_name:
+            tz_name = resolve_local_tz()
+
+        since: float | None = None
+        turn_no: int | None = None
+        if time_state is not None:
+            turn_no, since = time_state.begin_turn()
+
+        stamped = stamp_prompt(
+            prompt,
+            tz_name=tz_name,
+            since_last_s=since,
+            turn_no=turn_no,
+            stale_after_s=int(getattr(cfg, "stale_after_s", 15 * 60)),
+        )
+        if time_state is not None:
+            time_state.end_turn()
+        return stamped, time_state
+    except Exception as exc:  # noqa: BLE001 — never break a call for a clock
+        logger.warning("[time] header injection skipped (%s)", exc)
+        return prompt, time_state
+
+
 def llm_call(
     request: LLMPermissionRequest,
     *,
@@ -432,6 +483,24 @@ def llm_call(
 
     route_name = request.model_category
     caps: ModelCapabilities | None = None
+
+    # ── Time awareness ───────────────────────────────────────────────
+    # Prefix the user message with a [now: ...] header so the model has a
+    # clock.  Done here — a single choke point before any branch — so every
+    # path (single-phase, two-phase, orchestrator) is stamped identically.
+    # The header goes on the USER message, never the system prompt: a
+    # system prompt that changes each turn goes stale and defeats prompt
+    # caching.  See src/llm/time_awareness.py.
+    prompt, _time_state_used = _stamp_time_header(
+        prompt, request.time_state, request.time_awareness
+    )
+    # Whether time awareness is active, so tool results carry a _timing
+    # block.  Resolved the same way as the header so the two can never
+    # disagree (a disabled header means disabled tool timing).
+    _time_enabled = (
+        request.time_awareness is None
+        or bool(getattr(request.time_awareness, "enabled", True))
+    )
 
     # Check capabilities if resolver is available
     if capability_resolver is not None:
@@ -535,6 +604,7 @@ def llm_call(
                 handlers=exec_handlers,
                 temperature=temperature,
                 text_tool_calls=execution_fb,
+                time_awareness=_time_enabled,
             )
         else:
             response = routed_model.generate(
@@ -547,7 +617,15 @@ def llm_call(
         return response, history_out
 
     # ── Single-phase (default) ───────────────────────────────────────────
-    # Decide whether to use tool-aware generation
+    # Decide whether to use tool-aware generation.
+    # ``execution_fb``, not ``routing_fb``: the two-phase branch above uses
+    # the routing flag for skill *selection* and the execution flag for
+    # running the skill's tools.  A model can route natively yet need the
+    # text envelope to execute (that is exactly what the probe records as
+    # two separate flags), so the single-phase path — where the model is
+    # executing tool calls, not choosing a skill — must use the execution
+    # flag.  Passing routing_fb here silently disabled tool calling for any
+    # model in that combination.
     if resolved_tools and resolved_handlers:
         response, history_out = routed_model.generate_with_tools(
             prompt,
@@ -556,8 +634,9 @@ def llm_call(
             tools=resolved_tools,
             handlers=resolved_handlers,
             temperature=temperature,
-            text_tool_calls=routing_fb,
+            text_tool_calls=execution_fb,
             stop_after_tool_call=stop_after_tool_call,
+            time_awareness=_time_enabled,
         )
     else:
         if preserve_system and system:
@@ -575,115 +654,3 @@ def llm_call(
         history_out = history or []
 
     return response, history_out
-
-
-# ---------------------------------------------------------------------------
-# Plugin-level LLM call (generic wrapper)
-# ---------------------------------------------------------------------------
-
-def plugin_llm_call(
-    request: LLMPermissionRequest,
-    *,
-    prompt: str,
-    system: str | None = None,
-    history: list | None = None,
-    attachments: list | None = None,
-    tools: list | None = None,
-    handlers: dict[str, Callable] | None = None,
-    temperature: float = 0.2,
-    model_router: ModelRouter | None = None,
-    capability_resolver: CapabilityResolver | None = None,
-    plugin_id: str | None = None,
-) -> tuple[str, list]:
-    """Make an LLM call with plugin-level tool and capability policy applied.
-
-    This is the **generic plugin handler** — it wraps :func:`llm_call` and
-    applies the plugin's :class:`PluginToolPolicy` (Levels 2-3 of the
-    cascading filter) before delegating.
-
-    Plugin code should call this function (or build a request via
-    ``policy.to_permission_request``) instead of calling ``llm_call``
-    directly.  This ensures:
-
-    1. Plugin ``tools.disallowed`` filters tools.
-    2. Plugin ``tools.enabled`` kill-switch is respected.
-    3. Plugin ``model_requirements`` feeds into the permission request.
-    4. The generic handler owns the caching and filtering — plugins
-       don't need to implement their own.
-
-    Parameters
-    ----------
-    request:
-        An ``LLMPermissionRequest`` **before** plugin-level filtering.
-        The ``disallowed`` and ``requested_tools`` fields on this
-        request are replaced by the policy's values.
-    prompt:
-        The user prompt to send.
-    system:
-        Optional system prompt.
-    history:
-        Optional conversation history.
-    attachments:
-        Optional list of attachment dicts (images, text).
-    tools:
-        Explicit OpenAI tool schemas — overrides ``requested_tools``.
-    handlers:
-        Explicit handler map — overrides ``requested_tools``.
-    temperature:
-        Sampling temperature (default 0.2).
-    model_router:
-        The application's ModelRouter.
-    capability_resolver:
-        The capability resolver.
-    plugin_id:
-        Optional plugin identifier for logging.
-
-    Returns
-    -------
-    A ``(response_text, messages_history)`` tuple.
-    """
-    # Import here to avoid circular imports at module level
-    from src.plugins.tool_policy import PluginToolPolicy
-
-    # Extract the policy's restrictions into the request.
-    # The request's existing ``disallowed`` and ``requested_tools``
-    # are overridden by the policy — this is the plugin-level filter.
-    policy = PluginToolPolicy(
-        tools_enabled=request.tools if request.tools is not None else True,
-        tools_disallowed=list(request.disallowed) if request.disallowed else [],
-        model_vision=request.vision,
-        model_tools=request.tools if request.tools is not None else True,
-        model_audio=request.audio,
-        model_tts=request.tts,
-    )
-
-    tag = f"[plugin:{plugin_id}] " if plugin_id else "[plugin] "
-
-    if not policy.tools_enabled:
-        logger.info(
-            "%sTools disabled by plugin policy — proceeding without tools",
-            tag,
-        )
-
-    if policy.tools_disallowed:
-        logger.info(
-            "%sPlugin disallowed tools: %s",
-            tag, policy.tools_disallowed,
-        )
-
-    # Delegate to the main llm_call with the policy-adjusted request.
-    # The request already carries the filtered ``requested_tools`` and
-    # ``disallowed`` list, so ``llm_call`` applies Levels 4-6
-    # (model disallowed, model enabled, model abilities) on top.
-    return llm_call(
-        request,
-        prompt=prompt,
-        system=system,
-        history=history,
-        attachments=attachments,
-        tools=tools,
-        handlers=handlers,
-        temperature=temperature,
-        model_router=model_router,
-        capability_resolver=capability_resolver,
-    )

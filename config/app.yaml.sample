@@ -82,6 +82,14 @@ skill_docs:
     max_chars: 4000               # per file; over-cap writes are rejected, not truncated
     capture: true                 # ask the model to review skill memory during staleness sync
 
+# ── Time Awareness ────────────────────────────────────────────────────────
+# Prefix every outgoing user message with a [now: ...] header (local + UTC).
+# See app.yaml for the full rationale.
+time_awareness:
+  enabled: true
+  stale_after_s: 900             # 15 minutes
+  timezone: ""                   # blank = memory.json / system zone / UTC
+
 models:
   # Every model route declares an explicit tool policy below.  Tool names must
   # match a registered tool (see src/llm/agent_tools.py `_TOOL_DEFS`) — an
@@ -99,17 +107,35 @@ models:
   # "disallowed wins" holds for `["*"]` too: it collapses onto the deny-only
   # path, so a wildcard never re-admits a denied tool.
 
+  # ── ANALYSIS ────────────────────────────────────────────────────────────
+  # The FAST-tier route: intent classification, structured extraction, and the
+  # other code-authored "respond with JSON only" tasks (orchestrators, memory
+  # sync, skill-memory review).  It is NOT the answer-synthesis route — see
+  # `synthesis` below for the model that actually gets the agent toolset.
+  #
+  # TOOLS ARE OFF HERE, DELIBERATELY.  Every live caller of this route is a
+  # structured-extraction task that must NEVER be offered the toolset:
+  #   * the intent classifier (src/query/action_classifier.py) calls plain
+  #     llm.generate() and parses JSON — it has no tools and needs none;
+  #   * orchestrator / memory-sync helpers (src/main.py _orchestrator_llm_call)
+  #     pass requested_tools=[] on purpose, so two-phase skill routing is
+  #     provably inert on that path rather than merely unlikely.
+  # Granting tools here would be a wildcard on the component that first sees
+  # raw user input — the one most exposed to prompt injection from ingested
+  # documents.  If a future caller on this route genuinely needs a tool, give
+  # it a named allow-list there, not a wildcard here.
+  #
+  # vision: true is correct and stays — classification/extraction may receive
+  # image input, which is handled by modality, not by the toolset.
   analysis:
     provider: "ollama"
     model: "mistral"
     tier: "fast"
     vision: true
     tools:
-      enabled: true
-      allowed: ["*"]                # ingest + classify — future tools included
-      disallowed: ["write_file", "clipboard"]   # read-only; the file tools are
-                                                # intentionally NOT "file_write"
-                                                # (that name is not a real tool)
+      enabled: false
+      allowed: []
+      disallowed: []
 
   # Answer synthesis.  `allowed` is a strict allow-list: the model is offered
   # ONLY the tools named here (minus anything in `disallowed`).  This is what
@@ -130,23 +156,8 @@ models:
     tools:
       enabled: true
       allowed: ["calculate", "convert_units", "load_skill",
-                "convert_currency", "get_weather"]
+                "convert_currency", "get_weather", "get_current_time"]
       disallowed: []
-
-  # Tool-aware synthesis used when a caller supplies its own tools/handlers
-  # (e.g. an orchestrator).  Those caller-supplied tools intentionally BYPASS
-  # the allow/deny filter below — a plugin declares the tools it requires to
-  # operate, and a user may add extras on top.  So the lists here govern only
-  # the calls that go through the normal filter.  Note the `tools=` override
-  # bypass is by design; do not "fix" it by tightening these lists.
-  tools:
-    provider: "ollama"
-    model: "mistral"
-    tier: "standard"
-    tools:
-      enabled: true
-      allowed: ["*"]
-      disallowed: ["write_file", "delete_file"]
 
   # ── Vision (CHAT) ───────────────────────────────────────────────────────
   # This route is for the CHAT path only: it is selected by
@@ -537,4 +548,4 @@ resource_lock:
 # Both run their first cycle immediately at startup (downtime catch-up).
 background_sync:
   push_interval_minutes: 2        # local_push_sync cadence (todos + calendar)
-  system_event_tick_seconds: 60   # system_event_tick cadence
+  system_event_tick_seconds: 10   # system_event_tick cadence

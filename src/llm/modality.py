@@ -120,10 +120,22 @@ class LLMPermissionRequest:
         ["read_file", "write_file"]).  ``None`` or empty list means
         no tools are needed — tool schemas won't be included in the
         LLM context.
+    disallowed:
+        Caller-level restrictions applied on top of ``requested_tools``.
+        This is where a plugin's ``tools.disallowed`` arrives; see
+        ``PluginToolPolicy.to_permission_request``.
     audio:
         Whether the caller needs audio capability.
     tts:
         Whether the caller needs text-to-speech capability.
+    skill_session:
+        Per-conversation active-skill state.  ``None`` always routes.
+        ``TTL`` comes from ``skill_docs.session_ttl`` in app.yaml.
+    time_state:
+        Per-conversation clock for the ``[now: ...]`` header.  ``None``
+        emits a ``now``-only header with no fabricated elapsed value.
+    time_awareness:
+        ``TimeAwarenessConfig``; ``None`` falls back to enabled defaults.
     """
     model_category: str  # e.g. "analysis", "synthesis", "vision"
     vision: bool = False
@@ -137,6 +149,13 @@ class LLMPermissionRequest:
     # The two-phase skill flow itself is triggered by requesting the
     # ``load_skill`` tool in ``requested_tools`` — no separate flag.
     skill_session: Any = None
+    # Per-conversation time tracking for the [now: ...] header.  Owned by
+    # the conversation layer like ``skill_session`` — never a module-level
+    # singleton, or two concurrent conversations would share a last-turn
+    # time.  ``None`` emits a ``now``-only header (no fabricated elapsed).
+    time_state: Any = None
+    # ``TimeAwarenessConfig``; ``None`` falls back to enabled defaults.
+    time_awareness: Any = None
 
 
 @dataclass(frozen=True)

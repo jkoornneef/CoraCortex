@@ -97,6 +97,22 @@ skill_docs:
     max_chars: 4000               # per file; over-cap writes are rejected, not truncated
     capture: true                 # ask the model to review skill memory during staleness sync
 
+# ── Time Awareness ────────────────────────────────────────────────────────
+# An LLM has no clock: its only sense of "now" is its training cutoff, and it
+# cannot tell that ten minutes passed between two messages. This block makes
+# the framework the clock — every outgoing user message is prefixed with a
+# `[now: ...]` header. See src/llm/time_awareness.py.
+time_awareness:
+  enabled: true
+  # Silence beyond which the header warns the model that earlier observations
+  # may be stale and it should re-check before acting.
+  stale_after_s: 900             # 15 minutes
+  # Blank = use memory.json["timezone"], then the machine's own zone, then UTC.
+  # The MACHINE's zone is authoritative and the LLM never changes it — a
+  # message claiming another local zone (an email saying "I'm three hours
+  # behind") must not shift the header away from the system's own zone.
+  timezone: ""
+
 models:
   # Every model route declares an explicit tool policy below.  Tool names must
   # match a registered tool (see src/llm/agent_tools.py `_TOOL_DEFS`) — an
@@ -114,17 +130,31 @@ models:
   # "disallowed wins" holds for `["*"]` too: it collapses onto the deny-only
   # path, so a wildcard never re-admits a denied tool.
 
+  # The FAST-tier route: intent classification, structured extraction, and the
+  # other code-authored "respond with JSON only" tasks (orchestrators, memory
+  # sync, skill-memory review).  NOT the answer-synthesis route — that is
+  # `synthesis` below, which is the model that gets the agent toolset.
+  #
+  # TOOLS ARE OFF HERE, DELIBERATELY.  Every live caller of this route is a
+  # structured-extraction task that must NEVER be offered the toolset: the
+  # intent classifier calls plain llm.generate() (action_classifier.py), and
+  # the orchestrator/memory helpers pass requested_tools=[] on purpose so
+  # two-phase skill routing is provably inert on that path.  A wildcard here
+  # would put the whole toolset on the component that first sees raw user
+  # input — the one most exposed to prompt injection from ingested docs.
+  # If a future caller here needs a tool, give it a named allow-list there.
+  #
+  # vision: true is correct and stays — classification may receive image input,
+  # which is handled by modality, not by the toolset.
   analysis:
     provider: "ollama"
     model: "mistral"
     tier: "fast"
     vision: true
     tools:
-      enabled: true
-      allowed: ["*"]                # ingest + classify — future tools included
-      disallowed: ["write_file", "clipboard"]   # read-only; the file tools are
-                                                # intentionally NOT "file_write"
-                                                # (that name is not a real tool)
+      enabled: false
+      allowed: []
+      disallowed: []
 
   # Answer synthesis.  `allowed` is a strict allow-list: the model is offered
   # ONLY the tools named here (minus anything in `disallowed`).  This is what
@@ -145,23 +175,8 @@ models:
     tools:
       enabled: true
       allowed: ["calculate", "convert_units", "load_skill",
-                "convert_currency", "get_weather"]
+                "convert_currency", "get_weather", "get_current_time"]
       disallowed: []
-
-  # Tool-aware synthesis used when a caller supplies its own tools/handlers
-  # (e.g. an orchestrator).  Those caller-supplied tools intentionally BYPASS
-  # the allow/deny filter below — a plugin declares the tools it requires to
-  # operate, and a user may add extras on top.  So the lists here govern only
-  # the calls that go through the normal filter.  Note the `tools=` override
-  # bypass is by design; do not "fix" it by tightening these lists.
-  tools:
-    provider: "ollama"
-    model: "mistral"
-    tier: "standard"
-    tools:
-      enabled: true
-      allowed: ["*"]
-      disallowed: ["write_file", "delete_file"]
 
   # ── Vision (CHAT) ───────────────────────────────────────────────────────
   # This route is for the CHAT path only: it is selected by
@@ -606,5 +621,5 @@ resource_lock:
 # Both run their first cycle immediately at startup (downtime catch-up).
 background_sync:
   push_interval_minutes: 2        # local_push_sync cadence (todos + calendar)
-  system_event_tick_seconds: 60   # system_event_tick cadence
+  system_event_tick_seconds: 10   # system_event_tick cadence
 

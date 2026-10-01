@@ -773,6 +773,7 @@ class TestLLMCall:
         assert len(tools_arg) == 1
         assert tools_arg[0]["function"]["name"] == "read_file"
 
+
     def test_requested_tools_empty_skips_tool_generation(self):
         """Empty requested_tools means no tools in LLM context."""
         from src.llm.llm_call import llm_call
@@ -878,3 +879,69 @@ class TestLLMCall:
         # capability checking.
         caps = resolver.get("nonexistent_category_xyz")
         assert caps is None
+
+class TestRoutingFlagRouting:
+    """The probe records TWO text-envelope flags per route and they mean
+    different things.  ``text_routing_fallback`` covers *choosing a skill*
+    (phase 1); ``text_execution_fallback`` covers *running tool calls*
+    (phase 2).  A model can route natively and still need the envelope to
+    execute, which is precisely the combination this pins.
+    """
+
+    def _router_with_flags(self, routing: bool, execution: bool):
+        config = _config(model_routes={
+            "analysis": _route(provider="test", model="quick"),
+            "synthesis": _route(provider="test", model="strong"),
+        })
+        router = ModelRouter(config)
+        resolver = MagicMock()
+        resolver.get_routing_flags.return_value = (routing, execution)
+        resolver.get.return_value = None
+        return router, resolver
+
+    def _fake(self, router):
+        model = MagicMock()
+        model.generate.return_value = "no-tools"
+        model.generate_with_tools.return_value = ("with-tools", [])
+        router.fake_models = {("test", "quick"): model}
+        return model
+
+    def test_single_phase_uses_execution_flag_true(self):
+        """Native routing + envelope execution must still enable tools."""
+        from src.llm.llm_call import llm_call
+
+        router, resolver = self._router_with_flags(routing=False, execution=True)
+        model = self._fake(router)
+
+        req = LLMPermissionRequest(model_category="analysis", tools=True)
+        response, _ = llm_call(
+            req,
+            prompt="hello",
+            tools=[{"type": "function"}],
+            handlers={"my_tool": lambda x: x},
+            model_router=router,
+            capability_resolver=resolver,
+        )
+
+        assert response == "with-tools"
+        assert model.generate_with_tools.call_args.kwargs["text_tool_calls"] is True
+
+    def test_single_phase_uses_execution_flag_false(self):
+        """Native routing + native execution must NOT force the envelope."""
+        from src.llm.llm_call import llm_call
+
+        router, resolver = self._router_with_flags(routing=True, execution=False)
+        model = self._fake(router)
+
+        req = LLMPermissionRequest(model_category="analysis", tools=True)
+        llm_call(
+            req,
+            prompt="hello",
+            tools=[{"type": "function"}],
+            handlers={"my_tool": lambda x: x},
+            model_router=router,
+            capability_resolver=resolver,
+        )
+
+        assert model.generate_with_tools.call_args.kwargs["text_tool_calls"] is False
+
