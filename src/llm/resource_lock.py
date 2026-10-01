@@ -236,13 +236,43 @@ class ResourceLock:
         self._local.is_user = False
 
     def release_user_priority(self) -> None:
-        """Immediately release user priority (e.g. after explicit idle)."""
+        """Immediately release user priority (e.g. after explicit idle).
+
+        Clears the *global* user-active flag so waiting background tasks
+        resume at once instead of after ``idle_timeout``.
+
+        This is NOT the end-of-turn operation, and must not be used as one.
+        The 120 s window exists so the user can read the answer and type a
+        follow-up; clearing the flag when a turn merely finishes would
+        resume background work immediately and delete that grace period —
+        which is the very deferral the lock exists to provide.  Use
+        :meth:`clear_user_priority` at end of turn, and this only for an
+        explicit "I am done for now" signal.
+        """
         self._user_active.clear()
         self._cancel_idle_timer()
         logger.debug(
             "[%s] User priority released",
             self.config.resource_name,
         )
+
+    def note_user_idle(self) -> None:
+        """Handle an explicit "the user is done" signal.
+
+        The one place where releasing user priority early is correct: the
+        user (or the app) has said background work may proceed now, so
+        there is no reason to keep waiting out the idle timeout.
+
+        Clears the global flag *and* un-marks the calling thread, so a
+        pooled thread that served the turn does not stay privileged
+        afterwards.  Safe to call when no user turn is in flight.
+        """
+        logger.info(
+            "[%s] Explicit user-idle signalled — resuming background tasks now",
+            self.config.resource_name,
+        )
+        self.release_user_priority()
+        self.clear_user_priority()
 
     @property
     def is_user_active(self) -> bool:

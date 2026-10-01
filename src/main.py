@@ -39,6 +39,7 @@ from src.stores.goal_store import GoalStore
 from src.stores.memory_store import MemoryStore, split_memory_update
 from src.ingestion.conversion import register_defaults as register_conversions
 from src.llm.resource_lock import ResourceLock, ResourceLockConfig
+from src.llm.idle_signal import is_explicit_idle
 from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
 from src.plugins.orchestrators.vacation.store import TripStore
 from src.plugins.registry import PluginRegistry
@@ -1709,6 +1710,21 @@ class PersonalAssistant:
 
         if is_shutdown_requested():
             return "CoraCortex is shutting down — this request was not processed."
+
+        # 0a. Explicit "I'm done chatting" signal.
+        #     Ends the user-priority window early so background work can
+        #     resume now instead of after idle_timeout.  This MUST be an
+        #     explicit signal: the 120 s window after a turn is what lets
+        #     the user read the answer and type a follow-up, so releasing
+        #     it on ordinary turn completion would delete the protection
+        #     the lock exists to give.  Handled before any LLM work so it
+        #     costs no model call.
+        if is_explicit_idle(query):
+            self.llm_lock.note_user_idle()
+            return (
+                "Got it — resuming background work now. "
+                "Ask me anything whenever you're back."
+            )
 
         # 0. Check for active orchestrator — if one is active and wants
         #    to handle this message, it takes over the pipeline.
