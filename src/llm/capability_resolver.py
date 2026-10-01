@@ -69,6 +69,14 @@ _TAGS_READ_TIMEOUT = 15.0
 _PROBE_MAX_AGE_DAYS = 30
 
 
+# How long to wait before retrying a probe that *failed*.  Much shorter
+# than the success bound, because a failure is normally transient (the
+# provider was not up yet) rather than a settled answer about the model.
+# Long enough that a genuinely broken endpoint — a bad API key, a model
+# that rejects tool calls — is not re-probed on every single startup.
+_FAILED_PROBE_RETRY_HOURS = 6
+
+
 def _query_ollama_tags(base_url: str) -> dict[str, dict[str, Any]] | None:
     """Fetch every installed model's capabilities in **one** call.
 
@@ -341,13 +349,31 @@ class CapabilityResolver:
         route.  Defaults to ``(False, False)`` (native) when unprobed."""
         return self._routing.get(route_name, (False, False))
 
+    def _mark_unknown(self, route_name: str) -> None:
+        """Record that nothing was learned about a route, and say so.
+
+        Nothing observed means every capability is UNKNOWN rather than
+        absent.  The booleans fail closed as before; clearing ``probed`` is
+        what lets a caller tell the two apart (Phase 4.4) and warn instead
+        of silently degrading.  Native routing is the safe default — startup
+        must never abort because a model could not be probed.
+        """
+        self._routing[route_name] = (False, False)
+        cached = self._cache.get(route_name)
+        if cached is not None:
+            self._cache[route_name] = replace(
+                cached,
+                vision=False, tools=False, audio=False, tts=False,
+                probed=frozenset(),
+            )
+
     # -- Internals ---------------------------------------------------------
 
     @staticmethod
     def _probe_is_stale(profile: Any, digest: str) -> bool:
         """True when *profile*'s routing probe can no longer be trusted.
 
-        Two triggers, and deliberately only two:
+        Three triggers:
 
         * **The model bytes changed.**  ``digest`` is the provider's content
           hash; a new value means ``ollama pull`` or a re-tag, so the model
@@ -355,6 +381,14 @@ class CapabilityResolver:
         * **The probe has aged out.**  Older than
           ``_PROBE_MAX_AGE_DAYS``, which is what catches an Ollama upgrade
           that changed capability reporting without touching any digest.
+        * **The last probe failed and enough time has passed.**  A failure
+          is usually transient -- Ollama was not running yet, the model was
+          still loading, the machine was asleep -- and treating it as a
+          settled answer for the full 30 days means one bad startup
+          permanently blinds capability-aware selection for that model.
+          ``probed_at`` is stamped on failure precisely so this retry can be
+          measured, so a short backoff (``_FAILED_PROBE_RETRY_HOURS``) is
+          used rather than the full age bound.
 
         A provider that reports no digest at all is treated as *unchanged*
         by the digest test, leaving the age bound as the only trigger — the
@@ -384,8 +418,10 @@ class CapabilityResolver:
         if probed.tzinfo is None:
             probed = probed.replace(tzinfo=timezone.utc)
 
-        age_days = (datetime.now(timezone.utc) - probed).total_seconds() / 86400.0
-        return age_days > _PROBE_MAX_AGE_DAYS
+        age = datetime.now(timezone.utc) - probed
+        if getattr(profile, "probe_failed", False):
+            return age.total_seconds() > _FAILED_PROBE_RETRY_HOURS * 3600
+        return age.total_seconds() / 86400.0 > _PROBE_MAX_AGE_DAYS
 
     def _resolve_profile(
         self,
@@ -421,26 +457,63 @@ class CapabilityResolver:
         profile = self._profiles.get(f"{route.provider}/{route.model}")
 
         if profile is not None and self._probe_is_stale(profile, digest):
+            if profile.digest != digest:
+                reason = "model changed"
+            elif getattr(profile, "probe_failed", False):
+                reason = f"last probe failed >{_FAILED_PROBE_RETRY_HOURS}h ago"
+            else:
+                reason = f"probe older than {_PROBE_MAX_AGE_DAYS}d"
             logger.info(
                 "[model_profiles] Re-probing %s: %s",
-                profile.key,
-                "model changed" if profile.digest != digest
-                else f"probe older than {_PROBE_MAX_AGE_DAYS}d",
+                profile.key, reason,
             )
             profile = None
 
         if profile is None:
             provider_cfg = self._providers.get(route.provider)
-            base_url = (provider_cfg.base_url if provider_cfg else "") or ""
-            api_key = provider_cfg.resolve_api_key() if provider_cfg else ""
+            if provider_cfg is None:
+                # An unknown provider is a configuration error, not a probe
+                # failure, and the two must not be conflated.  Probing it
+                # anyway is actively harmful: ``detect_profile`` builds an
+                # OpenAI client from whatever base_url it is handed, so a
+                # provider with no base_url configured gets probed against
+                # api.openai.com with the placeholder key "ollama" — a 401
+                # that reads like a credentials problem and hides the real
+                # cause entirely.
+                logger.error(
+                    "[model_profiles] Route '%s' names provider '%s', which "
+                    "is not in `providers:` — refusing to probe it. Add the "
+                    "provider to config, or point the route at one that "
+                    "exists.",
+                    route_name, route.provider,
+                )
+                self._mark_unknown(route_name)
+                return
+            base_url = provider_cfg.base_url or ""
+            api_key = provider_cfg.resolve_api_key() or ""
+            if not base_url and not api_key:
+                # Same hazard as above: no endpoint and no key means the
+                # client would silently default to OpenAI.  Say so instead.
+                logger.error(
+                    "[model_profiles] Provider '%s' (route '%s') has neither "
+                    "a base_url nor a resolvable API key — refusing to probe, "
+                    "because an empty config would otherwise be probed "
+                    "against OpenAI with a placeholder key.",
+                    route.provider, route_name,
+                )
+                self._mark_unknown(route_name)
+                return
             profile = detect_profile(
                 route.provider, route.model, base_url, api_key
             )
             if profile is None:
-                # Probe failed.  Record the failure so it is retried on the
-                # normal schedule (digest change or 30 days) rather than on
-                # every startup — a model with a bad API key, or one that
-                # rejects tool calls, would otherwise be re-probed forever.
+                # Probe failed.  Record the failure so it is retried on a
+                # short backoff (``_FAILED_PROBE_RETRY_HOURS``) rather than
+                # being believed for the full 30-day success bound — most
+                # failures are the provider not being up yet, and treating
+                # that as a settled answer would leave the model
+                # capability-blind for a month.  A genuinely broken
+                # endpoint is still not re-probed on every startup.
                 # Native routing is the safe default.  Startup must never
                 # abort because a model could not be probed.
                 self._profiles.set(ModelProfile(
@@ -452,28 +525,13 @@ class CapabilityResolver:
                     digest=digest,
                     probe_failed=True,
                 ))
-                self._routing[route_name] = (False, False)
-                # Nothing was actually observed, so every capability is
-                # UNKNOWN rather than absent. The booleans fail closed as
-                # before; clearing ``probed`` is what lets a caller see the
-                # difference and warn instead of silently degrading.
-                cached = self._cache.get(route_name)
-                if cached is not None:
-                    self._cache[route_name] = replace(
-                        cached,
-                        vision=False,
-                        tools=False,
-                        audio=False,
-                        tts=False,
-                        probed=frozenset(),
-                    )
-                    logger.warning(
-                        "[model_profiles] Probe failed for %s/%s — "
-                        "capabilities are UNKNOWN, not absent. Falling back "
-                        "to the safe default (no vision/tools) until a "
-                        "later probe succeeds.",
-                        route.provider, route.model,
-                    )
+                logger.warning(
+                    "[model_profiles] Probe failed for %s/%s — capabilities "
+                    "are UNKNOWN, not absent. Falling back to the safe "
+                    "default (no vision/tools) until a later probe succeeds.",
+                    route.provider, route.model,
+                )
+                self._mark_unknown(route_name)
                 return
             # Carry the digest across so the next boot can compare against
             # it.  Guarded because a test may stub detect_profile with a

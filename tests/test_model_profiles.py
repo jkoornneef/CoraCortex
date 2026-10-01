@@ -24,6 +24,7 @@ from src.llm.model_profiles import (
 )
 
 ALL_FALSE = {"vision": False, "tools": False, "audio": False, "tts": False}
+ALL_VISION = {"vision": True, "tools": False, "audio": False, "tts": False}
 
 
 def _route(model: str = "mistral", provider: str = "ollama") -> ModelRoute:
@@ -558,3 +559,122 @@ class TestProbeFailureIsCached:
             "ollama/m": {"probed_at": "2026-01-01T00:00:00+00:00"},
         }}), encoding="utf-8")
         assert ModelProfileStore(path).get("ollama/m").probe_failed is False
+
+
+class TestFailedProbeBackoff:
+    """A failed probe is usually transient, so it retries sooner than a
+    successful one expires.
+
+    Phase 0.6 in practice: three profiles in ``data/model_profiles.json``
+    carried ``probe_failed: true`` and matched their current digests, so
+    the digest and 30-day gates both said "trusted" and the failure was
+    frozen in place.  The cause was that Ollama had not finished starting
+    when the probe ran.
+    """
+
+    def test_failure_younger_than_the_backoff_is_still_trusted(self):
+        recent = replace(_profile_aged(0.01, digest="abc"), probe_failed=True)
+        assert CapabilityResolver._probe_is_stale(recent, "abc") is False
+
+    def test_failure_older_than_the_backoff_is_stale(self):
+        hours = cr._FAILED_PROBE_RETRY_HOURS / 24.0
+        old = replace(_profile_aged(hours + 0.01, digest="abc"),
+                      probe_failed=True)
+        assert CapabilityResolver._probe_is_stale(old, "abc") is True
+
+    def test_backoff_is_much_shorter_than_the_success_bound(self):
+        """Otherwise this is not a fix, just a re-spelling of the old gate."""
+        assert cr._FAILED_PROBE_RETRY_HOURS < cr._PROBE_MAX_AGE_DAYS * 24
+
+    def test_a_fresh_failure_is_reprobed(self, tmp_path):
+        path = tmp_path / "model_profiles.json"
+        store = ModelProfileStore(path)
+        store.set(replace(
+            _profile_aged(cr._FAILED_PROBE_RETRY_HOURS / 24.0 + 0.01,
+                          digest="abc"),
+            probe_failed=True,
+        ))
+        store.save()
+
+        resolver = CapabilityResolver(
+            {"ollama": MagicMock(base_url="http://localhost:11434/v1")},
+            profile_store=ModelProfileStore(path),
+        )
+        with patch.object(resolver, "_fetch_reported", return_value=ALL_FALSE), \
+             patch.object(resolver, "_fetch_digest", return_value="abc"), \
+             patch(
+                 "src.llm.capability_resolver.detect_profile",
+                 return_value=ModelProfile("ollama", "m"),
+             ) as detect:
+            resolver.resolve_all({"analysis": _route("m")})
+        detect.assert_called_once()
+
+
+class TestUnresolvableProviderIsRefused:
+    """Probing a provider we cannot actually reach is worse than not
+    probing it.
+
+    ``_make_probe_client`` does ``base_url or None`` and
+    ``api_key or "ollama"``, so a provider with an empty ``base_url`` is
+    probed against api.openai.com with the literal key ``"ollama"``.  The
+    resulting ``401 Incorrect API key provided: ollama`` reads like a
+    credentials problem and points nowhere near the actual cause — a
+    ``google`` route in the shipped config, which has no base_url because
+    there is no Google adapter in the codebase at all.
+    """
+
+    def test_unknown_provider_is_never_probed(self, caplog):
+        resolver = CapabilityResolver(
+            {"ollama": MagicMock(base_url="http://localhost:11434/v1")},
+            profile_store=None,
+        )
+        with patch.object(resolver, "_fetch_reported", return_value=ALL_FALSE), \
+             patch.object(resolver, "_fetch_digest", return_value=""), \
+             patch(
+                 "src.llm.capability_resolver.detect_profile",
+                 return_value=ModelProfile("ghost", "m"),
+             ) as detect, \
+             caplog.at_level("ERROR"):
+            resolver.resolve_all({
+                "video": _route("video-api", provider="ghost"),
+            })
+
+        detect.assert_not_called()
+        assert "not in `providers:`" in caplog.text
+
+    def test_provider_with_no_endpoint_and_no_key_is_refused(self, caplog):
+        provider = MagicMock(base_url="", resolve_api_key=lambda: "")
+        resolver = CapabilityResolver(
+            {"google": provider},
+            profile_store=None,
+        )
+        with patch.object(resolver, "_fetch_reported", return_value=ALL_FALSE), \
+             patch.object(resolver, "_fetch_digest", return_value=""), \
+             patch(
+                 "src.llm.capability_resolver.detect_profile",
+                 return_value=ModelProfile("google", "video-api"),
+             ) as detect, \
+             caplog.at_level("ERROR"):
+            resolver.resolve_all({
+                "video": _route("video-api", provider="google"),
+            })
+
+        detect.assert_not_called()
+        assert "neither a base_url nor a resolvable API key" in caplog.text
+
+    def test_refusal_still_marks_capabilities_unknown(self):
+        """Refusing must not leave a stale confident answer in place."""
+        resolver = CapabilityResolver(
+            {"google": MagicMock(base_url="", resolve_api_key=lambda: "")},
+            profile_store=None,
+        )
+        with patch.object(resolver, "_fetch_reported", return_value=ALL_VISION), \
+             patch.object(resolver, "_fetch_digest", return_value=""):
+            resolver.resolve_all({
+                "vision": _route("video-api", provider="google"),
+            })
+
+        caps = resolver.get("vision")
+        assert caps is not None
+        assert caps.supports("vision") is None, "must read as unknown, not False"
+        assert resolver.get_routing_flags("vision") == (False, False)
