@@ -60,11 +60,20 @@ class ResponseGenerator:
                  execution_plan: ExecutionPlan | None = None,
                  web_results: Optional[List] = None,
                  suggest_web_search: bool = False,
-                 memory_context: str | None = None) -> str:
+                 memory_context: str | None = None,
+                 conversation: Any = None) -> str:
         """
         Route query based on search_type.
         Use STANDARD or SIMPLE model to reason over results.
+
+        ``conversation`` is the caller's :class:`~src.conversation.state.Conversation`
+        — carried so the tool-aware path can reuse its ``SkillSession`` (a
+        follow-up turn then skips skill routing) and its ``TimeState`` (so
+        ``[now: ...]`` can report a real elapsed gap).  ``None`` preserves
+        the old behaviour: a now-only header and a fresh skill route every
+        turn.
         """
+        self._conversation = conversation
         
         if search_type == "web_search":
             return self._handle_web_search(query, web_results, history, execution_plan, memory_context)
@@ -398,22 +407,30 @@ class ResponseGenerator:
         from src.llm.agent_tools import get_skill_library
         from src.llm.llm_call import resolve_skill_for_prompt
 
+        # Per-conversation state, when the caller supplied it.  Without it a
+        # skill re-routes every turn and the time header carries no elapsed
+        # value; with it, a follow-up reuses the active skill until its TTL
+        # expires.
+        conversation = getattr(self, "_conversation", None)
+        skill_session = getattr(conversation, "skill_session", None)
+        time_state = getattr(conversation, "time_state", None)
+
         skill_name, skill_prompt = resolve_skill_for_prompt(
             llm, prompt,
             library=get_skill_library(),
             schemas=schemas,
             handlers=handlers,
             text_fallback=execution_fallback,
+            session=skill_session,
             route_name="synthesis",
         )
 
         # ── Time awareness ────────────────────────────────────────────
-        # This path bypasses llm_call, so it needs its own header.  There
-        # is no conversation session here (the generator is called
-        # per-answer), so the header carries `now` only and never fabricates
-        # a "since last turn" with no anchor.
+        # This path bypasses llm_call, so it needs its own header.  With a
+        # conversation we can report a real "since last turn"; without one
+        # the header carries `now` only and never fabricates a gap.
         prompt, _ = _stamp_time_header(
-            prompt, None, getattr(self, "time_awareness", None)
+            prompt, time_state, getattr(self, "time_awareness", None)
         )
         _time_enabled = (
             getattr(self, "time_awareness", None) is None

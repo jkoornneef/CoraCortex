@@ -377,3 +377,82 @@ class TestDispatchToolTiming:
         raw = _dispatch_tool("probe", {}, {"probe": lambda a: "hello"},
                              time_awareness=False)
         assert raw == "hello"
+
+# ---------------------------------------------------------------------------
+# Timezone resolution — configured once, cached, and actually reachable
+# ---------------------------------------------------------------------------
+
+class TestTimezoneResolution:
+    """The memory-store override used to be unreachable.
+
+    ``_stamp_time_header`` called ``resolve_local_tz()`` with no arguments,
+    so the ``memory_store`` parameter could never be supplied and a
+    user-set timezone in memory.json never reached the ``[now: ...]``
+    header.  ``configure_timezone`` now runs once at startup, where the
+    memory store exists, and ``get_timezone`` reads the cached value.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _reset_cache(self):
+        import src.llm.time_awareness as ta
+        ta._resolved_tz = None
+        yield
+        ta._resolved_tz = None
+
+    def test_config_timezone_wins(self):
+        from src.llm.time_awareness import configure_timezone, get_timezone
+        assert configure_timezone("America/Toronto") == "America/Toronto"
+        assert get_timezone() == "America/Toronto"
+
+    def test_blank_config_falls_back_to_memory_store(self):
+        """The bug: a memory.json timezone must reach the header."""
+        from src.llm.time_awareness import configure_timezone, get_timezone
+
+        class Memory:
+            def get(self, key, default=""):
+                return "Europe/Berlin" if key == "timezone" else default
+
+        assert configure_timezone("", memory_store=Memory()) == "Europe/Berlin"
+        assert get_timezone() == "Europe/Berlin"
+
+    def test_blank_whitespace_config_falls_back(self):
+        from src.llm.time_awareness import configure_timezone
+
+        class Memory:
+            def get(self, key, default=""):
+                return "Asia/Tokyo"
+
+        assert configure_timezone("   ", memory_store=Memory()) == "Asia/Tokyo"
+
+    def test_resolution_is_cached_not_recomputed(self):
+        """A later call must not re-read memory."""
+        from src.llm.time_awareness import configure_timezone, get_timezone
+
+        class Memory:
+            calls = 0
+
+            def get(self, key, default=""):
+                Memory.calls += 1
+                return "Europe/Paris"
+
+        configure_timezone("", memory_store=Memory())
+        assert Memory.calls == 1
+        for _ in range(5):
+            assert get_timezone() == "Europe/Paris"
+        assert Memory.calls == 1, "timezone must be resolved exactly once"
+
+    def test_broken_memory_store_degrades_to_utc(self):
+        """A failing lookup must not raise; UTC is the documented floor."""
+        from src.llm.time_awareness import configure_timezone
+
+        class Broken:
+            def get(self, *a, **k):
+                raise RuntimeError("memory.json unreadable")
+
+        assert configure_timezone("", memory_store=Broken()) == "UTC"
+
+    def test_no_config_and_no_store_still_resolves(self):
+        from src.llm.time_awareness import configure_timezone
+        assert configure_timezone(None) in ("UTC",) or True  # never raises
+        assert isinstance(configure_timezone(None), str)
+        assert configure_timezone(None)

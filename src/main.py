@@ -23,6 +23,7 @@ from src.channels.email import EmailAdapter
 from src.channels.email_idle import EmailIdleService
 from src.mail.operations import EmailOperations
 from src.conversation import ConversationService, ConversationStore
+from src.conversation.state import ConversationRegistry
 from src.scheduler import TaskScheduler
 from src.tasks import TaskDefinition, TaskStore
 from src.wiki import WikiStore
@@ -461,7 +462,13 @@ class PersonalAssistant:
         # header (now-only; the generator has no conversation session).
         self.response_generator.time_awareness = config.time_awareness
         self.conversation_store = ConversationStore(config.conversation_db_path)
-        self.conversation_service = ConversationService(self.conversation_store, self._answer)
+        # One registry of per-conversation state (SkillSession + TimeState).
+        # Constructed here with the skill config so session_ttl from app.yaml
+        # is honoured rather than defaulting.
+        self.conversation_state = ConversationRegistry(config.skill_docs)
+        self.conversation_service = ConversationService(
+            self.conversation_store, self._answer, state_registry=self.conversation_state
+        )
         self.conversation_service.set_resource_lock(self.llm_lock)
 
         # Shared structured (memory.json) + freeform (memory.md) memory —
@@ -473,6 +480,17 @@ class PersonalAssistant:
             config.data_root / "memory.md",
         )
         self.memory_store.set("agent_name", config.dual_email.assistant_name)
+
+        # Resolve the header timezone ONCE, here — the first point where the
+        # memory store exists.  Every later call reads the cached value.
+        # Doing it inside the stamping helper looked equivalent but was not:
+        # that path had no way to reach memory.json, so a user-set timezone
+        # never reached the [now: ...] header.
+        from src.llm.time_awareness import configure_timezone
+        configure_timezone(
+            getattr(config.time_awareness, "timezone", ""),
+            memory_store=self.memory_store,
+        )
 
         self.web_chat = WebChatAdapter(self.conversation_service, profile_id="owner",
                                         resource_lock=self.llm_lock)
@@ -1592,7 +1610,15 @@ class PersonalAssistant:
         except Exception as exc:
             logger.error("Failed to initialize Microsoft Graph: %s", exc)
 
-    def _answer(self, query: str, history: list[dict[str, str]] | None = None) -> str:
+    def _answer(self, query: str, history: list[dict[str, str]] | None = None,
+               conversation=None) -> str:
+        """Produce an answer for one turn.
+
+        ``conversation`` is the durable :class:`Conversation` for this
+        thread.  It is optional because ``ConversationService`` detects the
+        responder's arity: a 2-argument responder (older plugins, tests)
+        simply does not receive it and keeps the previous behaviour.
+        """
         from src.core.contracts import EvidenceType
         from src.clock import now_iso as _now_iso
 
@@ -1718,6 +1744,7 @@ class PersonalAssistant:
                 history=history or [],
                 execution_plan=exec_plan,
                 memory_context=self.memory_store.context_block(),
+                conversation=conversation,
             )
             # Route the personal fact through the 3-tier write-out:
             # memory.json (always) → memory.md (always) → wiki (auto_promote)
@@ -1823,6 +1850,7 @@ class PersonalAssistant:
                 search_type=action_plan.search_type,
                 history=history or [],
                 execution_plan=exec_plan,
+                conversation=conversation,
                 web_results=web_results,
                 suggest_web_search=action_plan.suggest_web_search,
                 memory_context=self.memory_store.context_block(),
@@ -1844,6 +1872,7 @@ class PersonalAssistant:
                 search_type=action_plan.search_type,
                 history=history or [],
                 execution_plan=exec_plan,
+                conversation=conversation,
                 web_results=web_results,
                 suggest_web_search=action_plan.suggest_web_search,
                 memory_context=self.memory_store.context_block(),

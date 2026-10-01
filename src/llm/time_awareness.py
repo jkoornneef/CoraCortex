@@ -163,6 +163,46 @@ _WIN_TZ_TO_IANA = {
 }
 
 
+_resolved_tz: str | None = None
+
+
+def configure_timezone(tz_name: str | None, *, memory_store: Any = None) -> str:
+    """Resolve and cache the zone used for every ``[now: ...]`` header.
+
+    Call ONCE at startup with the app config.  Doing it here rather than
+    per call matters because ``resolve_local_tz(memory_store=...)`` was
+    never actually reachable: ``llm_call`` called it with no arguments, so
+    a user-set timezone in ``memory.json`` never reached the header.
+
+    Precedence:
+
+    1. ``time_awareness.timezone`` in app.yaml (explicit, wins).
+    2. ``memory.json["timezone"]`` (UI/code-set override).
+    3. The machine's own zone (Windows names mapped to IANA).
+    4. ``"UTC"``.
+
+    The machine's zone remains authoritative in the sense that the LLM
+    can never *change* it from message content — an email saying "I'm
+    three hours behind" must not shift the header.  Steps 1-2 are
+    operator/user configuration, not model output.
+    """
+    global _resolved_tz
+    name = (tz_name or "").strip()
+    if not name:
+        name = resolve_local_tz(memory_store=memory_store)
+    _resolved_tz = name or "UTC"
+    logger.info("[time] Header timezone resolved to %s", _resolved_tz)
+    return _resolved_tz
+
+
+def get_timezone() -> str:
+    """The cached zone, resolving lazily if ``configure_timezone`` was skipped."""
+    global _resolved_tz
+    if _resolved_tz is None:
+        _resolved_tz = resolve_local_tz()
+    return _resolved_tz
+
+
 def _tzinfo_for(tz_name: str):
     """Resolve an IANA name to a tzinfo, falling back to UTC.
 

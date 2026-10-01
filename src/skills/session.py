@@ -110,7 +110,7 @@ class SkillSession:
             self.clear()
 
     def clear(self) -> None:
-        """Drop the active skill."""
+        """Drop the active skill and its body."""
         self.active = None
         self.turns_remaining = 0
         self._instructions = ""

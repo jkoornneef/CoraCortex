@@ -392,11 +392,14 @@ def _stamp_time_header(
     try:
         if cfg is not None and not getattr(cfg, "enabled", True):
             return prompt, time_state
-        from src.llm.time_awareness import stamp_prompt, resolve_local_tz
+        from src.llm.time_awareness import stamp_prompt, get_timezone
 
-        tz_name = (getattr(cfg, "timezone", "") or "").strip()
-        if not tz_name:
-            tz_name = resolve_local_tz()
+        # The zone is resolved ONCE at startup (time_awareness.configure_timezone)
+        # from config, then memory.json, then the machine.  Re-deriving it here
+        # used to call resolve_local_tz() with no arguments, so the
+        # memory_store override was unreachable and a user-set timezone never
+        # reached the header.
+        tz_name = get_timezone()
 
         since: float | None = None
         turn_no: int | None = None
