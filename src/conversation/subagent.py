@@ -239,6 +239,7 @@ class SubagentRunner:
         stop_after_tool_call: bool = False,
         memory: MemoryWriter | None = None,
         label: str = "",
+        usage_scope: str = "",
     ) -> SubagentResult:
         """Run one subagent call and return its result.
 
@@ -256,6 +257,12 @@ class SubagentRunner:
         than raising: a caller that has not established a conversation yet
         should still get an answer, and silently inventing a shared clock
         would be worse than admitting there is nothing to share.
+
+        ``usage_scope`` attributes this subagent's token spend to a
+        workflow instance.  A five-step orchestrator makes many such calls,
+        and the question worth answering is what *that workflow* cost — so
+        the caller passes one scope across its steps and reads the total
+        back from the usage store (see :mod:`src.llm.usage`).
         """
         skill_session, time_state, shares_clock = self._state_for(
             relation, conversation,
@@ -281,6 +288,8 @@ class SubagentRunner:
             skill_session=skill_session,
             time_state=time_state,
             time_awareness=self._time_awareness,
+            usage_scope=usage_scope,
+            usage_label=label or f"subagent:{relation.value}",
         )
 
         logger.info(

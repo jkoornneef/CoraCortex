@@ -22,7 +22,8 @@ class RoutedModel:
     provider_configs: tuple = ()  # serialized dict of provider configs
     resource_lock: object = None  # injected ResourceLock instance
 
-    def generate(self, prompt: str, system: str | None = None) -> str:
+    def generate(self, prompt: str, system: str | None = None,
+                 *, usage_scope: str = "", usage_label: str = "") -> str:
         from src.llm.llmrequest import ChatAgent
 
         configs = self.provider_configs[0] if self.provider_configs else None
@@ -38,7 +39,9 @@ class RoutedModel:
                     model=self.model,
                     provider_configs=configs,
                 )
-                response, _ = agent.run(prompt, system=system)
+                response, _ = agent.run(prompt, system=system,
+                                        usage_scope=usage_scope,
+                                        usage_label=usage_label)
                 return response
             finally:
                 lock.release(task_id=f"model:{self.provider}/{self.model}")
@@ -48,7 +51,9 @@ class RoutedModel:
                 model=self.model,
                 provider_configs=configs,
             )
-            response, _ = agent.run(prompt, system=system)
+            response, _ = agent.run(prompt, system=system,
+                                    usage_scope=usage_scope,
+                                    usage_label=usage_label)
             return response
 
     def generate_with_tools(
@@ -63,6 +68,8 @@ class RoutedModel:
         text_tool_calls: bool = False,
         stop_after_tool_call: bool = False,
         time_awareness: bool = True,
+        usage_scope: str = "",
+        usage_label: str = "",
     ) -> tuple[str, list]:
         """Tool-aware generation that delegates to ChatAgent.run().
 
@@ -74,6 +81,9 @@ class RoutedModel:
         from plain text (for models without native tool calling), and
         ``stop_after_tool_call`` returns immediately after the first tool
         call — both default to off, so existing callers are unaffected.
+
+        ``usage_scope`` / ``usage_label`` attribute this turn's token
+        spend to a workflow instance (see :mod:`src.llm.usage`).
 
         Returns
         -------
@@ -103,6 +113,8 @@ class RoutedModel:
                     text_tool_calls=text_tool_calls,
                     stop_after_tool_call=stop_after_tool_call,
                     time_awareness=time_awareness,
+                    usage_scope=usage_scope,
+                    usage_label=usage_label,
                 )
             finally:
                 lock.release(task_id=f"model:{self.provider}/{self.model}")
@@ -122,6 +134,8 @@ class RoutedModel:
                 text_tool_calls=text_tool_calls,
                 stop_after_tool_call=stop_after_tool_call,
                 time_awareness=time_awareness,
+                usage_scope=usage_scope,
+                usage_label=usage_label,
             )
 
 class ModelRouter:
@@ -409,8 +423,24 @@ class _FactoryRoutedModel(RoutedModel):
         super().__init__(route.provider, route.model)
         object.__setattr__(self, "_factory", factory)
 
-    def generate(self, prompt: str) -> str:
-        return self._factory(self.provider, self.model).generate(prompt)
+    def generate(self, prompt: str, system: str | None = None, *,
+                 usage_scope: str = "", usage_label: str = "") -> str:
+        from src.llm.usage import usage_kwargs_for
+
+        delegate = self._factory(self.provider, self.model)
+        # ``system`` is forwarded only when the delegate accepts it.  This
+        # override previously called ``delegate.generate(prompt)`` with no
+        # system at all, and delegating models in the wild (the action
+        # classifier's fake among them) declare ``generate(self, prompt)``.
+        # Passing it unconditionally turned a working delegate into a
+        # TypeError on an unrelated code path.
+        extra = usage_kwargs_for(
+            delegate.generate,
+            system=system,
+            usage_scope=usage_scope,
+            usage_label=usage_label,
+        )
+        return delegate.generate(prompt, **extra)
 
     def generate_with_tools(
         self,
@@ -424,9 +454,17 @@ class _FactoryRoutedModel(RoutedModel):
         text_tool_calls: bool = False,
         stop_after_tool_call: bool = False,
         time_awareness: bool = True,
+        usage_scope: str = "",
+        usage_label: str = "",
     ) -> tuple[str, list]:
-        # Delegate to the factory model which should support tools
-        return self._factory(self.provider, self.model).generate_with_tools(
+        # Delegate to the factory model which should support tools. The
+        # usage kwargs are filtered against the delegate's signature: a
+        # factory can hand back any object, including one with a narrower
+        # signature, and a TypeError here would surface as a failed turn.
+        from src.llm.usage import usage_kwargs_for
+
+        delegate = self._factory(self.provider, self.model)
+        return delegate.generate_with_tools(
             prompt,
             system=system,
             history=history,
@@ -436,5 +474,10 @@ class _FactoryRoutedModel(RoutedModel):
             text_tool_calls=text_tool_calls,
             stop_after_tool_call=stop_after_tool_call,
             time_awareness=time_awareness,
+            **usage_kwargs_for(
+                delegate.generate_with_tools,
+                usage_scope=usage_scope,
+                usage_label=usage_label,
+            ),
         )
     

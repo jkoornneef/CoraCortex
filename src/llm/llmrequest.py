@@ -14,6 +14,8 @@ from typing import Any, Callable
 from openai import OpenAI
 from openai.types.chat import ChatCompletionMessageParam
 
+from src.llm.usage import TokenUsage, get_usage_store, usage_from_response
+
 logger = logging.getLogger(__name__)
 
 # Default timeout for LLM API calls (seconds)
@@ -211,8 +213,17 @@ class ChatAgent:
             max_retries=0,  # we handle retries ourselves for finer control
         )
         self.model = model or conf.default_model
+        #: Recorded so usage can be attributed to a provider.  Previously
+        #: only the local ``provider`` argument was consulted, so a
+        #: ChatAgent could not say which provider it was talking to — and
+        #: an unpriced provider reports cost as *unknown* rather than $0.
+        self.provider = provider
         self.max_iterations = int(os.getenv("MAX_TOOL_ITERATIONS", "10"))
         self.max_retries = max_retries
+        #: Tokens accumulated by the in-flight ``run()``.  ``calls == 0``
+        #: means no provider request has succeeded in this turn.  Reset at
+        #: the top of every turn; read by ``run``'s ``finally``.
+        self._turn_usage = TokenUsage(reported=True, calls=0)
 
     def _build_payload(self, prompt: str, system: str | None, history: list, attachments: list) -> list:
         messages = [{"role": "system", "content": system}] if system else []
@@ -227,8 +238,8 @@ class ChatAgent:
         return messages
 
     def run(
-        self, 
-        prompt: str, 
+        self,
+        prompt: str,
         system: str | None = None,
         history: list | None = None,
         attachments: list | None = None,
@@ -238,10 +249,93 @@ class ChatAgent:
         text_tool_calls: bool = False,
         stop_after_tool_call: bool = False,
         time_awareness: bool = True,
+        usage_scope: str = "",
+        usage_label: str = "",
     ) -> tuple[str, list]:
-        
+        """Run one logical turn, recording its token usage.
+
+        Returns ``(text, messages)`` exactly as before — the return
+        contract is deliberately unchanged, because this method has six
+        call sites and most discard anything extra.
+
+        ``usage_scope`` names the *workflow instance* the spend belongs
+        to, so a twenty-call orchestrator can be asked what it cost
+        rather than only what the app has cost in total.  ``usage_label``
+        is free-form and identifies the step.
+
+        Accounting is a side channel (:mod:`src.llm.usage`) rather than a
+        third return value so that it also captures the LLM wirings that
+        never pass through ``llm_call`` — image enrichment, skill
+        extraction, the analysis classifier.
+
+        Usage is recorded even when the turn raises, as long as the
+        provider answered at least once: a call that consumed tokens
+        spent them whether or not the turn ultimately succeeded.  A turn
+        that never reached the provider records nothing.
+        """
+        try:
+            return self._run_impl(
+                prompt,
+                system=system,
+                history=history,
+                attachments=attachments,
+                tools=tools,
+                handlers=handlers,
+                temperature=temperature,
+                text_tool_calls=text_tool_calls,
+                stop_after_tool_call=stop_after_tool_call,
+                time_awareness=time_awareness,
+                usage_scope=usage_scope,
+                usage_label=usage_label,
+            )
+        finally:
+            self._record_usage(usage_scope, usage_label)
+
+    def _record_usage(self, scope: str, label: str) -> None:
+        """Write this turn's accumulated usage to the process store."""
+        # getattr, not attribute access: tests construct ChatAgent via
+        # ``__new__`` and set only the fields they need, so ``_turn_usage``
+        # may genuinely be absent.  A missing accumulator means nothing was
+        # spent, which is exactly what ``calls == 0`` also means.
+        usage = getattr(self, "_turn_usage", None)
+        if usage is None or usage.calls == 0:
+            return          # never reached the provider
+        try:
+            get_usage_store().record(
+                usage,
+                provider=self.provider,
+                model=self.model,
+                scope=scope or "",
+                route=self.model,
+                label=label or "",
+            )
+        except Exception:  # noqa: BLE001
+            # Accounting must never break a turn.  A store that raised
+            # (memory pressure, a bad price table) would otherwise take
+            # down an otherwise-successful answer.
+            logger.warning("Could not record LLM usage", exc_info=True)
+
+    def _run_impl(
+        self,
+        prompt: str,
+        system: str | None = None,
+        history: list | None = None,
+        attachments: list | None = None,
+        tools: list | None = None,
+        handlers: dict[str, Callable] | None = None,
+        temperature: float = 0.2,
+        text_tool_calls: bool = False,
+        stop_after_tool_call: bool = False,
+        time_awareness: bool = True,
+        usage_scope: str = "",
+        usage_label: str = "",
+    ) -> tuple[str, list]:
         messages = self._build_payload(prompt, system, history, attachments)
-        
+        # Reset per turn.  ``calls == 0`` is the "never reached the
+        # provider" signal that stops ``run``'s ``finally`` from recording
+        # an empty total for a turn that failed before any request.
+        self._turn_usage = TokenUsage(reported=True, calls=0)
+
         for iteration in range(self.max_iterations):
             # Retry loop for API call resilience
             last_exc: Exception | None = None
@@ -271,7 +365,19 @@ class ChatAgent:
                         )
             else:
                 raise last_exc  # type: ignore[misc]
-            
+
+            # Usage is read here, once, for the one call that actually
+            # reached the provider.  Failed attempts below the retry
+            # budget produced no billable response, so they contribute
+            # nothing — counting them would inflate the total with calls
+            # the provider never answered.
+            #
+            # Accumulated rather than assigned: a tool loop calls the
+            # provider once per iteration, and all of them were spent.
+            # Kept on ``self`` rather than as a local so ``run``'s
+            # ``finally`` can record it no matter which exit fired.
+            self._turn_usage = self._turn_usage + usage_from_response(response)
+
             msg = response.choices[0].message
             messages.append(msg.model_dump(exclude_unset=True))
 

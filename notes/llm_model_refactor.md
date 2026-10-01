@@ -38,7 +38,7 @@ that change what needs doing.
 | There are 2 paths to call an LLM | There are **5 wirings**, only **1** policy-governed (see 1.2) |
 | There's a model-selection algorithm | `get_model_for_plan` is a **two-line lookup**. Nothing weighs tools-needed, vision, cost or availability. `ProcessingTier` is inert — `COMPLEX` and `STANDARD` both fall through to the same route. |
 | A model switch means acquiring a new provider conversation | **No provider conversation IDs exist.** Every provider goes through the OpenAI-compatible SDK and history is already normalised to `{role, content}` in SQLite. |
-| Cost tracking exists | **None.** `response.usage` is discarded entirely. The motivating example — plugin returns USD, synthesis converts to CAD — has no substrate. |
+| Cost tracking exists | **None.** `response.usage` is discarded entirely. The motivating example — plugin returns USD, synthesis converts to CAD — has no substrate. *(Now implemented — see Phase 7.)* |
 | Plugin tool policy is enforced | **Entirely dead.** `PluginToolPolicy.filter_tools` has zero production callers. `tools_allowed` is self-documented in the source as *"effectively a placebo."* |
 
 **Consequence for planning:** your own framing said "2 paths, keep analysis and
@@ -505,24 +505,61 @@ drops tool turns and keeps text turns.
 
 ---
 
-### Phase 7 — Usage and cost capture
+### Phase 7 — Usage and cost capture ✅
 
-*Mostly independent; do whenever.*
+*DONE. Tokens are captured and attributable per workflow instance.*
 
-**7.1 — Capture `response.usage`.** `ChatAgent.run` discards it
-(`llmrequest.py:272`); `prompt_tokens` / `total_tokens` appear nowhere in `src/`.
-`SkillUsageRecorder` (`skills/usage.py:38`) records only *that* a skill ran — no
-tokens, no cost, no duration.
+**7.1 — Capture `response.usage`.** `ChatAgent.run` read it and discarded it
+(`llmrequest.py:272`); `prompt_tokens` / `total_tokens` appeared nowhere in
+`src/`. `SkillUsageRecorder` (`skills/usage.py:38`) records only *that* a
+skill ran — no tokens, no cost, no duration.
 
-**7.2 — Thread usage out.** Changes the return contract of `generate` and
-`generate_with_tools` across ~6 call sites (`RoutedModel.generate` returns a bare
-`str` today).
+**7.2 — Thread usage out.** Implemented as a **side channel**, not a changed
+return contract. `ChatAgent.run` is called in six places and returns a 2-tuple
+every one of them destructures; widening it to a triple would ripple for data
+most callers discard. `src/llm/usage.py` records to a process-wide
+`UsageStore` instead — which also captures the *four* LLM wirings that never
+pass through `llm_call` (image enrichment, skill extraction, the analysis
+classifier, the vision path), exactly the paths a return value would miss.
+The return contract is unchanged.
 
-**7.3 —** Unblocks the motivating example: a plugin returning a cost in USD that
-synthesis converts to CAD via `convert_currency`.
+**Attribution is per instance, as Gap 2 requires.** `UsageStore` keys totals
+by a caller-supplied `usage_scope`, so the question "what did *this* research
+cost" is answerable and not just "what has this app cost today". Scope and
+label travel on `LLMPermissionRequest` (as `usage_scope` / `usage_label`),
+the same way `requested_tools` does, and `SubagentRunner.run` accepts a
+`usage_scope` so a multi-step orchestrator can be costed as a unit.
 
-**Verify:** usage recorded for a real call; totals reconcile with provider
-reporting.
+**7.3 —** The substrate the buy-an-X example needs now exists. Cost is
+*derived* from tokens, never primary: `estimate_cost` returns `None` for an
+unpriced provider rather than `0.0`, because a report that shows $0.00 for an
+unknown vendor reads as "free" and gets trusted.
+
+Three things the implementation surfaced:
+- **`reported` is not `0`.** Several OpenAI-compatible servers return
+  `usage: null`. Flattening that to "zero tokens" books an *unmeasured* call
+  as a *free* one, so `TokenUsage.reported` carries the distinction and
+  `summary()["usage_reported"]` surfaces it.
+- **`ChatAgent` never stored `provider`.** Found by running against live
+  Ollama: every record raised `AttributeError` and was swallowed by the
+  recording guard, so usage was silently never captured in production while
+  every hand-built fixture passed. Fixed; pinned by a test that constructs a
+  real `ChatAgent`.
+- **Usage kwargs must be filtered per caller signature.** Passing
+  `usage_scope` unconditionally raised `TypeError` in duck-typed routers
+  (plugins, test doubles) — and because the skill-routing phase swallows
+  exceptions, the failure was *silent*: routing degraded to single-phase and
+  skills quietly stopped being selected. `usage_kwargs_for` filters per
+  keyword; a bare `**kwargs` signature is treated as narrow, since a mock
+  reporting a catch-all while forwarding to a narrower callable cannot be
+  told apart by introspection.
+
+**Verify:** a live Ollama call records 15 input / 119 output tokens against
+`ollama/qwen3.5`, cost `$0.00` correctly marked *known* — reconciling with
+provider reporting. A tool loop accumulates all its provider calls into one
+record, and usage is still recorded when the turn raises. 42 tests.
+Durability is deliberately absent (in-process, like `SkillUsageRecorder`);
+persistence belongs behind `drain()` if it is ever wanted.
 
 ---
 
@@ -703,7 +740,7 @@ belongs on the **request**, the way `requested_tools` is today, with the
 *Doesn't change the Phase 3 algebra — `rights = needs ∩ grants ∩ caps` holds
 exactly. Only the declaration site changes.*
 
-**Gap 2 — Phase 7 (cost) is load-bearing, not optional.**
+**Gap 2 — Phase 7 (cost) is load-bearing, not optional.** ✅ *Addressed.*
 
 I originally scheduled it last as "mostly independent." That was wrong in light
 of this roadmap. The buy-an-X example *starts from* cost, and a five-step
@@ -711,8 +748,12 @@ orchestrator could make 20+ LLM calls. Two implications:
 
 - Usage must be attributable **per workflow instance**, not just globally — the
   question is "what did *this research* cost", not "what has this app cost".
+  ✅ Done: `UsageStore` keys totals by `usage_scope`, which travels on
+  `LLMPermissionRequest`.
 - Phase 7's return-contract change (~6 call sites) should happen **before** the
-  orchestrators that depend on it, not after.
+  orchestrators that depend on it, not after. ✅ Avoided rather than sequenced:
+  the return contract was left alone entirely (side-channel recording), so this
+  no longer gates the orchestrators.
 
 **Gap 3 — `text_tool_calls` fallback is per-*route*, but a workflow uses several
 routes.** Phase 0.3 fixes an inconsistency within one route. But a step running on

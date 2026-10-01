@@ -198,6 +198,13 @@ class LLMPermissionRequest:
     time_state: Any = None
     # ``TimeAwarenessConfig``; ``None`` falls back to enabled defaults.
     time_awareness: Any = None
+    # Workflow-instance key this call's token spend is attributed to, and a
+    # free-form step label.  Both travel on the request — rather than being
+    # read off a global — so a multi-step orchestrator can be asked what
+    # *it* cost rather than only what the app has cost in total.  See
+    # :mod:`src.llm.usage`.
+    usage_scope: str = ""
+    usage_label: str = ""
 
 
 @dataclass(frozen=True)

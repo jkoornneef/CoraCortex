@@ -87,6 +87,7 @@ from src.llm.capability_resolver import CapabilityResolver
 from src.llm.modality import LLMPermissionRequest, ModelCapabilities, ModelRoute
 from src.llm.model_router import ModelRouter, RoutedModel
 from src.llm.rights import RightsRequest, resolve_rights
+from src.llm.usage import usage_kwargs_for as _usage_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -155,6 +156,7 @@ def _route_skill(
     text_fallback: bool,
     schema: dict,
     handler: Callable,
+    usage_scope: str = "",
 ) -> str | None:
     """Phase 1 — ask the model to select and load one skill.
 
@@ -162,6 +164,11 @@ def _route_skill(
     a usable ``load_skill`` call (no call, unknown name, bad envelope).  A
     miss is not an error: the caller falls back to the ordinary
     single-phase path.
+
+    ``usage_scope`` attributes the probe's tokens to the calling workflow
+    instance.  The probe is a full provider round-trip that happens before
+    any answer is produced, so leaving it unattributed would make a
+    turn's cost quietly under-report by one call.
     """
     from src.skills.prompts import routing_system_prompt
 
@@ -187,6 +194,13 @@ def _route_skill(
             # skill here, it never reads this result, so a timing block
             # would be pure noise.
             time_awareness=False,
+            # The routing probe is a real provider call that costs real
+            # tokens, and is easy to forget when auditing a turn's spend.
+            **_usage_kwargs(
+                routed_model.generate_with_tools,
+                usage_scope=usage_scope,
+                usage_label="skill-routing-probe",
+            ),
         )
     except Exception as exc:
         # Routing is best-effort — never fail the call because of it.
@@ -215,6 +229,7 @@ def resolve_skill_for_prompt(
     text_fallback: bool,
     session=None,
     route_name: str = "?",
+    usage_scope: str = "",
 ) -> tuple[str | None, str | None]:
     """Select a skill for *prompt* and return ``(name, system_prompt)``.
 
@@ -272,6 +287,7 @@ def resolve_skill_for_prompt(
         routed_model, prompt,
         library=library, text_fallback=text_fallback,
         schema=load_schema, handler=load_handler,
+        usage_scope=usage_scope,
     )
     if name is None:
         return None, None
@@ -871,6 +887,7 @@ def llm_call(
             text_fallback=routing_fb,
             session=skill_session,
             route_name=route_name,
+            usage_scope=request.usage_scope,
         )
 
     if exec_prompt:
@@ -903,10 +920,20 @@ def llm_call(
                 temperature=temperature,
                 text_tool_calls=execution_fb,
                 time_awareness=_time_enabled,
+                **_usage_kwargs(
+                    routed_model.generate_with_tools,
+                    usage_scope=request.usage_scope,
+                    usage_label=request.usage_label or "skill-execution",
+                ),
             )
         else:
             response = routed_model.generate(
-                f"{exec_prompt}\n\n{prompt}"
+                f"{exec_prompt}\n\n{prompt}",
+                **_usage_kwargs(
+                    routed_model.generate,
+                    usage_scope=request.usage_scope,
+                    usage_label=request.usage_label or "skill-execution",
+                ),
             )
             history_out = history or []
         # Usage recording for the memory reflection pass happens inside
@@ -935,6 +962,11 @@ def llm_call(
             text_tool_calls=execution_fb,
             stop_after_tool_call=stop_after_tool_call,
             time_awareness=_time_enabled,
+            **_usage_kwargs(
+                routed_model.generate_with_tools,
+                usage_scope=request.usage_scope,
+                usage_label=request.usage_label or route_name or "llm_call",
+            ),
         )
     else:
         if preserve_system and system:
@@ -942,13 +974,27 @@ def llm_call(
             # inlining it into the user turn.  Used by the orchestrator
             # path, whose prompts are structured-extraction tasks where the
             # system role ("Respond with JSON only") is load-bearing.
-            response = routed_model.generate(prompt, system=system)
+            response = routed_model.generate(
+                prompt, system=system,
+                **_usage_kwargs(
+                    routed_model.generate,
+                    usage_scope=request.usage_scope,
+                    usage_label=request.usage_label or route_name or "llm_call",
+                ),
+            )
         else:
             # Build full prompt with system context if provided
             full_prompt = prompt
             if system:
                 full_prompt = f"{system}\n\n{prompt}"
-            response = routed_model.generate(full_prompt)
+            response = routed_model.generate(
+                full_prompt,
+                **_usage_kwargs(
+                    routed_model.generate,
+                    usage_scope=request.usage_scope,
+                    usage_label=request.usage_label or route_name or "llm_call",
+                ),
+            )
         history_out = history or []
 
     return _with_capability_notice(response, capability_notice), history_out
