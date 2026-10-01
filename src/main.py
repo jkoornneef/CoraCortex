@@ -421,6 +421,12 @@ class PersonalAssistant:
         photo_plugin = self.plugin_registry.get_plugin("photo_album")
         if photo_plugin and hasattr(photo_plugin, "set_resource_lock"):
             photo_plugin.set_resource_lock(self.llm_lock)
+        if photo_plugin and hasattr(photo_plugin, "set_model_router"):
+            # Vision describe/OCR goes through llm_call, so it gets the
+            # capability resolver and checks instead of a raw ChatAgent.
+            photo_plugin.set_model_router(
+                self.model_router, self.capability_resolver
+            )
         if photo_plugin and hasattr(photo_plugin, "apply_global_defaults"):
             # Collection scope wins over the global default
             photo_plugin.apply_global_defaults(self._image_enrich_defaults)
@@ -945,6 +951,12 @@ class PersonalAssistant:
                             )
                         )
                         drive_plugin.set_resource_lock(self.llm_lock)
+                        # Vision calls go through llm_call so they get the
+                        # capability resolver and checks rather than a raw
+                        # ChatAgent.
+                        drive_plugin.set_model_router(
+                            self.model_router, self.capability_resolver
+                        )
                         print("✓ Google Drive ingestion plugin activated")
                         # Phase 1 catch-up — runs once at startup, then every
                         # drive_sync_interval_minutes (was previously parsed
@@ -1580,6 +1592,9 @@ class PersonalAssistant:
                             )
                         )
                         onedrive_plugin.set_resource_lock(self.llm_lock)
+                        onedrive_plugin.set_model_router(
+                            self.model_router, self.capability_resolver
+                        )
                         print("✓ OneDrive ingestion plugin activated")
                         # Scheduled catch-up — runs once at startup
                         # ("fetch on restart"), then every

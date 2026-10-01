@@ -46,7 +46,13 @@ class _FakeModel:
 
 
 class _FakeRouter:
-    """Minimal stand-in exposing what `_generate_with_calculate` touches."""
+    """Minimal stand-in exposing what `_generate_with_calculate` touches.
+
+    ``_configured_route`` is here because the synthesis path now goes
+    through ``llm_call``, which resolves the route from
+    ``model_category`` rather than being handed a pre-built model. These
+    tests assert prompt content, not route selection, so any route will do.
+    """
 
     def __init__(self, model):
         self._model_obj = model
@@ -54,6 +60,9 @@ class _FakeRouter:
 
     def _model(self, route):
         return self._model_obj
+
+    def _configured_route(self, name):
+        return _route(("calculate",))
 
 
 def _schemas(*names):

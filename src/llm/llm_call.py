@@ -436,6 +436,7 @@ def llm_call(
     text_tool_calls: bool | None = None,
     stop_after_tool_call: bool = False,
     preserve_system: bool = False,
+    skill_routing_done: bool = False,
 ) -> tuple[str, list]:
     """Single entry point for making an LLM call.
 
@@ -476,6 +477,13 @@ def llm_call(
         directive — e.g. structured-JSON extraction on the orchestrator
         path.  Ignored when tools are in play, since that branch already
         passes ``system`` through natively.
+    skill_routing_done:
+        The caller already resolved a skill and folded the result into
+        ``system``; skip this function's own two-phase routing.  Set by the
+        synthesis path, which calls ``resolve_skill_for_prompt`` itself so
+        it can append ``_SYNTHESIS_GROUNDING`` to the skill's prompt.  Leave
+        False everywhere else — routing is on by default and is triggered
+        by ``load_skill`` being present in the resolved tool set.
 
     Returns
     -------
@@ -568,15 +576,22 @@ def llm_call(
     # The selection itself lives in resolve_skill_for_prompt, shared with
     # the synthesis response path so both route skills identically.
     skill_session = request.skill_session
-    skill_name, exec_prompt = resolve_skill_for_prompt(
-        routed_model, prompt,
-        library=_get_skill_library(),
-        schemas=resolved_tools,
-        handlers=resolved_handlers,
-        text_fallback=routing_fb,
-        session=skill_session,
-        route_name=route_name,
-    )
+    if skill_routing_done:
+        # The caller already ran resolve_skill_for_prompt and folded the
+        # result into ``system``. Running it again here would overwrite that
+        # system prompt with a second, grounding-unaware one — which is how
+        # citations were being dropped from every skill-routed answer.
+        skill_name, exec_prompt = None, None
+    else:
+        skill_name, exec_prompt = resolve_skill_for_prompt(
+            routed_model, prompt,
+            library=_get_skill_library(),
+            schemas=resolved_tools,
+            handlers=resolved_handlers,
+            text_fallback=routing_fb,
+            session=skill_session,
+            route_name=route_name,
+        )
 
     if exec_prompt:
         # ── Phase 2: execute the loaded skill ─────────────────────────────

@@ -11,7 +11,6 @@ from src.config import TaskCategory
 from src.rag.search import RAGSearch
 from src.llm.modality import ExecutionPlan, ProcessingTier
 from src.core.contracts import SkillSchema
-from src.llm.llm_call import _stamp_time_header
 
 logger = logging.getLogger(__name__)
 
@@ -426,16 +425,10 @@ class ResponseGenerator:
         )
 
         # ── Time awareness ────────────────────────────────────────────
-        # This path bypasses llm_call, so it needs its own header.  With a
-        # conversation we can report a real "since last turn"; without one
-        # the header carries `now` only and never fabricates a gap.
-        prompt, _ = _stamp_time_header(
-            prompt, time_state, getattr(self, "time_awareness", None)
-        )
-        _time_enabled = (
-            getattr(self, "time_awareness", None) is None
-            or bool(getattr(self.time_awareness, "enabled", True))
-        )
+        # No local stamping here: this path now goes through llm_call, which
+        # owns the [now: ...] header and is handed ``time_state`` below.
+        # Stamping here as well would put two headers on one prompt, and the
+        # second would report an elapsed value measured from the wrong anchor.
         if skill_prompt:
             # The loaded skill's execution prompt (instructions + any local
             # memory + tool discipline) is APPENDED to the shared grounding
@@ -444,20 +437,22 @@ class ResponseGenerator:
             # Replacing wholesale would silently drop citation and
             # document-grounding on every routed answer.
             system = f"{skill_prompt}\n\n{_SYNTHESIS_GROUNDING}"
-            # A skill must not re-load itself mid-execution.
+            # A routed skill must not re-load itself mid-execution. This
+            # also disables llm_call's own routing phase (its trigger is
+            # load_skill being present), so the system prompt built here
+            # survives instead of being overwritten by a second skill
+            # resolution that knows nothing about _SYNTHESIS_GROUNDING.
             schemas = [
                 s for s in schemas
                 if s.get("function", {}).get("name") != "load_skill"
             ]
-            handlers = {
-                k: v for k, v in handlers.items() if k != "load_skill"
-            }
+            handlers = {k: v for k, v in handlers.items() if k != "load_skill"}
             logger.debug("[generator] Routed to skill %r", skill_name)
         else:
             # Generic tool-discipline prompt.  Advertise only the *computation*
             # tools here — load_skill is never the answer to an arithmetic
             # question, and naming it here would tell the model to call it for
-            # sums.
+            # sums. It stays in the tool set so a later turn can still route.
             compute_names = ", ".join(
                 f"`{s['function']['name']}`" for s in schemas
                 if s["function"]["name"] != "load_skill"
@@ -476,14 +471,44 @@ class ResponseGenerator:
             )
 
         try:
-            response, _ = llm.generate_with_tools(
-                prompt,
+            # Route through the shared entry point.  This path used to call
+            # RoutedModel.generate_with_tools directly, which meant it missed
+            # llm_call's capability checks, resource lock, and time header —
+            # all of which it re-implemented locally and could drift.
+            #
+            # ``tools=``/``handlers=`` are passed explicitly because they were
+            # already resolved from the route's allow-list above; letting
+            # llm_call re-resolve would resolve them a second time and could
+            # produce a different set.
+            from src.llm.llm_call import llm_call
+            from src.llm.modality import LLMPermissionRequest
+
+            request = LLMPermissionRequest(
+                model_category="synthesis",
+                tools=True,
+                requested_tools=None,   # superseded by explicit tools=
+                disallowed=route.tools_disallowed,
+                skill_session=skill_session,
+                time_state=time_state,
+                time_awareness=getattr(self, "time_awareness", None),
+            )
+            response, _ = llm_call(
+                request,
+                prompt=prompt,
                 system=system,
+                history=None,
                 tools=schemas,
                 handlers=handlers,
                 temperature=0.2,
                 text_tool_calls=execution_fallback,
-                time_awareness=_time_enabled,
+                model_router=self.model_router,
+                capability_resolver=getattr(
+                    self.model_router, "_capability_resolver", None
+                ),
+                # Routing already happened above; letting llm_call repeat it
+                # would replace this system prompt with one that has no idea
+                # _SYNTHESIS_GROUNDING exists.
+                skill_routing_done=True,
             )
             return response
         except Exception as exc:  # noqa: BLE001

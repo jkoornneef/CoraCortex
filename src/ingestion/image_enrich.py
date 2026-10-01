@@ -198,12 +198,17 @@ def describe_vision_routing(config) -> list[str]:
 class ImageEnrichmentMixin:
     """Shared describe/OCR plumbing for plugins that can enrich images.
 
-    Provides ``set_resource_lock`` / ``set_enrich_options`` plus the
-    ``enrich_options`` slot every enrichment call reads from.
+    Provides ``set_resource_lock`` / ``set_enrich_options`` / ``set_model_router``
+    plus the slots every enrichment call reads from.
     """
 
     enrich_options: ImageEnrichOptions = ImageEnrichOptions()
     _resource_lock: Any = None
+    # Injected by main.py at startup.  When set, vision calls go through
+    # llm_call (capability resolver + checks + time awareness); when None
+    # they fall back to a direct ChatAgent.
+    _model_router: Any = None
+    _capability_resolver: Any = None
 
     def set_resource_lock(self, lock: Any) -> None:
         """Inject the LLM resource lock (called by main.py at startup)."""
@@ -213,10 +218,48 @@ class ImageEnrichmentMixin:
         """Install the resolved per-scope options (main.py at startup)."""
         self.enrich_options = options
 
+    def set_model_router(self, model_router: Any, capability_resolver: Any = None) -> None:
+        """Inject the model router so vision calls use the shared LLM path."""
+        self._model_router = model_router
+        self._capability_resolver = capability_resolver
+
 
 # ---------------------------------------------------------------------------
 # The single vision call
 # ---------------------------------------------------------------------------
+
+def _call_via_llm_call(
+    prompt: str,
+    attachment: dict,
+    *,
+    model_router: Any,
+    capability_resolver: Any = None,
+) -> str | None:
+    """Vision call routed through the shared LLM entry point.
+
+    Enrichment is a plain one-shot completion: no tools, no history, no
+    conversation state.  ``vision=True`` is what the request declares; the
+    model itself is resolved by the router's ``vision`` route.
+    """
+    from src.llm.llm_call import llm_call
+    from src.llm.modality import LLMPermissionRequest
+
+    request = LLMPermissionRequest(
+        model_category="vision",
+        vision=True,
+        # Enrichment must never be handed the agent toolset: it runs over
+        # untrusted third-party images (email attachments, Drive files).
+        requested_tools=[],
+    )
+    response, _history = llm_call(
+        request,
+        prompt=prompt,
+        attachments=[attachment],
+        model_router=model_router,
+        capability_resolver=capability_resolver,
+    )
+    return (response or "").strip() or None
+
 
 def describe_image(
     image: bytes | str | Path,
@@ -226,6 +269,8 @@ def describe_image(
     lock: Any = None,
     task_id: str = "",
     vision_allowed: bool = True,
+    model_router: Any = None,
+    capability_resolver: Any = None,
 ) -> str | None:
     """Call the vision model on *image* and return its text (or ``None``).
 
@@ -234,6 +279,16 @@ def describe_image(
     Gates, in order: ``vision_allowed`` (the plugin's
     ``model_requirements.vision``), then the shared resource lock
     (descriptions pause while the user is chatting, timeout 300 s).
+
+    When a ``model_router`` is supplied the call goes through
+    :func:`src.llm.llm_call.llm_call`, so it gets the capability resolver,
+    capability checks, and time awareness.  This path used to build a raw
+    ``ChatAgent`` from ``options``, which bypassed every one of those —
+    its only policy was the boolean ``vision_allowed``.
+
+    ``model_router`` is optional so callers that have not been wired yet
+    (and tests) keep working; they take the direct path and log a debug
+    line rather than failing.
     """
     if not vision_allowed:
         logger.debug(
@@ -245,24 +300,32 @@ def describe_image(
 
     try:
         image_b64 = _to_base64(image)
+        attachment = {
+            "type": "image_url",
+            "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"},
+        }
 
         def _call() -> str | None:
+            if model_router is not None:
+                return _call_via_llm_call(
+                    prompt,
+                    attachment,
+                    model_router=model_router,
+                    capability_resolver=capability_resolver,
+                )
+            # Fallback for callers with no router (tests, unwired plugins).
+            # Logged once per call at debug so the gap is visible.
+            logger.debug(
+                "Vision call for %s using the direct ChatAgent path — "
+                "no model_router supplied, so capability checks and time "
+                "awareness are skipped", task_id or "image",
+            )
             from src.llm.llmrequest import ChatAgent
 
             agent = ChatAgent(
                 provider=options.vision_provider, model=options.vision_model
             )
-            response, _ = agent.run(
-                prompt,
-                attachments=[
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": f"data:image/jpeg;base64,{image_b64}"
-                        },
-                    }
-                ],
-            )
+            response, _ = agent.run(prompt, attachments=[attachment])
             return (response or "").strip() or None
 
         if lock is not None and getattr(lock, "config", None) is not None:
@@ -294,6 +357,8 @@ def enrich_image_markdown(
     file_name: str = "",
     context: str = "",
     vision_allowed: bool = True,
+    model_router: Any = None,
+    capability_resolver: Any = None,
 ) -> str:
     """Append describe/OCR sections to *content* (usually EXIF markdown).
 
@@ -317,6 +382,8 @@ def enrich_image_markdown(
             lock=lock,
             task_id=f"describe:{label}",
             vision_allowed=vision_allowed,
+            model_router=model_router,
+            capability_resolver=capability_resolver,
         )
         if description:
             sections.append(("Description", description))
@@ -330,6 +397,8 @@ def enrich_image_markdown(
             lock=lock,
             task_id=f"ocr:{label}",
             vision_allowed=vision_allowed,
+            model_router=model_router,
+            capability_resolver=capability_resolver,
         )
         if text and text.strip() and text.strip().upper() != "NONE":
             sections.append(("Text in image (OCR)", text))

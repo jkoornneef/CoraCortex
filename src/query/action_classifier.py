@@ -14,6 +14,15 @@ with a two-phase approach:
 The classifier uses the **analysis** model route (fast/cheap) to keep
 latency low.  Full tool schemas are only loaded for skills identified in
 this first pass.
+
+The call goes through :func:`src.llm.llm_call.llm_call` like every other
+LLLM call, so it inherits capability checking, the resource lock, and time
+awareness.  It requests **no tools** — deliberately.  This is structured
+extraction ("respond with JSON only") on the component that sees raw user
+input first, which is the one most exposed to prompt injection from
+ingested documents; the route's ``tools.allowed`` is empty for the same
+reason.  Being explicit here means that if a future edit re-enables tools
+on the analysis route, this call still cannot pick them up.
 """
 
 from __future__ import annotations
@@ -65,12 +74,6 @@ class ActionClassifier:
         """
         mode, modality = self._classify_mode(query)
         route = self.model_router.get_analysis_route()
-        llm = self.model_router.get_model_for_plan(ExecutionPlan(
-            interaction_mode=mode,
-            input_modality=modality,
-            processing_tier=ProcessingTier.FAST,
-            model_route=route,
-        ))
 
         # Build the skill catalogue for the LLM
         skill_catalogue = self._format_capabilities(capabilities)
@@ -203,7 +206,7 @@ TIER 1 SKILLS — extract structured params directly (code executes them):
 - calendar_ops is Tier 2: do NOT extract action_params, just list the skill name.
   The skill will extract its own params internally.
 """
-        response = llm.generate(prompt)
+        response = self._call_llm(prompt, mode=mode, modality=modality, route=route)
 
         try:
             result = json.loads(response)
@@ -316,6 +319,52 @@ TIER 1 SKILLS — extract structured params directly (code executes them):
         if text.strip():
             return InteractionMode.CHAT, InputModality.TEXT
         return InteractionMode.UNKNOWN, InputModality.UNKNOWN
+
+    def _call_llm(
+        self,
+        prompt: str,
+        *,
+        mode: InteractionMode,
+        modality: InputModality,
+        route: ModelRoute,
+    ) -> str:
+        """Run the classification prompt through the shared LLM path.
+
+        Uses :func:`llm_call` so this call gets the same capability
+        checks, resource lock, and time header as every other call — none
+        of which it got when it called ``RoutedModel.generate()``
+        directly.  ``requested_tools=[]`` keeps the toolset off: this is a
+        JSON-extraction task, and it is the first code to touch raw user
+        input.
+
+        ``mode``/``modality`` only decide the ``vision`` requirement —
+        ``llm_call`` re-resolves the route from ``model_category``, so
+        ``route`` and the tier are carried here for logging rather than
+        passed through.
+        """
+        from src.llm.llm_call import llm_call
+        from src.llm.modality import LLMPermissionRequest
+
+        request = LLMPermissionRequest(
+            model_category="analysis",
+            # Explicitly tool-free. ``llm_call`` treats [] and None the
+            # same (falsy), so no schemas reach the model.
+            requested_tools=[],
+            vision=(modality == InputModality.IMAGE),
+        )
+        logger.debug(
+            "Classifying via %s/%s (mode=%s modality=%s)",
+            route.provider, route.model, mode.value, modality.value,
+        )
+        response, _history = llm_call(
+            request,
+            prompt=prompt,
+            model_router=self.model_router,
+            capability_resolver=getattr(
+                self.model_router, "_capability_resolver", None
+            ),
+        )
+        return response
 
 
 def _today_iso() -> str:

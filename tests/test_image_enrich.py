@@ -14,6 +14,7 @@ import pytest
 from src.config import AppConfig
 from src.ingestion import image_enrich
 from src.ingestion.image_enrich import (
+    ImageEnrichmentMixin,
     ImageEnrichOptions,
     augment_vision_prompt,
     describe_image,
@@ -449,3 +450,93 @@ def test_loose_local_image_untouched_when_describe_off(tmp_path, monkeypatch):
         assert processor.vector_db.items == {}
     finally:
         processor.close()
+
+
+# ---------------------------------------------------------------------------
+# Phase 2.3: vision calls go through llm_call when a router is available
+# ---------------------------------------------------------------------------
+
+def test_vision_uses_llm_call_when_router_supplied(monkeypatch):
+    """With a router, enrichment must not build a raw ChatAgent.
+
+    The raw path bypassed the capability resolver, every policy check, and
+    time awareness; its only gate was the boolean vision_allowed.
+    """
+    import src.llm.llmrequest as llmrequest_mod
+
+    def explode(**kwargs):  # pragma: no cover - must never run
+        raise AssertionError("raw ChatAgent path taken despite a router")
+
+    monkeypatch.setattr(llmrequest_mod, "ChatAgent", explode)
+
+    captured = {}
+
+    def fake_llm_call(request, **kwargs):
+        captured["request"] = request
+        captured["kwargs"] = kwargs
+        return ("a beach", [])
+
+    monkeypatch.setattr("src.llm.llm_call.llm_call", fake_llm_call)
+
+    router = MagicMock()
+    out = describe_image(
+        b"jpeg",
+        "prompt",
+        options=ImageEnrichOptions(describe=True),
+        task_id="photo:x.jpg",
+        model_router=router,
+    )
+
+    assert out == "a beach"
+    req = captured["request"]
+    assert req.model_category == "vision"
+    assert req.vision is True
+    assert req.requested_tools == [], "enrichment must never get the toolset"
+    assert captured["kwargs"]["model_router"] is router
+    # The image must actually reach the model.
+    assert captured["kwargs"]["attachments"][0]["type"] == "image_url"
+
+
+def test_vision_falls_back_to_direct_path_without_router(monkeypatch):
+    """No router (tests, unwired plugins) still works, via ChatAgent."""
+    agent = _agent(monkeypatch, response=("a beach", None))
+    out = describe_image(
+        b"jpeg",
+        "prompt",
+        options=ImageEnrichOptions(describe=True),
+        task_id="photo:x.jpg",
+    )
+    assert out == "a beach"
+    agent.run.assert_called_once()
+
+
+def test_enrich_image_markdown_threads_router(monkeypatch):
+    """The router must reach describe_image through the markdown wrapper."""
+    seen = {}
+
+    def fake_describe(image, prompt, **kwargs):
+        seen.update(kwargs)
+        return "desc"
+
+    monkeypatch.setattr("src.ingestion.image_enrich.describe_image", fake_describe)
+
+    router = MagicMock()
+    enrich_image_markdown(
+        "base",
+        b"jpeg",
+        options=ImageEnrichOptions(describe=True, ocr=True),
+        file_name="x.jpg",
+        model_router=router,
+    )
+    assert seen["model_router"] is router
+
+
+def test_mixin_exposes_set_model_router():
+    class P(ImageEnrichmentMixin):
+        pass
+
+    p = P()
+    r = MagicMock()
+    p.set_model_router(r, "resolver")
+    assert p._model_router is r
+    assert p._capability_resolver == "resolver"

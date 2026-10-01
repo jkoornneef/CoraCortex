@@ -225,6 +225,46 @@ class TestActionClassifier:
         assert "[context, action]" in text
         assert "todo" in text
 
+    def test_classifier_goes_through_llm_call_and_requests_no_tools(self):
+        """Phase 2.1: the classifier must use the shared LLM path, tool-free.
+
+        It used to call ``RoutedModel.generate()`` directly, which bypassed
+        capability checks, the resource lock, and time awareness. It is also
+        the first code to touch raw user input, so no tool schemas may reach
+        the model even if the analysis route's allow-list changes later.
+        """
+        from unittest.mock import patch
+
+        classifier, fake = self._make_classifier({
+            "intent": "question",
+            "search_type": "document_search",
+            "relevant_skills": [],
+            "context_sources": [],
+        })
+
+        with patch("src.llm.llm_call.llm_call") as spy:
+            spy.return_value = (json.dumps({
+                "intent": "question", "search_type": "document_search",
+                "relevant_skills": [], "context_sources": [],
+            }), [])
+            classifier.classify("When did we visit Aruba?", [])
+
+        assert spy.called, "classifier must route through llm_call"
+        request = spy.call_args.args[0]
+        assert request.model_category == "analysis"
+        assert request.requested_tools == [], "classifier must request no tools"
+        assert not request.tools
+
+    def test_classifier_never_reaches_generate_with_tools(self):
+        """The tool-aware entry point must stay unused by classification."""
+        classifier, fake = self._make_classifier({
+            "intent": "question", "search_type": "document_search",
+            "relevant_skills": [], "context_sources": [],
+        })
+        classifier.classify("When did we visit Aruba?", [])
+        # last_tools stays None — generate_with_tools was never entered.
+        assert fake.last_tools is None
+
     def test_format_capabilities_empty(self):
         text = ActionClassifier._format_capabilities([])
         assert "no skills" in text.lower()

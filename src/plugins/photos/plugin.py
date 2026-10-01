@@ -307,6 +307,8 @@ class PhotoAlbumPlugin(ImageEnrichmentMixin, DocumentPlugin):
             options=self.enrich_options,
             lock=self._resource_lock,
             task_id=f"photo:{file_path.name}",
+            model_router=getattr(self, "_model_router", None),
+            capability_resolver=getattr(self, "_capability_resolver", None),
         )
         if desc:
             print(f"LLMImageDesc: {file_path.name}: {desc[:200]}")
@@ -331,6 +333,8 @@ class PhotoAlbumPlugin(ImageEnrichmentMixin, DocumentPlugin):
             options=self.enrich_options,
             lock=self._resource_lock,
             task_id=f"ocr:{file_path.name}",
+            model_router=getattr(self, "_model_router", None),
+            capability_resolver=getattr(self, "_capability_resolver", None),
         )
 
     def _build_vision_prompt(
