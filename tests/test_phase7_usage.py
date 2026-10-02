@@ -33,10 +33,11 @@ import pytest
 
 from src.llm.llmrequest import ChatAgent
 from src.llm.usage import (
-    DEFAULT_PRICES,
+    BUILTIN_PRICES,
     TokenUsage,
     UsageStore,
     estimate_cost,
+    resolve_price_table,
     usage_from_response,
     usage_kwargs_for,
 )
@@ -497,3 +498,186 @@ class TestUsageKwargsFor:
 
     def test_an_unintrospectable_callable_is_tolerated(self):
         assert usage_kwargs_for(print, usage_scope="s") == {}
+
+
+# ---------------------------------------------------------------------------
+# Config-driven pricing
+# ---------------------------------------------------------------------------
+
+def _pricing(**overrides):
+    """A minimal AppConfig carrying only a PricingConfig."""
+    from src.config import AppConfig, PricingConfig
+    cfg = AppConfig()
+    cfg.pricing = PricingConfig(**overrides)
+    return cfg
+
+
+class TestConfiguredPricing:
+    def test_the_shipped_yaml_prices_a_local_provider_at_zero(self):
+        """The config an operator actually gets, not a hand-built stub."""
+        from src.config import AppConfig
+
+        cfg = AppConfig.from_file("config/app.yaml")
+        table, unknown_free, currency = resolve_price_table(cfg)
+        assert table["ollama"] == (0.0, 0.0)
+        assert unknown_free is False
+        assert currency == "USD"
+
+    def test_the_sample_yaml_matches_the_live_yaml(self):
+        """A sample that drifts from the real file teaches the wrong defaults."""
+        from src.config import AppConfig
+
+        live = AppConfig.from_file("config/app.yaml").pricing
+        sample = AppConfig.from_file("config/app.yaml.sample").pricing
+        assert sample.providers == live.providers
+        assert sample.currency == live.currency
+
+    def test_a_configured_provider_wins_over_the_builtin(self):
+        cfg = _pricing(providers={"openai": {"input_per_1m": 100.0,
+                                             "output_per_1m": 200.0}})
+        table, _, _ = resolve_price_table(cfg)
+        assert table["openai"] == (100.0, 200.0)
+
+    def test_the_configured_table_replaces_rather_than_merges(self):
+        """Merging would keep billing a provider the operator un-priced."""
+        cfg = _pricing(providers={"openai": {"input_per_1m": 1.0,
+                                             "output_per_1m": 2.0}})
+        table, _, _ = resolve_price_table(cfg)
+        assert "ollama" not in table
+        assert estimate_cost(TokenUsage(1000, 0), "ollama", table) is None
+
+    def test_a_non_usd_table_labels_its_own_output(self):
+        """A cost number without its unit is a lie waiting to be misread."""
+        cfg = _pricing(currency="EUR",
+                       providers={"openai": {"input_per_1m": 1.0,
+                                             "output_per_1m": 2.0}})
+        store = UsageStore()
+        store.record_call(provider="openai", model="m",
+                          prompt_tokens=1_000_000, completion_tokens=0, scope="wf")
+        report = store.summary("wf", config=cfg)
+        assert report["cost_usd"] == pytest.approx(1.0)
+        assert report["cost_currency"] == "EUR"
+
+    def test_no_config_falls_back_to_the_builtin_table(self):
+        table, unknown_free, currency = resolve_price_table(None)
+        assert table == BUILTIN_PRICES
+        assert unknown_free is False
+        assert currency == "USD"
+
+    def test_malformed_entries_are_skipped_not_fatal(self):
+        """One typo in the YAML must not take the whole app down at boot."""
+        cfg = _pricing(providers={"openai": "not-a-mapping",
+                                  "google": {"input_per_1m": 1.25,
+                                             "output_per_1m": 5.0}})
+        table, _, _ = resolve_price_table(cfg)
+        assert table == {"google": (1.25, 5.0)}
+
+    def test_a_wholly_malformed_config_section_also_falls_back(self):
+        """The same guard one level up: bad YAML is not 'price nothing'."""
+        cfg = _pricing(providers={"openai": "nonsense", "google": 42})
+        assert resolve_price_table(cfg)[0] == BUILTIN_PRICES
+
+    def test_unknown_is_free_flips_none_to_zero(self):
+        table, unknown_free, _ = resolve_price_table(
+            _pricing(default_unknown_is_free=True))
+        assert unknown_free is True
+        assert estimate_cost(TokenUsage(100, 10), "mystery", table,
+                             unknown_is_free=True) == 0.0
+
+    def test_the_default_keeps_an_unknown_provider_unknown(self):
+        cfg = _pricing(providers={"openai": {"input_per_1m": 2.5,
+                                             "output_per_1m": 10.0}})
+        store = UsageStore()
+        store.record_call(provider="mystery", model="m",
+                          prompt_tokens=100, completion_tokens=10, scope="wf")
+        assert store.summary("wf", config=cfg)["cost_known"] is False
+
+        permissive = _pricing(providers={"openai": {"input_per_1m": 2.5,
+                                                    "output_per_1m": 10.0}},
+                              default_unknown_is_free=True)
+        report = store.summary("wf", config=permissive)
+        assert report["cost_known"] is True
+        assert report["cost_usd"] == 0.0
+
+    def test_explicit_prices_still_override_a_config(self):
+        """The escape hatch for callers that price without the config."""
+        cfg = _pricing(providers={"openai": {"input_per_1m": 99.0,
+                                             "output_per_1m": 99.0}})
+        store = UsageStore()
+        store.record_call(provider="openai", model="m",
+                          prompt_tokens=1_000_000, completion_tokens=0, scope="wf")
+        report = store.summary("wf", config=cfg,
+                               prices={"openai": (1.0, 1.0)})
+        assert report["cost_usd"] == pytest.approx(1.0)
+
+    def test_a_partly_malformed_section_keeps_its_good_entries(self):
+        """Fallback is all-or-nothing; one bad row must not discard the rest."""
+        cfg = _pricing(providers={"openai": {"input_per_1m": 2.5,
+                                             "output_per_1m": 10.0},
+                                  "broken": "nonsense"})
+        assert resolve_price_table(cfg)[0] == {"openai": (2.5, 10.0)}
+
+    def test_an_empty_config_section_keeps_the_builtin_defaults(self):
+        """A typo must not quietly price a whole budget report at zero."""
+        cfg = _pricing(providers={})
+        table, _, _ = resolve_price_table(cfg)
+        assert table == BUILTIN_PRICES
+
+    def test_summary_costs_each_provider_at_its_own_rate(self):
+        """A mixed-provider scope must not be billed at the last one's rate."""
+        cfg = _pricing(providers={"cheap": {"input_per_1m": 1.0,
+                                             "output_per_1m": 1.0},
+                                  "dear": {"input_per_1m": 100.0,
+                                           "output_per_1m": 100.0}})
+        store = UsageStore()
+        store.record_call(provider="cheap", model="m",
+                          prompt_tokens=1_000_000, completion_tokens=0, scope="wf")
+        store.record_call(provider="dear", model="m",
+                          prompt_tokens=0, completion_tokens=1_000_000, scope="wf")
+        report = store.summary("wf", config=cfg)
+        assert report["cost_usd"] == pytest.approx(101.0)
+        assert report["total_tokens"] == 2_000_000
+
+    def test_a_partly_unpriced_scope_reports_the_gap(self):
+        """You still get the known part, and the blind spot is named."""
+        cfg = _pricing(providers={"openai": {"input_per_1m": 2.5,
+                                             "output_per_1m": 10.0}})
+        store = UsageStore()
+        store.record_call(provider="openai", model="m",
+                          prompt_tokens=1_000_000, completion_tokens=0, scope="wf")
+        store.record_call(provider="mystery", model="m",
+                          prompt_tokens=100, completion_tokens=0, scope="wf")
+        report = store.summary("wf", config=cfg)
+        assert report["cost_usd"] == pytest.approx(2.5)
+        assert report["unpriced_providers"] == ["mystery"]
+
+    def test_a_wholly_unpriced_scope_is_unknown_not_zero(self):
+        cfg = _pricing(providers={"openai": {"input_per_1m": 2.5,
+                                             "output_per_1m": 10.0}})
+        store = UsageStore()
+        store.record_call(provider="mystery", model="m",
+                          prompt_tokens=100, completion_tokens=10, scope="wf")
+        report = store.summary("wf", config=cfg)
+        assert report["cost_usd"] is None
+        assert report["cost_known"] is False
+
+    def test_by_provider_splits_the_totals(self):
+        store = UsageStore()
+        store.record_call(provider="a", model="m", prompt_tokens=10,
+                          completion_tokens=1, scope="wf")
+        store.record_call(provider="b", model="m", prompt_tokens=20,
+                          completion_tokens=2, scope="wf")
+        split = store.by_provider("wf")
+        assert split["a"].input_tokens == 10
+        assert split["b"].input_tokens == 20
+        assert store.total("wf").input_tokens == 30
+
+    def test_a_default_config_loads_without_a_pricing_section(self):
+        """Boot must not depend on the operator having priced anything."""
+        from src.config import AppConfig
+
+        cfg = AppConfig()
+        assert cfg.pricing is not None
+        assert cfg.pricing.currency == "USD"
+        assert cfg.pricing.default_unknown_is_free is False
+        assert AppConfig.from_file("config/app.yaml.sample").pricing is not None

@@ -538,6 +538,35 @@ resource_lock:
   idle_timeout: 120               # seconds before background tasks resume (2 min)
   resource_name: "llm"            # label for logging
 
+# ── Token pricing ────────────────────────────────────────────────────────
+# Turns recorded token usage into a cost. Purely a reporting concern:
+# usage is captured whether or not a provider is priced here, and nothing
+# about routing or capture depends on this block.
+#
+# Prices are per MILLION tokens, in `currency` below. Update them when
+# your provider's rates change — these are the number a budget report is
+# built from, so a stale entry silently misstates spend.
+#
+# This table REPLACES the built-in defaults rather than adding to them, so
+# a provider you leave out here is reported as unpriced (`cost_known:
+# false`) instead of quietly falling back to a guess.
+pricing:
+  currency: "USD"
+  providers:
+    ollama:
+      input_per_1m: 0.0           # local inference — free to run, not to host
+      output_per_1m: 0.0
+    openai:
+      input_per_1m: 2.50          # representative mid-tier; set YOUR model's
+      output_per_1m: 10.00        # rate (see your provider's pricing page)
+    google:
+      input_per_1m: 1.25
+      output_per_1m: 5.00
+  # When true, a provider missing from `providers` is costed at $0.00
+  # instead of reported as unknown. Off by default: a $0.00 in a budget
+  # report reads as "this was free" and gets trusted.
+  default_unknown_is_free: false
+
 # ── Background sync cadence ───────────────────────────────────────────────
 # Cadence for BACKGROUND jobs only — not provider pull cadence (that lives
 # under google_workspace.* / microsoft_graph.* sync_interval_minutes).

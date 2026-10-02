@@ -56,11 +56,13 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 
-#: Providers report these in USD per million tokens.  Kept as the
-#: fallback when a route carries no explicit price, and deliberately
-#: conservative — a stale guess that is obviously wrong is better than a
-#: confident number nobody can audit.
-DEFAULT_PRICES: dict[str, tuple[float, float]] = {
+#: Built-in fallback prices, in USD per million tokens.  Used only when no
+#: ``pricing:`` block is configured.  Deliberately a *coarse* default: these
+#: are representative mid-tier figures, not a quote for any particular model,
+#: so a number derived from them should be read as an order of magnitude.
+#: Configure ``pricing.providers`` in app.yaml for real figures — that table
+#: takes precedence whenever present.
+BUILTIN_PRICES: dict[str, tuple[float, float]] = {
     # provider: (input_per_1m, output_per_1m)
     "ollama": (0.0, 0.0),          # local — free to run, not to host
     "openai": (2.50, 10.00),       # representative mid-tier model
@@ -130,19 +132,64 @@ class UsageRecord:
             self.at = datetime.now(timezone.utc).isoformat()
 
 
+def resolve_price_table(config: Any = None) -> tuple[dict[str, tuple[float, float]], bool, str]:
+    """Return ``(price_table, unknown_is_free, currency)`` for costing.
+
+    Reads ``config.pricing`` (``src.config.PricingConfig``) when a config
+    is supplied, and otherwise falls back to :data:`BUILTIN_PRICES`.
+
+    Precedence is deliberate: a configured table replaces the built-in
+    wholesale rather than being merged into it.  Merging would leave a
+    built-in price silently applying to a provider the operator had
+    deliberately *not* priced — so a partially-filled table would still
+    produce confident numbers for the gaps.
+
+    *config* is duck-typed (``getattr`` only) so this module stays
+    importable from a test that passes a stub, and so ``src.llm.usage``
+    has no import-time dependency on the app config.
+
+    A pricing section that is absent, empty, or entirely malformed falls
+    back to :data:`BUILTIN_PRICES` (which is USD-denominated, so the
+    returned currency is ``"USD`` in that case).  Treating it as "price
+    nothing" would let one typo turn a budget report into a wall of $0.00.
+    """
+    pricing = getattr(config, "pricing", None) if config is not None else None
+    if pricing is None:
+        return dict(BUILTIN_PRICES), False, "USD"
+    table = getattr(pricing, "price_table", None)
+    prices = table() if callable(table) else {}
+    if not prices:
+        # A pricing section that is absent, empty, or entirely malformed is
+        # not a decision to price nothing — it is a decision that hasn't been
+        # made yet.  Falling back keeps a typo from silently zeroing a budget
+        # report; the operator who truly wants no pricing can say so with
+        # ``default_unknown_is_free`` plus their own explicit rates.
+        return dict(BUILTIN_PRICES), bool(
+            getattr(pricing, "default_unknown_is_free", False)), "USD"
+    return (
+        prices,
+        bool(getattr(pricing, "default_unknown_is_free", False)),
+        str(getattr(pricing, "currency", "USD") or "USD"),
+    )
+
+
 def estimate_cost(usage: TokenUsage, provider: str,
-                  prices: dict[str, tuple[float, float]] | None = None) -> float | None:
-    """Return the USD cost of *usage*, or None when no price is known.
+                  prices: dict[str, tuple[float, float]] | None = None,
+                  unknown_is_free: bool = False) -> float | None:
+    """Return the cost of *usage*, or None when no price is known.
 
     Returning None rather than 0.0 is deliberate: a local Ollama call is
     genuinely free, whereas an unknown provider is *unpriced*, and
     reporting that as $0.00 would understate spend in a report whose whole
     purpose is to inform a budget decision.
+
+    ``unknown_is_free`` flips that policy for operators who would rather
+    see a number than a gap — an explicit choice, not the default.
     """
-    table = prices if prices is not None else DEFAULT_PRICES
+    table = prices if prices is not None else BUILTIN_PRICES
     price = table.get((provider or "").lower())
     if price is None:
-        return None
+        return 0.0 if unknown_is_free else None
     per_in, per_out = price
     return (usage.input_tokens / 1_000_000) * per_in + \
            (usage.output_tokens / 1_000_000) * per_out
@@ -241,18 +288,54 @@ class UsageStore:
             acc = acc + rec.usage
         return acc
 
-    def summary(self, scope: str | None = None,
+    def summary(self, scope: str | None = None, config: Any = None,
                 prices: dict[str, tuple[float, float]] | None = None) -> dict[str, Any]:
         """A report dict: tokens, calls, cost, and whether cost is known.
 
-        ``cost_usd`` is None when the provider has no configured price, and
-        ``cost_known`` says so explicitly.  A report that silently showed
-        $0.00 for an unpriced provider would read as "free" and be trusted.
+        Prices come from *config* (``config.pricing``) when given, else from
+        *prices*, else from :data:`BUILTIN_PRICES`.  ``cost_usd`` is None
+        when the provider has no price, and ``cost_known`` says so
+        explicitly: a report that silently showed $0.00 for an unpriced
+        provider would read as "free" and be trusted.
+
+        Costs are summed **per provider**, not derived from the last
+        record's provider.  A scope spanning two providers priced
+        differently would otherwise be costed entirely at whichever
+        happened to be recorded last — a plausible-looking wrong number,
+        which is worse than the gap the ``cost_known`` flag avoids.
+
+        ``cost_currency`` reflects the configured table; the store does no
+        conversion.
         """
         recs = self.records(scope)
         total = self.total(scope)
-        provider = recs[-1].provider if recs else ""
-        cost = estimate_cost(total, provider, prices) if recs else None
+
+        if prices is not None:
+            table, unknown_is_free, currency = prices, False, "USD"
+        else:
+            table, unknown_is_free, currency = resolve_price_table(config)
+
+        # An empty scope has no provider, so it has no known price.  Costing
+        # it $0.00 would assert "nothing was spent", which is a different
+        # claim from "nothing was measured".
+        cost: float | None = None
+        priced_any = False
+        missing: list[str] = []
+        if recs:
+            cost = 0.0
+            for provider in {r.provider for r in recs}:
+                part = self.total_for_provider(provider, scope)
+                value = estimate_cost(part, provider, table, unknown_is_free)
+                if value is None:
+                    missing.append(provider)
+                    continue
+                priced_any = True
+                cost += value
+            # Every provider unpriced: the total is unknown, not zero.
+            # A partly-unpriced scope keeps its known part and names the gap.
+            if missing and not priced_any:
+                cost = None
+
         return {
             "scope": scope,
             "calls": len(recs),
@@ -263,7 +346,27 @@ class UsageStore:
             "usage_reported": total.reported,
             "cost_usd": cost,
             "cost_known": cost is not None,
+            "cost_currency": currency,
+            "unpriced_providers": sorted(missing),
         }
+
+    def total_for_provider(self, provider: str,
+                           scope: str | None = None) -> TokenUsage:
+        """Summed usage for one provider within *scope*."""
+        acc = TokenUsage(reported=True, calls=0)
+        for rec in self.records(scope):
+            if rec.provider == provider:
+                acc = acc + rec.usage
+        return acc
+
+    def by_provider(self, scope: str | None = None) -> dict[str, TokenUsage]:
+        """Usage split by provider — the input to a mixed-provider cost."""
+        out: dict[str, TokenUsage] = {}
+        for rec in self.records(scope):
+            out[rec.provider] = out.get(
+                rec.provider, TokenUsage(reported=True, calls=0),
+            ) + rec.usage
+        return out
 
     def drain(self) -> list[UsageRecord]:
         """Return and clear everything recorded.

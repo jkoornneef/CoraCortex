@@ -134,6 +134,55 @@ class ResourceLockConfig:
     idle_timeout: float = 120.0
     resource_name: str = "llm"
 
+
+@dataclass
+class PricingConfig:
+    """Per-provider token prices, used to turn usage into a cost.
+
+    Tokens are the fact; money is an opinion about them, and opinions
+    change — so prices live in configuration rather than in code.  Nothing
+    else about the accounting depends on this: usage is recorded either
+    way, and a provider with no entry here is reported as *unpriced*
+    rather than as free (see ``src.llm.usage.estimate_cost``).
+
+    Parameters
+    ----------
+    currency:
+        ISO code the prices are quoted in.  Informational — the store does
+        not convert, so a price quoted in a different currency than the one
+        reported would be misleading.
+    providers:
+        ``{provider: {"input_per_1m": float, "output_per_1m": float}}``.
+        Prices are USD per *million* tokens, which is how providers quote
+        them and keeps the numbers small and readable.
+    default_unknown_is_free:
+        When True, a provider with no entry is costed at 0.0 instead of
+        reported as unknown.  Off by default: a $0.00 in a budget report
+        reads as "this was free" and gets trusted, which is worse than
+        admitting the number is missing.
+    """
+    currency: str = "USD"
+    providers: dict[str, dict[str, float]] = None
+    default_unknown_is_free: bool = False
+
+    def price_table(self) -> dict[str, tuple[float, float]]:
+        """Return ``{provider: (input_per_1m, output_per_1m)}``.
+
+        Malformed entries are skipped rather than raising: a typo in a
+        price should cost you that one provider's estimate, not the
+        ability to read any estimate at all.
+        """
+        table: dict[str, tuple[float, float]] = {}
+        for name, entry in (self.providers or {}).items():
+            try:
+                table[str(name).lower()] = (
+                    float(entry["input_per_1m"]),
+                    float(entry["output_per_1m"]),
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+        return table
+
 @dataclass
 class BackgroundSyncConfig:
     """Cadence for background local → provider sync work (app.yaml
@@ -730,6 +779,9 @@ class AppConfig:
     wiki_auto_promote: WikiAutoPromoteConfig = None
     memory: MemoryConfig = None
     resource_lock: ResourceLockConfig = None
+    # Per-provider token prices, so recorded usage can be turned into a
+    # cost.  Purely reporting: nothing about capture depends on it.
+    pricing: PricingConfig = None
     background_sync: BackgroundSyncConfig = None
     image_ingest: ImageIngestConfig = None
     email_attachments: AttachmentIngestConfig = None
@@ -777,6 +829,8 @@ class AppConfig:
             self.memory = MemoryConfig()
         if self.resource_lock is None:
             self.resource_lock = ResourceLockConfig()
+        if self.pricing is None:
+            self.pricing = PricingConfig()
         if self.background_sync is None:
             self.background_sync = BackgroundSyncConfig()
         if self.image_ingest is None:
@@ -871,6 +925,7 @@ class AppConfig:
         wiki_promote_data = wiki_data.get("auto_promote", {}) if wiki_data else {}
         memory_data = data.get("memory", {})
         resource_lock_data = data.get("resource_lock", {})
+        pricing_data = data.get("pricing", {}) or {}
         sync_data = data.get("background_sync", {}) or {}
         gws_data = data.get("google_workspace", {})
         ms_data = data.get("microsoft_graph", {})
@@ -1114,6 +1169,13 @@ class AppConfig:
                 ),
                 idle_timeout=float(resource_lock_data.get("idle_timeout", 120)),
                 resource_name=resource_lock_data.get("resource_name", "llm"),
+            ),
+            pricing=PricingConfig(
+                currency=str(pricing_data.get("currency", "USD")),
+                providers=dict(pricing_data.get("providers") or {}),
+                default_unknown_is_free=bool(
+                    pricing_data.get("default_unknown_is_free", False)
+                ),
             ),
             background_sync=BackgroundSyncConfig(
                 # Clamped to >= 1: APScheduler jobs are at least 1s/1min.
