@@ -920,20 +920,43 @@ class TestLLMCall:
         assert tools_arg[0]["function"]["name"] == "read_file"
 
     def test_unknown_category_raises(self):
-        """Unknown model category should raise from _configured_route fallback."""
+        """An unconfigured profile is a configuration error, not a fallback.
+
+        The old behaviour returned an env-var default route, which resolved to
+        an unregistered profile — and an unregistered profile reads as
+        "no restrictions" (caps None -> tools True, grants None -> every tool
+        in the registry is the pool).  So a typo silently handed the model the
+        entire toolset.  The name of this test describes what it now pins.
+        """
         from src.llm.llm_call import llm_call
 
         router = self._make_router()
         req = LLMPermissionRequest(model_category="nonexistent_category_xyz")
-        # Should not raise — _configured_route falls back to env defaults
-        # But the fake model won't be found, so it creates a real RoutedModel
-        # which will fail. Just verify it doesn't crash on capability checking.
+
+        with pytest.raises(KeyError) as exc:
+            llm_call(
+                req,
+                prompt="hi",
+                model_router=router,
+            )
+        # The message must name the bad profile and list the real ones, or an
+        # operator staring at a KeyError has no idea what to type.
+        assert "nonexistent_category_xyz" in str(exc.value)
+        assert "synthesis" in str(exc.value)
+
+    def test_an_unprobed_profile_is_not_a_missing_profile(self):
+        """Registered-but-unresolved is a probe gap, not a config error.
+
+        The raise must key off the route NAME being absent from the config,
+        never off capability resolution.  A model that was never probed still
+        has a configured route and must still serve calls.
+        """
+        router = self._make_router()
         resolver = CapabilityResolver({})
-        # The model will be the fallback ollama/llama3.1 — it won't actually
-        # call the LLM in this test, so we just verify no exception from
-        # capability checking.
-        caps = resolver.get("nonexistent_category_xyz")
-        assert caps is None
+        # Never resolved by resolve_all, so it is absent from the cache.
+        assert resolver.get("synthesis") is None
+        # ...but it IS a configured route, so resolving it must not raise.
+        assert router._configured_route("synthesis") is not None
 
 class TestRoutingFlagRouting:
     """The probe records TWO text-envelope flags per route and they mean

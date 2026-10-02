@@ -361,7 +361,10 @@ class TestImageEnrichmentIsNew:
 
         assert out == "a sandy beach"
         req = llm.calls[0]["request"]
-        assert req.model_category == "vision"
+        # The ingest profile, not the chat one.  Background enrichment wants a
+        # small, fast model; ``vision`` is reserved for a user asking about an
+        # image in chat.
+        assert req.model_category == "vision_ingest"
         assert req.vision is True
         assert req.requested_tools is None, "never hand the agent toolset to images"
         assert req.time_state is not None
@@ -381,25 +384,54 @@ class TestImageEnrichmentIsNew:
         )
         assert store.snapshot() == {"agent_name": "Cora"}
 
-    def test_enrichment_falls_back_when_no_runner_is_injected(self):
-        """An unwired plugin must behave exactly as it did before."""
+    def test_enrichment_without_a_runner_still_routes_through_llm_call(self):
+        """No runner means the bare ``llm_call`` shape — not a raw ChatAgent.
+
+        There is exactly one production path now.  Previously an unwired
+        plugin fell back to building a ``ChatAgent`` directly, which skipped
+        the capability resolver, the tool policy, and time awareness; it was
+        the last reader of the retired ``vision_provider``/``vision_model``
+        fields.  Without either a runner or a router there is no call at all.
+        """
         from src.ingestion.image_enrich import ImageEnrichOptions, describe_image
+        from src.llm.modality import LLMPermissionRequest
+        import src.llm.llm_call as llm_call_mod
         import src.llm.llmrequest as llmrequest
 
         agent = MagicMock()
-        agent.run.return_value = ("legacy path", None)
-        original = llmrequest.ChatAgent
+        agent.run.return_value = ("raw path", None)
+        original_chat = llmrequest.ChatAgent
+        original_call = llm_call_mod.llm_call
         llmrequest.ChatAgent = lambda **kwargs: agent
+
+        seen = {}
+
+        def _fake_call(request: LLMPermissionRequest, **kwargs):
+            seen["request"] = request
+            return ("routed path", [])
+
+        llm_call_mod.llm_call = _fake_call
         try:
             out = describe_image(
                 b"jpeg",
                 "describe this",
                 options=ImageEnrichOptions(describe=True),
+                model_router=MagicMock(),
+            )
+            # And with nothing wired, no call is made at all.
+            no_router = describe_image(
+                b"jpeg",
+                "describe this",
+                options=ImageEnrichOptions(describe=True),
             )
         finally:
-            llmrequest.ChatAgent = original
+            llmrequest.ChatAgent = original_chat
+            llm_call_mod.llm_call = original_call
 
-        assert out == "legacy path", "the direct path still works without a runner"
+        agent.run.assert_not_called(), "the raw ChatAgent path must be unreachable"
+        assert out == "routed path"
+        assert seen["request"].model_category == "vision_ingest"
+        assert no_router is None
 
 
 # ---------------------------------------------------------------------------

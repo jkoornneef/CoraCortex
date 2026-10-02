@@ -14,6 +14,11 @@ files"* — is just ``global.describe=False`` + ``photo_album.describe_images=Tr
 Everything runs through the shared vision call in :func:`describe_image`,
 which honours the LLM resource lock (descriptions pause while the user is
 chatting) and the plugin's ``model_requirements.vision`` tool-policy gate.
+
+The options above decide *whether* to enrich, never *which model*.  The model
+is the ``models.vision_ingest`` profile, so a background describe and an
+interactive chat question about the same image are answered by two different
+models on purpose: ingest runs constantly and wants a small, fast one.
 """
 
 from __future__ import annotations
@@ -70,8 +75,6 @@ NONE
 _SCOPE_KEYS = (
     "describe",
     "ocr",
-    "vision_provider",
-    "vision_model",
     "vision_prompt",
     "scope",
 )
@@ -79,12 +82,19 @@ _SCOPE_KEYS = (
 
 @dataclass(frozen=True)
 class ImageEnrichOptions:
-    """Resolved describe/OCR settings for one ingest scope."""
+    """Resolved describe/OCR settings for one ingest scope.
+
+    Holds *whether* to enrich, never *which model*.  The model is the
+    ``models.vision_ingest`` profile, resolved by the router like every other
+    LLM call.  ``vision_provider``/``vision_model`` used to live here and
+    looked like they chose the ingest model, but on the wired path the route
+    was hardcoded to ``vision`` and they were read only by an unwired
+    ``ChatAgent`` fallback — so an operator could set them and watch nothing
+    change.  See :func:`describe_image`.
+    """
 
     describe: bool = False
     ocr: bool = False
-    vision_provider: str = "ollama"
-    vision_model: str = "llava:13b"
     vision_prompt: str = ""
     scope: str = ""
 
@@ -101,8 +111,6 @@ class ImageEnrichOptions:
         return cls(
             describe=bool(getattr(cfg, "describe", False)),
             ocr=bool(getattr(cfg, "ocr", False)),
-            vision_provider=getattr(cfg, "vision_provider", "") or "ollama",
-            vision_model=getattr(cfg, "vision_model", "") or "llava:13b",
             vision_prompt=getattr(cfg, "vision_prompt", "") or "",
             scope=scope,
         )
@@ -130,23 +138,27 @@ class ImageEnrichOptions:
 
 
 def describe_vision_routing(config) -> list[str]:
-    """Describe which vision model each path uses, one line per path.
+    """Describe which vision profile each path uses, one line per path.
 
-    There are two independent vision paths, and they read *different* config
-    blocks, so it is easy to configure one and expect the other:
+    There are two vision PROFILES and they are selected by context, not by
+    which config block you edited:
 
-    - **Ingest** (``ingestion.images``) supplies ``vision_provider`` /
-      ``vision_model``, which :func:`describe_image` applies directly — it
-      builds a ``ChatAgent`` and never goes through the model router.
-    - **Chat** (``models.vision``) is the ``ModelRouter`` route used when a
-      *query* mentions an image ("look at this photo").
-    - **Email attachments** resolve their own flags and inherit the ingest
-      model unless they name one.
+    - **Ingest** (``models.vision_ingest``) serves :func:`describe_image` —
+      photo albums, loose files, and email attachments.  It goes through the
+      router like any other LLM call.
+    - **Chat** (``models.vision``) serves a *query* that mentions an image
+      ("look at this photo").
 
-    They are intentionally separable: ingestion runs continuously in the
-    background and wants a small fast model, while chat is interactive and
-    can afford a stronger one.  Surfacing both at startup removes the "I
-    configured vision and nothing changed" confusion.
+    This docstring previously claimed ingest "applies vision_provider /
+    vision_model directly — it builds a ChatAgent and never goes through the
+    model router."  That stopped being true when :func:`describe_image` was
+    rerouted through ``llm_call``, and the stale text outlived the code: the
+    ingest path had been running on the CHAT route, so the model an operator
+    configured under ``ingestion.images`` was never used.  The split into two
+    profiles is what makes the choice visible and configurable again.
+
+    Surfacing both at startup removes the "I configured vision and nothing
+    changed" confusion — in either direction.
 
     Returns plain strings rather than logging directly so the summary is
     unit-testable without importing the application entry point (which
@@ -156,18 +168,29 @@ def describe_vision_routing(config) -> list[str]:
     if images is None:
         return []
 
-    lines = [
-        "Vision routing — INGEST (describe/OCR of ingested images): "
-        f"provider={images.vision_provider} model={images.vision_model} "
-        f"| describe={images.describe} ocr={images.ocr}"
-    ]
+    routes = getattr(config, "model_routes", None) or {}
+    ingest_route = routes.get("vision_ingest")
+    if ingest_route is not None:
+        tier = getattr(ingest_route.tier, "value", ingest_route.tier)
+        lines = [
+            "Vision routing — INGEST (describe/OCR of ingested images): "
+            f"profile=vision_ingest provider={ingest_route.provider} "
+            f"model={ingest_route.model} tier={tier} "
+            f"| describe={images.describe} ocr={images.ocr}"
+        ]
+    else:
+        lines = [
+            "Vision routing — INGEST: no models.vision_ingest profile "
+            "configured (ingest vision calls will fail)"
+        ]
 
-    route = (getattr(config, "model_routes", None) or {}).get("vision")
+    route = routes.get("vision")
     if route is not None:
         tier = getattr(route.tier, "value", route.tier)
         lines.append(
             "Vision routing — CHAT (queries mentioning an image): "
-            f"provider={route.provider} model={route.model} tier={tier}"
+            f"profile=vision provider={route.provider} "
+            f"model={route.model} tier={tier}"
         )
     else:
         lines.append(
@@ -178,19 +201,15 @@ def describe_vision_routing(config) -> list[str]:
     if attachments is not None and getattr(attachments, "enabled", False):
         image_cfg = getattr(attachments, "images", None)
         if image_cfg is not None:
-            provider = image_cfg.vision_provider or images.vision_provider
-            model = image_cfg.vision_model or images.vision_model
-            inherited = not (image_cfg.vision_provider or image_cfg.vision_model)
+            # Shares the ingest profile — same code path, same model.  The
+            # line is still worth printing because the FLAGS are separate, and
+            # a silent no-op here is the usual reason an attachment photo was
+            # never described.
             lines.append(
-                "Vision routing — EMAIL ATTACHMENTS: "
-                f"provider={provider} model={model} "
+                "Vision routing — EMAIL ATTACHMENTS: profile=vision_ingest "
+                f"(shared with ingest) "
                 f"| describe_photos={image_cfg.describe_photos} "
                 f"ocr={image_cfg.ocr}"
-                + (
-                    " (inherited from ingestion.images)"
-                    if inherited
-                    else " (from ingestion.email_attachments.images)"
-                )
             )
     return lines
 
@@ -269,7 +288,7 @@ def _call_via_subagent(
     result = subagents.run(
         prompt,
         relation=Relation.NEW,
-        route_name="vision",
+        route_name="vision_ingest",
         vision=True,
         # Enrichment must never be handed the agent toolset: it runs over
         # untrusted third-party images (email attachments, Drive files).
@@ -291,13 +310,17 @@ def _call_via_llm_call(
 
     Enrichment is a plain one-shot completion: no tools, no history, no
     conversation state.  ``vision=True`` is what the request declares; the
-    model itself is resolved by the router's ``vision`` route.
+    model itself comes from the ``vision_ingest`` profile.
+
+    ``vision_ingest`` and not ``vision``: this runs continuously in the
+    background over untrusted third-party images, so it wants a small, fast
+    model rather than the strong, slow one interactive chat can afford.
     """
     from src.llm.llm_call import llm_call
     from src.llm.modality import LLMPermissionRequest
 
     request = LLMPermissionRequest(
-        model_category="vision",
+        model_category="vision_ingest",
         vision=True,
         # Enrichment must never be handed the agent toolset: it runs over
         # untrusted third-party images (email attachments, Drive files).
@@ -333,15 +356,15 @@ def describe_image(
     ``model_requirements.vision``), then the shared resource lock
     (descriptions pause while the user is chatting, timeout 300 s).
 
-    When a ``model_router`` is supplied the call goes through
-    :func:`src.llm.llm_call.llm_call`, so it gets the capability resolver,
-    capability checks, and time awareness.  This path used to build a raw
-    ``ChatAgent`` from ``options``, which bypassed every one of those —
-    its only policy was the boolean ``vision_allowed``.
-
-    ``model_router`` is optional so callers that have not been wired yet
-    (and tests) keep working; they take the direct path and log a debug
-    line rather than failing.
+    The call always goes through a governed path — :func:`_call_via_subagent`
+    or :func:`_call_via_llm_call` — so it gets the capability resolver,
+    capability checks, and time awareness.  With neither ``subagents`` nor
+    ``model_router`` supplied there is **no** call: a raw ``ChatAgent`` built
+    from an ``ImageEnrichOptions`` model used to sit here as a fallback, and
+    because it bypassed every check above it was a second vision path whose
+    only policy was the boolean ``vision_allowed``.  It was removed with the
+    ``vision_provider``/``vision_model`` fields it read; the model now comes
+    from the ``vision_ingest`` profile and nowhere else.
 
     ``subagents`` takes priority over ``model_router`` when both are given:
     a ``NEW`` subagent is the named form of the same call, and preferring it
@@ -381,20 +404,22 @@ def describe_image(
                     model_router=model_router,
                     capability_resolver=capability_resolver,
                 )
-            # Fallback for callers with no router (tests, unwired plugins).
-            # Logged once per call at debug so the gap is visible.
-            logger.debug(
-                "Vision call for %s using the direct ChatAgent path — "
-                "no model_router supplied, so capability checks and time "
-                "awareness are skipped", task_id or "image",
+            # No router and no subagent.  There used to be a third path here
+            # that built a raw ChatAgent from options.vision_provider/
+            # vision_model — but that bypassed capability checking, the tool
+            # policy, and time awareness entirely, so it was a second vision
+            # path whose only policy was the boolean ``vision_allowed``.  It
+            # is gone: there is one way to call a model, and a caller that has
+            # not been wired gets no vision call rather than an ungoverned one.
+            logger.warning(
+                "Vision enrichment for %s skipped — no model_router or subagent "
+                "runner was supplied, so there is no governed way to call a "
+                "model.  Wire the router into the ingest plugin (see "
+                "generic_processor.set_image_enrichment) rather than restoring "
+                "the direct ChatAgent path.",
+                task_id or "image",
             )
-            from src.llm.llmrequest import ChatAgent
-
-            agent = ChatAgent(
-                provider=options.vision_provider, model=options.vision_model
-            )
-            response, _ = agent.run(prompt, attachments=[attachment])
-            return (response or "").strip() or None
+            return None
 
         if lock is not None and getattr(lock, "config", None) is not None:
             if lock.config.enabled:

@@ -656,15 +656,16 @@ class GoogleWorkspaceConfig:
 class ImageIngestConfig:
     """Global defaults for image enrichment (app.yaml: ``ingestion.images``).
 
-    Per-scope overrides — ``microsoft_graph.onedrive`` /
-    ``google_workspace.drive`` (``describe_images``/``ocr_images``) and the
+    Per-scope overrides — ``microsoft_graph.onedrive`` / ``google_workspace.drive`` (``describe_images``/``ocr_images``) and the
     ``photo_album`` plugin in ``plugins.json`` — layer on top of these;
     the most specific scope wins.
+
+    Decides *whether* to enrich, never *which model*.  The model is the
+    ``models.vision_ingest`` profile; the ``vision_provider`` / ``vision_model``
+    fields that used to live here were inert on the wired path and are gone.
     """
     describe: bool = False
     ocr: bool = False
-    vision_provider: str = "ollama"
-    vision_model: str = "llava:13b"
     vision_prompt: str = ""
 
 
@@ -679,17 +680,13 @@ class AttachmentImageConfig:
     vision "describe" call).  The gate separates them before spending
     anything.
 
-    Vision model selection:  ``vision_provider`` / ``vision_model`` default
-    to empty, which *inherits* the global ``ingestion.images`` pair
-    (``ollama`` / ``llava:13b`` by default).  Setting them here overrides
-    that for attachments only.
-
-    This is deliberately a separate knob from the ``models.vision`` route.
-    That route is consumed by the **chat** path — ``ModelRouter.get_route``
-    sends it any query mentioning an image/photo/picture/visual — so it can
-    be a strong, slow, accurate model used for "look at this", while
-    ingestion runs continuously in the background and is better served by a
-    smaller, faster model.  They are not required to match.
+    These are FLAGS, not a model choice.  An attachment photo is described by
+    the same ``models.vision_ingest`` profile as a photo album or a loose
+    file — same code path, same model.  The ``vision_provider`` /
+    ``vision_model`` fields that used to sit here claimed to override the
+    ingest model per source; they never did, because the route was hardcoded.
+    If attachments ever need their own model, that is a new profile under
+    ``models:``, not a model name in this block.
     """
     enabled: bool = True
     #: Skip images below this size (logos, spacers, tracking pixels).
@@ -702,9 +699,6 @@ class AttachmentImageConfig:
     describe_photos: bool = True
     #: Minimum longest-edge for a photo to be worth a vision call.
     describe_min_dimension: int = 640
-    #: Vision model for attachments; empty = inherit ingestion.images.
-    vision_provider: str = ""
-    vision_model: str = ""
 
 
 @dataclass
@@ -794,10 +788,16 @@ class AppConfig:
         if self.locale is None:
             self.locale = LocaleConfig()
         if self.model_routes is None:
+            # Same profile vocabulary as ``from_file`` below — the two must
+            # stay in sync, or a default AppConfig and a loaded one resolve
+            # different models for the same profile name.
             self.model_routes = {
                 "analysis": ModelRoute("ollama", "llama3.1", ProcessingTier.FAST),
                 "synthesis": ModelRoute("ollama", "llama3.1", ProcessingTier.STANDARD),
+                "reasoning": ModelRoute("ollama", "llama3.1", ProcessingTier.STANDARD),
+                "reasoning_strong": ModelRoute("ollama", "llama3.1", ProcessingTier.COMPLEX),
                 "vision": ModelRoute("ollama", "llama3.1", ProcessingTier.COMPLEX),
+                "vision_ingest": ModelRoute("ollama", "llama3.1", ProcessingTier.FAST),
                 "speech": ModelRoute("ollama", "llama3.1", ProcessingTier.COMPLEX),
                 "video": ModelRoute("ollama", "llama3.1", ProcessingTier.COMPLEX),
             }
@@ -997,6 +997,36 @@ class AppConfig:
                 tts=tts_val,
             )
         
+        # The profile vocabulary is CLOSED and defined by the ``model_routes``
+        # dict passed to ``cls(...)`` below, not by the YAML.  That is
+        # deliberate: an open set would let a plugin author mint a private
+        # profile (``plug1``, ``plug2``) for a tier that already exists, and two
+        # names for one job is worse than no second name.  The cost is that a
+        # hand-added YAML block is silently dead unless it is also registered in
+        # code, so an unknown key under ``models:`` is reported loudly here
+        # rather than ignored.
+        #
+        # Legacy aliases are excluded from the check: they are alternate
+        # spellings of a real profile, not profiles of their own.
+        _LEGACY_ROUTE_ALIASES = {
+            "intent_detection", "summarization", "entity_extraction", "ocr",
+        }
+        _known_profiles = {
+            "analysis", "synthesis", "reasoning", "reasoning_strong",
+            "vision", "vision_ingest", "speech", "video",
+        }
+        for _yaml_key in models:
+            if _yaml_key in _known_profiles or _yaml_key in _LEGACY_ROUTE_ALIASES:
+                continue
+            logger.warning(
+                "models: %r is not a known profile and will be IGNORED. "
+                "The profile vocabulary is closed and defined in "
+                "src/config.py (model_routes). Known profiles: %s. Register the "
+                "name there before adding a block here, or this configuration "
+                "will look effective while doing nothing.",
+                _yaml_key, ", ".join(sorted(_known_profiles)),
+            )
+
         return cls(
             kb_root=Path(storage.get("kb_root", "./kb")).resolve(),
             wiki_root=Path(storage.get("wiki_root", "./wiki")).resolve(),
@@ -1020,10 +1050,19 @@ class AppConfig:
             model_routes={
                 "analysis": route("analysis", "intent_detection"),
                 "synthesis": route("synthesis", "summarization", "entity_extraction"),
-                # No ``tools`` route: the only consumer was
-                # ``ResponseGenerator.generate_with_tools``, which is gone.
-                # Tool-aware synthesis runs on ``synthesis``.
+                # Heavy multi-step tool work: skills, tool chaining, bigger
+                # context than synthesis.  ``reasoning_strong`` is the same
+                # contract on a stronger model, not a separate kind of work.
+                "reasoning": route("reasoning"),
+                "reasoning_strong": route("reasoning_strong"),
+                # Two vision profiles, split by CONTEXT rather than capability.
+                # ``vision`` serves interactive chat (a question about an
+                # image) and can afford a strong, slow model; ``vision_ingest``
+                # serves continuous background enrichment and wants a small,
+                # fast one.  Both run the identical code path — only the
+                # configured model differs.
                 "vision": route("vision", "ocr"),
+                "vision_ingest": route("vision_ingest"),
                 "speech": route("speech"),
                 "video": route("video"),
             },
@@ -1189,12 +1228,6 @@ class AppConfig:
             image_ingest=ImageIngestConfig(
                 describe=bool(image_ingest_data.get("describe", False)),
                 ocr=bool(image_ingest_data.get("ocr", False)),
-                vision_provider=(
-                    image_ingest_data.get("vision_provider") or "ollama"
-                ),
-                vision_model=(
-                    image_ingest_data.get("vision_model") or "llava:13b"
-                ),
                 vision_prompt=image_ingest_data.get("vision_prompt") or "",
             ),
             email_attachments=AttachmentIngestConfig(
@@ -1216,8 +1249,6 @@ class AppConfig:
                     describe_min_dimension=int(
                         attach_image_data.get("describe_min_dimension", 640)
                     ),
-                    vision_provider=attach_image_data.get("vision_provider") or "",
-                    vision_model=attach_image_data.get("vision_model") or "",
                 ),
             ),
             google_workspace=GoogleWorkspaceConfig(
@@ -1285,7 +1316,7 @@ class AppConfig:
                 onedrive_vision_model=ms_data.get("onedrive", {}).get("vision_model"),
             ),
         )
-    
+
     def ensure_directories(self):
         """Create necessary directories"""
         self.data_root.mkdir(parents=True, exist_ok=True)

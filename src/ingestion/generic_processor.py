@@ -744,30 +744,24 @@ class GenericDocumentProcessor:
         enabled.
 
         This resolves the attachment's own ``describe_photos`` / ``ocr``
-        flags, and inherits the *vision model* from the global block unless
-        the attachment block names one — so ingestion can run a small, fast
-        model while ``models.vision`` (the chat route) stays a strong one.
+        flags.  It does not carry a model: the describe call resolves
+        ``models.vision_ingest`` like every other ingest vision call, so an
+        attachment photo and a photo-album photo are described by the same
+        model.  They used to be able to differ via ``vision_provider`` /
+        ``vision_model`` here, but those keys were never read on the wired
+        path — the route was hardcoded to ``vision`` — so the override
+        existed only in the config.
         """
         cfg = self._attachments_config()
         image_cfg = getattr(cfg, "images", None)
         if image_cfg is None:
             return None
 
-        base = self.image_enrich_options
         return ImageEnrichOptions(
             # Only the *describe* path is a vision call; OCR uses the local
             # rapidocr engine, so it does not need the vision flags.
             describe=bool(getattr(image_cfg, "describe_photos", False)),
             ocr=bool(getattr(image_cfg, "ocr", False)),
-            vision_provider=(
-                getattr(image_cfg, "vision_provider", "")
-                or base.vision_provider
-            ),
-            vision_model=(
-                getattr(image_cfg, "vision_model", "")
-                or base.vision_model
-            ),
-            vision_prompt=base.vision_prompt,
             scope="email_attachment",
         )
 

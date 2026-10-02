@@ -160,9 +160,9 @@ models:
   # ONLY the tools named here (minus anything in `disallowed`).  This is what
   # lets the model do exact arithmetic (scaling a recipe, totalling a trip)
   # and exact unit conversion (450F to C, kg to lb) instead of guessing.
-  # While neural-chat is fast, it does not have native tool support and therefore
-  # cannot be assisted by calculate and convert tools. Switching to qwen3.5
-  # View the model profiles in data/model_profiles.json to confirm capabilities.
+  # qwen3.5 has native tool support (neural-chat did not, which is why this
+  # block moved off it).  View data/model_profiles.json to confirm what the
+  # probe actually found for a given model.
   #
   # `load_skill` is here because SKILL.md documents are progressive-disclosure:
   # the model must be able to REQUEST a skill in order to ever run one.  It is
@@ -178,24 +178,96 @@ models:
                 "convert_currency", "get_weather", "get_current_time"]
       disallowed: []
 
+  # ── Reasoning ───────────────────────────────────────────────────────────
+  # A model for MULTI-STEP work: chaining several tool calls, following a
+  # skill's instructions across turns, holding a large working set.  It is a
+  # step above `synthesis` in expected effort — not a different KIND of task.
+  #
+  # Use it when a plugin must genuinely reason over tool output: comparing
+  # many candidates against several criteria, converting between unit systems
+  # mid-comparison, deciding which of several retrieved documents actually
+  # answers the question.  `synthesis` is for writing the reply; this is for
+  # working it out.
+  #
+  # It MAY be configured to a more capable model than `synthesis` — that is
+  # expected, not a contradiction.  Pointing every profile at one cloud model
+  # is a legitimate choice; the name states the ROLE, you choose the model.
+  reasoning:
+    provider: "ollama"
+    model: "llama3.1:latest"
+    tier: "standard"
+    tools:
+      enabled: true
+      # Everything synthesis gets, plus the file/code tools a multi-step task
+      # needs: read a file the search surfaced, run a calculation over many
+      # rows, check a result.  Destructive tools (delete_*, write_file,
+      # run_command) are deliberately NOT granted here — a reasoning profile
+      # that starts deleting things is a much worse failure than one that
+      # cannot.  Grant those on a route whose owner has decided that.
+      allowed: ["calculate", "convert_units", "load_skill",
+                "convert_currency", "get_weather", "get_current_time",
+                "read_file", "list_directory", "get_file_info",
+                "query_rag", "run_python"]
+      disallowed: []
+
+  # ── Reasoning (strong) ──────────────────────────────────────────────────
+  # The SAME contract as `reasoning`, on a stronger model.  Not a new kind of
+  # work — a stronger instance of the same one.  Think of the pair as a ladder:
+  # `reasoning` is the default heavy lifter, `reasoning_strong` is reserved for
+  # work that genuinely needs the top of it (a multi-day roadtrip plan, an
+  # agent authoring its own skill).  Having both means the expensive profile is
+  # only used where it earns its cost.
+  reasoning_strong:
+    provider: "ollama"
+    model: "gemma4:e4b"
+    tier: "complex"
+    tools:
+      enabled: true
+      allowed: ["calculate", "convert_units", "load_skill",
+                "convert_currency", "get_weather", "get_current_time",
+                "read_file", "list_directory", "get_file_info",
+                "query_rag", "run_python"]
+      disallowed: []
+
   # ── Vision (CHAT) ───────────────────────────────────────────────────────
-  # This route is for the CHAT path only: it is selected by
-  # ModelRouter.get_route() when a *question* is about an image — the query
-  # contains "image", "photo", "picture", or "visual".  Use a strong, slow,
-  # accurate model here; chat is interactive and can afford it.
+  # This route is for the CHAT path only: it is selected when a *question* is
+  # about an image — the query contains "image", "photo", "picture", or
+  # "visual".  Use a strong, slow, accurate model here; chat is interactive and
+  # can afford it.
   #
-  # NOT used when ingesting.  Describing/OCR-ing images at ingest time uses
-  # a different block — see `ingestion.images` below, which applies
-  # ingestion.images.vision_provider / vision_model directly and does NOT go
-  # through this router.  Ingestion runs continuously in the background, so
-  # it usually wants a smaller, faster model (llava:13b).  The two need not
-  # match.  Startup logs both, so it is always clear which is in play.
+  # Background ingest uses `vision_ingest` below, NOT this route.  The two run
+  # identical code (src/ingestion/image_enrich.py) and differ only in which
+  # model they resolve — so if you find the ingest path answering on the model
+  # configured here, that is the bug this split fixed.
   #
-  # For the ingest-side model, see:  ingestion: → images: → vision_provider
+  # There is no third "ingest" model to configure: `ingestion.images` no longer
+  # carries vision_provider/vision_model.  The profile IS the configuration.
+  # A per-source override, if you ever need one, belongs here as a new profile
+  # — not as a model name buried in an ingestion block.
   vision:
     provider: "ollama"
     model: "qwen2.5vl:7b"
     tier: "complex"
+    vision: true
+    tools:
+      enabled: false
+      allowed: []
+
+  # ── Vision (INGEST) ─────────────────────────────────────────────────────
+  # The same vision capability, in a different context: continuous background
+  # enrichment of images being ingested (photo albums, loose files, email
+  # attachments).  Split from `vision` for the same reason `analysis` and
+  # `synthesis` are split — the two want OPPOSITE models.  Chat is interactive
+  # and can wait for a strong model; ingest runs constantly in the background
+  # and wants a small, fast one it can afford to run on every photo.
+  #
+  # Both profiles are OFF by default at the ingest call sites
+  # (ingestion.images.describe, email_attachments.images.describe_photos) —
+  # a profile existing does not mean a vision call happens.
+  vision_ingest:
+    provider: "ollama"
+    model: "llava:7b"
+    tier: "fast"
     vision: true
     tools:
       enabled: false
@@ -446,35 +518,25 @@ data_retention:
 # LLM describe / OCR for ingested images.  Scopes resolve most-specific-
 # wins: photo_album (plugins.json) > per-source block (onedrive / drive)
 # > these globals — an absent per-source key inherits the global value.
-# Overridable keys at each scope: describe_images / ocr_images (describe,
-# ocr) and vision_provider / vision_model / vision_prompt.
+# Overridable keys at each scope: describe_images / ocr_images.
 # The plugin must also have model_requirements.vision: true in
 # config/plugins.json before any vision call is allowed.
 #
-# NOTE — two different vision models, deliberately:
-#   ingestion.images.*  (this block) is the model used to DESCRIBE/OCR
-#                       *ingested* images.  It is applied directly when
-#                       ingesting; it does NOT go through the model router.
-#   models.vision       (the `vision:` block ABOVE) is the MODEL ROUTE the
-#                       chat path uses when a *query* mentions an image
-#                       ("look at this photo").  It is NOT a fallback for
-#                       the ingest path — clearing vision_provider/vision_model
-#                       here falls back to ollama/llava:13b, never to this
-#                       route.
-#   Ingestion runs constantly in the background, so it usually wants a
-#   small fast model (llava:13b); chat is interactive and can afford a
-#   stronger one.  They do not have to match.  Startup logs both so it is
-#   obvious which model is in play.
+# THE MODEL is not configured here.  Vision calls made during ingest go
+# through the `models.vision_ingest` profile like every other LLM call, so
+# they get capability checking, the resource lock, and time awareness.  An
+# earlier `vision_provider` / `vision_model` pair here looked like it chose
+# the ingest model but was inert on the wired path — the code had been
+# rerouted through the shared entry point and this block was never updated.
+# See src/ingestion/image_enrich.py `describe_image`.
 #
-# There is no routed OCR: for OCR, use `ocr: true` here, which either runs
-# the local rapidocr engine (no LLM cost) or transcribes via the vision
-# model configured just below.  The dead `models.ocr` block does nothing.
+# There is no routed OCR: for OCR, use `ocr: true` here, which runs the
+# LOCAL rapidocr engine (no LLM cost at all).  That is also why a PDF's OCR
+# fallback is free — it never touches a model profile.
 ingestion:
   images:
     describe: false               # LLM vision description of loose images
-    ocr: false                    # transcribe visible text (vision model)
-    vision_provider: "ollama"     # ← INGEST vision model (chat uses models.vision)
-    vision_model: "llava:13b"
+    ocr: false                    # transcribe visible text (local rapidocr)
     vision_prompt: ""             # empty = built-in describe prompt
 
   # ── Email attachments ──────────────────────────────────────────────────
@@ -500,11 +562,10 @@ ingestion:
       ocr: true                   # capture text baked into images (receipts)
       describe_photos: true       # vision "describe" for likely personal photos
       describe_min_dimension: 640 # photo must be at least this big to be worth it
-      # Vision model for ATTACHMENTS only.  Leave blank to inherit
-      # ingestion.images (above).  Set these to run a small/fast model for
-      # background ingest while models.vision serves chat with a strong one.
-      vision_provider: ""         # e.g. "ollama"
-      vision_model: ""            # e.g. "llava:13b"
+      # No model keys here on purpose — an attachment photo is described by
+      # the `models.vision_ingest` profile, the same as a photo album and a
+      # loose file.  If attachments ever need their own model, that is a new
+      # profile in `models:`, not a model name in this block.
 
 # ── Plugins (source connectors & file-type handlers) ────────────────────────
 # Global plugin configuration.  Per-instance overrides live in plugins.json.

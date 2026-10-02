@@ -68,16 +68,15 @@ class PhotoAlbumPlugin(ImageEnrichmentMixin, DocumentPlugin):
             "source_type": "photo",
             "describe_images": false,     # enable LLM descriptions
             "ocr_images": false,          # enable OCR pass
-            "vision_provider": "ollama",  # provider hosting vision_model
-            "vision_model": "llava",      # model for image description
             "vision_prompt": "...",       # custom prompt (optional)
         }
 
     Every key here is optional and overrides the global
     ``ingestion.images`` defaults in app.yaml for this album only; an absent
-    key inherits the global value.  Note these select the **ingest** vision
-    model, not the chat one — ``models.vision`` is a separate, router-driven
-    path used when a *query* mentions an image.
+    key inherits the global value.  There is no model key: an album is
+    described by the ``models.vision_ingest`` profile, the same as every
+    other ingest vision call.  ``models.vision`` is a separate profile used
+    when a *query* mentions an image.
     """
 
     name = "photo_album"
@@ -103,15 +102,6 @@ class PhotoAlbumPlugin(ImageEnrichmentMixin, DocumentPlugin):
             self._scope_overrides["describe"] = config["describe_images"]
         if "ocr_images" in config:
             self._scope_overrides["ocr"] = config["ocr_images"]
-        if "vision_provider" in config:
-            # Provider and model must be overridable together — a model
-            # name is only meaningful relative to its provider (llava on
-            # ollama, gemini on google).  This was silently ignored before,
-            # so an album could never select anything but the global
-            # ingest provider.
-            self._scope_overrides["vision_provider"] = config["vision_provider"]
-        if "vision_model" in config:
-            self._scope_overrides["vision_model"] = config["vision_model"]
         if "vision_prompt" in config:
             self._scope_overrides["vision_prompt"] = config["vision_prompt"]
         self.enrich_options = ImageEnrichOptions().merged_with(self._scope_overrides)
@@ -128,14 +118,6 @@ class PhotoAlbumPlugin(ImageEnrichmentMixin, DocumentPlugin):
     @property
     def ocr_images(self) -> bool:
         return self.enrich_options.ocr
-
-    @property
-    def vision_provider(self) -> str:
-        return self.enrich_options.vision_provider
-
-    @property
-    def vision_model(self) -> str:
-        return self.enrich_options.vision_model
 
     @property
     def vision_prompt(self) -> str:

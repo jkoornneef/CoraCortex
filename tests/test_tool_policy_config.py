@@ -307,11 +307,14 @@ class TestAppYamlRoutePolicies:
 
     def test_synthesis_stays_tight(self, config):
         """Synthesis formats user-facing answers from retrieved evidence and
-        has no business writing files or running commands.  It is the ONLY
-        route that offers the agent toolset at all -- ``analysis`` now has
-        tools off entirely (see test_analysis_has_no_tools) -- so this list
-        is the whole of what the model can reach.  Do not widen it to
-        'harmonise' with anything.
+        has no business writing files or running commands.
+
+        Synthesis is no longer the only tools-enabled route — ``reasoning``
+        and ``reasoning_strong`` are (see
+        test_reasoning_profiles_are_tool_capable) — but it remains the route
+        that writes the user's answer, so it is still the one that must stay
+        narrow.  ``reasoning`` is where a plugin does multi-step work; that
+        separation is the point of the profiles.
 
         Asserted as a property (no mutating tools) rather than as a frozen
         list, so adding a capability is a deliberate edit here instead of a
@@ -344,11 +347,89 @@ class TestAppYamlRoutePolicies:
             f"synthesis gained mutating tools: {sorted(allowed & forbidden)}"
         )
 
-    @pytest.mark.parametrize("route_name", ["vision", "speech", "video"])
+    @pytest.mark.parametrize(
+        "route_name", ["vision", "vision_ingest", "speech", "video"]
+    )
     def test_non_tool_routes_have_tools_disabled(self, config, route_name):
         route = config.model_routes[route_name]
         assert route.tools_enabled is False
+        # Not merely disabled — the allow-list must resolve to "nothing", so a
+        # wildcard elsewhere cannot re-admit tools to a route that is off.
         assert route.effective_tools() == ()
+
+    @pytest.mark.parametrize("route_name", ["reasoning", "reasoning_strong"])
+    def test_reasoning_profiles_are_tool_capable(self, config, route_name):
+        """A profile whose whole contract is tool work must actually have tools.
+
+        A reasoning profile with ``tools.enabled: false`` would be a
+        contradiction the router cannot report: the call would resolve to a
+        model, pass the capability check (tools not requested, so nothing to
+        prove), and then silently do nothing when the model reached for a
+        tool.  Pin it here so the config and the contract cannot drift apart.
+        """
+        route = config.model_routes[route_name]
+        assert route.tools_enabled is True, (
+            f"{route_name} exists for multi-step tool work; tools off makes "
+            "the profile a slower copy of synthesis"
+        )
+        allowed = set(route.tools_allowed)
+        # A reasoning profile that cannot compute is not a reasoning profile.
+        assert {"calculate", "convert_units", "load_skill"} <= allowed
+        # Read-only retrieval is the point: a plugin compares documents,
+        # inspects files the search surfaced, runs a calculation.
+        assert {"read_file", "list_directory", "query_rag"} <= allowed
+        # Mutating tools stay off without a deliberate decision.  A profile
+        # that deletes files mid-reasoning is a far worse failure than one
+        # that cannot.
+        forbidden = {
+            "write_file", "delete_file", "delete_directory",
+            "run_command", "clipboard", "screenshot",
+        }
+        assert not (allowed & forbidden), (
+            f"{route_name} gained mutating tools: {sorted(allowed & forbidden)}"
+        )
+
+    def test_reasoning_profiles_may_exceed_synthesis_in_strength(self, config):
+        """`reasoning_strong` is allowed to be a more capable model.
+
+        The profile names a ROLE, not a rank.  An operator may put
+        ``synthesis`` on a small local model and ``reasoning_strong`` on a
+        frontier cloud one; that is the point of separating them, and a test
+        asserting "strong <= synthesis" would forbid the configuration the
+        profiles exist to enable.  What is required is only that the two are
+        DISTINCT profiles, so the expensive model is opt-in per call site.
+        """
+        strong = config.model_routes["reasoning_strong"]
+        mid = config.model_routes["reasoning"]
+        assert (strong.provider, strong.model) != (mid.provider, mid.model), (
+            "reasoning_strong and reasoning point at the same model, so the "
+            "strong profile is decorative"
+        )
+        # The two must not share a model with synthesis either, or the
+        # reverse-lookup in _route_name_for/_caps_for (which matches on
+        # (provider, model) and returns the FIRST name) would read the
+        # substituted model's capabilities under the wrong profile.
+        for other in ("analysis", "synthesis", "vision", "vision_ingest"):
+            assert (strong.provider, strong.model) != (
+                config.model_routes[other].provider,
+                config.model_routes[other].model,
+            ), f"reasoning_strong shares a model with {other}"
+
+    def test_the_two_vision_profiles_are_distinct_models(self, config):
+        """Chat vision and ingest vision must not collapse onto one model.
+
+        They run the same code and differ only in profile.  Pointing both at
+        one model makes the split invisible and the "why is background ingest
+        using my slow chat model" question unanswerable — which is the
+        question the split exists to answer.
+        """
+        chat = config.model_routes["vision"]
+        ingest = config.model_routes["vision_ingest"]
+        assert (chat.provider, chat.model) != (ingest.provider, ingest.model)
+        # Both must be declared as vision routes, or a describe call would
+        # fail the capability check.
+        assert chat.vision is True
+        assert ingest.vision is True
 
 
 class TestSkillDocsRoutingExclusions:

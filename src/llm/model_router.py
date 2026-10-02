@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
-import os
 from typing import Any, Callable
 
 from src.config import AppConfig, TaskCategory
@@ -171,12 +170,36 @@ class ModelRouter:
         return self._model(self._configured_route(route_name))
 
     def _configured_route(self, name: str) -> ModelRoute:
+        """Return the configured route for profile *name*.
+
+        Raises on an unknown profile.  This used to fall back to an env-var
+        default (``CORA_MODEL_PROVIDER``/``CORA_MODEL``, ultimately
+        ``ollama/llama3.1``), which was the most PERMISSIVE configuration that
+        exists rather than a safe one:
+
+        * an unresolved profile is never registered with the capability
+          resolver, so ``resolver.get(name)`` returns ``None``;
+        * ``llm_call`` then reads ``caps_tools = True`` and ``grants = None``;
+        * and ``resolve_rights`` treats ``grants is None`` as "no allow-list"
+          with ``needs is None`` as "the whole registry is the pool".
+
+        So a typo — or a profile that used to exist and was deleted — silently
+        received the ENTIRE toolset instead of the tools its config declared.
+        The failure was invisible and it failed open, which is why removing the
+        ``tools`` profile went unnoticed.  A missing profile is a configuration
+        error; say so.
+
+        ``from_file`` warns about the other direction (a ``models:`` block with
+        no registered profile), so a typo is reported on both sides.
+        """
         route = self.config.model_routes.get(name)
         if route:
             return route
-        return ModelRoute(
-            os.getenv("CORA_MODEL_PROVIDER", "ollama"),
-            os.getenv("CORA_MODEL", os.getenv("OLLAMA_MODEL", "llama3.1")),
+        known = ", ".join(sorted(self.config.model_routes))
+        raise KeyError(
+            f"Unknown model profile {name!r}. Configured profiles: {known}. "
+            "Add the block under `models:` in config/app.yaml AND register the "
+            "name in the model_routes dict in src/config.py."
         )
 
     # -- Capability-aware selection (Phase 4) -----------------------------
@@ -321,6 +344,37 @@ class ModelRouter:
 
     def get_synthesis_route(self) -> ModelRoute:
         return self._configured_route("synthesis")
+
+    def get_reasoning_route(self) -> ModelRoute:
+        """Route for multi-step tool work (skills, tool chaining, big context).
+
+        A step above ``synthesis`` in expected effort, not a different kind of
+        task.  The old accessor of this name sniffed the model against
+        ``ollama/llama3.1`` to decide whether the profile was "unset" and
+        silently redirected to analysis when it was — so configuring the very
+        model that was the default quietly gave you the default instead.  The
+        profile either exists or it does not; there is no sentinel.
+        """
+        return self._configured_route("reasoning")
+
+    def get_reasoning_strong_route(self) -> ModelRoute:
+        """Route for the hardest tool work; same contract as ``reasoning``.
+
+        Exists as a separate profile so the expensive model is only used where
+        it earns its cost, and so an operator can retune the top of the ladder
+        without disturbing the default heavy lifter.
+        """
+        return self._configured_route("reasoning_strong")
+
+    def get_vision_ingest_route(self) -> ModelRoute:
+        """Route for vision during BACKGROUND ingest.
+
+        Deliberately not ``vision``.  Both run the identical code path
+        (``src.ingestion.image_enrich.describe_image``) and differ only in the
+        model they resolve: chat is interactive and can afford a strong, slow
+        model, while ingest runs continuously and wants a small, fast one.
+        """
+        return self._configured_route("vision_ingest")
 
     def get_model_for_plan(self, plan: ExecutionPlan):
         """Select a model for ``plan``, weighing what the plan actually needs.

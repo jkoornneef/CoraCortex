@@ -52,15 +52,18 @@ def test_non_ascii_in_comments_loads(tmp_path: Path):
     config_file = _write(
         tmp_path,
         """
-# vision_provider: "ollama"  <- INGEST vision model — not the chat route
+# Note: the ingest vision model is the models.vision_ingest profile.
 ingestion:
   images:
-    vision_provider: "ollama"     # ← ingest
-    vision_model: "llava:13b"
+    ocr: true                    # ← local engine
+    vision_prompt: "café"        # —
 """,
     )
     config = AppConfig.from_file(str(config_file))
-    assert config.image_ingest.vision_model == "llava:13b"
+    # The point of this test is that the file DECODED, not which field it
+    # carried; vision_prompt survived and is a real field.
+    assert config.image_ingest.ocr is True
+    assert config.image_ingest.vision_prompt == "café"
 
 
 def test_non_ascii_in_a_value_round_trips(tmp_path: Path):
@@ -89,13 +92,13 @@ def test_config_file_is_read_as_utf8_not_the_os_default(tmp_path: Path):
     """Guard the specific regression: a cp1252 default would raise here."""
     # U+2190 (leftwards arrow) is the character that breaks a cp1252 decode.
     config_file = _write(
-        tmp_path, 'ingestion:\n  images:\n    vision_model: "x"  # ←\n'
+        tmp_path, 'ingestion:\n  images:\n    vision_prompt: "x"  # ←\n'
     )
     raw = config_file.read_bytes()
     with pytest.raises(UnicodeDecodeError):
         raw.decode("cp1252")
     # …and yet the loader must succeed, proving it pins UTF-8.
-    assert AppConfig.from_file(str(config_file)).image_ingest.vision_model == "x"
+    assert AppConfig.from_file(str(config_file)).image_ingest.vision_prompt == "x"
 
 
 def test_real_project_config_loads():

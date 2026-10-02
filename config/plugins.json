@@ -38,8 +38,6 @@
             "source_type": "photo",
             "describe_images": true,
             "ocr_images": false,
-            "vision_provider": "ollama",
-            "vision_model": "llava:13b",
             "vision_prompt": ""
         },
         "tools": {

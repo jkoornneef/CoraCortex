@@ -35,11 +35,11 @@ def test_defaults_are_off():
 
 def test_collection_overrides_global():
     """photo_album describe: true beats a global describe: false."""
-    global_opts = ImageEnrichOptions(describe=False, vision_model="llava:13b")
+    global_opts = ImageEnrichOptions(describe=False, ocr=True)
     album = global_opts.merged_with({"describe": True, "scope": "photo_album"})
 
     assert album.describe is True
-    assert album.vision_model == "llava:13b"   # unset key inherits
+    assert album.ocr is True               # unset key inherits
     assert album.scope == "photo_album"
 
 
@@ -64,7 +64,7 @@ def test_global_block_parsed_from_app_yaml(tmp_path):
         "  images:\n"
         "    describe: true\n"
         "    ocr: true\n"
-        '    vision_model: "bakllava"\n',
+        '    vision_prompt: "bakllava"\n',
         encoding="utf-8",
     )
     config = AppConfig.from_file(str(cfg_file))
@@ -72,7 +72,9 @@ def test_global_block_parsed_from_app_yaml(tmp_path):
 
     assert opts.describe is True
     assert opts.ocr is True
-    assert opts.vision_model == "bakllava"
+    assert opts.vision_prompt == "bakllava"
+    # No model: the describe call resolves the vision_ingest profile.
+    assert not hasattr(opts, "vision_model")
 
 
 def test_global_block_defaults_when_absent(tmp_path):
@@ -185,10 +187,21 @@ def test_prompt_augmentation_carries_filename_and_context():
 # ---------------------------------------------------------------------------
 
 def _agent(monkeypatch, response=("a beach", None)):
-    agent = MagicMock()
-    agent.run.return_value = response
-    monkeypatch.setattr("src.llm.llmrequest.ChatAgent", lambda **kwargs: agent)
-    return agent
+    """A stub that intercepts ``llm_call`` and returns *response*.
+
+    ``describe_image`` no longer builds a raw ``ChatAgent``: the call always
+    goes through ``llm_call`` (or a subagent) so it inherits the capability
+    resolver, the tool policy, and time awareness.  Tests stub that seam
+    rather than the provider client.
+    """
+    calls: list = []
+
+    def _fake_llm_call(request, **kwargs):
+        calls.append(request)
+        return response[0], None
+
+    monkeypatch.setattr("src.llm.llm_call.llm_call", _fake_llm_call)
+    return MagicMock(run=MagicMock(return_value=response), calls=calls)
 
 
 def _lock(enabled=True, acquire_ok=True):
@@ -206,9 +219,10 @@ def test_vision_policy_gate_blocks_the_call(monkeypatch):
         options=ImageEnrichOptions(describe=True),
         vision_allowed=False,
         task_id="onedrive:x.jpg",
+        model_router=MagicMock(),
     )
     assert out is None
-    agent.run.assert_not_called()
+    assert agent.run.call_count == 0
 
 
 def test_describe_acquires_and_releases_the_resource_lock(monkeypatch):
@@ -221,6 +235,7 @@ def test_describe_acquires_and_releases_the_resource_lock(monkeypatch):
         options=ImageEnrichOptions(describe=True),
         lock=lock,
         task_id="photo:x.jpg",
+        model_router=MagicMock(),
     )
 
     assert out == "a beach"
@@ -238,10 +253,11 @@ def test_lock_timeout_skips_without_calling_the_llm(monkeypatch):
         options=ImageEnrichOptions(describe=True),
         lock=lock,
         task_id="photo:x.jpg",
+        model_router=MagicMock(),
     )
 
     assert out is None
-    agent.run.assert_not_called()
+    assert agent.run.call_count == 0
     lock.release.assert_not_called()
 
 
@@ -250,7 +266,8 @@ def test_disabled_lock_still_calls(monkeypatch):
     lock = _lock(enabled=False)
 
     out = describe_image(
-        b"jpeg", "prompt", options=ImageEnrichOptions(describe=True), lock=lock
+        b"jpeg", "prompt", options=ImageEnrichOptions(describe=True), lock=lock,
+        model_router=MagicMock(),
     )
 
     assert out == "a beach"
@@ -258,13 +275,15 @@ def test_disabled_lock_still_calls(monkeypatch):
 
 
 def test_llm_failure_returns_none(monkeypatch):
-    agent = MagicMock()
-    agent.run.side_effect = RuntimeError("ollama down")
-    monkeypatch.setattr("src.llm.llmrequest.ChatAgent", lambda **kwargs: agent)
+    def _boom(request, **kwargs):
+        raise RuntimeError("ollama down")
+
+    monkeypatch.setattr("src.llm.llm_call.llm_call", _boom)
 
     assert (
         describe_image(
-            b"jpeg", "prompt", options=ImageEnrichOptions(describe=True)
+            b"jpeg", "prompt", options=ImageEnrichOptions(describe=True),
+            model_router=MagicMock(),
         )
         is None
     )
@@ -280,13 +299,14 @@ def test_photo_album_scope_beats_global():
     plugin = PhotoAlbumPlugin({"describe_images": True, "source_type": "photo"})
     assert plugin.describe_images is True
 
-    # Global says "no describe" + a different model: the album's explicit
-    # value survives, the unset keys inherit.
+    # Global says "no describe" but the album set it: the album's explicit
+    # value survives, the unset keys (ocr) inherit.
     plugin.apply_global_defaults(
-        ImageEnrichOptions(describe=False, vision_model="mistral")
+        ImageEnrichOptions(describe=False, ocr=True, vision_prompt="global")
     )
     assert plugin.describe_images is True
-    assert plugin.vision_model == "mistral"
+    assert plugin.ocr_images is True
+    assert plugin.vision_prompt == "global"
 
 
 def test_photo_album_inherits_global_when_key_absent():
@@ -299,65 +319,57 @@ def test_photo_album_inherits_global_when_key_absent():
     assert plugin.describe_images is True
 
 
-def test_photo_album_can_override_vision_provider():
-    """Regression: ``vision_provider`` was silently ignored in the album's
-    config, so the album could never select anything but the global ingest
-    provider.  A model name is only meaningful relative to its provider, so
-    the two must be overridable independently."""
+def test_album_cannot_select_its_own_vision_model():
+    """Regression guard: the per-album model override never worked.
+
+    ``vision_provider`` / ``vision_model`` sat in this plugin's config for a
+    long time and looked authoritative, but ``describe_image`` hardcoded the
+    route to ``vision`` — so whatever an album set was ignored on the wired
+    path.  They are gone.  A source that needs a different vision model gets
+    its own PROFILE under ``models:``, which is the only knob that actually
+    reaches the router.
+    """
     from src.plugins.photos.plugin import PhotoAlbumPlugin
 
-    global_opts = ImageEnrichOptions(
-        vision_provider="ollama", vision_model="llava:13b"
-    )
-
-    # Provider alone.
-    plugin = PhotoAlbumPlugin(
-        {"source_type": "photo", "vision_provider": "google"}
-    )
-    plugin.apply_global_defaults(global_opts)
-    assert plugin.vision_provider == "google"
-    assert plugin.vision_model == "llava:13b"  # model still inherits
-
-    # Provider and model together.
     plugin = PhotoAlbumPlugin({
         "source_type": "photo",
+        "describe_images": True,
+        # A plugin author might still try this.
         "vision_provider": "google",
         "vision_model": "vision-api",
     })
-    plugin.apply_global_defaults(global_opts)
-    assert plugin.vision_provider == "google"
-    assert plugin.vision_model == "vision-api"
+    plugin.apply_global_defaults(ImageEnrichOptions(describe=False))
 
-    # Model alone leaves the provider inherited.
-    plugin = PhotoAlbumPlugin({"source_type": "photo", "vision_model": "qwen2.5vl:7b"})
-    plugin.apply_global_defaults(global_opts)
-    assert plugin.vision_provider == "ollama"
-    assert plugin.vision_model == "qwen2.5vl:7b"
+    assert plugin.describe_images is True
+    # The model knobs are not exposed on the plugin at all.
+    assert not hasattr(plugin, "vision_provider")
+    assert not hasattr(plugin, "vision_model")
 
 
-def test_photo_album_provider_absent_inherits_global():
+def test_photo_album_absent_prompt_inherits_global():
     """An absent key must inherit, never reset to the dataclass default."""
     from src.plugins.photos.plugin import PhotoAlbumPlugin
 
     plugin = PhotoAlbumPlugin({"source_type": "photo", "describe_images": True})
     plugin.apply_global_defaults(
-        ImageEnrichOptions(vision_provider="google", vision_model="vision-api")
+        ImageEnrichOptions(vision_prompt="global-prompt")
     )
-    assert plugin.vision_provider == "google"
-    assert plugin.vision_model == "vision-api"
+    assert plugin.vision_prompt == "global-prompt"
 
 
-def test_ingest_never_falls_back_to_models_vision_route():
-    """``models.vision`` is a separate router-driven CHAT path.  It is not a
-    fallback for the ingest path — clearing the ingest model falls back to
-    the ImageEnrichOptions default, never to the chat route."""
+def test_ingest_never_uses_the_chat_vision_profile():
+    """``models.vision`` is the CHAT profile; ingest resolves ``vision_ingest``.
+
+    They are separate because they want opposite models: chat is interactive
+    and can afford a strong, slow one, while ingest runs continuously in the
+    background.  Before the split, ingest hardcoded the chat route — so the
+    operator's configured ingest model was never used.
+    """
     from src.ingestion.image_enrich import describe_vision_routing
     from src.llm.modality import ModelRoute, ProcessingTier
 
     class _Cfg:
         class image_ingest:
-            vision_provider = "ollama"
-            vision_model = "llava:13b"
             describe = False
             ocr = False
             vision_prompt = ""
@@ -367,16 +379,22 @@ def test_ingest_never_falls_back_to_models_vision_route():
             "vision": ModelRoute(
                 provider="google", model="vision-api",
                 tier=ProcessingTier.COMPLEX,
-            )
+            ),
+            "vision_ingest": ModelRoute(
+                provider="ollama", model="llava:7b",
+                tier=ProcessingTier.FAST,
+            ),
         }
 
     lines = describe_vision_routing(_Cfg())
     ingest = next(l for l in lines if "INGEST" in l)
     chat = next(l for l in lines if "CHAT" in l)
-    # The two are reported independently — llava on the ingest side, not the
-    # chat route's google/vision-api.
-    assert "llava:13b" in ingest
+    # The two are reported independently — the ingest profile's local model,
+    # not the chat profile's google/vision-api.
+    assert "profile=vision_ingest" in ingest
+    assert "llava:7b" in ingest
     assert "vision-api" not in ingest
+    assert "profile=vision" in chat
     assert "vision-api" in chat
 
 
@@ -489,7 +507,9 @@ def test_vision_uses_llm_call_when_router_supplied(monkeypatch):
 
     assert out == "a beach"
     req = captured["request"]
-    assert req.model_category == "vision"
+    # The ingest profile, NOT the chat one — this is the whole point of the
+    # split, and it is the assertion that fails if someone retargets it back.
+    assert req.model_category == "vision_ingest"
     assert req.vision is True
     assert req.requested_tools == [], "enrichment must never get the toolset"
     assert captured["kwargs"]["model_router"] is router
@@ -497,17 +517,30 @@ def test_vision_uses_llm_call_when_router_supplied(monkeypatch):
     assert captured["kwargs"]["attachments"][0]["type"] == "image_url"
 
 
-def test_vision_falls_back_to_direct_path_without_router(monkeypatch):
-    """No router (tests, unwired plugins) still works, via ChatAgent."""
-    agent = _agent(monkeypatch, response=("a beach", None))
+def test_vision_without_a_router_makes_no_call(monkeypatch):
+    """No router and no subagent means NO call — not a raw ChatAgent.
+
+    The direct ``ChatAgent`` fallback bypassed the capability resolver, the
+    tool policy, and time awareness; its only gate was the boolean
+    ``vision_allowed``.  It was the last consumer of the retired
+    ``vision_provider`` / ``vision_model`` fields.  An unwired caller now gets
+    ``None`` (a file keeps its EXIF entry) instead of a describe that skipped
+    every check.
+    """
+    import src.llm.llmrequest as llmrequest_mod
+
+    def explode(**kwargs):  # pragma: no cover - must never run
+        raise AssertionError("raw ChatAgent path must not be reachable")
+
+    monkeypatch.setattr(llmrequest_mod, "ChatAgent", explode)
+
     out = describe_image(
         b"jpeg",
         "prompt",
         options=ImageEnrichOptions(describe=True),
         task_id="photo:x.jpg",
     )
-    assert out == "a beach"
-    agent.run.assert_called_once()
+    assert out is None
 
 
 def test_enrich_image_markdown_threads_router(monkeypatch):
