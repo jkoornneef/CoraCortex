@@ -698,14 +698,62 @@ class TestCheckInScheduling:
         scheduled = planner.schedule_checkins("2026-09-13T12:00:00")
 
         assert len(scheduled) > 0
-        assert "one_month_review" in scheduled
-        assert "two_week_prep" in scheduled
-        assert "final_check" in scheduled
-        assert "itinerary_review" in scheduled
+        # Purpose labels are derived from the configured offsets.
+        assert "checkin_60d_before" in scheduled
+        assert "checkin_30d_before" in scheduled
+        assert "checkin_14d_before" in scheduled
+        assert "checkin_7d_before" in scheduled
 
         # Verify check-ins were persisted
         checkins = store.get_checkins_for_trip("t1")
         assert len(checkins) == len(scheduled)
+
+    def test_schedule_checkins_respects_configured_offsets(
+        self, store: TripStore
+    ):
+        """A custom offset list drives WHEN check-ins happen."""
+        from src.plugins.orchestrators.config import VacationConfig
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+
+        trip = Trip(
+            trip_id="t1",
+            name="Caribbean Cruise",
+            destination="Caribbean",
+            start_date="2027-03-15",
+            created_at="2026-09-13T12:00:00",
+        )
+        store.save_trip(trip)
+        planner = VacationPlannerOrchestrator(
+            trip_store=store,
+            config=VacationConfig(checkin_offsets_days=(21, 3)),
+        )
+        planner._trip = trip
+
+        scheduled = planner.schedule_checkins("2026-09-13T12:00:00")
+
+        assert scheduled == ["checkin_21d_before", "checkin_3d_before"]
+
+    def test_schedule_checkins_empty_offsets_disables(
+        self, store: TripStore
+    ):
+        from src.plugins.orchestrators.config import VacationConfig
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+
+        trip = Trip(
+            trip_id="t1",
+            name="Trip",
+            destination="X",
+            start_date="2027-03-15",
+            created_at="2026-09-13T12:00:00",
+        )
+        store.save_trip(trip)
+        planner = VacationPlannerOrchestrator(
+            trip_store=store,
+            config=VacationConfig(checkin_offsets_days=()),
+        )
+        planner._trip = trip
+
+        assert planner.schedule_checkins("2026-09-13T12:00:00") == []
 
     def test_schedule_checkins_no_duplicate(self, store: TripStore):
         from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
@@ -1225,3 +1273,13 @@ class TestPhase4Prompts:
         assert "14" in prompt
         assert "Passport checked" in prompt
         assert "Book hotel" in prompt
+
+    def test_classify_bookings_complete(self):
+        from src.plugins.orchestrators.vacation.prompts import classify_bookings_complete
+        trip = Trip(trip_id="t1", name="Cruise", destination="Caribbean")
+        prompt = classify_bookings_complete("I've done the bookings", trip)
+        assert "I've done the bookings" in prompt
+        assert "Caribbean" in prompt
+        assert "bookings_complete" in prompt
+        # The prompt must distinguish "bookings exist" from "all done".
+        assert "conservative" in prompt.lower()

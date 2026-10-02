@@ -19,6 +19,7 @@ import logging
 from typing import Any, Callable
 
 from src.core.contracts import SkillSchema
+from src.config import RoadTripPlannerConfig
 from src.plugins.skills.base import SkillPlugin
 
 logger = logging.getLogger(__name__)
@@ -34,6 +35,10 @@ class RoadTripPlannerSkill(SkillPlugin):
     ----------
     llm_call:
         Callable ``(prompt, system=...) -> str`` for LLM analysis.
+    config:
+        Optional :class:`~src.config.RoadTripPlannerConfig`.  When omitted the
+        dataclass defaults apply, so the skill stays constructible in tests
+        without a config file.
     """
 
     name = "road_trip_planner"
@@ -42,8 +47,13 @@ class RoadTripPlannerSkill(SkillPlugin):
         "and overnight stays. Use when the user wants to plan a drive."
     )
 
-    def __init__(self, llm_call: Callable[..., str] | None = None) -> None:
+    def __init__(
+        self,
+        llm_call: Callable[..., str] | None = None,
+        config: "RoadTripPlannerConfig | None" = None,
+    ) -> None:
         self._llm_call = llm_call
+        self._config = config or RoadTripPlannerConfig()
 
     # -- SkillPlugin interface ----------------------------------------------
 
@@ -82,12 +92,18 @@ class RoadTripPlannerSkill(SkillPlugin):
                     },
                     "max_drive_hours_per_day": {
                         "type": "number",
-                        "description": "Maximum driving hours per day (default: 8)",
+                        "description": (
+                            "Maximum driving hours per day "
+                            f"(default: {self._config.max_drive_hours_per_day:g})"
+                        ),
                     },
                     "hotel_type": {
                         "type": "string",
                         "enum": ["budget", "mid-range", "luxury"],
-                        "description": "Preferred hotel type",
+                        "description": (
+                            "Preferred hotel type "
+                            f"(default: {self._config.default_hotel_type})"
+                        ),
                     },
                     "local_currency": {
                         "type": "string",
@@ -145,8 +161,8 @@ class RoadTripPlannerSkill(SkillPlugin):
         destination: str = "",
         travel_date: str = "",
         return_date: str = "",
-        max_drive_hours_per_day: float = 8,
-        hotel_type: str = "mid-range",
+        max_drive_hours_per_day: float | None = None,
+        hotel_type: str | None = None,
         food_preferences: str = "",
         preferences: dict | None = None,
         local_currency: str = "",
@@ -157,6 +173,33 @@ class RoadTripPlannerSkill(SkillPlugin):
             return {
                 "success": False,
                 "output": "Both origin and destination are required.",
+                "data": None,
+            }
+
+        # An explicit ``None`` means "caller did not choose", so the
+        # configured default applies.  A real value always wins — including 0,
+        # which is a (bad but deliberate) choice the caller should be able to
+        # make.  Hence the sentinel rather than a bare ``or``.
+        if max_drive_hours_per_day is None:
+            max_drive_hours_per_day = self._config.max_drive_hours_per_day
+        if not hotel_type:
+            hotel_type = self._config.default_hotel_type
+        if not local_currency:
+            local_currency = self._config.default_local_currency
+
+        # require_llm is about the QUALITY of the answer, not availability:
+        # the template below returns a structurally valid plan with 0 miles
+        # and 0 driving hours, which reads as "done" in a long summary.  When
+        # the operator has asked not to be handed that, say so instead.
+        if self._config.require_llm and not self._llm_call:
+            return {
+                "success": False,
+                "output": (
+                    "Road trip planning requires the LLM, which is "
+                    "unavailable (capabilities_plugins.road_trip_planner."
+                    "require_llm is true). Refusing to return a placeholder "
+                    "plan with no distance, driving time, or hotels."
+                ),
                 "data": None,
             }
 
@@ -291,7 +334,13 @@ class RoadTripPlannerSkill(SkillPlugin):
         notes: str = "",
         **_: Any,
     ) -> dict[str, Any]:
-        """Add a stop to an existing plan."""
+        """Add a stop to an existing plan.
+
+        ``day`` is matched against the plan's day number.  The loop variable is
+        deliberately NOT called ``day``: doing so shadows the parameter, so the
+        comparison below degenerates to ``dict == dict`` (always true) and the
+        stop silently lands on Day 1 no matter which day was asked for.
+        """
         if not self._current_plan:
             return {
                 "success": False,
@@ -307,10 +356,34 @@ class RoadTripPlannerSkill(SkillPlugin):
             "notes": notes,
         }
 
-        # Find the right day and add the stop
-        for day in self._current_plan.get("days", []):
-            if day.get("day") == day:
-                day.setdefault("stops", []).append(stop)
+        available = [
+            entry.get("day")
+            for entry in self._current_plan.get("days", [])
+            if entry.get("day") is not None
+        ]
+        if not available:
+            # Previously this reported success and threw the stop away.
+            return {
+                "success": False,
+                "output": (
+                    "The current plan has no days, so there is nowhere to "
+                    "add the stop. Re-plan first."
+                ),
+                "data": None,
+            }
+        if day not in available:
+            return {
+                "success": False,
+                "output": (
+                    f"No Day {day} in the current plan "
+                    f"(days: {', '.join(str(d) for d in available)})."
+                ),
+                "data": None,
+            }
+
+        for entry in self._current_plan["days"]:
+            if entry.get("day") == day:
+                entry.setdefault("stops", []).append(stop)
                 break
 
         return {

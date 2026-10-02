@@ -1,7 +1,7 @@
 """Plugin-level tool and capability policy.
 
 Encapsulates the ``tools`` and ``model_requirements`` blocks from
-``plugins.json`` and provides methods to filter tool requests and
+``ingestion_plugins.json`` and provides methods to filter tool requests and
 produce ``LLMPermissionRequest`` objects.
 
 There is no separate plugin LLM entry point.  A plugin builds a request
@@ -46,7 +46,7 @@ class PluginToolPolicy:
     """Per-plugin tool and capability restrictions.
 
     Loaded from the ``tools`` and ``model_requirements`` blocks in
-    ``plugins.json``.  A plugin that omits these blocks gets a fully
+    ``ingestion_plugins.json``.  A plugin that omits these blocks gets a fully
     permissive policy (all tools allowed, no special model needs).
 
     Parameters
@@ -95,12 +95,12 @@ class PluginToolPolicy:
 
     @classmethod
     def from_config(cls, plugin_config: dict[str, Any]) -> PluginToolPolicy:
-        """Parse ``tools`` and ``model_requirements`` from a plugins.json entry.
+        """Parse ``tools`` and ``model_requirements`` from a ingestion_plugins.json entry.
 
         Parameters
         ----------
         plugin_config:
-            The full plugin entry from ``plugins.json``.  Example::
+            The full plugin entry from ``ingestion_plugins.json``.  Example::
 
                 {
                     "plugin_type": "music",

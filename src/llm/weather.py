@@ -939,8 +939,10 @@ class WeatherService:
             return self._provider.geocode(country, timeout=self._timeout())
 
         raise WeatherError(
-            "no home location configured — set skills.weather.home_location, "
-            "or memory.json['user_location'], or skills.weather.fallback_country"
+            "no home location configured — set "
+            "capabilities_plugins.weather.home_location (or "
+            "fallback_country) in config/capabilities_plugins.yaml, or "
+            "memory.json['user_location']"
         )
 
     # -- public API ------------------------------------------------------

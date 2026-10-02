@@ -1,0 +1,175 @@
+# config/capabilities_plugins.yaml
+#
+# Settings for the SkillPlugin family — the CODE-BACKED capabilities that ship
+# with CoraCortex.  One entry per registered skill; each `enabled: false`
+# removes that skill from the registry, so it never appears in the tool
+# schemas offered to the LLM.
+#
+# ── NOT THE SAME THING AS "SKILL.md" ────────────────────────────────────────
+# CoraCortex has two unrelated things people both call a "skill":
+#
+#   1. SkillPlugin  (this file)  — Python code.  A tool with a JSON schema,
+#      registered in SkillRegistry and executed deterministically.
+#      Examples below: web_search, currency, weather, road_trip_planner.
+#
+#   2. SKILL.md documents         — Markdown prompt instructions, no code.
+#      User-authored, Copilot/Claude compatible, loaded progressively via
+#      the `load_skill` tool.  Those are configured by `skill_docs:` in
+#      config/app.yaml (roots, session_ttl, exclude_from_routing).
+#
+# If you are adding a folder of SKILL.md files a coding agent wrote, this is
+# the wrong file.  Use `skill_docs.roots` in app.yaml instead.
+#
+# ── SIBLING CONFIG FILES — ONE PER PLUGIN FAMILY ────────────────────────────
+# CoraCortex has FOUR plugin families.  This file is the fourth:
+#
+#   1. File converters    -> src/ingestion/conversion.py (ConversionRegistry)
+#                            content-type -> handler.  Registered in code.
+#   2. Ingestion plugins  -> config/ingestion_plugins.json (DocumentPlugin:
+#                            photo_album, onenote, music_collection, email,
+#                            gmail, google_drive, outlook_mail, onedrive)
+#   3. Orchestrator       -> config/orchestrator_plugins.json
+#                            (OrchestratorPlugin: vacation_planner,
+#                            shopping_coordinator)
+#   4. Capabilities (this)-> config/capabilities_plugins.yaml (SkillPlugin)
+#
+# config/app.yaml holds the application settings shared across them (storage,
+# providers, models, ChannelAdapter/transport, and the skill_docs block that
+# discovers SKILL.md documents).  It is not itself a plugin family.
+#
+# Relative paths below (data_file) resolve against the PROCESS WORKING
+# DIRECTORY, not against this file's location — the same rule the rest of
+# app.yaml follows.  Run CoraCortex from the repo root.
+#
+# See docs/CURRENCY-WEATHER-SKILLS.md and docs/PLUGIN-GUIDE.md.
+
+capabilities_plugins:
+
+  # ── Web search ────────────────────────────────────────────────────────
+  # Multi-provider web search.  Providers are tried in `failover_order` until
+  # one succeeds; a provider returning 200 OK but missing what was asked for
+  # also counts as a miss.  Set enabled: true + api_key to add a paid one.
+  web_search:
+    enabled: true
+    locale_aware: true            # append city/province/country to queries
+    max_results: 5
+    timeout: 10
+    aggressive: false             # true = auto-search web when RAG results are light
+
+    # Failover order — providers are tried in this sequence until one succeeds.
+    # Remove or comment out providers you don't want in the chain.
+    failover_order:
+      - ddgs
+      - tavily
+      - exa
+      - brave
+
+    # Provider configs — set enabled: true and provide an API key to activate.
+    providers:
+      ddgs:
+        enabled: true
+        backend: "auto"           # auto | brave | duckduckgo | google | mojeek | startpage | wikipedia | yahoo
+        # Note: DDGS is free but DNS-unreliable on some networks.
+        #       'auto' tries all backends and picks the first that works.
+        #       bing backend was removed in ddgs 7.x — do not use.
+
+      tavily:
+        enabled: false
+        api_key: ""               # tvly-dev-...  (1000 free searches/month)
+
+      exa:
+        enabled: false
+        api_key: ""               # exa API key  (1000 free searches/month)
+
+      brave:
+        enabled: false
+        api_key: ""               # Brave Search API key  (2000 free queries/month)
+
+  # ── Currency exchange ────────────────────────────────────────────────
+  # Built-in lookup skill, same shape as convert_units: the model must never
+  # answer a currency question from memory.  Backs the `convert_currency`
+  # tool AND a public API (src.llm.currency) that plugins/orchestrators can
+  # call with no LLM involved.
+  #
+  # These are REFERENCE rates, not real-time.  ECB/market rates publish at
+  # most daily, so the TTL is in HOURS and never seconds — a short TTL would
+  # only hammer the provider for a number that has not moved.
+  currency:
+    enabled: true
+    # Tried in order until one can answer.  A provider that returns 200 OK
+    # but OMITS the requested currency counts as a miss (Frankfurter has ~30
+    # codes, er-api ~160), which is what makes the second entry worth having.
+    failover_order:
+      - frankfurter            # ECB reference rates, weekdays only
+      - er_api                 # ~160 currencies incl. AED/SAR/EGP/NGN/VND
+    cache_ttl_hours: 12          # HOURS, not seconds
+    timeout: 10
+    home_currency: ""            # blank = memory.json["currency"], then locale.currency
+    data_file: "./data/fx_rates.json"
+    providers:
+      frankfurter:
+        enabled: true
+        base_url: "https://api.frankfurter.dev/v1"   # NB: .app redirects — use .dev
+      er_api:
+        enabled: true
+        base_url: "https://open.er-api.com/v6"
+
+  # ── Weather ──────────────────────────────────────────────────────────
+  # Built-in lookup skill.  Backs the `get_weather` tool AND a public API
+  # (src.llm.weather) for plugins/orchestrators.
+  #
+  # current + hourly + daily all come from ONE Open-Meteo request, so a single
+  # fetch refreshes every scope.  The three TTLs below therefore govern how the
+  # age of each scope is REPORTED; the shortest one schedules the refetch.
+  # See docs/CURRENCY-WEATHER-SKILLS.md §7.2.
+  weather:
+    enabled: true
+    base_url: "https://api.open-meteo.com/v1"
+    geocode_url: "https://geocoding-api.open-meteo.com/v1"
+    temperature_unit: "celsius"     # celsius | fahrenheit
+    current_ttl_hours: 1
+    hourly_ttl_hours: 3
+    daily_ttl_hours: 12
+    forecast_days: 7
+    timeout: 10
+    # Blank = memory.json["user_location"] (valid lat/lon used directly),
+    # then fallback_country.  A 0.0/0.0 coordinate is rejected as null island.
+    home_location: ""
+    fallback_country: ""            # last resort, e.g. "CA"
+    data_file: "./data/weather_cache.json"
+    # NOTE: Open-Meteo's free tier is 10,000 calls/day.  At current_ttl_hours: 1
+    # that is ~24 calls per cached location per day — not a practical limit.
+
+  # ── Road trip planner (composite skill) ───────────────────────────
+  # Coordinates calendar_ops / todo_ops / web_search into a single plan.
+  # A composite SkillPlugin, not an orchestrator — the orchestrator family
+  # (VacationPlannerOrchestrator, shopping_coordinator) is configured in
+  # config/orchestrator_plugins.json.  This one is CALLED BY the vacation
+  # orchestrator; being called by an orchestrator does not make it one.
+  road_trip_planner:
+    enabled: true
+    # Fatigue/safety cap used when the caller does not pass
+    # max_drive_hours_per_day.  Lower it if you want short days.
+    max_drive_hours_per_day: 8
+    default_hotel_type: "mid-range"   # budget | mid-range | luxury
+    # true  = refuse to plan when the LLM is unavailable
+    # false = fall back to a template plan
+    # The fallback is visibly degenerate (0 miles, 0 driving hours, no hotels)
+    # rather than fabricated, so it will not fool anyone — but it does return
+    # a structurally valid-looking plan that plans nothing.  Set true if you
+    # would rather have an honest failure.
+    require_llm: false
+    # ISO 4217 code used to convert hotel costs when a trip does not name
+    # one.  Empty = leave costs in the home currency.
+    default_local_currency: ""
+
+  # ── Flight planner (composite skill) ───────────────────────────────
+  flight_planner:
+    enabled: true
+    # The fallback search invents airlines ("Major Carrier"), flight numbers
+    # ("XX 100") and prices, then reports them exactly like researched
+    # results.  For a booking task that is worse than no answer — consider
+    # setting this true.
+    require_llm: false
+    default_cabin_class: "economy"    # economy | premium_economy | business | first
+    default_passengers: 1

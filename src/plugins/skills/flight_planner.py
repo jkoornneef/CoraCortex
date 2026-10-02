@@ -19,6 +19,7 @@ import logging
 from typing import Any, Callable
 
 from src.core.contracts import SkillSchema
+from src.config import FlightPlannerConfig
 from src.plugins.skills.base import SkillPlugin
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,10 @@ class FlightPlannerSkill(SkillPlugin):
     ----------
     llm_call:
         Callable ``(prompt, system=...) -> str`` for LLM analysis.
+    config:
+        Optional :class:`~src.config.FlightPlannerConfig`.  When omitted the
+        dataclass defaults apply, so the skill stays constructible in tests
+        without a config file.
     """
 
     name = "flight_planner"
@@ -43,8 +48,13 @@ class FlightPlannerSkill(SkillPlugin):
         "and create booking reminders. Use when the user wants to plan air travel."
     )
 
-    def __init__(self, llm_call: Callable[..., str] | None = None) -> None:
+    def __init__(
+        self,
+        llm_call: Callable[..., str] | None = None,
+        config: "FlightPlannerConfig | None" = None,
+    ) -> None:
         self._llm_call = llm_call
+        self._config = config or FlightPlannerConfig()
         self._current_itinerary: dict[str, Any] | None = None
         self._search_results: list[dict[str, Any]] = []
 
@@ -94,12 +104,18 @@ class FlightPlannerSkill(SkillPlugin):
                     },
                     "passengers": {
                         "type": "integer",
-                        "description": "Number of passengers (default: 1)",
+                        "description": (
+                            "Number of passengers "
+                            f"(default: {self._config.default_passengers})"
+                        ),
                     },
                     "cabin_class": {
                         "type": "string",
                         "enum": ["economy", "premium_economy", "business", "first"],
-                        "description": "Preferred cabin class",
+                        "description": (
+                            "Preferred cabin class "
+                            f"(default: {self._config.default_cabin_class})"
+                        ),
                     },
                     "max_price": {
                         "type": "number",
@@ -182,8 +198,8 @@ class FlightPlannerSkill(SkillPlugin):
         destination: str = "",
         departure_date: str = "",
         return_date: str = "",
-        passengers: int = 1,
-        cabin_class: str = "economy",
+        passengers: int | None = None,
+        cabin_class: str | None = None,
         max_price: float | None = None,
         airlines: list[str] | None = None,
         flexible_dates: bool = False,
@@ -196,6 +212,29 @@ class FlightPlannerSkill(SkillPlugin):
             return {
                 "success": False,
                 "output": "Both origin and destination are required.",
+                "data": None,
+            }
+
+        # ``None`` means "caller did not choose", so the configured default
+        # applies.  An explicit value always wins.
+        if passengers is None:
+            passengers = self._config.default_passengers
+        if not cabin_class:
+            cabin_class = self._config.default_cabin_class
+
+        # The template search below INVENTS airlines ("Major Carrier"),
+        # flight numbers ("XX 100") and prices, then reports them exactly like
+        # researched results.  There is no marker distinguishing the two.  For
+        # a booking task that is actively misleading, so the operator can
+        # require the LLM and get an honest failure instead.
+        if self._config.require_llm and not self._llm_call:
+            return {
+                "success": False,
+                "output": (
+                    "Flight search requires the LLM, which is unavailable "
+                    "(capabilities_plugins.flight_planner.require_llm is "
+                    "true). Refusing to return invented airlines and prices."
+                ),
                 "data": None,
             }
 
@@ -524,10 +563,17 @@ Return JSON only.
                 prompt,
                 system="Search for flights. Return a JSON array of flight options.",
             )
-            return self._parse_json(response) if isinstance(self._parse_json(response), list) else []
         except Exception as exc:
             logger.warning("LLM flight search failed: %s", exc)
+            if self._config.require_llm:
+                # Returning invented airlines and prices here would be the
+                # exact failure mode require_llm exists to prevent.
+                raise
             return self._search_simple(origin, destination, departure_date)
+
+        # Parse once: this used to call _parse_json twice on the same text.
+        parsed = self._parse_json(response)
+        return parsed if isinstance(parsed, list) else []
 
     def _search_simple(
         self,

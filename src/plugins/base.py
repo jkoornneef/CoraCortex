@@ -38,7 +38,7 @@ class DocumentPlugin(ABC):
     Each plugin carries a :class:`PluginToolPolicy` that controls which
     LLM tools the plugin may request and what model capabilities it
     requires.  The policy is loaded from the ``tools`` and
-    ``model_requirements`` blocks in ``plugins.json``.
+    ``model_requirements`` blocks in ``ingestion_plugins.json``.
     
     Subclasses that make LLM calls should use
     :meth:`tool_policy.to_permission_request` to build an
@@ -61,7 +61,7 @@ class DocumentPlugin(ABC):
             "clean_html": True,
             "extract_path_metadata": True
         }
-        tool_policy: Optional tool/capability restrictions from plugins.json.
+        tool_policy: Optional tool/capability restrictions from ingestion_plugins.json.
             When *None*, a fully permissive default policy is created.
         """
         self.config = config

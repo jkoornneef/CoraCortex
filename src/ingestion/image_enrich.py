@@ -6,7 +6,7 @@ wins, keys that are absent are inherited)::
 
     global  (app.yaml  ingestion.images)
       < source   (microsoft_graph.onedrive / google_workspace.drive)
-        < collection (plugins.json photo_album)
+        < collection (ingestion_plugins.json photo_album)
 
 So the user's case — *"describe on for the photo album, but not for loose
 files"* — is just ``global.describe=False`` + ``photo_album.describe_images=True``.

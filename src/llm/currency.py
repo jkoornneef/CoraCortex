@@ -611,8 +611,9 @@ class CurrencyService:
                 return _clean_currency(str(from_memory), "home currency")
 
         raise RateError(
-            "no home currency configured — set skills.currency.home_currency, "
-            "or memory.json['currency']"
+            "no home currency configured — set "
+            "capabilities_plugins.currency.home_currency in "
+            "config/capabilities_plugins.yaml, or memory.json['currency']"
         )
 
     # -- fetching --------------------------------------------------------

@@ -7,7 +7,8 @@ Providers (tried in configurable order):
 - Exa — Exa Search API (free tier: 1000/month)
 - Brave — Brave Search API (free tier: 2000/month)
 
-Configured via app.yaml under ``skills.web_search``.
+Configured via config/capabilities_plugins.yaml under
+``capabilities_plugins.web_search``.
 Monthly quota usage is tracked in ``data/search_quota.json``.
 """
 
@@ -653,7 +654,8 @@ class FailoverSearchEngine:
 class WebSearchSkill:
     """Search the web with automatic multi-provider failover.
 
-    Config block (``app.yaml`` → ``skills.web_search``)::
+    Config block (``config/capabilities_plugins.yaml`` →
+    ``capabilities_plugins.web_search``)::
 
         skills:
           web_search:

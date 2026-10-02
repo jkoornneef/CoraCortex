@@ -67,7 +67,7 @@ class MusicPlugin(DocumentPlugin):
         super().__init__(config, tool_policy=tool_policy)
 
         # root_path is set dynamically by main.py when the user registers
-        # a directory via the KB tab — not from plugins.json.
+        # a directory via the KB tab — not from ingestion_plugins.json.
         root = config.get("root_path") or config.get("music_path")
         self.root_path = Path(root) if root else Path("__unset__")
         self.source_type = config.get("source_type", "music")

@@ -151,7 +151,7 @@ class GenericDocumentProcessor:
         # Source types that have a matching plugin in the registry.
         # When a source_type has a plugin, files are routed through
         # the plugin's load_document() instead of generic text extraction.
-        # plugin_type in plugins.json = source_type in the KB dropdown.
+        # plugin_type in ingestion_plugins.json = source_type in the KB dropdown.
         self._plugin_backed_types: set[str] = {"photo_album", "music_collection"}
         # Global image enrichment for LOOSE local files — images that are
         # not inside a registered photo_album root.  Installed by main.py
@@ -347,7 +347,7 @@ class GenericDocumentProcessor:
             raise RuntimeError("vector_db must be assigned before processing documents")
 
         # ── Plugin routing ──────────────────────────────────────────────
-        # plugin_type in plugins.json = source_type in the KB dropdown
+        # plugin_type in ingestion_plugins.json = source_type in the KB dropdown
         if source_type in self._plugin_backed_types and self.plugin_registry is not None:
             plugin = self.plugin_registry.get_plugin(source_type)
             if plugin is not None and plugin.validate_config():

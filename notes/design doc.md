@@ -10,7 +10,7 @@ The system is designed to be **Source-Agnostic** and **Format-Aware**, meaning i
 ## 2. Core Architectural Decisions
 
 ### A. The "Configuration as Truth" Pattern
-The system state is driven by a `plugins.json` file. Adding, enabling, or disabling a data source or a skill is done via configuration.
+The system state is driven by a `ingestion_plugins.json` file. Adding, enabling, or disabling a data source or a skill is done via configuration.
 * **Action:** Modify JSON -> **System State:** Automatically updates on next run or `rescan`.
 
 ### B. Odysseus Model Strategy (Multi-Tier AI)
@@ -106,7 +106,7 @@ When a user asks a question, the system follows a three-step process:
 ## 6. Project Roadmap
 
 ### Phase 1: Foundation (Current)
-- [ ] Implement `plugins.json` and `config.json` loaders.
+- [ ] Implement `ingestion_plugins.json` and `config.json` loaders.
 - [ ] Build the SQLite `FileTracker` for incremental rescans.
 - [ ] Implement **OneNote Source Plugin** (Folder hierarchy parsing).
 - [ ] Implement **OneNote HTML Handler** (BeautifulSoup table/style cleaning).
@@ -133,7 +133,7 @@ When a user asks a question, the system follows a three-step process:
 /
 ├── data/                  # SQLite (hashes) & ChromaDB (vectors)
 ├── config/
-│   ├── plugins.json       # Source/Skill definitions
+│   ├── ingestion_plugins.json       # Source/Skill definitions
 │   └── app.yaml           # Locale and AI Model preferences
 ├── src/
 │   ├── main.py            # Entry point for CLI
@@ -202,7 +202,7 @@ method that normalises transport-specific fields into the
 /
 ├── data/                  # SQLite (hashes) & ChromaDB (vectors)
 ├── config/
-│   ├── plugins.json       # Source/Skill definitions
+│   ├── ingestion_plugins.json       # Source/Skill definitions
 │   └── app.yaml           # Locale, AI models, web server, retention
 ├── src/
 │   ├── main.py            # Entry point — PersonalAssistant class

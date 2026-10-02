@@ -54,7 +54,7 @@ bypassing all policy.
 | analysis | raw `llm.generate()` — `src/query/action_classifier.py:205` | **none** — no `LLMPermissionRequest` is even constructed |
 | synthesis | bypasses `llm_call` — `src/response/generator.py:462` | route allow-list only |
 | orchestrator | through `llm_call` — `src/main.py:1917` | full cascade — but tools hard-off (`requested_tools=[]`) |
-| image describe | raw `ChatAgent` — `src/ingestion/image_enrich.py:251` | **nothing** — bypasses the capability resolver and every `plugins.json` setting |
+| image describe | raw `ChatAgent` — `src/ingestion/image_enrich.py:251` | **nothing** — bypasses the capability resolver and every `ingestion_plugins.json` setting |
 | `plugin_llm_call` | no-op logging wrapper — `src/llm/llm_call.py:653` | *documented* as enforcing; enforces nothing |
 
 Two consequences worth being explicit about:
@@ -75,7 +75,7 @@ one is a clue:
 | Dead thing | Where | Why it matters |
 |---|---|---|
 | `plugin_llm_call` | `llm_call.py:653` | Documented in `PLUGIN-GUIDE.md` as *the* way for plugins to call the LLM. It does nothing. |
-| `PluginToolPolicy.filter_tools` / `to_permission_request` | `tool_policy.py:122`, `:184` | The plugin policy layer. `plugins.json`'s `tools` block is a user-facing promise the runtime never keeps. |
+| `PluginToolPolicy.filter_tools` / `to_permission_request` | `tool_policy.py:122`, `:184` | The plugin policy layer. `ingestion_plugins.json`'s `tools` block is a user-facing promise the runtime never keeps. |
 | `SkillSession` | `src/skills/session.py:42` | Fully built, fully tested, **never constructed** anywhere in production |
 | `TimeState` | `src/llm/time_awareness.py:278` | Same — built and tested, nothing constructs one |
 | `run_orchestrator_checkins` | `main.py:1926` | So `check_in()` never fires. `ORCHESTRATOR-DESIGN.md:1123` marks it `[x]` — it isn't. |
@@ -186,7 +186,7 @@ exist:
 | `caps` — what the model can do | ✅ | probe ∩ YAML |
 | `needs` — what the calling code requires | ❌ **does not exist** | — |
 
-**No code anywhere declares what it requires.** `plugins.json`'s `tools.disallowed`
+**No code anywhere declares what it requires.** `ingestion_plugins.json`'s `tools.disallowed`
 looks like a needs declaration, but it's denials-only, read by nothing, and
 inverts semantics.
 
@@ -371,7 +371,7 @@ Keep synthesis-specific concerns — `_format_context`, `_ensure_citations`,
 machinery.
 
 **2.3 — Route `image_enrich.describe_image` through `llm_call`.** It builds a raw
-`ChatAgent`, bypassing the capability resolver and every `plugins.json` setting.
+`ChatAgent`, bypassing the capability resolver and every `ingestion_plugins.json` setting.
 
 **Verify:** existing per-path tests still pass. Add tests asserting analysis and
 synthesis now construct an `LLMPermissionRequest`.

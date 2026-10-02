@@ -307,7 +307,7 @@ class TestPhotoPluginRegistry:
     def test_register_photo_plugin(self, tmp_path):
         from src.plugins.registry import PluginRegistry
         reg = PluginRegistry.__new__(PluginRegistry)
-        reg.config_path = tmp_path / "plugins.json"
+        reg.config_path = tmp_path / "ingestion_plugins.json"
         reg.plugins = {}
         reg.plugin_configs = {}
         reg.tool_policies = {}

@@ -617,3 +617,49 @@ Highlight anything that's urgent given the {days_until_trip}-day timeline.
 
 Keep it to a manageable list — not overwhelming.
 """
+
+
+def classify_bookings_complete(message: str, trip: Trip) -> str:
+    """Prompt for deciding whether the user says the trip's BOOKINGS are done.
+
+    Advancement out of the BOOKING phase hinges entirely on this
+    classification, so the prompt is deliberately strict about the
+    distinction that matters: a statement that bookings *exist* is not a
+    statement that nothing is *left to book*.
+
+    Returns JSON: ``{"bookings_complete": bool, "reason": str}``.
+    """
+    destination = trip.destination or "the destination"
+    return f"""
+The user is booking arrangements for a trip to {destination}. The trip
+currently sits in the BOOKING phase, and nothing has been marked complete yet.
+
+User message: "{message}"
+
+Question: does this message mean the user has now FINISHED booking — i.e.
+there is nothing left for CoraCortex to book for this trip?
+
+Answer YES for statements like:
+- "I've done the bookings"
+- "everything's booked"
+- "we're all booked, nothing left"
+- "flights and hotel are sorted"
+- "yes, all confirmed"
+- "no more bookings needed"
+
+Answer NO for:
+- Questions or requests: "can you book the hotel?", "what's left to book?"
+- Statements that something EXISTS but not that all is done:
+  "we booked the flights" — that is progress, not completion
+- Statements about a DIFFERENT phase: "the itinerary is confirmed",
+  "I packed everything", "we're ready to go"
+- Anything about searching, comparing, or planning more
+- Small talk, greetings, or unrelated questions
+
+Be conservative: when genuinely ambiguous, answer NO.  A false NO only means
+the user states it again next turn; a false YES advances the trip
+prematurely and hides the remaining booking work.
+
+Return JSON only:
+{{"bookings_complete": true|false, "reason": "one short clause"}}
+"""

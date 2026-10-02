@@ -46,6 +46,7 @@ from src.plugins.orchestrators.vacation.prompts import (
     extract_ports_from_itinerary,
     confirm_itinerary,
     check_in_analysis,
+    classify_bookings_complete,
     document_check_analysis,
     generate_document_todos,
     check_in_reminder_message,
@@ -54,6 +55,7 @@ from src.plugins.orchestrators.vacation.prompts import (
     final_preparation_checklist,
 )
 from src.plugins.orchestrators.vacation.store import TripStore
+from src.plugins.orchestrators.config import VacationConfig
 
 logger = logging.getLogger(__name__)
 
@@ -65,12 +67,21 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
     ----------
     trip_store:
         Persistence layer for trip state and check-ins.
+    config:
+        Optional :class:`~src.plugins.orchestrators.config.VacationConfig`.
+        When omitted the dataclass defaults apply, so the orchestrator stays
+        constructible in tests without a config file.
     """
 
-    def __init__(self, trip_store: TripStore) -> None:
+    def __init__(
+        self,
+        trip_store: TripStore,
+        config: "VacationConfig | None" = None,
+    ) -> None:
         self._store = trip_store
         self._extractor = TripExtractor()
         self._trip: Trip | None = None
+        self._config = config or VacationConfig()
 
     # -- OrchestratorPlugin interface ---------------------------------------
 
@@ -128,6 +139,29 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
 
         # Determine current phase
         phase = self._determine_phase()
+
+        # A "bookings are done" statement advances the state machine.  Without
+        # this, ``bookings_complete`` was read by ``_determine_phase`` but
+        # never written by anything, so a confirmed itinerary parked the trip
+        # in BOOKING forever and the whole PREPARATION phase - including the
+        # road trip, packing list, and final checklist paths - was
+        # unreachable through handle_message.
+        if phase == VacationPhase.BOOKING and self._classify_bookings_done(
+            message, llm_call
+        ):
+            actions = self.mark_bookings_complete()
+            self._store.save_trip(self._trip)
+            return OrchestratorResponse(
+                message=(
+                    "Marked bookings as complete — moving on to "
+                    "**preparation**.\n\n"
+                    + self._handle_preparation(
+                        message, llm_call, rag_search, skill_registry, now_iso
+                    ).message
+                ),
+                actions_taken=actions,
+                needs_input=True,
+            )
 
         # Dispatch to phase handler
         if phase == VacationPhase.INITIAL_PLANNING:
@@ -223,7 +257,10 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
 
         # 5. If we're getting close to the trip, check documents
         document_summary = ""
-        if days_until is not None and days_until <= 60:
+        if (
+            days_until is not None
+            and days_until <= self._config.document_check_threshold_days
+        ):
             doc_analysis = self._check_documents(trip, rag_search, llm_call, skill_registry)
             if doc_analysis:
                 document_summary = doc_analysis
@@ -271,19 +308,21 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         trip = self._trip
         start = datetime.fromisoformat(trip.start_date)
         now = datetime.fromisoformat(now_iso)
+        # ``start_date`` parses naive (it is a date, not an instant) while
+        # callers may pass a timezone-aware ``now``.  Comparing the two
+        # raises TypeError, so normalise both to naive UTC before comparing.
+        if start.tzinfo is not None:
+            start = start.astimezone(timezone.utc).replace(tzinfo=None)
+        if now.tzinfo is not None:
+            now = now.astimezone(timezone.utc).replace(tzinfo=None)
         scheduled: list[str] = []
 
-        # Check-in schedule: 30 days, 14 days, 7 days before trip
-        checkin_offsets = [
-            (30, "one_month_review"),
-            (14, "two_week_prep"),
-            (7, "final_check"),
-        ]
-
-        # Also schedule itinerary review 60 days out (if trip is far enough)
-        checkin_offsets_with_60 = [(60, "itinerary_review")] + checkin_offsets
-
-        for days_before, purpose in checkin_offsets_with_60:
+        # Offsets and their purposes come from config.  The label is derived
+        # from the number so a custom offset still gets a meaningful name
+        # rather than the old behaviour where an offset not present in the
+        # hardcoded pair list was scheduled with no purpose at all.
+        for days_before in self._config.checkin_offsets_days:
+            purpose = f"checkin_{days_before}d_before"
             checkin_date = start - timedelta(days=days_before)
             if checkin_date > now:
                 # Check if this check-in already exists
@@ -407,7 +446,9 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         missing = get_missing_fields(self._trip)
 
         # 5. If we have enough for initial setup, create calendar + todos
-        if not missing:
+        # These write to the user's real calendar and todo store without
+        # asking, so the operator can turn them off.
+        if not missing and self._config.auto_create_artifacts:
             actions_taken = self._create_initial_artifacts(skill_registry)
 
         # 6. Generate response
@@ -1157,15 +1198,17 @@ Respond with JSON only: {{"intent": "..."}}
         road_trip_skill = skill_registry.get("road_trip_planner") if skill_registry else None
 
         if road_trip_skill:
-            # Use the composite skill
+            # Use the composite skill.  Driving-hours and hotel-type are NOT
+            # passed: the skill owns those defaults and reads them from
+            # ``capabilities_plugins.road_trip_planner`` in
+            # config/capabilities_plugins.yaml.  Hardcoding them here
+            # silently overrode that configuration.
             origin = trip.model_extra.get("home_city", "Home")
             result = road_trip_skill.execute(
                 action="plan",
                 origin=origin,
                 destination=trip.destination or "TBD",
                 travel_date=trip.start_date or "TBD",
-                max_drive_hours_per_day=8,
-                hotel_type="mid-range",
                 food_preferences="family-friendly" if trip.travel_party == TravelParty.FAMILY else "",
             )
 
@@ -1408,6 +1451,138 @@ Respond with JSON only: {{"intent": "..."}}
         return "\n".join(parts)
 
     # -- Helpers ------------------------------------------------------------
+
+    @staticmethod
+    def _mentions_bookings_done(message: str) -> bool:
+        """Cheap keyword pre-filter for "bookings are finished".
+
+        Not the decision-maker — it exists to avoid paying for an LLM call on
+        messages that obviously are not about bookings finishing.  Real
+        classification is :meth:`_classify_bookings_done`, because substring
+        matching cannot cope with phrasing like "I've done the bookings",
+        which contains neither "done booking" nor "bookings done".
+
+        A false positive here only causes a needless LLM call; a false
+        negative is corrected by the LLM.
+        """
+        msg = message.lower()
+        markers = (
+            "bookings complete",
+            "bookings are complete",
+            "booking complete",
+            "bookings done",
+            "booking done",
+            "done booking",
+            "bookings",
+            "booked",
+            "sorted",
+            "all set",
+        )
+        return any(marker in msg for marker in markers)
+
+    def _classify_bookings_done(
+        self,
+        message: str,
+        llm_call: Callable[..., str],
+    ) -> bool:
+        """Decide via the LLM whether the user has finished booking.
+
+        Falls back to the keyword pre-filter when the LLM is unavailable or
+        returns something unparseable, so a provider outage degrades to the
+        old substring behaviour instead of wedging the phase machine.
+        """
+        trip = self._trip
+        if trip is None:
+            return False
+
+        if not self._mentions_bookings_done(message):
+            # Nothing booking-related in the message at all.
+            return False
+
+        prompt = classify_bookings_complete(message, trip)
+        try:
+            # Routed to `synthesis` rather than the default `analysis`:
+            # mistral is fast but a malformed JSON answer here falls back to
+            # a substring match, and a false YES advances the trip state
+            # machine and hides remaining booking work.  `synthesis` holds
+            # JSON-only far more reliably.  Tools stay OFF — the profile
+            # swap changes only the model, never the tool set.
+            #
+            # A caller whose llm_call predates the route_name kwarg (tests,
+            # scripts) is supported: the TypeError is retried without it so
+            # the classification still runs, just on the default profile.
+            try:
+                response = llm_call(
+                    prompt,
+                    system=(
+                        "Classify whether a trip's bookings are complete. "
+                        "Return JSON only."
+                    ),
+                    route_name="synthesis",
+                )
+            except TypeError as exc:
+                if "route_name" not in str(exc):
+                    raise
+                logger.debug(
+                    "llm_call does not accept route_name; using the default "
+                    "orchestrator profile for booking classification"
+                )
+                response = llm_call(
+                    prompt,
+                    system=(
+                        "Classify whether a trip's bookings are complete. "
+                        "Return JSON only."
+                    ),
+                )
+        except Exception as exc:
+            logger.warning(
+                "Booking-completion classification failed (%s); falling "
+                "back to keyword check",
+                exc,
+            )
+            return self._mentions_bookings_done(message)
+
+        parsed = self._extractor._parse_json(response)
+        if not isinstance(parsed, dict) or "bookings_complete" not in parsed:
+            logger.warning(
+                "Booking-completion classification returned no usable "
+                "flag; falling back to keyword check"
+            )
+            return self._mentions_bookings_done(message)
+
+        verdict = bool(parsed["bookings_complete"])
+        logger.debug(
+            "Booking-completion classification: %s (%s)",
+            verdict,
+            parsed.get("reason", "no reason given"),
+        )
+        return verdict
+
+    def mark_bookings_complete(self) -> list[str]:
+        """Flag the trip's bookings as done, unlocking PREPARATION.
+
+        Idempotent: marking an already-complete trip is a no-op rather than
+        an error, so a repeated phrase does not produce a confusing reply.
+        """
+        if self._trip is None:
+            return []
+        if self._trip.model_extra.get("bookings_complete"):
+            return []
+        self._trip.model_extra["bookings_complete"] = True
+        # Re-evaluate so the phase reflects the flag immediately rather than
+        # waiting for the next _determine_phase() call.
+        self._trip.phase = self._determine_phase().value
+        actions = ["Marked bookings as complete"]
+        # Preparation is where check-ins matter, so schedule them now that
+        # the trip can actually progress.
+        scheduled = self.schedule_checkins(
+            datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+        )
+        if scheduled:
+            actions.append(
+                f"Scheduled {len(scheduled)} check-ins: {', '.join(scheduled)}"
+            )
+        return actions
 
     @staticmethod
     def _days_until(date_str: str | None) -> int | None:

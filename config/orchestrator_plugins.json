@@ -1,0 +1,14 @@
+{
+    "shopping_coordinator": {
+        "enabled": true,
+        "browser_enabled": false,
+        "browser_idle_timeout": 120,
+        "fetch_timeout": 20
+    },
+    "vacation_planner": {
+        "enabled": true,
+        "checkin_offsets_days": [60, 30, 14, 7],
+        "auto_create_artifacts": true,
+        "document_check_threshold_days": 60
+    }
+}

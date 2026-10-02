@@ -61,7 +61,7 @@ class EmailPlugin(DocumentPlugin):
             - mailbox: Mailbox name (default: "INBOX")
             - source_type: Source type label (default: "email")
         tool_policy:
-            Optional tool/capability restrictions from plugins.json.
+            Optional tool/capability restrictions from ingestion_plugins.json.
         """
         super().__init__(config, tool_policy=tool_policy)
         

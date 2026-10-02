@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 import os
 from pathlib import Path
-from typing import Dict, Literal
+from typing import Any, Dict, Literal
 import yaml
 from src.llm.modality import ModelRoute, ProcessingTier
 
@@ -216,6 +216,9 @@ class LocaleConfig:
 class WebSearchConfig:
     """Configuration for the web search skill.
 
+    Lives in ``config/capabilities_plugins.yaml`` under
+    ``capabilities_plugins.web_search`` (the SkillPlugin family).
+
     Supports multi-provider failover.  Providers are tried in the order
     listed in ``failover_order`` until one succeeds.  Each provider
     entry must have ``enabled`` (bool) and provider-specific fields
@@ -245,7 +248,10 @@ class WebSearchConfig:
 
 @dataclass
 class CurrencyConfig:
-    """Configuration for the currency exchange skill (app.yaml: ``skills.currency``).
+    """Configuration for the currency exchange skill.
+
+    Lives in ``config/capabilities_plugins.yaml`` under
+    ``capabilities_plugins.currency``.
 
     Reference rates, **not** real-time.  Rates are published at most daily,
     so ``cache_ttl_hours`` is expressed in hours and never seconds — a short
@@ -294,7 +300,10 @@ class CurrencyConfig:
 
 @dataclass
 class WeatherConfig:
-    """Configuration for the weather skill (app.yaml: ``skills.weather``).
+    """Configuration for the weather skill.
+
+    Lives in ``config/capabilities_plugins.yaml`` under
+    ``capabilities_plugins.weather``.
 
     Current, hourly, and daily data all arrive in a **single** Open-Meteo
     request, so one fetch refreshes every scope.  The three ``*_ttl_hours``
@@ -338,6 +347,76 @@ class WeatherConfig:
     home_location: str = ""
     fallback_country: str = ""
     data_file: str = "./data/weather_cache.json"
+
+
+@dataclass
+class RoadTripPlannerConfig:
+    """Configuration for the road trip planner skill.
+
+    Configured in ``config/capabilities_plugins.yaml`` under
+    ``capabilities_plugins.road_trip_planner``.
+
+    Parameters
+    ----------
+    enabled:
+        Register the skill at all.  When false the skill is not added to the
+        registry, so it never appears in the tool schemas offered to the LLM
+        and the vacation orchestrator's drive-to-port path finds nothing.
+    max_drive_hours_per_day:
+        Default driving cap when the caller does not supply one.  This is a
+        fatigue-and-safety-relevant figure: a long day of driving is a real
+        risk, so it is configurable rather than buried in the schema
+        description.  Per-call values from the tool schema still win.
+    default_hotel_type:
+        ``budget``, ``mid-range``, or ``luxury``.
+    require_llm:
+        When true, refuse to plan rather than fall back to a template when the
+        LLM is unavailable.  The template fallback emits zero distance, zero
+        driving hours, and no hotels, so a plan is produced that looks
+        structurally valid but plans nothing — for a trip, a visible
+        near-empty result is easy to miss in a long summary.  Default false
+        keeps the offline/demo behaviour the fallback exists for.  Note the
+        flight planner's fallback is worse than this one: it invents
+        airlines and prices outright.
+    default_local_currency:
+        ISO 4217 code used to convert hotel costs when the caller does not
+        pass one.  Empty leaves costs in the home currency.
+    """
+
+    enabled: bool = True
+    max_drive_hours_per_day: float = 8.0
+    default_hotel_type: str = "mid-range"
+    require_llm: bool = False
+    default_local_currency: str = ""
+
+
+@dataclass
+class FlightPlannerConfig:
+    """Configuration for the flight planner skill.
+
+    Configured in ``config/capabilities_plugins.yaml`` under
+    ``capabilities_plugins.flight_planner``.
+
+    Parameters
+    ----------
+    enabled:
+        Register the skill at all.
+    require_llm:
+        When true, refuse to search rather than fall back to template
+        results.  The fallback invents airlines ("Major Carrier"), flight
+        numbers ("XX 100"), and prices, then reports them the same way as a
+        real search result - which for a booking task is actively harmful.
+        Default false preserves the offline/demo behaviour.
+    default_cabin_class:
+        ``economy``, ``premium_economy``, ``business``, or ``first``.
+    default_passengers:
+        Default party size when the caller does not supply one.
+    """
+
+    enabled: bool = True
+    require_llm: bool = False
+    default_cabin_class: str = "economy"
+    default_passengers: int = 1
 
 
 @dataclass
@@ -657,7 +736,7 @@ class ImageIngestConfig:
     """Global defaults for image enrichment (app.yaml: ``ingestion.images``).
 
     Per-scope overrides — ``microsoft_graph.onedrive`` / ``google_workspace.drive`` (``describe_images``/``ocr_images``) and the
-    ``photo_album`` plugin in ``plugins.json`` — layer on top of these;
+    ``photo_album`` plugin in ``ingestion_plugins.json`` — layer on top of these;
     the most specific scope wins.
 
     Decides *whether* to enrich, never *which model*.  The model is the
@@ -752,10 +831,16 @@ class AppConfig:
     model_routes: dict[str, ModelRoute] = None
     web_search: WebSearchConfig = None
     # Built-in lookup skills backed by a free external API.  Configured in
-    # app.yaml under `skills:` alongside web_search, and NOT in
-    # config/plugins.json — that file is for document source connectors.
+    # config/capabilities_plugins.yaml alongside web_search, and NOT in
+    # config/ingestion_plugins.json — that file is for document source
+    # connectors, a different plugin family.
     currency: CurrencyConfig = None
     weather: WeatherConfig = None
+    # Composite (multi-skill) planners.  Same capabilities_plugins file as
+    # the lookup skills above: they are registered into the skill registry,
+    # not the orchestrator registry.
+    road_trip_planner: RoadTripPlannerConfig = None
+    flight_planner: FlightPlannerConfig = None
     # Progressive-disclosure SKILL.md documents (distinct from web_search)
     skill_docs: SkillDocsConfig = None
     # Per-turn [now: ...] header so the model has a clock
@@ -807,6 +892,10 @@ class AppConfig:
             self.currency = CurrencyConfig()
         if self.weather is None:
             self.weather = WeatherConfig()
+        if self.road_trip_planner is None:
+            self.road_trip_planner = RoadTripPlannerConfig()
+        if self.flight_planner is None:
+            self.flight_planner = FlightPlannerConfig()
         if self.skill_docs is None:
             self.skill_docs = SkillDocsConfig()
         if self.search is None:
@@ -882,15 +971,36 @@ class AppConfig:
         locale_data = data.get("locale", {})
         # `models:` with no body parses to None, so `or {}` is required here.
         models = data.get("models") or {}
-        skills_data = data.get("skills", {})
-        web_search_data = skills_data.get("web_search", {})
-        # Currency and weather are built-in lookup skills — a fact the model
-        # cannot know and must fetch — so they sit beside web_search rather
-        # than under skill_docs (which configures SKILL.md documents).
-        currency_data = skills_data.get("currency", {}) or {}
-        weather_data = skills_data.get("weather", {}) or {}
+        # The SkillPlugin family (code-backed capabilities: web_search,
+        # currency, weather, road_trip_planner, flight_planner) lives in its
+        # OWN file, config/capabilities_plugins.yaml, not under a `skills:`
+        # key here.  Do not confuse it with `skill_docs:` below, which
+        # configures Copilot/Claude-compatible SKILL.md prompt documents —
+        # a different extension point with no code behind it.
+        capabilities_data = _load_capabilities_block(resolved)
+        if "skills" in data and isinstance(data.get("skills"), dict):
+            # HARD CUTOVER, loud on purpose.  The `skills:` block moved to
+            # config/capabilities_plugins.yaml.  A stale copy left in app.yaml
+            # would otherwise be ignored silently and every SkillPlugin would
+            # revert to its default with no sign of why — the worst failure
+            # mode for a config rename.  Name the moved keys explicitly so the
+            # user knows which settings stopped taking effect.
+            logger.warning(
+                "app.yaml still has a top-level `skills:` block, which was "
+                "MOVED to config/%s and is being IGNORED here. Affected "
+                "keys: %s. Move them to that file's "
+                "`capabilities_plugins:` block, then delete `skills:` from "
+                "app.yaml.",
+                CAPABILITIES_FILENAME,
+                ", ".join(sorted(data["skills"])) or "(empty)",
+            )
+        web_search_data = capabilities_data.get("web_search", {}) or {}
+        currency_data = capabilities_data.get("currency", {}) or {}
+        weather_data = capabilities_data.get("weather", {}) or {}
+        road_trip_data = capabilities_data.get("road_trip_planner", {}) or {}
+        flight_data = capabilities_data.get("flight_planner", {}) or {}
         # Skill documents are configured under their own top-level key —
-        # NOT under skills:, which belongs to web search.
+        # NOT in the capabilities file, which holds code-backed plugins.
         skill_docs_data = data.get("skill_docs", {}) or {}
         # `memory:` nests inside skill_docs (indented under it in YAML).
         memory_data = skill_docs_data.get("memory", {}) or {}
@@ -1132,6 +1242,29 @@ class AppConfig:
                     )
                 ),
             ),
+            road_trip_planner=RoadTripPlannerConfig(
+                enabled=bool(road_trip_data.get("enabled", True)),
+                max_drive_hours_per_day=float(
+                    road_trip_data.get("max_drive_hours_per_day", 8)
+                ),
+                default_hotel_type=str(
+                    road_trip_data.get("default_hotel_type", "mid-range")
+                ),
+                require_llm=bool(road_trip_data.get("require_llm", False)),
+                default_local_currency=str(
+                    road_trip_data.get("default_local_currency", "") or ""
+                ),
+            ),
+            flight_planner=FlightPlannerConfig(
+                enabled=bool(flight_data.get("enabled", True)),
+                require_llm=bool(flight_data.get("require_llm", False)),
+                default_cabin_class=str(
+                    flight_data.get("default_cabin_class", "economy")
+                ),
+                default_passengers=int(
+                    flight_data.get("default_passengers", 1)
+                ),
+            ),
             skill_docs=SkillDocsConfig(
                 enabled=bool(skill_docs_data.get("enabled", True)),
                 roots=tuple(skill_docs_data.get("roots", ["./skills"])),
@@ -1364,6 +1497,79 @@ def _resolve_config_path(explicit: str = None) -> Path | None:
         return home_config
 
     return None
+
+
+CAPABILITIES_FILENAME = "capabilities_plugins.yaml"
+"""Sibling file holding the SkillPlugin (code-backed capability) settings.
+
+Resolved relative to the app.yaml that was actually loaded, so a
+``~/.coracortex/`` install finds ``~/.coracortex/capabilities_plugins.yaml``
+rather than silently reaching back into the repo.
+"""
+
+
+def _load_capabilities_block(app_config_path: Path | None) -> dict[str, Any]:
+    """Load the ``capabilities_plugins:`` block for the SkillPlugin family.
+
+    Degrades to an empty mapping on ANY problem — missing file, bad YAML,
+    wrong shape.  A malformed capabilities file must not stop the app
+    booting; every consumer has a dataclass default behind it.
+
+    Separate from app.yaml because this family grows with the plugin set and
+    has its own lifecycle: it is one entry per registered SkillPlugin, in the
+    same way ``ingestion_plugins.json`` is one entry per DocumentPlugin and
+    ``orchestrator_plugins.json`` one per OrchestratorPlugin.
+    """
+    if app_config_path is None:
+        return {}
+
+    path = Path(app_config_path).parent / CAPABILITIES_FILENAME
+    if not path.exists():
+        logger.info(
+            "No %s beside %s — SkillPlugin settings fall back to defaults",
+            CAPABILITIES_FILENAME, app_config_path,
+        )
+        return {}
+
+    try:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (yaml.YAMLError, OSError, UnicodeDecodeError) as exc:
+        logger.warning(
+            "Could not read %s (%s) — SkillPlugin settings fall back to "
+            "defaults", path, exc,
+        )
+        return {}
+
+    if not isinstance(loaded, dict):
+        logger.warning(
+            "%s is not a YAML mapping — using defaults", path
+        )
+        return {}
+
+    block = loaded.get("capabilities_plugins")
+    if block is None:
+        # A file that exists but carries no block is treated the same as an
+        # absent one rather than an error.
+        return {}
+    if not isinstance(block, dict):
+        logger.warning(
+            "%s: `capabilities_plugins` is not a mapping — using defaults",
+            path,
+        )
+        return {}
+
+    # Keys here are skill names; anything that is not a mapping would break
+    # `.get()` on it below, so drop those with a warning instead of raising.
+    clean: dict[str, Any] = {}
+    for name, value in block.items():
+        if isinstance(value, dict):
+            clean[name] = value
+        else:
+            logger.warning(
+                "%s: capabilities_plugins.%s is not a mapping — ignored",
+                path, name,
+            )
+    return clean
 
 
 def _env_or(data: dict, key: str, env_name: str, default: str) -> str:

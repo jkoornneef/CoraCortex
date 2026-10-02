@@ -1,0 +1,51 @@
+{
+    "_comment": [
+        "Per-orchestrator configuration for CoraCortex.",
+        "Distinct from config/ingestion_plugins.json (document source",
+        "connectors) and from config/app.yaml (application settings).",
+        "",
+        "shopping_coordinator:",
+        "  enabled           - false means the orchestrator is never",
+        "                      registered, so the ActionClassifier cannot",
+        "                      activate it.",
+        "  browser_enabled   - escalates thin responses to a real Chromium",
+        "                      via Playwright. OFF BY DEFAULT: launching a",
+        "                      browser is a visible, side-effecting action",
+        "                      that triggers a permission prompt on Windows.",
+        "                      Override for a one-off run with",
+        "                      CORA_SHOPPING_ENABLE_BROWSER=1.",
+        "                      Requires: playwright install chromium",
+        "  browser_idle_timeout - seconds of inactivity before the browser",
+        "                      auto-closes.",
+        "  fetch_timeout     - per-request HTTP timeout in seconds.",
+        "",
+        "vacation_planner:",
+        "  enabled           - false means the orchestrator is never",
+        "                      registered, so the ActionClassifier cannot",
+        "                      activate it.",
+        "  checkin_offsets_days - days before departure at which a check-in",
+        "                      is scheduled.  An empty list disables",
+        "                      check-ins entirely.",
+        "  auto_create_artifacts - create a calendar event and starter todos",
+        "                      once trip basics are known.  These are real",
+        "                      writes to the user's calendar/todo store, done",
+        "                      without asking; set false to require an",
+        "                      explicit instruction.",
+        "  document_check_threshold_days - run the passport/visa/vaccine",
+        "                      check once the trip is within this many days."
+    ],
+
+    "shopping_coordinator": {
+        "enabled": true,
+        "browser_enabled": false,
+        "browser_idle_timeout": 120,
+        "fetch_timeout": 20
+    },
+
+    "vacation_planner": {
+        "enabled": true,
+        "checkin_offsets_days": [60, 30, 14, 7],
+        "auto_create_artifacts": true,
+        "document_check_threshold_days": 60
+    }
+}

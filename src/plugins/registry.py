@@ -21,12 +21,12 @@ class PluginRegistry:
     """
     Manage plugin discovery and instantiation.
     
-    Each plugin entry in ``plugins.json`` may include optional ``tools``
+    Each plugin entry in ``ingestion_plugins.json`` may include optional ``tools``
     and ``model_requirements`` blocks that are parsed into a
     :class:`PluginToolPolicy`.  The policy controls which LLM tools the
     plugin may request and what model capabilities it requires.
     
-    Example ``plugins.json`` entry with tool policy::
+    Example ``ingestion_plugins.json`` entry with tool policy::
     
         {
             "music_collection": {
@@ -61,7 +61,7 @@ class PluginRegistry:
     }
     
     def __init__(self, config_path: Optional[Path] = None):
-        self.config_path = config_path or Path("./config/plugins.json")
+        self.config_path = config_path or Path("./config/ingestion_plugins.json")
         self.plugins: Dict[str, DocumentPlugin] = {}
         self.plugin_configs: Dict[str, dict] = {}
         self.tool_policies: Dict[str, PluginToolPolicy] = {}
@@ -95,7 +95,7 @@ class PluginRegistry:
         plugin_id:
             Unique identifier for this plugin instance.
         config:
-            Full plugins.json entry.  Recognised top-level keys:
+            Full ``ingestion_plugins.json`` entry.  Recognised top-level keys:
             
             - ``plugin_type`` — plugin class key (required)
             - ``enabled`` — whether to load this plugin
@@ -112,7 +112,7 @@ class PluginRegistry:
         
         self.plugin_configs[plugin_id] = config
         
-        # Parse tool policy from plugins.json
+        # Parse tool policy from ingestion_plugins.json
         policy = PluginToolPolicy.from_config(config)
         self.tool_policies[plugin_id] = policy
         

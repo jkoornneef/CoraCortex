@@ -42,6 +42,11 @@ from src.llm.resource_lock import ResourceLock, ResourceLockConfig
 from src.llm.idle_signal import is_explicit_idle
 from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
 from src.plugins.orchestrators.vacation.store import TripStore
+from src.plugins.orchestrators.shopping.coordinator import ShoppingCoordinator
+from src.plugins.orchestrators.shopping.store import ShoppingStore
+from src.plugins.orchestrators.config import (
+    load_configs as load_orchestrator_configs,
+)
 from src.plugins.registry import PluginRegistry
 import chromadb
 
@@ -425,8 +430,8 @@ class PersonalAssistant:
 
         self.doc_processor = GenericDocumentProcessor(config)
         
-        # Load document plugins (photo_album, music, etc.) from plugins.json
-        plugin_config_path = Path("./config/plugins.json")
+        # Load document plugins (photo_album, music, etc.) from ingestion_plugins.json
+        plugin_config_path = Path("./config/ingestion_plugins.json")
         self.plugin_registry = PluginRegistry(plugin_config_path)
         self.doc_processor.plugin_registry = self.plugin_registry
         self.registry.plugins = self.plugin_registry  # wire into AppRegistry
@@ -656,26 +661,81 @@ class PersonalAssistant:
         self.registry.register_skill("todo_ops", self.todo_ops_skill)
 
         # Road trip planner — composite skill (coordinates calendar + todo + web)
-        from src.plugins.skills.road_trip_planner import RoadTripPlannerSkill
-        self.road_trip_planner = RoadTripPlannerSkill(
-            llm_call=self._orchestrator_llm_call,
-        )
-        self.registry.register_skill("road_trip_planner", self.road_trip_planner)
+        # Configured under `capabilities_plugins:` in
+        # config/capabilities_plugins.yaml, alongside web_search,
+        # currency, and weather.  Disabled means the skill is never
+        # registered, so it disappears from the tool schemas offered to
+        # the LLM.
+        if config.road_trip_planner.enabled:
+            from src.plugins.skills.road_trip_planner import RoadTripPlannerSkill
+            self.road_trip_planner = RoadTripPlannerSkill(
+                llm_call=self._orchestrator_llm_call,
+                config=config.road_trip_planner,
+            )
+            self.registry.register_skill(
+                "road_trip_planner", self.road_trip_planner
+            )
+        else:
+            logger.info(
+                "Skill road_trip_planner disabled in "
+                "config/capabilities_plugins.yaml"
+            )
 
         # Flight planner — composite skill (coordinates calendar + todo + web)
-        from src.plugins.skills.flight_planner import FlightPlannerSkill
-        self.flight_planner = FlightPlannerSkill(
-            llm_call=self._orchestrator_llm_call,
-        )
-        self.registry.register_skill("flight_planner", self.flight_planner)
+        if config.flight_planner.enabled:
+            from src.plugins.skills.flight_planner import FlightPlannerSkill
+            self.flight_planner = FlightPlannerSkill(
+                llm_call=self._orchestrator_llm_call,
+                config=config.flight_planner,
+            )
+            self.registry.register_skill("flight_planner", self.flight_planner)
+        else:
+            logger.info(
+                "Skill flight_planner disabled in "
+                "config/capabilities_plugins.yaml"
+            )
 
         # ── Orchestrators (long-running workflows) ───────────────────────
+        orch_configs = load_orchestrator_configs()
+
         self.trip_store = TripStore(config.data_root / "trips.db")
-        self.vacation_planner = VacationPlannerOrchestrator(
-            trip_store=self.trip_store,
-        )
-        self.registry.orchestrator_registry.register(self.vacation_planner)
-        logger.info("Registered orchestrator: vacation_planner")
+        if orch_configs.vacation.enabled:
+            self.vacation_planner = VacationPlannerOrchestrator(
+                trip_store=self.trip_store,
+                config=orch_configs.vacation,
+            )
+            self.registry.orchestrator_registry.register(self.vacation_planner)
+            logger.info("Registered orchestrator: vacation_planner")
+        else:
+            logger.info(
+                "Orchestrator vacation_planner disabled in "
+                "config/orchestrator_plugins.json"
+            )
+
+        # An orchestrator with "enabled": false is never registered, so the
+        # ActionClassifier cannot activate it at all.
+        if orch_configs.shopping.enabled:
+            self.shopping_store = ShoppingStore(config.data_root / "shopping.db")
+            self.shopping_coordinator = ShoppingCoordinator(
+                store=self.shopping_store,
+                browser_enabled=orch_configs.shopping.resolve_browser(),
+                fetch_timeout=orch_configs.shopping.fetch_timeout,
+                browser_idle_timeout=(
+                    orch_configs.shopping.browser_idle_timeout
+                ),
+            )
+            self.registry.orchestrator_registry.register(self.shopping_coordinator)
+            logger.info("Registered orchestrator: shopping_coordinator")
+            if self.shopping_coordinator.browser_enabled:
+                logger.info(
+                    "Shopping browser escalation ENABLED — thin pages will be "
+                    "fetched with Playwright."
+                )
+        else:
+            logger.info(
+                "Orchestrator shopping_coordinator disabled in "
+                "config/orchestrator_plugins.json"
+            )
 
         # ── Google Workspace integration ──────────────────────────────────
         self.start_web_api_server()
@@ -861,7 +921,8 @@ class PersonalAssistant:
                             "Gmail ingestion is enabled in app.yaml but the "
                             "'google_gmail' plugin is not registered — set "
                             "\"enabled\": true for google_gmail in "
-                            "config/plugins.json. No Gmail sync will run."
+                            "config/ingestion_plugins.json. "
+                            "No Gmail sync will run."
                         )
                 except Exception as exc:
                     logger.warning("Failed to activate Gmail ingestion: %s", exc)
@@ -966,9 +1027,10 @@ class PersonalAssistant:
                         # google_workspace.drive in app.yaml is the
                         # authoritative scope (same source as drive_enabled
                         # and the sync interval).  Without this the plugin
-                        # kept its plugins.json folder_ids=[] and silently
-                        # indexed the entire Drive.  plugins.json still
-                        # supplies defaults for values app.yaml leaves empty.
+                        # kept its ingestion_plugins.json folder_ids=[] and
+                        # silently indexed the entire Drive.
+                        # ingestion_plugins.json still supplies defaults for
+                        # values app.yaml leaves empty.
                         if gws.drive_folder_ids:
                             drive_plugin.folder_ids = list(gws.drive_folder_ids)
                         if gws.drive_file_types:
@@ -1015,7 +1077,8 @@ class PersonalAssistant:
                             "Google Drive ingestion enabled in app.yaml but the "
                             "'google_drive' plugin is not registered — set "
                             "\"enabled\": true for google_drive in "
-                            "config/plugins.json. No Drive sync will run."
+                            "config/ingestion_plugins.json. "
+                            "No Drive sync will run."
                         )
                 except Exception as exc:
                     logger.warning("Failed to activate Google Drive: %s", exc)
@@ -1188,7 +1251,7 @@ class PersonalAssistant:
             if plugin is None:
                 logger.warning(
                     "Outlook mail sync skipped — 'outlook_mail' plugin not "
-                    "registered (enable it in config/plugins.json)"
+                    "registered (enable it in config/ingestion_plugins.json)"
                 )
                 return
 
@@ -1605,7 +1668,7 @@ class PersonalAssistant:
                         # microsoft_graph.onedrive in app.yaml is the
                         # authoritative scope (same source as
                         # onedrive_enabled and the sync interval).
-                        # plugins.json no longer carries these keys.
+                        # ingestion_plugins.json no longer carries these keys.
                         if ms.onedrive_folder_path:
                             onedrive_plugin.folder_path = ms.onedrive_folder_path
                         if ms.onedrive_max_file_size_mb:
@@ -1656,7 +1719,8 @@ class PersonalAssistant:
                             "OneDrive ingestion enabled in app.yaml but the "
                             "'onedrive' plugin is not registered — set "
                             "\"enabled\": true for onedrive in "
-                            "config/plugins.json. No OneDrive sync will run."
+                            "config/ingestion_plugins.json. "
+                            "No OneDrive sync will run."
                         )
                 except Exception as exc:
                     logger.warning("Failed to activate OneDrive: %s", exc)
@@ -2037,6 +2101,7 @@ class PersonalAssistant:
     def _orchestrator_llm_call(
         self, prompt: str, system: str = "", *, allow_shutdown: bool = False,
         relation=None, conversation=None, label: str = "",
+        route_name: str = "analysis",
     ) -> str:
         """LLM call helper for orchestrators.
 
@@ -2044,6 +2109,13 @@ class PersonalAssistant:
         :class:`SubagentRunner`, so the orchestrator path gets the same
         capability checks, logging, and retry behaviour as every other
         call site.
+
+        ``route_name`` selects the ``models:`` profile and defaults to
+        ``analysis``, the fast structured-extraction route most orchestrator
+        prompts want.  A caller may pass another profile when the task needs
+        it — the booking-completion classifier uses ``synthesis`` because a
+        single mis-read boolean advances the trip state machine, which is a
+        worse failure than the extra latency of a larger model.
 
         Tools are deliberately left OFF.  Orchestrator prompts are
         code-authored structured-extraction tasks ("Respond with JSON
@@ -2053,6 +2125,13 @@ class PersonalAssistant:
         tool set, an empty tool set makes that flow provably inert here
         rather than merely unlikely.  Passing ``requested_tools=[]`` is
         what guarantees that; do not "improve" this by adding tools.
+
+        Note that ``route_name`` does NOT change the tool situation: the
+        ``tools=[]`` below short-circuits resolution before any profile
+        allow-list is consulted (``if request.requested_tools and tools is
+        None`` in ``llm_call``), so even a profile with a populated
+        ``tools.allowed`` such as ``synthesis`` resolves to no tools on this
+        path.  Only the model behind the profile changes.
 
         The default relation is ``CONTINUES``: the orchestrator is
         answering the *same* user turn, so it shares the conversation's
@@ -2087,7 +2166,7 @@ class PersonalAssistant:
             from src.llm.modality import LLMPermissionRequest
 
             request = LLMPermissionRequest(
-                model_category="analysis",
+                model_category=route_name,
                 requested_tools=[],
                 time_awareness=self.config.time_awareness,
             )
@@ -2105,7 +2184,7 @@ class PersonalAssistant:
             prompt,
             relation=relation or Relation.CONTINUES,
             conversation=conversation,
-            route_name="analysis",
+            route_name=route_name,
             system=system or None,
             # No agent tools — see the docstring.  ``tools=[]`` rather than
             # None keeps the rights-resolution branch skipped, which is
@@ -2834,8 +2913,8 @@ class PersonalAssistant:
 
         # If the source type has a plugin, update its root_path so it
         # processes files from the registered directory (not the
-        # placeholder path in plugins.json).
-        plugin_id = source_type  # plugin_type in plugins.json = source_type
+        # placeholder path in ingestion_plugins.json).
+        plugin_id = source_type  # plugin_type in ingestion_plugins.json = source_type
         plugin = self.doc_processor.plugin_registry.get_plugin(plugin_id) if self.doc_processor.plugin_registry else None
         if plugin is not None:
             plugin.root_path = source_dir
@@ -2946,7 +3025,7 @@ _ALL_SOURCE_TYPES = ["mixed", "onenote", "obsidian", "google_docs", "pdf",
 def _build_source_types() -> list[str]:
     """Return source types filtered by which plugins are actually enabled.
 
-    Since plugin_type in plugins.json now matches the source_type
+    Since plugin_type in ingestion_plugins.json now matches the source_type
     directly, no mapping is needed — just check if the plugin is
     registered for each source type that has a plugin.
     """

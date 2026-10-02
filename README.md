@@ -6,7 +6,7 @@
 
 # CoraCortex
 
-CoraCortex is a modular, local-first AI framework (Cora) for personal knowledge and automation. Using a privacy-centric RAG architecture, Cora indexes sources like Obsidian|OneNote while executing skills via a 4-category plugin system. From smart document parsing to home automation, Cora transforms fragmented data into an actionable digital brain.
+CoraCortex is a modular, local-first AI framework (Cora) for personal knowledge and automation. Using a privacy-centric RAG architecture, Cora indexes sources like Obsidian|OneNote while executing skills via a 4-family plugin system (file converters, ingestion plugins, orchestrator plugins, capability plugins). From smart document parsing to home automation, Cora transforms fragmented data into an actionable digital brain.
 
 ## What makes this framework unique
 
@@ -18,7 +18,7 @@ Most AI assistants are LLM-first: the model orchestrates, calls tools, and hopes
 - **[Web API](docs/WEB-API.md)** — JSON endpoints (`/health`, `/chat`, todos/calendar) for building your own front-end
 - **[Sync & Push](docs/SYNC-PUSH.md)** — Gmail/Graph incremental sync, restart catch-up, Gmail Pub/Sub push setup
 - **[Microsoft Graph Auth](docs/MICROSOFT-AUTH.md)** — Entra app registration, delegated permissions, sign-in, troubleshooting
-- **[Plugin Guide](docs/PLUGIN-GUIDE.md)** — How to build Document Plugins and Skill Plugins
+- **[Plugin Guide](docs/PLUGIN-GUIDE.md)** — The four plugin families, and how to build Document Plugins and Skill (capability) Plugins
 - **[Security](SECURITY.md)** — Threat model, credential handling, skill risks
 - **[Contributing](CONTRIBUTING.md)** — Development setup, code style, PR process
 

@@ -4,6 +4,11 @@ This document provides a step-by-step manual testing guide for verifying all maj
 
 ### Changelog
 
+- **2026-10-02**: Added Tests 21–24 for the Shopping Coordinator orchestrator: the
+  reference multi-turn conversation, browser escalation (opt-in, launches
+  Chromium), robustness under LLM/network failure, and
+  `config/orchestrator_plugins.json` handling. Added troubleshooting entries
+  for shopping activation, unverified prices, and unexpected browser launches.
 - **2026-09-20**: Updated Tests 5 and 9 for timezone-aware calendar overhaul. All calendar events now store UTC with IANA timezone metadata. UI includes date/time pickers and timezone dropdowns. Auto-refresh fix for page reload (F5). Added timezone display verification.
 
 ---
@@ -653,7 +658,7 @@ The response should reference information from `.\test-data\kb`, such as:
 
 ### Setup
 
-1. Check `plugins.json` for tool restrictions.
+1. Check `ingestion_plugins.json` for tool restrictions.
 
 2. Ensure some tools are disallowed for certain plugins.
 
@@ -895,6 +900,241 @@ The response should reference information from `.\test-data\kb`, such as:
 
 ---
 
+## Test 21: Shopping Coordinator Orchestrator
+
+**Goal**: Verify the shopping orchestrator conducts a multi-turn product research conversation for an item the user has not yet chosen.
+
+### Background
+
+Unlike the vacation planner, this orchestrator **discovers requirements as it goes**. It maintains a live set of requirements the LLM may extend at any turn, and it asks about at most two per turn. Phase is a pure function of the persisted data — there is no explicit "advance phase" step.
+
+| Phase | What happens |
+|-------|--------------|
+| `understanding` | Identify the item and category, seed a category template |
+| `compatibility` | Answer the template's hard requirements (PSU, size, OS…) |
+| `budget` | Establish the ceiling; research the market price band |
+| `preferences` | Open-ended attribute discovery (the distinguishing phase) |
+| `candidate_discovery` | Search, fetch pages, extract products |
+| `attribute_resolution` | Fill gaps the discovered products revealed |
+| `shortlist` | Present a numbered markdown table |
+| `recommendation` | Advise between the chosen candidates |
+| `sourcing` | Find retailers and prices |
+| `completed` | Terminal |
+
+Only one orchestrator is active at a time — a shopping session suspends the vacation planner and vice versa.
+
+### Setup
+
+1. Confirm the orchestrator is enabled in `config/orchestrator_plugins.json`:
+   ```json
+   {
+       "shopping_coordinator": {
+           "enabled": true,
+           "browser_enabled": false,
+           "browser_idle_timeout": 120,
+           "fetch_timeout": 20
+       }
+   }
+   ```
+
+2. **Note the default:** `browser_enabled` is `false`. Without it, price research is heavily limited — most retailer pages are JavaScript-rendered, so `httpx` returns a thin shell and prices render as "not verified". For this test run with the cheap path only, which is the safe default. See Test 22 for the browser path.
+
+3. Check the startup log for:
+   ```
+   Registered orchestrator: shopping_coordinator
+   ```
+
+### Test Actions
+
+1. Navigate to the **Chat** tab.
+
+2. Open a shopping request:
+   ```
+   I need to buy a new graphics card for my computer
+   ```
+
+3. Answer whatever it asks. For the reference transcript, answer the compatibility questions first:
+   ```
+   windows 11, i7, 450 watt
+   ```
+
+4. Give a budget:
+   ```
+   under $1500
+   ```
+
+5. State a hard requirement of your own:
+   ```
+   Crossfire compatible
+   ```
+
+6. Let it research, then pick from the shortlist by number:
+   ```
+   1 and 3
+   ```
+
+7. Ask where to buy it:
+   ```
+   Where's the best place to buy it?
+   ```
+
+8. Check terminal output for orchestrator messages.
+
+### Verification
+
+- [ ] Orchestrator recognizes shopping intent without being asked
+- [ ] Item name and category are captured ("graphics card", `graphics_card`)
+- [ ] Compatibility questions are asked about template requirements (PSU wattage, form factor, length)
+- [ ] A researched market price range is quoted back alongside the user's ceiling
+- [ ] The budget is recorded as `budget_max`
+- [ ] A user-stated requirement ("Crossfire compatible") is recorded as hard
+- [ ] The same question is never asked twice
+- [ ] A numbered shortlist appears as a markdown table, numbered 1..N in order
+- [ ] Saying "1 and 3" resolves to the two products shown at those positions
+- [ ] A single recommendation is given with reasoning tied to the stated constraints
+- [ ] Retailer options are listed with a direct link each
+- [ ] Session phase is persisted (`data/shopping.db`)
+
+### Quick checks in the terminal
+
+| What | Where |
+|------|-------|
+| Orchestrator registered | Startup log: `Registered orchestrator: shopping_coordinator` |
+| Phase changes | Log lines showing the dispatched phase |
+| Candidates extracted | `Extracted N product(s) from M page(s)` |
+| Research audit trail | `sqlite3 data/shopping.db "select kind,query,result from shopping_research_log order by created_at desc limit 10;"` |
+| Current session state | `sqlite3 data/shopping.db "select session_id,item_name,phase,status from shopping_sessions;"` |
+
+---
+
+## Test 22: Shopping Coordinator — Browser Escalation
+
+**Goal**: Verify the Playwright fallback path, which is **off by default**.
+
+### Background
+
+CoraCortex fetches pages in two stages:
+
+1. **`httpx`** — cheap and fast; correct for server-rendered pages.
+2. **Browser (Playwright)** — only when the `httpx` response looks like a JavaScript shell.
+
+Stage 2 launches a real Chromium process. On Windows that triggers a **visible permission prompt**, which is exactly why it is opt-in. Run this test deliberately; do not enable it casually.
+
+### Setup
+
+1. Install the Chromium binary (one-off):
+   ```powershell
+   .\.venv\Scripts\python.exe -m playwright install chromium
+   ```
+
+2. Enable browser escalation — either edit `config/orchestrator_plugins.json`:
+   ```json
+   "shopping_coordinator": { "browser_enabled": true }
+   ```
+   or set the env var for a single run, which ORs with the file setting:
+   ```powershell
+   $env:CORA_SHOPPING_ENABLE_BROWSER = '1'
+   ```
+
+3. Restart CoraCortex and confirm the startup log says:
+   ```
+   Shopping browser escalation ENABLED
+   ```
+
+### Test Actions
+
+1. Start a fresh shopping conversation for a product page you know is JavaScript-rendered (a large retailer works well).
+
+2. Let it reach candidate discovery.
+
+3. Watch for the Chromium window to appear briefly while pages are fetched.
+
+4. Leave the app idle for longer than `browser_idle_timeout` (default 120s) and confirm the browser closes on its own.
+
+5. Turn escalation back off (`browser_enabled: false`, and clear the env var) before continuing with other tests.
+
+### Verification
+
+- [ ] `playwright install chromium` completes without error
+- [ ] Startup log confirms browser escalation is enabled
+- [ ] A browser process launches during candidate discovery
+- [ ] Prices are verified more often than with the `httpx`-only path
+- [ ] Log shows browser escalations (`Checked N page(s)` with a higher count)
+- [ ] The browser auto-closes after the idle timeout
+- [ ] With escalation off, **no** browser window ever appears
+
+### Expected limitations
+
+Amazon, Costco, and Walmart serve anti-bot challenges to headless browsers. Prices there are frequently unverifiable. This is expected behaviour, not a bug — the orchestrator must then:
+
+- report "not verified" instead of inventing a price, and
+- still return the product link.
+
+Any price shown as verified should have literally appeared in the fetched page text. Spot-check one by opening the link yourself.
+
+---
+
+## Test 23: Shopping Coordinator — Robustness
+
+**Goal**: Verify the orchestrator degrades gracefully rather than losing the session.
+
+### Test Actions
+
+1. Start a shopping conversation and answer at least one question, so a session exists.
+
+2. **Stop Ollama mid-session.** Send another message.
+
+3. Restart Ollama, then resume the conversation.
+
+4. Say `never mind` mid-conversation.
+
+5. Send a fresh request afterwards (`I actually need a new monitor`).
+
+6. While a shopping session is active, start a vacation planning request.
+
+7. Answer `both` to a shortlist of two or more, and answer an out-of-range number like `99`.
+
+### Verification
+
+- [ ] With Ollama stopped, the turn returns a polite message instead of an error
+- [ ] The session survives the failure and resumes afterwards
+- [ ] `never mind` closes the session cleanly with a confirming reply
+- [ ] A new request after `never mind` starts a fresh session (no lockout)
+- [ ] Activating the vacation planner suspends shopping rather than crashing
+- [ ] `both` resolves to the first two shortlist entries
+- [ ] An out-of-range number clamps to the shortlist instead of raising
+- [ ] A malformed `orchestrator_plugins.json` still boots the app with defaults
+
+---
+
+## Test 24: Shopping Coordinator — Config
+
+**Goal**: Verify the `orchestrator_plugins.json` switches take effect.
+
+### Test Actions
+
+1. Set `"enabled": false` in `config/orchestrator_plugins.json`, restart, and start a shopping request.
+
+2. Set `"enabled": true` and `"browser_enabled": true`, restart, and confirm the startup log.
+
+3. Set `"fetch_timeout": 5` and confirm slow retailer pages time out faster.
+
+4. Corrupt the file (e.g. `{not json`), restart, and confirm the app still boots.
+
+5. Rename the file away entirely, restart, and confirm the app still boots.
+
+### Verification
+
+- [ ] With `enabled: false`, the startup log says the orchestrator is disabled and shopping requests are handled by the normal pipeline instead
+- [ ] With `enabled: false`, no shopping session is created
+- [ ] With `browser_enabled: true`, the startup log confirms escalation is enabled
+- [ ] `fetch_timeout` is respected
+- [ ] A malformed config logs a warning and falls back to defaults
+- [ ] A missing config logs an info line and falls back to defaults
+- [ ] In every case the app boots rather than raising
+
+---
+
 ## Troubleshooting
 
 ### Common Issues
@@ -910,7 +1150,7 @@ The response should reference information from `.\test-data\kb`, such as:
 
 3. **Tool calls not working**:
    - Verify `tools.enabled: true` in model config for the `tools` route
-   - Check `plugins.json` for tool restrictions
+   - Check `ingestion_plugins.json` for tool restrictions
    - Ensure skill plugins are registered
    - Intent must be `action` or `both` for tools to be invoked (not `question`)
 
@@ -928,8 +1168,8 @@ The response should reference information from `.\test-data\kb`, such as:
 
 6. **Web search not working**:
    - Verify `ddgs` is installed in the venv: `.venv\Scripts\pip.exe install ddgs`
-   - Check `skills.web_search.enabled: true` in config
-   - For aggressive mode: set `skills.web_search.aggressive: true` in config
+   - Check `capabilities_plugins.web_search.enabled: true` in config/capabilities_plugins.yaml
+   - For aggressive mode: set `capabilities_plugins.web_search.aggressive: true` in config/capabilities_plugins.yaml
 
 7. **RAG results light but no web search offer**:
    - Verify `suggest_web_search: true` in the ActionPlan (check terminal logs)
@@ -945,6 +1185,30 @@ The response should reference information from `.\test-data\kb`, such as:
    - Non-matching files (e.g. .txt in a photo directory) are processed via generic extraction — this is expected
    - Check terminal for `(via photo_album)` or `(via music)` in the output
 
+10. **Shopping orchestrator does not activate**:
+    - Check `enabled: true` in `config/orchestrator_plugins.json`
+    - Only one orchestrator is active at a time — an active vacation session
+      suppresses shopping, and vice versa. Send `never mind` to close it.
+    - Verify startup log shows `Registered orchestrator: shopping_coordinator`
+
+11. **Shopping prices all show "not verified"**:
+    - Most retailer pages are JavaScript-rendered; `httpx` alone returns a thin
+      shell. This is the expected default (`browser_enabled: false`).
+    - To enable, see Test 22 — note it launches a real browser.
+
+12. **A browser window appeared unexpectedly**:
+    - `browser_enabled` must be `false` and `CORA_SHOPPING_ENABLE_BROWSER` unset.
+    - The setting is opt-in by design; Chromium prompts for permission on Windows.
+
+13. **Shopping session seems stuck in one phase**:
+    - Phase is inferred from data, so an unanswered hard requirement blocks
+      progress. Answer the question, or say you do not care — a declined
+      requirement stops blocking.
+    - Inspect state: `sqlite3 data/shopping.db "select item_name,phase from shopping_sessions;"`
+
+14. **Browser never launches when enabled**:
+    - Install the binary: `.\.venv\Scripts\python.exe -m playwright install chromium`
+    - Confirm the startup log says `Shopping browser escalation ENABLED`
 ### Log Files
 
 - **Application logs**: `data/*.log`
@@ -977,6 +1241,10 @@ The response should reference information from `.\test-data\kb`, such as:
 | 18. Vacation Planner | ☐ Pass ☐ Fail | |
 | 19. Road Trip Planner | ☐ Pass ☐ Fail | |
 | 20. End-to-End Workflow | ☐ Pass ☐ Fail | |
+| 21. Shopping Coordinator | ☐ Pass ☐ Fail | |
+| 22. Shopping Browser Escalation | ☐ Pass ☐ Fail ☐ Skip | |
+| 23. Shopping Robustness | ☐ Pass ☐ Fail | |
+| 24. Shopping Config | ☐ Pass ☐ Fail | |
 
 ---
 
@@ -986,3 +1254,8 @@ The response should reference information from `.\test-data\kb`, such as:
 - Some tests may require specific file formats or content
 - Check terminal output throughout for detailed debugging information
 - Report issues with full terminal output and error messages
+- Tests 21–24 cover the Shopping Coordinator. Test 22 launches a real browser
+  and should only be run deliberately.
+- The Shopping Coordinator is **not** covered by the automated suite for its
+  network path. `pytest tests/test_shopping_coordinator.py` exercises the state
+  machine, persistence, prompts, and degradation with injected doubles only.

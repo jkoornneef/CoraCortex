@@ -41,7 +41,7 @@ current position whenever the architecture or implementation changes.
 
 `calendar & todo: CalendarOpsSkill, TodoOpsSkill, SQLite stores, context providers, 660 tests`
 
-`plugin tool policy: PluginToolPolicy, cascading 6-level tool filter, plugins.json tool/model_requirements`
+`plugin tool policy: PluginToolPolicy, cascading 6-level tool filter, ingestion_plugins.json tool/model_requirements`
 
 `agent tools: 16 tools (read/write/list/exec/RAG/delete/copy/system/clipboard/screenshot/OCR)`
 

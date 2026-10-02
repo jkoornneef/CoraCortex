@@ -7,7 +7,7 @@ The algebra, in one place, so no call site can reimplement it differently::
 Why three inputs and not two.  ``grants`` is what the operator configured
 and ``caps`` is what the model can actually do, but **nothing in the
 codebase declared what it requires** before this module — the third input
-was simply missing, which is why ``plugins.json``'s ``tools.disallowed``
+was simply missing, which is why ``ingestion_plugins.json``'s ``tools.disallowed``
 looked like a needs declaration while being denials-only and read by
 nobody.
 

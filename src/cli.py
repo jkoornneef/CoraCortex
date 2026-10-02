@@ -18,7 +18,7 @@ def plugins():
     pass
 
 @plugins.command()
-@click.option('--config-path', default='./config/plugins.json', help='Path to plugins.json')
+@click.option('--config-path', default='./config/ingestion_plugins.json', help='Path to ingestion_plugins.json')
 def list_plugins(config_path):
     """List all registered plugins"""
     registry = PluginRegistry(Path(config_path))
@@ -38,7 +38,7 @@ def list_plugins(config_path):
 @click.option('--plugin-type', type=click.Choice(['onenote']), prompt='Plugin type', help='Type of plugin')
 @click.option('--config-path', prompt='Config path or JSON', help='Path to export or JSON config')
 @click.option('--clean-html', is_flag=True, default=True, help='Clean HTML from content')
-@click.option('--config-file', default='./config/plugins.json', help='Path to plugins.json')
+@click.option('--config-file', default='./config/ingestion_plugins.json', help='Path to ingestion_plugins.json')
 def add_plugin(plugin_id, plugin_type, config_path, clean_html, config_file):
     """Add a new plugin"""
     
@@ -68,7 +68,7 @@ def kb():
 
 @kb.command()
 @click.option('--plugin-id', prompt='Plugin ID', help='Plugin to process')
-@click.option('--config-file', default='./config/plugins.json', help='Plugins config')
+@click.option('--config-file', default='./config/ingestion_plugins.json', help='Ingestion plugins config')
 @click.option('--app-config', default='./config/app.yaml', help='App config')
 def process(plugin_id, config_file, app_config):
     """Process documents from a plugin"""
@@ -103,7 +103,7 @@ def process(plugin_id, config_file, app_config):
 @kb.command()
 @click.option('--plugin-id', prompt='Plugin ID')
 @click.option('--file-path', prompt='File path to reprocess')
-@click.option('--config-file', default='./config/plugins.json')
+@click.option('--config-file', default='./config/ingestion_plugins.json')
 @click.option('--app-config', default='./config/app.yaml')
 def reprocess(plugin_id, file_path, config_file, app_config):
     """Reprocess a single document"""
@@ -129,7 +129,7 @@ def reprocess(plugin_id, file_path, config_file, app_config):
         click.echo(f"✗ Error: {e}", err=True)
 
 @kb.command()
-@click.option('--config-file', default='./config/plugins.json')
+@click.option('--config-file', default='./config/ingestion_plugins.json')
 @click.option('--app-config', default='./config/app.yaml')
 def status(config_file, app_config):
     """Show knowledge base status"""

@@ -64,7 +64,7 @@ Skills can perform real-world actions via LLM tool-calling:
    public internet exposure.
 2. **Use environment variables** for all API keys and credentials.
 3. **Review skill configurations** — Disable skills you don't need in
-   `config/plugins.json`.
+   `config/ingestion_plugins.json`.
 4. **Back up your data** — The `data/` directory contains your knowledge
    base, conversations, and wiki.
 5. **Use local LLMs** for maximum privacy — Ollama keeps everything

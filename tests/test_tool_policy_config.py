@@ -33,8 +33,8 @@ from src.llm.modality import ModelRoute
 REPO_ROOT = Path(__file__).resolve().parents[1]
 APP_YAML = REPO_ROOT / "config" / "app.yaml"
 APP_YAML_SAMPLE = REPO_ROOT / "config" / "app.yaml.sample"
-PLUGINS_JSON = REPO_ROOT / "config" / "plugins.json"
-PLUGINS_JSON_SAMPLE = REPO_ROOT / "config" / "plugins.json.sample"
+PLUGINS_JSON = REPO_ROOT / "config" / "ingestion_plugins.json"
+PLUGINS_JSON_SAMPLE = REPO_ROOT / "config" / "ingestion_plugins.json.sample"
 
 # "*" is a wildcard, not a real registered tool.
 _WILDCARD = "*"
@@ -201,7 +201,7 @@ class TestToolNamesAreRegistered:
     @pytest.mark.parametrize(
         "config_path",
         [PLUGINS_JSON, PLUGINS_JSON_SAMPLE],
-        ids=["plugins.json", "plugins.json.sample"],
+        ids=["ingestion_plugins.json", "ingestion_plugins.json.sample"],
     )
     def test_plugin_tool_names_exist(self, config_path):
         if not config_path.exists():

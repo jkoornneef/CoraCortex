@@ -270,7 +270,7 @@ class TestEmailPluginIntegration:
         """Test loading email plugin from config."""
         cache_path = _create_email_cache(tmp_path, [])
         
-        # Create plugins.json config
+        # Create ingestion_plugins.json config
         config_dir = tmp_path / "config"
         config_dir.mkdir(exist_ok=True)
         
@@ -286,7 +286,7 @@ class TestEmailPluginIntegration:
             }
         }
         
-        plugins_path = config_dir / "plugins.json"
+        plugins_path = config_dir / "ingestion_plugins.json"
         plugins_path.write_text(json.dumps(plugins_json))
         
         from src.plugins.registry import PluginRegistry

@@ -16,7 +16,7 @@ Parameters come from two places:
    It is injected at activation time in ``main.py`` and overrides the
    class defaults below (the same source as ``drive_enabled`` and
    ``sync_interval_minutes``).
-2. ``plugins.json`` — plugin identity only (``source_type``, ``tools``,
+2. ``ingestion_plugins.json`` — plugin identity only (``source_type``, ``tools``,
    ``model_requirements``).  Scope keys (``folder_ids``, ``file_types``,
    ``max_file_size_mb``) live solely in ``app.yaml``; the class defaults
    below cover anything ``app.yaml`` leaves empty.

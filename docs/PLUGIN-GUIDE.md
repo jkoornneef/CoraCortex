@@ -1,8 +1,24 @@
 # Plugin Development Guide
 
-CoraCortex supports two plugin families: **Document Plugins** (ingest
-sources into RAG) and **Skill Plugins** (LLM-callable actions). This
-guide covers how to build each type correctly.
+CoraCortex has **four plugin families**, each with its own base class,
+registry, and config file:
+
+| # | Family | Base class | Registry | Config |
+|---|---|---|---|---|
+| 1 | **File converters** — content-type → handler | *(none; callables)* | `ConversionRegistry` | *(registered in code)* |
+| 2 | **Ingestion plugins** — sources → RAG | `DocumentPlugin` | `PluginRegistry` | `config/ingestion_plugins.json` |
+| 3 | **Orchestrator plugins** — long-running workflows | `OrchestratorPlugin` | `OrchestratorRegistry` | `config/orchestrator_plugins.json` |
+| 4 | **Capability plugins** — code-backed LLM tools | `SkillPlugin` | `SkillRegistry` | `config/capabilities_plugins.yaml` |
+
+This guide covers families 2 and 4 in depth — the two you extend by
+subclassing an ABC. Family 1 registers plain callables at startup; family 3
+is covered in [`ORCHESTRATOR-DESIGN.md`](ORCHESTRATOR-DESIGN.md).
+
+> **"Skill" is overloaded here.** A `SkillPlugin` (family 4) is Python code
+> with a tool schema. A **SKILL.md** document is a Markdown prompt with no
+> code — user-authored, Copilot/Claude compatible, discovered via the
+> `skill_docs:` block in `config/app.yaml`. They are different extension
+> points and are configured in different files.
 
 ## Quick Reference
 
@@ -11,7 +27,7 @@ guide covers how to build each type correctly.
 | **Base class** | `DocumentPlugin` | `SkillPlugin` |
 | **Purpose** | Ingest files → RAG corpus | LLM-invoked actions |
 | **Registry** | `PluginRegistry` | `SkillRegistry` |
-| **Config file** | `config/plugins.json` | `main.py` (hardcoded) |
+| **Config file** | `config/ingestion_plugins.json` | `config/capabilities_plugins.yaml` |
 | **Carries tool policy** | ✅ Yes | ❌ No |
 | **Calls LLM directly** | Rarely (photo plugin only) | Never — orchestrator calls LLM |
 
@@ -79,7 +95,7 @@ BUILT_IN_PLUGINS = {
 }
 ```
 
-2. Add a config entry in `config/plugins.json`:
+2. Add a config entry in `config/ingestion_plugins.json`:
 
 ```json
 {
@@ -345,7 +361,7 @@ request = policy.to_permission_request(
 
 ## Tool Permission Configuration
 
-### plugins.json Format
+### ingestion_plugins.json Format
 
 ```json
 {
@@ -458,7 +474,7 @@ Before submitting a new plugin:
 - [ ] `execute()` returns a JSON-serialisable dict
 - [ ] LLM calls go through `llm_call()` with a request built from `tool_policy.to_permission_request()`
 - [ ] Long-running LLM operations acquire the resource lock
-- [ ] `plugins.json` entry has appropriate `tools` and `model_requirements`
+- [ ] `ingestion_plugins.json` entry has appropriate `tools` and `model_requirements`
 - [ ] Only requests the tools it actually needs
 - [ ] Has tests for core functionality
 - [ ] Does not hardcode personal paths or credentials

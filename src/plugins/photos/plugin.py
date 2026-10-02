@@ -87,13 +87,13 @@ class PhotoAlbumPlugin(ImageEnrichmentMixin, DocumentPlugin):
         super().__init__(config, tool_policy=tool_policy)
 
         # root_path is set dynamically by main.py when the user registers
-        # a directory via the KB tab — not from plugins.json.
+        # a directory via the KB tab — not from ingestion_plugins.json.
         root = config.get("root_path") or config.get("photo_path")
         self.root_path = Path(root) if root else Path("__unset__")
         self.source_type = config.get("source_type", "photo")
 
         # Per-scope enrichment options: only the keys PRESENT in
-        # plugins.json override the global app.yaml `ingestion.images`
+        # ingestion_plugins.json override the global app.yaml `ingestion.images`
         # defaults (main.py applies those via apply_global_defaults()).
         # That is the per-scope override rule — album describe: true beats
         # a global describe: false, and an absent key inherits.
@@ -134,7 +134,7 @@ class PhotoAlbumPlugin(ImageEnrichmentMixin, DocumentPlugin):
     def validate_config(self) -> bool:
         if not self.root_path.exists():
             # This is expected during startup — root_path starts as a
-            # placeholder from plugins.json and gets updated to the real
+            # placeholder from ingestion_plugins.json and gets updated to the real
             # directory when the user registers it via the KB tab.
             logger.debug("Photo root path not yet set: %s", self.root_path)
             return False

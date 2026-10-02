@@ -51,7 +51,7 @@ class OneDrivePlugin(ImageEnrichmentMixin, DocumentPlugin):
        scope (folder, size cap, extensions, cadence).  Injected at
        activation time in ``main.py``: the same source as
        ``onedrive_enabled`` and the scheduled ``onedrive_sync`` job.
-    2. ``plugins.json`` — plugin identity only (``source_type``,
+    2. ``ingestion_plugins.json`` — plugin identity only (``source_type``,
        ``tools``, ``model_requirements``).
 
     Parameters

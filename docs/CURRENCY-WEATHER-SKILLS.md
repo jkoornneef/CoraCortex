@@ -13,7 +13,7 @@ no-key web API, cached to `data/` on an hours-granularity TTL, and exposing a
 2. [The pattern being copied](#2-the-pattern-being-copied)
 3. [Design decisions](#3-design-decisions)
 4. [Architecture](#4-architecture)
-5. [Configuration (app.yaml)](#5-configuration-appyaml)
+5. [Configuration (capabilities_plugins.yaml)](#5-configuration-capabilities_pluginsyaml)
 6. [Module APIs](#6-module-apis)
 7. [Caching design](#7-caching-design)
 8. [Tool definitions](#8-tool-definitions)
@@ -45,27 +45,35 @@ also use that data without invoking a llm."*
 
 ### Two different "skill" concepts coexist
 
-`app.yaml` has two blocks whose names collide, and it is worth being precise
-about which is which:
+`app.yaml` has a block whose name used to collide with the SKILL.md system,
+and it is worth being precise about which is which:
 
 | Block | Configures | Used by |
 |---|---|---|
-| `skills:` | `WebSearchConfig` — a `SkillPlugin` registered in `SkillRegistry`, invoked via `execute()` | `web_search` |
+| `capabilities_plugins:` | `WebSearchConfig` — a `SkillPlugin` registered in `SkillRegistry`, invoked via `execute()` | `web_search` |
 | `skill_docs:` | `SKILL.md` progressive-disclosure documents | `calculator`, `format-response` |
 
-This work follows the **calculator / units** pattern, so it lands in
-`skills:` (as `skills.currency` and `skills.weather`). The user's own
-reasoning for this is the better argument:
+These two were never the same thing, and the collision was made worse by
+putting both under names a newcomer would read the same way round. Since
+2026-10-02 the code-backed family has its own file,
+`config/capabilities_plugins.yaml`, so the remaining `skill_docs:` block in
+`app.yaml` can never be mistaken for it.
+
+This work follows the **calculator / units** pattern, so it lands with
+`web_search` in the capability family (`capabilities_plugins.currency` and
+`capabilities_plugins.weather`). The user's own reasoning for this is the
+better argument:
 
 > *"Isn't this similar concept to web_search? We're essentially doing the
 > websearch for currency or weather. 'what color are cardinal birds', 'what is
 > the weather in New York tomorrow', 'what is $100 CAD in USD'?"*
 
 Correct — these are all the same shape of question: **a fact the model cannot
-know and must look up.** That class is what `skills:` means in this codebase.
+know and must look up.** That class is what the capability-plugins file means
+in this codebase.
 
-A consequence to note once: `skills:` will now hold one `SkillPlugin`
-(`web_search`) and two `AgentTool`-backed skills. Mild impurity, but the naming
+A consequence to note once: `capabilities_plugins:` will now hold one
+`SkillPlugin` (`web_search`) and two `AgentTool`-backed skills. Mild impurity, but the naming
 consistency is worth more than the purity, and the `AgentTool` pattern is the
 correct fit — these are deterministic lookups the model must never answer from
 memory, exactly like `calculate`.
@@ -134,7 +142,7 @@ are verified against the current codebase.
 
 | # | Decision | Rationale |
 |---|---|---|
-| 1 | **Config lives in `app.yaml` under `skills:`, not `config/plugins.json`** | `plugins.json` is for **document source connectors** (`PluginRegistry.BUILT_IN_PLUGINS`) — a different extension point. Skills are configured in `app.yaml`, alongside `skills.web_search`. |
+| 1 | **Config lives in `config/capabilities_plugins.yaml`, not `config/ingestion_plugins.json`** | `ingestion_plugins.json` is for **document source connectors** (`PluginRegistry.BUILT_IN_PLUGINS`) — a different extension point. The code-backed capability family has its own file, one entry per `SkillPlugin`, matching the layout of the other plugin families. (Moved out of `app.yaml`'s `skills:` block on 2026-10-02, once that block passed 100 lines; `app.yaml` also configures `skill_docs`, which is SKILL.md documents — a different thing entirely.) |
 | 2 | **One `AgentTool` per skill** | `convert_currency` and `get_weather` are unrelated queries. Separate tools stay clear for the model and fail independently. |
 | 3 | **Weather: option B** — one fetch, three sub-records, per-scope ages | See §7.2. |
 | 4 | **Currency failover now: `frankfurter → er_api`** | Frankfurter is ECB-sourced: ~30 currencies, weekday-only. er-api has 160 including the travel-planning set. |
@@ -240,10 +248,10 @@ sequenceDiagram
 
 ---
 
-## 5. Configuration (app.yaml)
+## 5. Configuration (config/capabilities_plugins.yaml)
 
 ```yaml
-skills:
+capabilities_plugins:
   web_search:
     # ... unchanged ...
 
@@ -372,7 +380,7 @@ def convert_currency(amount: float, to_currency: str,
 ```
 
 `from_currency=None` resolves to the **home currency**, in order:
-explicit config (`skills.currency.home_currency`) → `memory.json["currency"]`
+explicit config (`capabilities_plugins.currency.home_currency`) → `memory.json["currency"]`
 → `app.yaml` `locale.currency`.
 
 The module-level convenience API wires the memory lookup by default, so
@@ -461,7 +469,7 @@ flowchart TD
     B -->|yes| C["use coords directly<br/>NO geocoding call"]
     B -->|no| D{"memory.json text<br/>non-empty?"}
     D -->|yes| E["strip() then geocode"]
-    D -->|no| F{"app.yaml home_location?"}
+    D -->|no| F{"home_location configured?"}
     F -->|yes| G["geocode it"]
     F -->|no| H{"locale.country?"}
     H -->|yes| I["geocode it"]
@@ -821,7 +829,7 @@ The order matters. Reversing 3 and 4 breaks `tests/test_tool_policy_config.py`.
 | Step | Deliverable | Gate |
 |---|---|---|
 | 1 | `src/llm/currency.py`, `src/llm/weather.py` | Offline-testable, no tool or config wiring |
-| 2 | `CurrencyConfig` / `WeatherConfig` in `src/config.py` + the `skills:` block in `app.yaml` | `AppConfig.from_file()` parses |
+| 2 | `CurrencyConfig` / `WeatherConfig` in `src/config.py` + the `capabilities_plugins:` block in `config/capabilities_plugins.yaml` | `AppConfig.from_file()` parses |
 | 3 | `AgentTool`s in `src/llm/agent_tools.py` | Registered in `_REGISTRY` |
 | 4 | Add both names to `models.synthesis.tools.allowed` | **After** step 3 |
 | 5 | `skills/currency/SKILL.md`, `skills/weather/SKILL.md` | Discovered by `SkillLibrary` |

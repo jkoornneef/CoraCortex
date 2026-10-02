@@ -456,7 +456,7 @@ class TestMusicPluginRegistry:
     def test_register_music_plugin(self, tmp_path):
         from src.plugins.registry import PluginRegistry
         registry = PluginRegistry.__new__(PluginRegistry)
-        registry.config_path = tmp_path / "plugins.json"
+        registry.config_path = tmp_path / "ingestion_plugins.json"
         registry.plugins = {}
         registry.plugin_configs = {}
         registry.tool_policies = {}

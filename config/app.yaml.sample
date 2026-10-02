@@ -280,50 +280,17 @@ search:
   top_k: 10
   min_score: 0.5  # ChromaDB cosine distance: 0=identical, 1=orthogonal, 2=opposite
 
-# ── Skills ──────────────────────────────────────────────────────────────────
-skills:
-  web_search:
-    enabled: true
-    locale_aware: true            # append city/province/country to queries
-    max_results: 5
-    timeout: 10
-    aggressive: false             # true = auto-search web when RAG results are light
+# ── SkillPlugin settings moved ──────────────────────────────────────────
+# web_search, currency, weather, road_trip_planner and flight_planner now
+# live in their own file: config/capabilities_plugins.yaml (one entry per
+# code-backed skill).  This block was a `skills:` key here until 2026-10-02,
+# when it passed 100 lines and started crowding out everything else.
+#
+# This is NOT the same as `skill_docs:` above, which configures
+# Copilot/Claude-compatible SKILL.md prompt documents — no code,
+# user-authored.  To add a folder of SKILL.md files, use
+# `skill_docs.roots`; the block that moved holds the Python-backed tools.
 
-    # Failover order — providers are tried in this sequence until one succeeds.
-    # Remove or comment out providers you don't want in the chain.
-    failover_order:
-      - ddgs
-      - tavily
-      - exa
-      - brave
-
-    # Provider configs — set enabled: true and provide an API key to activate.
-    providers:
-      ddgs:
-        enabled: true
-        backend: "auto"           # auto | brave | duckduckgo | google | mojeek | startpage | wikipedia | yahoo
-        # Note: DDGS is free but DNS-unreliable on some networks.
-        #       'auto' tries all backends and picks the first that works.
-        #       bing backend was removed in ddgs 7.x — do not use.
-
-      tavily:
-        enabled: false
-        api_key: ""               # tvly-dev-...  (1000 free searches/month)
-
-      exa:
-        enabled: false
-        api_key: ""               # exa API key  (1000 free searches/month)
-
-      brave:
-        enabled: false
-        api_key: ""               # Brave Search API key  (2000 free queries/month)
-
-# ── Google Workspace ─────────────────────────────────────────────────────────
-# Unified Google OAuth2 integration for Gmail, Calendar, Tasks, Drive.
-# Set credentials_path to your OAuth2 client secrets JSON from Google Cloud.
-# run `python -m src.google.oauth --authenticate` from within the venv to authenticate.
-# enable google_mail plugin in config/plugins.json to use Gmail ingestion or channel
-# Individual services can be enabled/disabled independently.
 google_workspace:
   enabled: false
   credentials_path: "config/google_credentials.json"   # OAuth2 client secrets
@@ -377,7 +344,7 @@ google_workspace:
 # Unified Microsoft Graph integration for Outlook Mail, Calendar, To-Do, OneDrive.
 # Uses MSAL (Microsoft Authentication Library) for OAuth2.
 # Works with personal Microsoft accounts (outlook.com, hotmail.com, live.com).
-# enable outlook_mail plugin in config/plugins.json to use Outlook Mail ingestion or channel.
+# enable outlook_mail plugin in config/ingestion_plugins.json to use Outlook Mail ingestion or channel.
 # Register an app at https://entra.microsoft.com → App registrations
 # Full walkthrough: docs/MICROSOFT-AUTH.md
 microsoft_graph:
@@ -412,7 +379,7 @@ microsoft_graph:
     task_list_id: ""                  # list display name or ID; "" = default list
   # OneDrive — ingestion source (off by default; local sync covers Windows)
   # This block is the SINGLE source of truth for OneDrive scope (folder,
-  # size, extensions, cadence).  The onedrive entry in config/plugins.json
+  # size, extensions, cadence).  The onedrive entry in config/ingestion_plugins.json
   # only carries identity/tooling: source_type, tools, model_requirements.
   onedrive:
     enabled: false
@@ -442,11 +409,11 @@ data_retention:
 
 # ── Ingestion enrichment (optional) ───────────────────────────────────────
 # LLM describe / OCR for ingested images.  Scopes resolve most-specific-
-# wins: photo_album (plugins.json) > per-source block (onedrive / drive)
+# wins: photo_album (ingestion_plugins.json) > per-source block (onedrive / drive)
 # > these globals — an absent per-source key inherits the global value.
 # Overridable keys at each scope: describe_images / ocr_images.
 # The plugin must also have model_requirements.vision: true in
-# config/plugins.json before any vision call is allowed.
+# config/ingestion_plugins.json before any vision call is allowed.
 #
 # THE MODEL is not configured here.  Vision calls made during ingest go
 # through the `models.vision_ingest` profile like every other LLM call, so
@@ -494,7 +461,7 @@ ingestion:
       # profile in `models:`, not a model name in this block.
 
 # ── Plugins (source connectors & file-type handlers) ────────────────────────
-# Global plugin configuration.  Per-instance overrides live in plugins.json.
+# Global plugin configuration.  Per-instance overrides live in ingestion_plugins.json.
 plugins:
   onenote:
     clean_html: true

@@ -299,105 +299,18 @@ search:
   top_k: 10
   min_score: 0.5  # ChromaDB cosine distance: 0=identical, 1=orthogonal, 2=opposite
 
-# ── Skills ──────────────────────────────────────────────────────────────────
-skills:
-  web_search:
-    enabled: true
-    locale_aware: true            # append city/province/country to queries
-    max_results: 5
-    timeout: 10
-    aggressive: false             # true = auto-search web when RAG results are light
+# ── SkillPlugin settings moved ──────────────────────────────────────────
+# web_search, currency, weather, road_trip_planner and flight_planner now
+# live in their own file: config/capabilities_plugins.yaml (one entry per
+# code-backed skill).  They sat under a `skills:` key here until 2026-10-02,
+# when the block passed 100 lines and started crowding out everything else.
+#
+# This is NOT the same as `skill_docs:` above, which configures
+# Copilot/Claude-compatible SKILL.md prompt documents — no code,
+# user-authored.  If you were adding a folder of SKILL.md files,
+# `skill_docs.roots` is the setting you want; the block that moved holds
+# the Python-backed tools.
 
-    # Failover order — providers are tried in this sequence until one succeeds.
-    # Remove or comment out providers you don't want in the chain.
-    failover_order:
-      - ddgs
-      - tavily
-      - exa
-      - brave
-
-    # Provider configs — set enabled: true and provide an API key to activate.
-    providers:
-      ddgs:
-        enabled: true
-        backend: "auto"           # auto | brave | duckduckgo | google | mojeek | startpage | wikipedia | yahoo
-        # Note: DDGS is free but DNS-unreliable on some networks.
-        #       'auto' tries all backends and picks the first that works.
-        #       bing backend was removed in ddgs 7.x — do not use.
-
-      tavily:
-        enabled: false
-        api_key: ""               # tvly-dev-...  (1000 free searches/month)
-
-      exa:
-        enabled: false
-        api_key: ""               # exa API key  (1000 free searches/month)
-
-      brave:
-        enabled: false
-        api_key: ""               # Brave Search API key  (2000 free queries/month)
-
-  # ── Currency exchange ────────────────────────────────────────────────
-  # Built-in lookup skill, same shape as convert_units: the model must never
-  # answer a currency question from memory.  Backs the `convert_currency`
-  # tool AND a public API (src.llm.currency) that plugins/orchestrators can
-  # call with no LLM involved.
-  #
-  # These are REFERENCE rates, not real-time.  ECB/market rates publish at
-  # most daily, so the TTL is in HOURS and never seconds — a short TTL would
-  # only hammer the provider for a number that has not moved.
-  currency:
-    enabled: true
-    # Tried in order until one can answer.  A provider that returns 200 OK
-    # but OMITS the requested currency counts as a miss (Frankfurter has ~30
-    # codes, er-api ~160), which is what makes the second entry worth having.
-    failover_order:
-      - frankfurter            # ECB reference rates, weekdays only
-      - er_api                 # ~160 currencies incl. AED/SAR/EGP/NGN/VND
-    cache_ttl_hours: 12          # HOURS, not seconds
-    timeout: 10
-    home_currency: ""            # blank = memory.json["currency"], then locale.currency
-    data_file: "./data/fx_rates.json"
-    providers:
-      frankfurter:
-        enabled: true
-        base_url: "https://api.frankfurter.dev/v1"   # NB: .app redirects — use .dev
-      er_api:
-        enabled: true
-        base_url: "https://open.er-api.com/v6"
-
-  # ── Weather ──────────────────────────────────────────────────────────
-  # Built-in lookup skill.  Backs the `get_weather` tool AND a public API
-  # (src.llm.weather) for plugins/orchestrators.
-  #
-  # current + hourly + daily all come from ONE Open-Meteo request, so a single
-  # fetch refreshes every scope.  The three TTLs below therefore govern how the
-  # age of each scope is REPORTED; the shortest one schedules the refetch.
-  # See docs/CURRENCY-WEATHER-SKILLS.md §7.2.
-  weather:
-    enabled: true
-    base_url: "https://api.open-meteo.com/v1"
-    geocode_url: "https://geocoding-api.open-meteo.com/v1"
-    temperature_unit: "celsius"     # celsius | fahrenheit
-    current_ttl_hours: 1
-    hourly_ttl_hours: 3
-    daily_ttl_hours: 12
-    forecast_days: 7
-    timeout: 10
-    # Blank = memory.json["user_location"] (valid lat/lon used directly),
-    # then fallback_country.  A 0.0/0.0 coordinate is rejected as null island.
-    home_location: ""
-    fallback_country: ""            # last resort, e.g. "CA"
-    data_file: "./data/weather_cache.json"
-    # NOTE: Open-Meteo's free tier is 10,000 calls/day.  At current_ttl_hours: 1
-    # that is ~24 calls per cached location per day — not a practical limit.
-
-# ── Google Workspace ─────────────────────────────────────────────────────────
-# Unified Google OAuth2 integration for Gmail, Calendar, Tasks, Drive.
-# Set credentials_path to your OAuth2 client secrets JSON from Google Cloud.
-# run `python -m src.google.oauth --authenticate` from within the venv to authenticate.
-# enable google_mail plugin in config/plugins.json to use Gmail ingestion or channel
-# Individual services can be enabled/disabled independently.
 google_workspace:
   enabled: false
   credentials_path: "config/google_credentials.json"   # OAuth2 client secrets
@@ -451,7 +364,7 @@ google_workspace:
 # Unified Microsoft Graph integration for Outlook Mail, Calendar, To-Do, OneDrive.
 # Uses MSAL (Microsoft Authentication Library) for OAuth2.
 # Works with personal Microsoft accounts (outlook.com, hotmail.com, live.com).
-# enable outlook_mail plugin in config/plugins.json to use Outlook Mail ingestion or channel.
+# enable outlook_mail plugin in config/ingestion_plugins.json to use Outlook Mail ingestion or channel.
 # Register an app at https://entra.microsoft.com → App registrations
 # Full walkthrough: docs/MICROSOFT-AUTH.md
 microsoft_graph:
@@ -486,7 +399,7 @@ microsoft_graph:
     task_list_id: ""                  # list display name or ID; "" = default list
   # OneDrive — ingestion source (off by default; local sync covers Windows)
   # This block is the SINGLE source of truth for OneDrive scope (folder,
-  # size, extensions, cadence).  The onedrive entry in config/plugins.json
+  # size, extensions, cadence).  The onedrive entry in config/ingestion_plugins.json
   # only carries identity/tooling: source_type, tools, model_requirements.
   onedrive:
     enabled: false
@@ -516,11 +429,11 @@ data_retention:
 
 # ── Ingestion enrichment (optional) ───────────────────────────────────────
 # LLM describe / OCR for ingested images.  Scopes resolve most-specific-
-# wins: photo_album (plugins.json) > per-source block (onedrive / drive)
+# wins: photo_album (ingestion_plugins.json) > per-source block (onedrive / drive)
 # > these globals — an absent per-source key inherits the global value.
 # Overridable keys at each scope: describe_images / ocr_images.
 # The plugin must also have model_requirements.vision: true in
-# config/plugins.json before any vision call is allowed.
+# config/ingestion_plugins.json before any vision call is allowed.
 #
 # THE MODEL is not configured here.  Vision calls made during ingest go
 # through the `models.vision_ingest` profile like every other LLM call, so
@@ -568,7 +481,7 @@ ingestion:
       # profile in `models:`, not a model name in this block.
 
 # ── Plugins (source connectors & file-type handlers) ────────────────────────
-# Global plugin configuration.  Per-instance overrides live in plugins.json.
+# Global plugin configuration.  Per-instance overrides live in ingestion_plugins.json.
 plugins:
   onenote:
     clean_html: true

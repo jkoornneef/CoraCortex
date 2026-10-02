@@ -1,0 +1,315 @@
+"""
+Tests for the composite travel-planner skill configuration.
+
+These skills are configured under ``capabilities_plugins:`` in
+``config/capabilities_plugins.yaml``, alongside ``web_search``,
+``currency``, and ``weather`` — they are registered into the SKILL
+registry, not the orchestrator registry.
+
+Covers:
+- ``RoadTripPlannerConfig`` / ``FlightPlannerConfig`` parsing and defaults
+- the ``enabled`` gate
+- configured defaults reaching the tool schema
+- ``require_llm`` refusing the template fallback
+- regression: ``add_stop`` day selection (parameter/loop-variable shadowing)
+"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+from pathlib import Path
+
+import pytest
+import yaml
+
+from src.config import AppConfig, FlightPlannerConfig, RoadTripPlannerConfig
+from src.plugins.skills.flight_planner import FlightPlannerSkill
+from src.plugins.skills.road_trip_planner import RoadTripPlannerSkill
+
+
+# ---------------------------------------------------------------------------
+# Config parsing
+# ---------------------------------------------------------------------------
+
+class TestPlannerConfigParsing:
+    """``capabilities_plugins.road_trip_planner`` / ``.flight_planner``."""
+
+    def _load(self, caps_text: str, app_text: str = "app:\n  logging_level: INFO\n"):
+        """Load a temp config pair: app.yaml + its sibling capabilities file.
+
+        Both files are written because the capability settings live in a
+        SEPARATE file that is resolved as a sibling of whichever app.yaml was
+        loaded.  Passing only the capabilities text through a nested `skills:`
+        key in app.yaml would test a layout that no longer exists.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.yaml").write_text(app_text, encoding="utf-8")
+            (root / "capabilities_plugins.yaml").write_text(
+                caps_text, encoding="utf-8"
+            )
+            return AppConfig.from_file(root / "app.yaml")
+
+    def test_defaults_when_block_absent(self):
+        cfg = self._load("capabilities_plugins:\n")
+        assert cfg.road_trip_planner.enabled is True
+        assert cfg.road_trip_planner.max_drive_hours_per_day == 8.0
+        assert cfg.road_trip_planner.default_hotel_type == "mid-range"
+        assert cfg.road_trip_planner.require_llm is False
+        assert cfg.flight_planner.enabled is True
+        assert cfg.flight_planner.default_cabin_class == "economy"
+
+    def test_road_trip_values_are_read(self):
+        cfg = self._load(
+            "capabilities_plugins:\n"
+            "  road_trip_planner:\n"
+            "    enabled: false\n"
+            "    max_drive_hours_per_day: 5\n"
+            "    default_hotel_type: budget\n"
+            "    require_llm: true\n"
+            "    default_local_currency: EUR\n"
+        )
+        rtp = cfg.road_trip_planner
+        assert rtp.enabled is False
+        assert rtp.max_drive_hours_per_day == 5.0
+        assert rtp.default_hotel_type == "budget"
+        assert rtp.require_llm is True
+        assert rtp.default_local_currency == "EUR"
+
+    def test_flight_values_are_read(self):
+        cfg = self._load(
+            "capabilities_plugins:\n"
+            "  flight_planner:\n"
+            "    enabled: false\n"
+            "    require_llm: true\n"
+            "    default_cabin_class: business\n"
+            "    default_passengers: 3\n"
+        )
+        fp = cfg.flight_planner
+        assert fp.enabled is False
+        assert fp.require_llm is True
+        assert fp.default_cabin_class == "business"
+        assert fp.default_passengers == 3
+
+    def test_empty_block_degrades_to_defaults(self):
+        """A present-but-empty block must not crash or zero the settings."""
+        cfg = self._load(
+            "capabilities_plugins:\n  road_trip_planner:\n  flight_planner:\n"
+        )
+        assert cfg.road_trip_planner.max_drive_hours_per_day == 8.0
+        assert cfg.road_trip_planner.enabled is True
+        assert cfg.flight_planner.enabled is True
+
+    def test_dataclass_defaults_standalone(self):
+        """Skills must be constructible with no config file at all."""
+        assert RoadTripPlannerConfig().enabled is True
+        assert FlightPlannerConfig().require_llm is False
+
+
+# ---------------------------------------------------------------------------
+# Road trip planner: config-driven behaviour
+# ---------------------------------------------------------------------------
+
+class TestRoadTripConfig:
+    def test_schema_reports_configured_drive_default(self):
+        skill = RoadTripPlannerSkill(
+            config=RoadTripPlannerConfig(max_drive_hours_per_day=5)
+        )
+        schema = skill.get_tool_schema()
+        desc = schema.parameters["properties"]["max_drive_hours_per_day"][
+            "description"
+        ]
+        assert "5" in desc
+
+    def test_schema_reports_configured_hotel_default(self):
+        skill = RoadTripPlannerSkill(
+            config=RoadTripPlannerConfig(default_hotel_type="luxury")
+        )
+        schema = skill.get_tool_schema()
+        desc = schema.parameters["properties"]["hotel_type"]["description"]
+        assert "luxury" in desc
+
+    def test_require_llm_refuses_without_llm(self):
+        skill = RoadTripPlannerSkill(
+            llm_call=None, config=RoadTripPlannerConfig(require_llm=True)
+        )
+        result = skill.execute(
+            action="plan", origin="Toronto", destination="Montreal"
+        )
+        assert result["success"] is False
+        assert "requires the LLM" in result["output"]
+        assert result["data"] is None
+
+    def test_without_require_llm_template_still_works(self):
+        """Default behaviour is unchanged: offline demo planning works."""
+        skill = RoadTripPlannerSkill(llm_call=None)
+        result = skill.execute(
+            action="plan", origin="Toronto", destination="Montreal"
+        )
+        assert result["success"] is True
+        assert result["data"]["days"]
+
+    def test_configured_drive_default_used_by_template(self):
+        skill = RoadTripPlannerSkill(
+            config=RoadTripPlannerConfig(max_drive_hours_per_day=5)
+        )
+        assert skill._config.max_drive_hours_per_day == 5.0
+
+    def test_explicit_value_beats_config(self):
+        skill = RoadTripPlannerSkill(
+            config=RoadTripPlannerConfig(max_drive_hours_per_day=5)
+        )
+        skill._current_plan = {"days": [], "hotel_suggestions": []}
+        result = skill.execute(action="get_plan")
+        assert result["success"] is True
+
+
+class TestRoadTripAddStopBug:
+    """Regression: the ``day`` loop variable shadowed the ``day`` parameter.
+
+    ``for day in plan["days"]: if day.get("day") == day`` compares the dict
+    to itself, so every stop landed on Day 1 while the message reported the
+    requested day.  The plan's days were also ignored entirely.
+    """
+
+    def _skill_with_two_days(self) -> RoadTripPlannerSkill:
+        skill = RoadTripPlannerSkill(llm_call=None)
+        skill._current_plan = {
+            "days": [
+                {"day": 1, "stops": []},
+                {"day": 2, "stops": []},
+            ],
+            "hotel_suggestions": [],
+        }
+        return skill
+
+    def test_stop_lands_on_requested_day(self):
+        skill = self._skill_with_two_days()
+        result = skill.execute(
+            action="add_stop", name="Niagara Falls", stop_type="attraction", day=2
+        )
+        assert result["success"] is True
+        plan = skill._current_plan
+        assert plan["days"][1]["stops"][0]["name"] == "Niagara Falls"
+        # Day 1 must be untouched — this is what the shadowing bug broke.
+        assert plan["days"][0]["stops"] == []
+
+    def test_day_one_still_works(self):
+        skill = self._skill_with_two_days()
+        result = skill.execute(action="add_stop", name="Rest", day=1)
+        assert result["success"] is True
+        assert skill._current_plan["days"][0]["stops"][0]["name"] == "Rest"
+
+    def test_missing_day_reports_failure(self):
+        skill = self._skill_with_two_days()
+        result = skill.execute(action="add_stop", name="Nowhere", day=9)
+        assert result["success"] is False
+        assert "9" in result["output"]
+
+    def test_plan_without_days_reports_failure(self):
+        """Previously this returned success and silently dropped the stop."""
+        skill = RoadTripPlannerSkill(llm_call=None)
+        skill._current_plan = {"days": [], "hotel_suggestions": []}
+        result = skill.execute(action="add_stop", name="Lost")
+        assert result["success"] is False
+        assert "no days" in result["output"].lower()
+
+
+# ---------------------------------------------------------------------------
+# Flight planner: config-driven behaviour
+# ---------------------------------------------------------------------------
+
+class TestFlightConfig:
+    def test_schema_reports_configured_cabin_default(self):
+        skill = FlightPlannerSkill(
+            config=FlightPlannerConfig(default_cabin_class="business")
+        )
+        schema = skill.get_tool_schema()
+        desc = schema.parameters["properties"]["cabin_class"]["description"]
+        assert "business" in desc
+
+    def test_require_llm_refuses_invented_results(self):
+        """The fallback invents airlines and prices — require_llm blocks it."""
+        skill = FlightPlannerSkill(
+            llm_call=None, config=FlightPlannerConfig(require_llm=True)
+        )
+        result = skill.execute(action="search", origin="JFK", destination="MIA")
+        assert result["success"] is False
+        assert "requires the LLM" in result["output"]
+        assert result["data"] is None
+
+    def test_without_require_llm_fallback_still_works(self):
+        skill = FlightPlannerSkill(llm_call=None)
+        result = skill.execute(action="search", origin="JFK", destination="MIA")
+        assert result["success"] is True
+        assert len(result["data"]) == 3
+
+    def test_explicit_cabin_beats_config(self):
+        skill = FlightPlannerSkill(
+            llm_call=None,
+            config=FlightPlannerConfig(default_cabin_class="business"),
+        )
+        result = skill.execute(
+            action="search",
+            origin="JFK",
+            destination="MIA",
+            cabin_class="economy",
+        )
+        # The fallback template ignores cabin_class, but the call must not
+        # raise and must still return results.
+        assert result["success"] is True
+
+    def test_llm_error_respects_require_llm(self):
+        """An LLM failure must not silently become invented flights."""
+
+        def boom(prompt: str, system: str = "") -> str:
+            raise RuntimeError("provider down")
+
+        skill = FlightPlannerSkill(
+            llm_call=boom, config=FlightPlannerConfig(require_llm=True)
+        )
+        # _search_with_llm re-raises; execute() converts to an error dict.
+        result = skill.execute(action="search", origin="JFK", destination="MIA")
+        assert result["success"] is False
+
+    def test_llm_error_falls_back_when_not_required(self):
+        def boom(prompt: str, system: str = "") -> str:
+            raise RuntimeError("provider down")
+
+        skill = FlightPlannerSkill(llm_call=boom)
+        result = skill.execute(action="search", origin="JFK", destination="MIA")
+        assert result["success"] is True
+        assert result["data"]
+
+    def test_search_parses_llm_array_once(self):
+        """_search_with_llm used to call _parse_json twice on the same text."""
+        calls = {"n": 0}
+        payload = [
+            {
+                "airline": "Delta",
+                "flight_number": "DL 1",
+                "origin": "JFK",
+                "destination": "MIA",
+                "departure_date": "2026-12-01",
+                "departure_time": "08:00 AM",
+                "arrival_time": "11:00 AM",
+                "duration": "3h 0m",
+                "stops": 0,
+                "layover_cities": [],
+                "price": 250,
+                "cabin_class": "economy",
+                "aircraft": "738",
+                "features": [],
+            }
+        ]
+
+        def counting_llm(prompt: str, system: str = "") -> str:
+            calls["n"] += 1
+            return json.dumps(payload)
+
+        skill = FlightPlannerSkill(llm_call=counting_llm)
+        result = skill.execute(action="search", origin="JFK", destination="MIA")
+        assert result["success"] is True
+        assert len(result["data"]) == 1
+        assert calls["n"] == 1

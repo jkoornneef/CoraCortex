@@ -97,6 +97,8 @@ Rules for orchestrators:
 - "I'm planning a trip/vacation/cruise" → activate_orchestrator="vacation_planner"
 - "Help me plan a vacation" → activate_orchestrator="vacation_planner"
 - "We're going on a cruise" → activate_orchestrator="vacation_planner"
+- "I need to buy a new graphics card" → activate_orchestrator="shopping_coordinator"
+- "Help me find a refrigerator that fits my kitchen" → activate_orchestrator="shopping_coordinator"
 - Do NOT activate for simple questions like "what's the weather" or single actions
 - Only activate when the user wants to START a multi-step planning workflow
 """

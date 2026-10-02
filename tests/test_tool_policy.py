@@ -2,10 +2,10 @@
 
 Covers:
 - PluginToolPolicy construction and defaults
-- from_config() parsing from plugins.json entries
+- from_config() parsing from ingestion_plugins.json entries
 - filter_tools() — Levels 2-3 of the cascading pipeline
 - to_permission_request() — building LLMPermissionRequest from policy
-- PluginRegistry integration — policy loading from plugins.json
+- PluginRegistry integration — policy loading from ingestion_plugins.json
 - Edge cases: empty/disabled/unknown tools, allow-list semantics
 """
 
@@ -52,7 +52,7 @@ class TestPluginToolPolicyDefaults:
 
 class TestFromConfig:
     def test_empty_config(self):
-        """Empty plugins.json entry yields permissive defaults."""
+        """Empty ingestion_plugins.json entry yields permissive defaults."""
         policy = PluginToolPolicy.from_config({})
         assert policy.tools_enabled is True
         assert policy.tools_disallowed == []
@@ -123,7 +123,7 @@ class TestFromConfig:
         assert policy.model_tts is True
 
     def test_full_config(self):
-        """Full plugins.json entry with both blocks."""
+        """Full ingestion_plugins.json entry with both blocks."""
         policy = PluginToolPolicy.from_config({
             "plugin_type": "music_collection",
             "enabled": True,
@@ -333,7 +333,7 @@ class TestRegistryToolPolicy:
         return music_dir
 
     def _make_registry(self, configs: dict) -> tuple:
-        """Create a PluginRegistry with a temp plugins.json."""
+        """Create a PluginRegistry with a temp ingestion_plugins.json."""
         with tempfile.NamedTemporaryFile(
             mode="w", suffix=".json", delete=False
         ) as f:
@@ -344,7 +344,7 @@ class TestRegistryToolPolicy:
         return registry
 
     def test_policy_loaded_for_enabled_plugin(self, music_root):
-        """Enabled plugin gets its policy from plugins.json."""
+        """Enabled plugin gets its policy from ingestion_plugins.json."""
         registry = self._make_registry({
             "music_collection": {
                 "plugin_type": "music_collection",

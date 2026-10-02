@@ -142,12 +142,12 @@ microsoft_graph:
 Then enable the individual services you want (`microsoft_graph.mail.enabled`,
 `calendar.enabled`, `tasks.enabled`, `onedrive.enabled`) and, for Outlook as
 an ingestion source or channel, the `outlook_mail` entry in
-`config/plugins.json`.
+`config/ingestion_plugins.json`.
 
 ### OneDrive scope
 
 `microsoft_graph.onedrive` in `app.yaml` is the **single source of truth**
-for OneDrive ingestion — the `onedrive` entry in `config/plugins.json` only
+for OneDrive ingestion — the `onedrive` entry in `config/ingestion_plugins.json` only
 needs `source_type`, `tools` and `model_requirements`:
 
 ```yaml
@@ -180,7 +180,7 @@ description and/or OCR (transcription via the vision model). Options
 resolve most-specific-wins:
 
 `ingestion.images` (global) ← `microsoft_graph.onedrive.describe_images` /
-`ocr_images` (this source) ← `photo_album` in `config/plugins.json`
+`ocr_images` (this source) ← `photo_album` in `config/ingestion_plugins.json`
 (collection).
 
 ```yaml
@@ -192,7 +192,7 @@ microsoft_graph:
 
 Two gates must both be open before any vision call: the app.yaml flag
 above, and `model_requirements.vision: true` for `onedrive` in
-`config/plugins.json` (capability consent). Enrichment runs under the
+`config/ingestion_plugins.json` (capability consent). Enrichment runs under the
 shared LLM resource lock, so image descriptions pause while you are
 chatting and resume after idle.
 
