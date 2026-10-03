@@ -29,6 +29,7 @@ from src.llm.modality import (
     ProcessingTier,
 )
 from src.llm.model_router import ModelRouter
+from src.llm.model_profiles import ModelProfile
 
 
 # ---------------------------------------------------------------------------
@@ -320,7 +321,14 @@ class TestCapabilityResolver:
         assert caps.tools_disallowed == ("file_write", "clipboard")
 
     def test_resolve_all_caches_results(self):
-        """resolve_all should populate the cache for each route."""
+        """resolve_all should populate the cache for each route.
+
+        The network seam patched here is ``_query_ollama_tags``, not
+        ``_fetch_reported``.  ``_fetch_reported`` is only a dict lookup over a
+        catalogue that ``_warm_catalogue`` has already fetched over HTTP, so
+        mocking it leaves the real request in place — this test used to spend
+        ~10s of connection-backoff proving nothing is listening on 11434.
+        """
         providers = {
             "ollama": MagicMock(base_url="http://localhost:11434/v1"),
         }
@@ -330,7 +338,17 @@ class TestCapabilityResolver:
         }
 
         resolver = CapabilityResolver(providers)
-        with patch.object(resolver, "_fetch_reported") as mock_fetch:
+        with patch(
+            "src.llm.capability_resolver._query_ollama_tags", return_value=None
+        ), patch(
+            # Two separate network paths, both real by default:
+            #   _query_ollama_tags  -> GET /api/tags  (the capability catalogue)
+            #   detect_profile      -> live inference probe (the routing flags)
+            # Mocking only the former still left this test issuing real model
+            # calls, which is what the residual ~8s was.
+            "src.llm.capability_resolver.detect_profile",
+            return_value=ModelProfile("ollama", "m", text_routing_fallback=False),
+        ), patch.object(resolver, "_fetch_reported") as mock_fetch:
             mock_fetch.return_value = {"vision": True, "tools": True, "audio": False, "tts": False}
             resolver.resolve_all(routes)
 

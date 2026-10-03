@@ -12,10 +12,13 @@ Two layers:
 
 2. **Live integration** (``TestLiveOllamaToolCall``)
    Sends a real prompt + real tool schemas to a local Ollama model and
-   verifies the model actually issues a tool call.  Marked
-   ``@pytest.mark.integration`` — run with::
+   verifies the model actually issues a tool call.  DESELECTED BY DEFAULT via
+   ``addopts = -m 'not integration'`` in pyproject.toml, so a bare ``pytest``
+   never touches the network.  Opt in with::
 
        pytest tests/test_tool_pipeline.py -m integration -v
+       # or, to run them inside a full suite:
+       CORA_RUN_INTEGRATION=1 pytest tests/
 
    Requires Ollama running at localhost:11434 with a tool-capable model
    (llama3.1, mistral, qwen3.5, etc.).
@@ -28,11 +31,12 @@ Two layers:
 
 
 Run commands
-   # Unit tests only (fast, CI-safe)
+   # Unit tests only (default — hermetic, no network)
     pytest tests/test_tool_pipeline.py tests/test_tool_policy.py -v
 
-   # Live Ollama (requires Ollama running)
+   # Live Ollama (opt in explicitly; requires Ollama running)
     pytest tests/test_tool_pipeline.py -m integration -v
+    CORA_RUN_INTEGRATION=1 pytest tests/
 
 """
 
@@ -601,10 +605,30 @@ def _ollama_tool_model() -> str | None:
     return None
 
 
+def _integration_opted_in() -> bool:
+    """True when the operator explicitly asked for live-network tests.
+
+    ``pyproject.toml`` sets ``addopts = -m 'not integration'``, so these are
+    deselected by default and a bare ``pytest`` stays hermetic.  This opt-in
+    exists so ``CORA_RUN_INTEGRATION=1 pytest tests/`` runs everything,
+    live tests included, without having to override the marker expression.
+
+    The trade-off is deliberate: availability-based skipping ("skip if Ollama
+    is down") makes the suite's behaviour depend on the operator's machine.
+    Explicit opt-in means the default is always the same.
+    """
+    import os
+
+    return os.environ.get("CORA_RUN_INTEGRATION") == "1"
+
+
 @pytest.mark.integration
 @pytest.mark.skipif(
-    not _ollama_available(),
-    reason="Ollama not running at localhost:11434",
+    not (_integration_opted_in() and _ollama_available()),
+    reason=(
+        "live-network test: opt in with CORA_RUN_INTEGRATION=1 "
+        "(and Ollama running at localhost:11434)"
+    ),
 )
 class TestLiveOllamaToolCall:
     """Send a real prompt to a real Ollama model with real tool schemas
@@ -615,14 +639,19 @@ class TestLiveOllamaToolCall:
         pytest tests/test_tool_pipeline.py -m integration -v
 
     These tests are slower (1-10s each) and non-deterministic, so they
-    are excluded from the default CI run.
+    are excluded from the default run by ``addopts`` in pyproject.toml.
+    Opt in with ``-m integration`` or ``CORA_RUN_INTEGRATION=1``.
     """
 
     def test_ollama_calls_read_file_tool(self):
         """Ask the LLM to read a file — it should issue a read_file tool call."""
         model = _ollama_tool_model()
         if not model:
-            pytest.skip("No tool-capable model on Ollama")
+            pytest.skip(
+                "No tool-capable model on Ollama (CORA_RUN_INTEGRATION=1 "
+                "was set, so this one is a real environment gap, not a "
+                "default skip)"
+            )
 
         agent = ChatAgent(provider="ollama", model=model, max_retries=2)
 

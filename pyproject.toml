@@ -34,6 +34,20 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
+# `integration` tests talk to a REAL Ollama at localhost:11434 and can make
+# live web searches.  They are deselected by DEFAULT: a bare `pytest` must be
+# hermetic, or the suite silently depends on whether the operator happens to
+# have Ollama running — and on how fast their machine is.
+#
+# This was the actual bug: the marker was declared and the docstrings said
+# "deselect with -m not integration", but nothing enforced it.  With Ollama
+# up, three live tests ran on every full suite (~23s, 15% of total runtime)
+# and one performed a real web search.
+#
+# Run them explicitly:
+#     pytest -m integration                    # only live tests
+#     CORA_RUN_INTEGRATION=1 pytest tests/     # live tests within a full run
 markers = [
-    "integration: marks tests that require a running LLM (Ollama) — deselect with '-m not integration'",
+    "integration: requires a running local LLM (Ollama) — opt in with '-m integration' or CORA_RUN_INTEGRATION=1",
 ]
+addopts = "-m 'not integration'"

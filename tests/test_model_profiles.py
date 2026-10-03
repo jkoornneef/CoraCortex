@@ -1,6 +1,8 @@
 """Offline tests for model routing profiles (native vs. text-envelope tools).
 
-The inference probe is always mocked — these tests never touch a provider.
+Every network call is blocked at its true boundary, so this file is offline
+in practice as well as in intent.  See ``_block_network`` below for why the
+obvious mock was not enough.
 """
 
 from __future__ import annotations
@@ -25,6 +27,34 @@ from src.llm.model_profiles import (
 
 ALL_FALSE = {"vision": False, "tools": False, "audio": False, "tts": False}
 ALL_VISION = {"vision": True, "tools": False, "audio": False, "tts": False}
+
+
+@pytest.fixture(autouse=True)
+def _block_network():
+    """Stop ``_query_ollama_tags`` from making a real HTTP call.
+
+    Without this, every test that builds a ``CapabilityResolver`` with an
+    ollama base URL cost a flat ~2.1s of wall clock: ``resolve_all`` warms the
+    provider catalogue via ``_warm_catalogue`` → ``_query_ollama_tags``, which
+    does a genuine ``httpx`` GET to localhost:11434.  When nothing is
+    listening it burns the retry backoff (``_SHOW_BACKOFF_SECONDS`` =
+    0.4 + 1.0 + 1.75s) before giving up — so ~30 of the file's 61 tests were
+    each paying 2s to be told the network was down.
+
+    Mocking ``_fetch_reported`` does NOT prevent this.  That method is only a
+    dict lookup over the catalogue ``_query_ollama_tags`` already fetched, so
+    the round-trip has happened by the time it is called.  The correct seam is
+    the network function itself.
+
+    ``None`` is the honest value for "the query failed", which is what
+    ``_warm_catalogue`` already handles (``catalogue or {}`` → reported
+    capabilities all-False, native routing).  Tests that need a populated
+    catalogue patch this again with a real mapping.
+    """
+    with patch(
+        "src.llm.capability_resolver._query_ollama_tags", return_value=None
+    ) as tags:
+        yield tags
 
 
 def _route(model: str = "mistral", provider: str = "ollama") -> ModelRoute:

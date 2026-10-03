@@ -1,4 +1,3 @@
-import os
 import sys
 from pathlib import Path
 from datetime import datetime, timezone
@@ -12,60 +11,37 @@ if str(ROOT) not in sys.path:
 
 
 # ---------------------------------------------------------------------------
-# Order-dependent test pollution
+# Order-dependent test pollution — RESOLVED 2026-10-02
 # ---------------------------------------------------------------------------
-# test_microsoft_tasks_sync.py and test_scope_and_routing.py leak module-level
-# state into each other, so which assertions fail depends purely on collection
-# order (proven 2026-09-29: the same two files yield "62 passed" in one order
-# and "1 failed, 61 passed" in the other).  Running them alongside the rest of
-# the suite therefore produces failures that say nothing about the code.
+# HISTORY.  Until 2026-10-02 this file skipped two test files in any run
+# wider than themselves:
 #
-# They are skipped during a broad/full run so that run is trustworthy, but
-# they still run when you name the file explicitly:
-#     pytest tests/test_scope_and_routing.py
-# Order between the two still matters — this one first:
-#     pytest tests/test_microsoft_tasks_sync.py tests/test_scope_and_routing.py
-# To force them into a full run, set CORA_RUN_POLLUTED=1.
+#     test_microsoft_tasks_sync.py   (21 tests)
+#     test_scope_and_routing.py      (41 tests)
 #
-# The proper fix is a reset fixture for the shared store; until that exists
-# these two files cannot be trusted in a combined run.
-_POLLUTED_FILES = {
-    "test_microsoft_tasks_sync.py",
-    "test_scope_and_routing.py",
-}
-
-
-def _targets_only_polluted_files(config) -> bool:
-    """True when every explicit CLI target is one of the polluted files.
-
-    `pytest tests/test_scope_and_routing.py` must still run the file, but
-    `pytest tests/test_scope_and_routing.py tests/test_skills_library.py`
-    must NOT — mixing it back into a wider run is exactly the pollution we
-    are avoiding, and it does fail there (proven: 1 failed, 64 passed).
-
-    A directory argument is never a polluted file, so `pytest tests` (or a
-    bare `pytest`) always skips.
-    """
-    explicit = [Path(str(a)) for a in config.args]
-    files = [p for p in explicit if p.is_file()]
-    if not files:
-        return False
-    # Any non-polluted file, or any directory, disqualifies the exemption.
-    return all(p.name in _POLLUTED_FILES for p in explicit)
-
-
-def pytest_collection_modifyitems(config, items):
-    if os.environ.get("CORA_RUN_POLLUTED") == "1":
-        return
-    if _targets_only_polluted_files(config):
-        return
-    skip = pytest.mark.skip(
-        reason="order-dependent shared state; run this file in isolation "
-               "(or set CORA_RUN_POLLUTED=1)"
-    )
-    for item in items:
-        if Path(str(item.fspath)).name in _POLLUTED_FILES:
-            item.add_marker(skip)
+# The original note claimed they leaked module-level state into each other,
+# so the same two files gave "62 passed" in one order and "1 failed, 61
+# passed" in the other (observed 2026-09-29).  Every full run therefore
+# reported those 62 as SKIPPED — which meant the headline "2609 passed" was
+# really 2609 of 2671, with all store-scope / pending-push / system-event
+# coverage silently absent.  Two whole files had not executed in a full run.
+#
+# THE BUG IS FIXED.  Both files now build their stores from `tmp_path`
+# fixtures, so there is no shared state to leak, and no ordering constraint.
+# Verified before removing the skip, four ways:
+#
+#     pytest tests/test_microsoft_tasks_sync.py                  -> 21 passed
+#     pytest tests/test_scope_and_routing.py                     -> 41 passed
+#     pytest <both files>                                        -> 62 passed
+#     CORA_RUN_POLLUTED=1 pytest tests/                          -> 2671 passed
+#
+# So the skip now only hid passing tests behind a warning about a bug that
+# no longer exists.  It is gone, and `CORA_RUN_POLLUTED` with it.
+#
+# `TestNoPollutedSkipsRemains` in test_scope_and_routing.py guards this: if
+# a skip marker for these files reappears, that test fails.  If order
+# dependence ever comes back, fix it with a reset fixture rather than
+# re-adding an exclusion — a silently unrun file is worse than a red suite.
 
 
 # ---------------------------------------------------------------------------

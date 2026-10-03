@@ -12,6 +12,7 @@ Covers the three decisions agreed for internal-vs-provider events:
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -37,6 +38,116 @@ def todo_store(tmp_path) -> TodoStore:
 @pytest.fixture
 def cal_store(tmp_path) -> CalendarStore:
     return CalendarStore(tmp_path / "calendar.db")
+
+
+# ---------------------------------------------------------------------------
+# Meta: no collection-time exclusions
+# ---------------------------------------------------------------------------
+
+class TestNoPollutedSkipsRemains:
+    """Guard against the pre-2026-10-02 exclusion coming back.
+
+    ``tests/conftest.py`` used to skip this file and
+    ``test_microsoft_tasks_sync.py`` in any run wider than themselves, on the
+    grounds that they leaked module-level state into each other.  That was
+    real on 2026-09-29 and has since been fixed — both files build their
+    stores from ``tmp_path`` fixtures now, so there is nothing left to leak.
+
+    The skip was removed because it had become actively harmful: it turned
+    "2609 passed" into "2609 of 2671", with every store-scope,
+    pending-push and system-event assertion in THIS FILE silently absent from
+    full runs.  A quietly unrun file is far worse than a red suite, because
+    nothing announces it.
+
+    If this test fails, an exclusion marker has been reintroduced.  Fix the
+    underlying shared state (a reset fixture, or per-test ``tmp_path`` stores)
+    rather than restoring the skip.
+    """
+
+    FORMERLY_SKIPPED = (
+        "test_scope_and_routing.py",
+        "test_microsoft_tasks_sync.py",
+    )
+
+    def test_conftest_has_no_polluted_file_exclusion(self):
+        """Assert no LIVE exclusion machinery remains in conftest.
+
+        Checked against executable lines only.  The names legitimately
+        appear in the historical comment explaining why the skip was
+        removed, and a substring search over the whole file would flag that
+        prose as if it were code.
+        """
+        conftest_path = Path(__file__).resolve().parent / "conftest.py"
+        conftest = conftest_path.read_text(encoding="utf-8")
+
+        code = "\n".join(
+            ln for ln in conftest.splitlines()
+            if not ln.lstrip().startswith("#")
+        )
+        for symbol in (
+            "pytest_collection_modifyitems",
+            "_POLLUTED_FILES",
+            "CORA_RUN_POLLUTED",
+        ):
+            assert symbol not in code, (
+                f"{symbol} is live in conftest.py again — these files pass "
+                "in a full run (verified four ways on 2026-10-02). Fix the "
+                "shared state; do not restore the exclusion."
+            )
+
+    def test_these_files_are_not_skipped_in_a_full_run(self):
+        """Assert both files still contribute tests to a real collection.
+
+        The old skip was applied by ``pytest_collection_modifyitems``, which
+        *marks* items skipped rather than removing them.  That makes an
+        in-process check structurally blind to it: by the time any test runs,
+        the marker has already been applied and there is nothing left to
+        observe.  So this shells out to a real ``pytest`` collection and
+        inspects the result from the outside.
+
+        Scoped to the two guarded files plus one unrelated file rather than
+        the whole suite.  A whole-suite collection made this the slowest test
+        in the repo (~13s) to prove something a 3-file collection proves
+        just as well: that a multi-file run still picks these up.
+        """
+        import subprocess
+        import sys
+
+        repo = Path(__file__).resolve().parent.parent
+        result = subprocess.run(
+            [
+                sys.executable, "-m", "pytest",
+                f"tests/{self.FORMERLY_SKIPPED[0]}",
+                f"tests/{self.FORMERLY_SKIPPED[1]}",
+                "tests/test_skills_library.py",
+                "--collect-only", "-q", "--no-header",
+                "-p", "no:cacheprovider",
+            ],
+            capture_output=True, text=True, cwd=str(repo),
+        )
+        assert result.returncode == 0, (
+            f"collection failed:\n{result.stdout[-2000:]}\n"
+            f"{result.stderr[-2000:]}"
+        )
+
+        # Collection is what proves the marker is gone.  A file excluded via
+        # a conftest hook can still be *listed* while every item in it is
+        # marked skipped, so "these names appear" is necessary but not
+        # sufficient -- it only guards against whole-file exclusion.  The
+        # per-item-skip case is covered by the conftest source check above,
+        # which is where the machinery would actually have to be
+        # reintroduced.  A collection-time skip is never reported as
+        # "SKIPPED" by --collect-only, so asserting on that string here
+        # would be a check that can never fail.
+        for name in self.FORMERLY_SKIPPED:
+            collected = [
+                ln for ln in result.stdout.splitlines()
+                if ln.startswith(f"tests/{name}::")
+            ]
+            assert collected, (
+                f"{name} contributed no tests to a multi-file collection — "
+                "it is being excluded again"
+            )
 
 
 # ---------------------------------------------------------------------------
