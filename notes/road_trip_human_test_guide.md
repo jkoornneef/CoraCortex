@@ -44,6 +44,69 @@ This is the single highest-value check you can do, because the failure mode is
 professional while being wrong. You are the only thing standing between that and
 shipping.
 
+### ⚠️ And check that nothing was added you didn't ask for
+
+**The second thing to watch for is a stop nobody requested.** This is not
+hypothetical — it happened, and it is the reason the rule exists.
+
+> **2026-10-03.** *"Plan me a drive from Baltimore MD to Washington DC on
+> 2026-10-15"* returned a 1h01m drive, an arrival of **9:00 AM**, a **30-minute
+> Waffle House stop**, and a **3-hour stop at the National Mall & Memorial
+> Parks** — with an *Accommodation Suggestion* for a Washington hotel. None of
+> that was asked for. The arithmetic only added up to 12:31, so the 9:00 arrival
+> was wrong twice over.
+
+The cause was not a bad model. It was **code believing the model about something
+code already knew**. The travel time is measured from the road network; the
+schedule is built from it. The LLM's stops were then merged into that schedule
+*after* the clock was computed, so they were stops the timeline did not contain.
+
+Now:
+
+- **The schedule is code-owned.** Stops in the itinerary come only from measured
+  legs (rest breaks) or from you, via `add_stop`.
+- A place the model names appears only under **`suggested_places`**, clearly
+  marked *not part of the schedule*, and never with a duration.
+- A leg with no stops says so in words — **"no stops on this leg"** — because a
+  blank in an otherwise complete itinerary is an invitation for a small model to
+  invent a landmark.
+
+✅ **Check:** for a short drive, the answer should say it is driving straight
+through. If you see a museum, a landmark, or a restaurant presented as something
+the plan *stops at*, that is a regression.
+
+> A 1-hour drive plans **no stops at all** — there is nothing to break for. A
+> place you then want (Alexandria? the Pentagon? a museum?) is added by you, on
+> purpose.
+
+### Also watch the progress badge
+
+Above the chat box there is now a **progress badge** — a small coloured pill that
+appears the moment you send a message and changes as the app works:
+
+> 🧭 Understanding your message → ⚙️ Working on it → 🛣️ Planning the route →
+> 📡 Fetching details → ✍️ Writing a response → ✅ Done (then it disappears)
+
+✅ **Check:** the stages should *change* while the answer is being built, and the
+badge should go **empty** once the answer arrives. A badge stuck on one stage
+means the app is genuinely stuck there; a badge that never appeared at all means
+the wiring is broken.
+
+You can watch the same thing without the browser:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\check_progress_live.py
+```
+
+That starts a throwaway server, fires a real chat, and polls the status endpoint
+while it runs. It prints each distinct stage as it appears.
+
+> ⚠️ **One badge, one user.** The badge is keyed by conversation, and Gradio
+> uses a single fixed id (`gradio-main`), so the local chat shows whatever the
+> app is doing — including work started by the email or API channel. That is
+> deliberate for a single-user local app, but if you ever run this for more
+> than one person it would show another user's stage.
+
 ---
 
 ## Stage 1 — a short hop (2 min)

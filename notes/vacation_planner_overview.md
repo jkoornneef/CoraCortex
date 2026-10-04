@@ -569,8 +569,24 @@ Distances and times are measured from the road network, not estimated.
   `source: "routing_service"` and says in the summary that figures are measured
   and exclude traffic.
 - **`_reconcile_with_narrative()`** — the load-bearing piece. The LLM still
-  supplies hotels, meals and taste; its opinion about *distance* is written
+  supplies hotels and taste; its opinion about *distance* is written
   over by the measured value. Without this the wiring would be cosmetic.
+  - ⚠️ **2026-10-03 — the LLM's stops are now quarantined.** It used to merge
+    them into `day["stops"]`, which is how *"Plan me a drive from Baltimore MD to
+    Washington DC"* came back claiming a **3-hour National Mall stop** beside a
+    09:00 arrival: the clock is derived from the stops *code* planned, so any
+    stop grafted on afterwards is one the timeline does not contain. The row
+    contradicted itself and no amount of `source: suggested` labelling fixed
+    it, because the number was already wrong.
+  - **The schedule is now code-owned, end to end.** Model-named places go to
+    `day["suggested_places"]` — visible, promotable via `add_stop`, but never in
+    `stops`, never time-shifting, never rendered as part of the itinerary. The
+    user decides what they actually do; we say where they will be and when.
+  - The prompt no longer *asks* for stops at all (`"stops": []` is the only
+    permitted value), and the summary states the stop list explicitly —
+    including **"no stops on this leg"** when it is empty. A blank in an
+    otherwise-complete itinerary is an invitation the model fills with a
+    landmark.
 - **DI seams** (`routing_service=` / `geocoding_service=` constructor params) so
   tests cannot reach the network. An autouse fixture in
   `tests/test_vacation_planner.py` forces offline for the pre-existing tests.

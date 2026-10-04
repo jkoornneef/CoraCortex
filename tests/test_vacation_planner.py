@@ -1075,9 +1075,19 @@ class TestRoadTripPlanner:
         assert data["total_distance_miles"] > 0
         assert data["total_driving_hours"] > 0
 
-        # The LLM's contribution — its stop narrative — is still merged in.
+        # The LLM contributes no stops. Its narrative is advice only: a stop
+        # grafted onto a clock that never counted it is how a 1h drive came
+        # back claiming a 3-hour museum stop.
         stop_names = [s.get("name") for s in data["days"][0]["stops"]]
-        assert any("Lunch" in (n or "") for n in stop_names), stop_names
+        assert not any("Lunch" in (n or "") for n in stop_names), stop_names
+        for stop in data["days"][0]["stops"]:
+            assert stop.get("source") in ("derived", "user"), stop
+        advice = [
+            a.get("name")
+            for day in data["days"]
+            for a in (day.get("suggested_places") or [])
+        ]
+        assert any("Lunch" in (n or "") for n in advice), advice
 
     def test_add_stop(self):
         from src.plugins.skills.road_trip_planner import RoadTripPlannerSkill

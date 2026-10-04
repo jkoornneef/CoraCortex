@@ -184,6 +184,10 @@ def create_web_server(
             elif path == "/api/dashboard":
                 self._handle_dashboard()
 
+            # --- Request progress ---
+            elif path == "/status":
+                self._handle_status()
+
             # --- Calendar list ---
             elif path == "/api/calendar":
                 self._handle_calendar_list()
@@ -472,6 +476,29 @@ def create_web_server(
             self._send_json(200, {"deleted": event_id})
 
         # ---- dashboard ----
+
+        def _handle_status(self):
+            """Report the current in-flight request stage.
+
+            Optional ``?conversation_id=`` narrows to one conversation;
+            without it the most recently updated conversation is returned.
+            Always 200 — "nothing is running" is a normal answer, not an
+            error.
+            """
+            from src.core.progress import progress_tracker
+
+            query = self.path.split("?", 1)[1] if "?" in self.path else ""
+            conv_id = None
+            for pair in query.split("&"):
+                if pair.startswith("conversation_id="):
+                    conv_id = pair.split("=", 1)[1] or None
+                    break
+            update = progress_tracker.current(conv_id)
+            if update is None:
+                self._send_json(200, {"active": False, "stage": None})
+            else:
+                payload = {"active": not update.is_terminal(), **update.to_dict()}
+                self._send_json(200, payload)
 
         def _handle_dashboard(self):
             from datetime import datetime, timedelta, timezone

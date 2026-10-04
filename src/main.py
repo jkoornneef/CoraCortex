@@ -11,6 +11,13 @@ from src.config import AppConfig, LocaleConfig
 from src.logging_config import setup_logging
 from src.core.registry import AppRegistry
 from src.core.shutdown import is_shutdown_requested, request_shutdown
+from src.core.progress import (
+    ProgressStage,
+    awaiting_user,
+    current_set,
+    progress_tracker,
+    render_badge,
+)
 from src.ingestion.generic_processor import GenericDocumentProcessor
 from src.rag.search import RAGSearch
 from src.query.analyzer import QueryAnalyzer
@@ -1759,12 +1766,18 @@ class PersonalAssistant:
         per-call object makes that impossible.
         """
         exchange = ToolExchange()
-        answer = self._answer_impl(query, history, conversation, exchange=exchange)
-        if exchange.history_out:
-            self.conversation_service.note_tool_exchange(
-                exchange.history_out, exchange.model or None,
-            )
-        return answer
+        # Open a progress scope for this turn so the UI can show what the
+        # pipeline is doing.  ``conversation`` may be None for 2-arg
+        # responders (older plugins/tests), so fall back to a sentinel id
+        # rather than dropping progress reporting entirely.
+        conv_id = getattr(conversation, "conversation_id", None) or "unscoped"
+        with progress_tracker.begin(conv_id):
+            answer = self._answer_impl(query, history, conversation, exchange=exchange)
+            if exchange.history_out:
+                self.conversation_service.note_tool_exchange(
+                    exchange.history_out, exchange.model or None,
+                )
+            return answer
 
     def _answer_impl(self, query: str, history: list[dict[str, str]] | None = None,
                      conversation=None, exchange=None) -> str:
@@ -1795,6 +1808,14 @@ class PersonalAssistant:
         active_orch = self.registry.orchestrator_registry.get_active()
         if active_orch and active_orch.can_handle(query, history or []):
             logger.info("Orchestrator %s handling message", active_orch.name)
+            # A turn that lands right after the app asked a question is the
+            # user *answering*, so label it as an adjustment rather than
+            # restarting at "Understanding your message".
+            current_set(
+                ProgressStage.ADJUSTING if awaiting_user()
+                else ProgressStage.WORKING,
+                detail=getattr(active_orch, "phase", "") or active_orch.name,
+            )
             try:
                 # CONTINUES: this is the same user turn, so the
                 # orchestrator shares the conversation's skill session and
@@ -1816,6 +1837,16 @@ class PersonalAssistant:
                     skill_registry=self.registry.skill_registry,
                     now_iso=_now_iso(),
                 )
+                if getattr(response, "needs_input", False):
+                    # Multi-turn: park the badge on the question so the user
+                    # knows the wait is on them, not the app.
+                    current_set(
+                        ProgressStage.ASKING,
+                        detail=(
+                            getattr(active_orch, "phase", "")
+                            or "answer the question above"
+                        ),
+                    )
                 return response.message
             except Exception as exc:
                 logger.error("Orchestrator %s failed: %s", active_orch.name, exc)
@@ -1824,6 +1855,7 @@ class PersonalAssistant:
                 # Fall through to normal pipeline on orchestrator failure
 
         # 1. Classify intent (question / action / both)
+        current_set(ProgressStage.UNDERSTANDING)
         capabilities = self.registry.skill_registry.all_capabilities()
         action_plan = self.action_classifier.classify(query, capabilities)
         logger.info("ActionPlan: intent=%s search=%s skills=%s ctx=%s",
@@ -1860,6 +1892,14 @@ class PersonalAssistant:
                         skill_registry=self.registry.skill_registry,
                         now_iso=_now_iso(),
                     )
+                    if getattr(response, "needs_input", False):
+                        current_set(
+                            ProgressStage.ASKING,
+                            detail=(
+                                getattr(orch, "phase", "")
+                                or "answer the question above"
+                            ),
+                        )
                     return response.message
                 except Exception as exc:
                     logger.error("Orchestrator %s failed: %s", orch.name, exc)
@@ -1888,6 +1928,7 @@ class PersonalAssistant:
         rag_count = 0
         wiki_count = 0
         if action_plan.search_type in ("document_search", "hybrid", "web_search"):
+            current_set(ProgressStage.RECALLING)
             # Scope search to a specific folder if the query mentions one
             # (prevents cross-folder bleed when multiple folders are registered)
             scope_dir = self._detect_folder_scope(query)
@@ -1921,6 +1962,7 @@ class PersonalAssistant:
                 search_type="none",
                 keywords_to_search=action_plan.keywords_to_search,
             )
+            current_set(ProgressStage.WRITING)
             response = self.response_generator.generate(
                 query=query,
                 search_results=[],
@@ -1947,6 +1989,7 @@ class PersonalAssistant:
 
         def _safe_web_search(query: str):
             """Execute web search with error handling — never crash the request."""
+            current_set(ProgressStage.SEARCHING)
             try:
                 if not self.web_search.enabled:
                     return None
@@ -2005,6 +2048,7 @@ class PersonalAssistant:
                 if skill is None:
                     continue
                 try:
+                    current_set(ProgressStage.WORKING, detail=skill_name)
                     if skill_name in _TIER_1_SKILLS and action_plan.action_params and skill_name in action_plan.action_params:
                         # Tier 1: classifier extracted params
                         params = action_plan.action_params[skill_name]
@@ -2028,6 +2072,7 @@ class PersonalAssistant:
             # Merge skill results into search results for synthesis
             search_results = skill_results + search_results
             # Standard synthesis — LLM formats the response using evidence
+            current_set(ProgressStage.WRITING)
             response = self.response_generator.generate(
                 query=query,
                 search_results=search_results,
@@ -2051,6 +2096,7 @@ class PersonalAssistant:
                 search_type=action_plan.search_type,
                 keywords_to_search=action_plan.keywords_to_search,
             )
+            current_set(ProgressStage.WRITING)
             response = self.response_generator.generate(
                 query=query,
                 search_results=search_results,
@@ -3093,6 +3139,25 @@ with gr.Blocks() as demo:
     with gr.Tabs():
         # Chat tab
         with gr.Tab("Chat"):
+            # Live progress badge.  A timer samples the shared progress
+            # tracker while a turn runs and repaints the pill only when the
+            # value actually changed, so the user sees the app's current
+            # stage (understand → remember → search → work → write) instead
+            # of an unexplained pause.  Renders empty when idle.
+            progress_badge = gr.HTML("", elem_id="cora_progress_badge")
+            _last_badge_html = {"value": ""}
+
+            def _tick_progress():
+                """Repaint the progress badge from the tracker, or skip."""
+                update = progress_tracker.current()
+                html_out = render_badge(update)
+                if html_out == _last_badge_html["value"]:
+                    return gr.skip()  # nothing changed; don't churn the DOM
+                _last_badge_html["value"] = html_out
+                return gr.HTML(value=html_out)
+
+            progress_timer = gr.Timer(0.5, active=True)
+
             chatbot = gr.ChatInterface(
                 assistant.chat,
                 examples=[
@@ -3103,6 +3168,7 @@ with gr.Blocks() as demo:
                 ],
                 title="Ask me anything about your personal knowledge or the web"
             )
+            progress_timer.tick(_tick_progress, outputs=progress_badge, show_progress="hidden")
             save_wiki_btn = gr.Button("Save Last Answer to Wiki")
             wiki_status = gr.Textbox(label="Wiki status", interactive=False)
             save_wiki_btn.click(

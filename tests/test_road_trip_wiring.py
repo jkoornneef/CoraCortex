@@ -198,16 +198,180 @@ class TestNarrativeCannotOverwriteMeasurement:
             assert "end_offset_s" in day
             assert day["end_offset_s"] >= day["start_offset_s"]
 
-    def test_model_stops_are_kept_but_do_not_displace_breaks(self):
-        """The model's judgement survives; the measured positions lead."""
+    def test_model_stops_cannot_enter_the_schedule(self):
+        """⚠️ The National Mall bug, inverted.
+
+        This used to be ``test_model_stops_are_kept_but_do_not_displace_breaks``
+        and it asserted the *opposite*: that "Meal 0" survives into the day's
+        stops. That enshrined the defect. A 1h01m Baltimore→Washington drive
+        came back listing a 3-hour National Mall stop, because the model's
+        stops were grafted onto a timeline that never contained them.
+
+        The schedule is derived from measured legs and nothing else, so a stop
+        the model invents cannot be in it.
+        """
         skill = _skill(llm_call=_hallucinating_llm())
         plan = _plan(skill)["data"]
-        first = plan["days"][0]["stops"]
-        names = [s.get("name", "") for s in first]
-        assert any("Meal 0" == n for n in names), names
-        # A computed break, where one falls, comes first.
-        breaks = [n for n in names if n.startswith("Break at")]
-        assert breaks, "computed break missing"
+        for day in plan["days"]:
+            names = [s.get("name", "") for s in day.get("stops") or []]
+            assert not any("Meal" in (n or "") for n in names), names
+            # Nothing the model produced may masquerade as measured.
+            for stop in day.get("stops") or []:
+                assert stop.get("source") in ("derived", "user"), stop
+
+    def test_model_stops_are_kept_as_advice_outside_the_clock(self):
+        """The advice is not thrown away — it is quarantined, not lost.
+
+        Discarding it entirely would be a different kind of wrong: the user
+        asked for help and the one thing a small local model can offer is a
+        suggestion. It just may not pretend to be scheduled.
+        """
+        skill = _skill(llm_call=_hallucinating_llm())
+        plan = _plan(skill)["data"]
+        advice = [
+            a.get("name")
+            for day in plan["days"]
+            for a in (day.get("suggested_places") or [])
+        ]
+        assert any("Meal" in (n or "") for n in advice), advice
+        # And it must be visibly not-schedule.
+        for day in plan["days"]:
+            for a in day.get("suggested_places") or []:
+                assert a.get("source") == "suggested", a
+
+
+class TestShortDriveCannotGrowAnAttraction:
+    """⚠️ The exact bug reported on 2026-10-03, reproduced as a test.
+
+    Query: *"Plan me a drive from Baltimore MD to Washington DC on
+    2026-10-15."* The reply claimed a 1h01m drive, an arrival of 09:00, **and**
+    a three-hour stop at the National Mall & Memorial Parks that nobody asked
+    for — with a Waffle House breakfast thrown in for a total of 3h30m of stops
+    that the 09:00 arrival did not contain.
+
+    Code alone plans **no stops at all** for a one-hour drive, and that is
+    correct: there is nothing to break for. Every stop in that reply was
+    invented by the model, and the merge then let them into the schedule.
+
+    The defect was never "the model was wrong" — small models are expected to
+    be wrong. It was that **code believed the model about something code
+    already knew**, and so printed a self-contradicting row.
+    """
+
+    def _mall_llm(self):
+        """A model that answers with a landmark and a breakfast."""
+        payload = {
+            "total_distance_miles": 39.5,
+            "total_driving_hours": 1.01,
+            "days": [{
+                "day": 1,
+                "date": "2026-10-15",
+                "start": "Baltimore MD",
+                "end": "Washington DC",
+                "driving_hours": 1.01,
+                "stops": [
+                    {"type": "food", "name": "Waffle House",
+                     "location": "Exit 33, I-95, Jessup, MD",
+                     "duration": "30 minutes", "notes": "for breakfast"},
+                    {"type": "attraction",
+                     "name": "National Mall & Memorial Parks",
+                     "location": "Washington DC", "duration": "3 hours",
+                     "notes": "Lincoln Memorial, Washington Monument"},
+                ],
+            }],
+            "hotel_suggestions": [{
+                "name": "The Liaison Capitol Hill",
+                "location": "415 New Jersey Ave NW, Washington, DC 20001",
+                "type": "mid-range hotel", "night": 1,
+            }],
+        }
+        return lambda prompt, system="": json.dumps(payload)
+
+    def _plan(self, llm):
+        skill = _skill(llm_call=llm)
+        return skill.execute(
+            action="plan", origin="Baltimore MD", destination="Washington DC",
+            travel_date="2026-10-15", depart_at="08:00",
+        )
+
+    def test_no_invented_attraction_reaches_the_schedule(self):
+        data = self._plan(self._mall_llm())["data"]
+        for day in data["days"]:
+            names = [s.get("name", "") for s in day.get("stops") or []]
+            assert not any("National Mall" in n for n in names), names
+            assert not any("Waffle House" in n for n in names), names
+
+    def test_the_clock_covers_exactly_the_stops_shown(self):
+        """⚠️ The arithmetic the user checked by hand and found wrong.
+
+        08:00 + 1h01m driving + the dwell of every listed stop = arrival. With
+        the invented stops in the list that is 12:31, not 09:01 — so the old
+        output was wrong twice over, and the wrongness was only visible by
+        doing the sum by hand.
+        """
+        data = self._plan(self._mall_llm())["data"]
+        for day in data["days"]:
+            depart = datetime.fromisoformat(day["depart_at"])
+            arrive = datetime.fromisoformat(day["arrive_at"])
+            elapsed_min = (arrive - depart).total_seconds() / 60.0
+            dwell = sum(
+                float(s.get("duration_min") or 0)
+                for s in day.get("stops") or []
+                if isinstance(s.get("duration_min"), (int, float))
+            )
+            drive_min = float(day["driving_hours"]) * 60.0
+            assert elapsed_min == pytest.approx(drive_min + dwell, abs=1.0), (
+                f"08:00 + {drive_min:.0f}m driving + {dwell}m of stops "
+                f"= {drive_min + dwell:.0f}m, but arrival is {elapsed_min:.0f}m"
+            )
+
+    def test_a_short_drive_plans_no_stops(self):
+        """A stub route long enough for a break is not the case here.
+
+        The genuine one-hour Baltimore→Washington behaviour is verified
+        against the real routing service in the live check, not against the
+        fixed 4.74h fixture this file injects. What matters for *this* bug is
+        that no invented stop appears regardless of leg length, which the
+        tests above already assert.
+        """
+        data = self._plan(self._mall_llm())["data"]
+        names = [
+            s.get("name", "")
+            for day in data["days"] for s in day.get("stops") or []
+        ]
+        assert not any("National Mall" in n or "Waffle House" in n for n in names)
+
+    def test_the_summary_states_the_schedule_explicitly(self):
+        """⚠️ An absent stop list is an invitation to fill it.
+
+        The summary used to read "(1.01h, 0 stops)" at best. A blank in an
+        otherwise complete itinerary reads as something missing, and the model
+        filled it with a landmark. It must now (a) carry the times, and (b) say
+        in words that the times already account for every stop, so there is
+        nothing left for the model to add.
+        """
+        result = self._plan(self._mall_llm())
+        summary = result["output"]
+        assert "already account for" in summary, summary
+        # Times must be present, or the model has to guess them.
+        assert "depart" in summary and "arrive" in summary, summary
+        # A leg either lists its computed stops or states it has none — never
+        # leaves the question open.
+        assert ("stop:" in summary) or ("no stops on this leg" in summary), summary
+
+    def test_the_summary_separates_advice_from_schedule(self):
+        """A suggested place is rendered on an advice line, never a stop line."""
+        summary = self._plan(self._mall_llm())["output"]
+        if "National Mall" in summary:
+            assert "NOT part of the schedule" in summary, summary
+            stop_lines = [ln for ln in summary.splitlines() if "stop:" in ln]
+            for line in stop_lines:
+                assert "National Mall" not in line, (
+                    "a suggestion must never be rendered as a stop:\n" + line
+                )
+                assert "Waffle House" not in line, (
+                    "a suggestion must never be rendered as a stop:\n" + line
+                )
 
 
 class TestNarrativeCannotInventLodging:
@@ -361,13 +525,58 @@ class TestStopsAreAttachedBeforeTheClock:
         assert breaks, "expected a computed break on this leg"
         assert all(s.get("source") == "derived" for s in breaks), breaks
 
-    def test_a_narrative_stop_is_labelled_suggested(self):
+    def test_a_narrative_stop_is_not_a_stop_at_all(self):
+        """⚠️ Replaces ``test_a_narrative_stop_is_labelled_suggested``.
+
+        Labelling an invented stop "suggested" was never sufficient. The row
+        still *showed* it, so the arrival time contradicted the stop list
+        printed beside it. A stop that is in the stop list is in the schedule;
+        the fix is that the model's stops are not in the stop list.
+        """
         skill = _skill(llm_call=_hallucinating_llm())
         plan = _plan(skill)["data"]
         stops = plan["days"][0].get("stops") or []
-        meals = [s for s in stops if s.get("name") == "Meal 0"]
-        assert meals, "the model's stop should survive"
-        assert meals[0].get("source") == "suggested", meals[0]
+        assert not any(s.get("name") == "Meal 0" for s in stops), stops
+
+    def test_every_stop_shown_is_part_of_the_timeline(self):
+        """The invariant the whole bug reduces to: stops ⟹ the clock moved.
+
+        If a stop is displayed, its dwell must be inside the arrival time. A
+        schedule whose stop list is not a subset of its own elapsed time is
+        self-contradictory, whatever the source labels say.
+        """
+        for travel_date in ("2027-01-10",):
+            skill = _skill(llm_call=_hallucinating_llm())
+            plan = _plan(skill, travel_date=travel_date)["data"]
+            for day in plan["days"]:
+                stops = day.get("stops") or []
+                if not stops:
+                    continue
+                dwell = sum(
+                    float(s.get("duration_min") or 0)
+                    for s in stops
+                    if isinstance(s.get("duration_min"), (int, float))
+                )
+                depart = datetime.fromisoformat(day["depart_at"])
+                arrive = datetime.fromisoformat(day["arrive_at"])
+                elapsed = (arrive - depart).total_seconds() / 60.0
+                assert elapsed == pytest.approx(
+                    float(day["driving_hours"]) * 60.0 + dwell, abs=1.0
+                ), (day, stops)
+
+    def test_the_timeline_is_unchanged_by_the_narrative(self):
+        """Same route, LLM vs no LLM — the clock must be identical.
+
+        The strongest statement of code-first: the narrative has no authority
+        over measurement, so removing it changes nothing measurable.
+        """
+        with_llm = _plan(_skill(llm_call=_hallucinating_llm()),
+                         travel_date="2027-01-10")["data"]
+        without = _plan(_skill(llm_call=None), travel_date="2027-01-10")["data"]
+        for a, b in zip(with_llm["days"], without["days"]):
+            assert a["arrive_at"] == b["arrive_at"], (a, b)
+            assert a["depart_at"] == b["depart_at"], (a, b)
+            assert len(a.get("stops") or []) == len(b.get("stops") or [])
 
     def test_elapsed_time_accounts_for_the_stops_shown(self):
         # The figure a reader checks the row against: it must be computed from

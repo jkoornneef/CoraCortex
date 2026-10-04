@@ -381,11 +381,14 @@ def _stop_summary(day: PlanDay) -> str:
     return "; ".join(parts)
 
 
-def _day_row(plan: TripPlan, day: PlanDay, *, is_last: bool) -> list[str]:
+def _day_row(plan: TripPlan, day: PlanDay, *, is_last: bool,
+             detail: bool = True) -> list[str]:
     """One rendered day.
 
     From/To/Drive come straight off the route offsets, so they cannot disagree
     with the route the way an LLM-authored summary can.
+
+    ``detail=False`` returns the narrower overview row (no Status, no Notes).
     """
     route = plan.route
     leave = _hhmm(day.depart_at) or _hhmm(day.start_at)
@@ -411,6 +414,18 @@ def _day_row(plan: TripPlan, day: PlanDay, *, is_last: bool) -> list[str]:
     span_m = _distance_span_m(plan, day)
     if span_m is not None:
         drive += f" ({_format_miles(span_m)})"
+
+    # -- Progressive disclosure -------------------------------------------
+    # ``detail=False`` drops Status and Notes.  That is the whole difference
+    # between "where do I get to today" and "exactly what happens when", and
+    # keeping it a *column* difference rather than a second format means the
+    # two views cannot disagree: same rows, same route offsets, same clock.
+    #
+    # ⚠️ Two renderers for one plan is exactly the drift that produced the
+    # duplicated, weaker `_format_road_trip_plan` in the vacation
+    # orchestrator.  See notes/vacation_orchestrator_architecture.md §4.1.
+    if not detail:
+        return [day.date, leave, origin, destination, drive, finish]
 
     status = _day_status(plan, day)
 
@@ -448,16 +463,59 @@ def render_table(plan: TripPlan) -> list[list[str]]:
     return rows
 
 
-def render_markdown_table(plan: TripPlan) -> str:
-    """The table as GitHub-flavoured Markdown."""
-    rows = render_table(plan)
-    if not rows:
+#: The overview column set: where you get to, and when.  Deliberately omits
+#: Status and Notes so a multi-day drive reads at a glance and the detail is
+#: one question away.
+SUMMARY_HEADERS = ["Date", "Leave", "From", "To", "Drive", "Arrive"]
+
+
+def render_summary_rows(plan: TripPlan) -> list[list[str]]:
+    """One row per day, without the stop detail. See ``render_table``."""
+    rows = [list(SUMMARY_HEADERS)]
+    last = len(plan.days) - 1
+    for index, day in enumerate(plan.days):
+        rows.append(_day_row(plan, day, is_last=index == last, detail=False))
+    return rows
+
+
+def render_summary_table(plan: TripPlan) -> str:
+    """The overview as Markdown — the default view of a multi-day drive.
+
+    This is the level a reply should lead with.  "Day 1 drive to here, day 2
+    drive to there, day 3 arrive" is a *shape*, and a table says it in five
+    columns and one line, where a paragraph has to be read and re-read to be
+    compared against the next one.
+
+    It is the same renderer as the detail view with two columns removed, so a
+    number cannot be right in one and wrong in the other.
+    """
+    rows = render_summary_rows(plan)
+    if len(rows) <= 1:
         return ""
+    return _markdown(rows)
+
+
+def _markdown(rows: Sequence[Sequence[str]]) -> str:
+    """Assemble GFM table rows.  Shared so summary and detail cannot diverge
+    on escaping."""
     out = ["| " + " | ".join(rows[0]) + " |",
            "|" + "|".join("---" for _ in rows[0]) + "|"]
     for row in rows[1:]:
-        out.append("| " + " | ".join(c.replace("|", "\\|") for c in row) + " |")
+        out.append("| " + " | ".join(str(c).replace("|", "\\|") for c in row) + " |")
     return "\n".join(out)
+
+
+def render_markdown_table(plan: TripPlan) -> str:
+    """The table as GitHub-flavoured Markdown — the day-by-day detail view.
+
+    Ask for this when the user wants *when* and *where exactly*: it carries
+    Status and the Notes column holding the day's stops, which is what makes
+    the Finish column checkable against the stops that produced it.
+    """
+    rows = render_table(plan)
+    if not rows:
+        return ""
+    return _markdown(rows)
 
 
 def render_paragraph(plan: TripPlan) -> str:

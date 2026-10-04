@@ -21,6 +21,7 @@ import uuid
 from typing import Any, Callable
 
 from src.core.contracts import SkillSchema
+from src.core.progress import ProgressStage, current_set
 from src.config import RoadTripPlannerConfig
 from src.plugins.skills.base import SkillPlugin
 
@@ -669,6 +670,10 @@ class RoadTripPlannerSkill(SkillPlugin):
                 "data": None,
             }
 
+        current_set(
+            ProgressStage.ROUTING, detail=f"{origin} → {destination}"
+        )
+
         # An explicit ``None`` means "caller did not choose", so the
         # configured default applies.  A real value always wins — including 0,
         # which is a (bad but deliberate) choice the caller should be able to
@@ -717,6 +722,9 @@ class RoadTripPlannerSkill(SkillPlugin):
         # already exists — and then its estimate is thrown away, which is waste
         # as well as an opportunity for a confident contradiction.
         if self._llm_call:
+            current_set(
+                ProgressStage.WRITING, detail="building your itinerary"
+            )
             narrative = self._generate_plan_with_llm(
                 origin, destination, travel_date, return_date,
                 max_drive_hours_per_day, hotel_type, food_preferences,
@@ -738,6 +746,10 @@ class RoadTripPlannerSkill(SkillPlugin):
         # Convert any costed items into the trip's local currency using the
         # currency skill's public API — a direct call, so this costs no LLM
         # time and the figures are real rates rather than model guesses.
+        if local_currency:
+            current_set(
+                ProgressStage.FETCHING, detail="converting to local currency"
+            )
         plan = self._localise_costs(plan, local_currency)
 
         self._current_plan = plan
@@ -768,9 +780,49 @@ class RoadTripPlannerSkill(SkillPlugin):
                 start = day.get("start", "?")
                 end = day.get("end", "?")
                 hours = day.get("driving_hours", 0)
-                stops = len(day.get("stops", []))
                 leg = f"{start} → {end}" if start and end else "→ (unlabelled)"
-                summary += f"  Day {day_num}: {leg} ({hours}h, {stops} stops)\n"
+                summary += (
+                    f"  Day {day_num}: {leg} — depart {day.get('depart_at') or '?'}"
+                    f", arrive {day.get('arrive_at') or '?'}"
+                    f" ({day.get('driving_time') or day.get('elapsed_time') or '?'}"
+                    f" driving, {hours}h, {day.get('distance_miles')} mi)\n"
+                )
+                # ⚠️ The stop list is printed explicitly, including when it is
+                # empty, and the *absence* of stops is stated as fact.
+                #
+                # Leaving it implicit is what produced the National Mall: the
+                # summary said "(1.01h, 0 stops)" at best — or nothing at all —
+                # so the model saw an unexplained gap in an otherwise complete
+                # itinerary and filled it with a landmark. A blank is an
+                # invitation; an explicit "no stops" is an answer.
+                stops = day.get("stops") or []
+                if stops:
+                    for stop in stops:
+                        summary += (
+                            f"      stop: {stop.get('name', '?')}"
+                            f" — {stop.get('duration') or stop.get('duration_min')}"
+                            f" min\n"
+                        )
+                else:
+                    summary += (
+                        "      no stops on this leg — the traveller is "
+                        "driving straight through\n"
+                    )
+                advice = day.get("suggested_places") or []
+                if advice:
+                    summary += (
+                        "      (suggestions, NOT part of the schedule: "
+                        + "; ".join(
+                            str(a.get("name", "?")) for a in advice
+                            if isinstance(a, dict)
+                        )
+                        + ")\n"
+                    )
+            summary += (
+                "\nThe departure and arrival times above already account for "
+                "every stop listed. Do not add stops, and do not restate or "
+                "recompute any time.\n"
+            )
 
         return {
             "success": True,
@@ -1462,6 +1514,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         # wrong-city rank-1 results ("Savannah GA" -> Ontario, "Richmond VA" ->
         # Australia) and retries with the region dropped, so the trip is not
         # thrown away for a geocoder quirk it can work around.
+        current_set(ProgressStage.ROUTING, detail="looking up locations")
         try:
             start_place = self._resolve_endpoint(origin)
             end_place = self._resolve_endpoint(destination)
@@ -1475,6 +1528,7 @@ class RoadTripPlannerSkill(SkillPlugin):
             return None
 
         # -- Route ------------------------------------------------------------
+        current_set(ProgressStage.ROUTING, detail="getting the road route")
         try:
             route = routes.route(
                 (start_place.lat, start_place.lon),
@@ -1672,6 +1726,10 @@ class RoadTripPlannerSkill(SkillPlugin):
         from src.llm.routing import format_hours
         from src.llm.trip_plan import PlanStop, StopKind
 
+        # Exit / POI lookup is the slow, network-bound part of planning a leg.
+        current_set(
+            ProgressStage.FETCHING, detail=f"places near the route"
+        )
         try:
             suggestions = self._routing().suggest_breaks(
                 route, start_s=start_s, end_s=end_s
@@ -1833,11 +1891,25 @@ class RoadTripPlannerSkill(SkillPlugin):
                 )
             merged["hotel_suggestions"] = []
 
-        # Keep the LLM's stop *narrative* only where it does not contradict the
-        # measured day boundaries: re-attach its stops to the computed days by
-        # index, dropping any that reference a day we did not produce.
+        # Keep the LLM's stop *narrative* strictly out of the schedule.
+        #
+        # ⚠️ This used to append the model's stops to ``day["stops"]``, which
+        # is precisely how a Baltimore→Washington drive came back claiming a
+        # 3-hour National Mall stop: the clock (``arrive_at``) is derived from
+        # the stops code planned, so any stop grafted on afterwards is a stop
+        # the timeline does not contain. The row then contradicted itself —
+        # "arrive 09:00" beside "National Mall, 3 hours" — and no amount of
+        # relabelling fixed it, because the number was already wrong.
+        #
+        # The schedule is therefore **code-owned, end to end**. A place the
+        # model names is *advice*, kept under ``suggested_places`` so it is
+        # visible and can be promoted with ``add_stop``, but it never appears in
+        # ``stops``, never shifts a time, and is never rendered as part of the
+        # itinerary. The user picks what they actually do; our job is to tell
+        # them where they will be and when.
         computed_days = computed.get("days") or []
         narrative_days = (narrative or {}).get("days") or []
+        dropped_stops = 0
         if computed_days and isinstance(narrative_days, list):
             for index, day in enumerate(computed_days):
                 if index >= len(narrative_days):
@@ -1846,28 +1918,33 @@ class RoadTripPlannerSkill(SkillPlugin):
                 if not isinstance(extra, dict):
                     continue
                 narrative_stops = extra.get("stops")
-                if not isinstance(narrative_stops, list):
+                if not isinstance(narrative_stops, list) or not narrative_stops:
                     continue
-                # Measured break suggestions come first; the model's stops are
-                # additive and never displace a computed position.
-                existing = list(day.get("stops") or [])
+                # Keep the advice, quarantine it out of the timeline.
+                advice: list[dict[str, Any]] = list(day.get("suggested_places") or [])
                 for stop in narrative_stops:
                     if not isinstance(stop, dict):
                         continue
-                    # Mark it as the model's opinion, and normalise the duration
-                    # to minutes so the elapsed recompute below can use it.
+                    dropped_stops += 1
                     tagged = dict(stop)
-                    tagged.setdefault("source", "suggested")
                     tagged["source"] = "suggested"
                     minutes = tagged.get("duration_min")
                     if not isinstance(minutes, (int, float)):
                         minutes = _parse_duration_min(tagged.get("duration"))
                     tagged["duration_min"] = minutes
-                    existing.append(tagged)
-                day["stops"] = existing
+                    advice.append(tagged)
+                day["suggested_places"] = advice
+                # The clock was built from ``stops`` alone. Recompute elapsed
+                # from exactly those, so it can never drift from the row.
                 day["elapsed_time"] = _format_elapsed(
-                    day.get("driving_hours"), existing
+                    day.get("driving_hours"), day.get("stops") or []
                 )
+        if dropped_stops:
+            logger.info(
+                "Quarantined %d LLM-invented stop(s) into suggested_places; "
+                "the schedule is derived from measured legs only",
+                dropped_stops,
+            )
         return merged
 
     # -- Plan Generation ---------------------------------------------------
@@ -1965,10 +2042,12 @@ Hotel type: {hotel_type}
 Food preferences: {food_prefs or 'no preference'}
 Preferences: {prefs_text or 'none specified'}
 {facts_block}
-Add day-by-day stops for food, rest, gas and attractions that suit the
-traveller. Prefer well-known chains and major landmarks — places a small
-local model is likely to have heard of. If you are not confident a place
-exists, leave it out rather than guessing.
+Do NOT invent stops, restaurants, gas stations or attractions. This is a
+driving plan: the route, the departure time and the arrival time above are the
+whole itinerary, and nothing may be added to them. If you want to mention a
+place the traveller might enjoy, put it in "suggested_places" with a one-line
+reason — a separate field that is advice, not schedule. Never present a
+suggested place as something the plan stops at, and never give it a duration.
 
 Return a JSON object with this structure:
 {{
@@ -1981,14 +2060,9 @@ Return a JSON object with this structure:
             "start": "city",
             "end": "city",
             "driving_hours": number,
-            "stops": [
-                {{
-                    "type": "rest|gas|food|attraction|hotel",
-                    "name": "name",
-                    "location": "address/city",
-                    "duration": "time",
-                    "notes": "tip"
-                }}
+            "stops": [],
+            "suggested_places": [
+                {{"name": "name", "location": "address/city", "reason": "why"}}
             ]
         }}
     ],
@@ -1997,7 +2071,7 @@ Return a JSON object with this structure:
     ]
 }}
 
-Return JSON only.
+"stops" is always an empty list. Return JSON only.
 """
         try:
             response = self._llm_call(
