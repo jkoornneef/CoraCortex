@@ -111,6 +111,123 @@ class TestPlannerConfigParsing:
 # Road trip planner: config-driven behaviour
 # ---------------------------------------------------------------------------
 
+def _fixture_route():
+    """A real :class:`Route` parsed from a captured OSRM response.
+
+    Deliberately not a hand-built stub: the day-splitting arithmetic reads
+    distance and duration off the timeline, so a fabricated route would only
+    prove the arithmetic agrees with itself.  This one has 23 real steps and a
+    real polyline, so the numbers it produces mean something.
+    """
+    import json
+    from pathlib import Path
+
+    from src.llm.routing import OsrmProvider
+
+    path = (
+        Path(__file__).parent
+        / "fixtures" / "providers" / "osrm_route_i80_pa.json"
+    )
+    if not path.exists():
+        pytest.skip("provider fixtures not captured")
+    record = json.loads(path.read_text(encoding="utf-8"))
+    request = record["_request"]
+    routes = OsrmProvider()._parse(
+        record["_payload"], [request["origin"], request["destination"]]
+    )
+    return routes[0]
+
+
+class _StubRouting:
+    """Duck-typed routing service returning a fixed real route."""
+
+    def __init__(self, route=None):
+        self._route = route if route is not None else _fixture_route()
+        self.calls = 0
+
+    def route(self, origin, destination, **kwargs):
+        self.calls += 1
+        return self._route
+
+    def suggest_breaks(self, route, *, start_s=0.0, end_s=None):
+        # One break halfway, so tests can assert a stop appears without
+        # depending on the configured interval.
+        #
+        # ⚠️ The keys here must match ``GeoRoutingService.suggest_breaks``
+        # (``at_s`` / ``where`` / ``nearby_exits`` / ``point``).  An earlier
+        # version of this stub published ``offset_s``/``lat``/``lon``/``exits``
+        # instead, which is a contract that exists nowhere but in this file —
+        # so the planner read 0.0 for every break offset, piled them all onto
+        # the origin, and *every test still passed*.  A stub that invents a
+        # shape hides exactly the class of bug it exists to catch.
+        finish = route.total_duration_s if end_s is None else end_s
+        midpoint = (start_s + finish) / 2.0
+        if midpoint >= finish or midpoint <= start_s:
+            return []
+        point = route.point_at(midpoint - start_s, from_s=start_s)
+        return [{
+            "at_s": midpoint,
+            "after_driving_s": midpoint - start_s,
+            "point": point.to_dict(),
+            "where": point.snapped_name or point.name,
+            "nearby_exits": [],
+            "suggestion": "Break here — and this is a natural point to refuel.",
+        }]
+
+
+class _BrokenRouting:
+    """A routing service that always fails, like an outage or a bad config."""
+
+    def route(self, *args, **kwargs):
+        raise RuntimeError("routing unavailable (test stub)")
+
+    def suggest_breaks(self, *args, **kwargs):
+        raise RuntimeError("routing unavailable (test stub)")
+
+
+class _StubGeo:
+    """Duck-typed geocoding service that echoes the query back.
+
+    A real geocoder's ``display_name`` contains the token you searched for —
+    that is the whole basis of the ``_plausible_match`` guard, which rejects a
+    result that is plainly not what was asked for ("Savannah GA" coming back as
+    a street in Ontario).  An earlier version of this stub returned one fixed
+    name for every query, which made the guard reject the *destination* and
+    sent every plan down the fallback path.
+
+    Two distinct coordinates are returned so the origin and destination are not
+    the same point, which would collapse a multi-day route.
+    """
+
+    _CITIES = {
+        "scranton": (41.0544, -76.4500, "Scranton, Pennsylvania, USA"),
+        "philadelphia": (39.9526, -75.1652, "Philadelphia, Pennsylvania, USA"),
+    }
+
+    def _lookup(self, query):
+        key = str(query or "").strip().lower()
+        for name, (lat, lon, label) in self._CITIES.items():
+            if name in key:
+                return lat, lon, label
+        # Unknown city: a plausible-looking name that still contains the token.
+        token = "".join(ch for ch in key if ch.isalpha()) or "Somewhere"
+        return 39.0, -77.0, f"{token.title()}, United States"
+
+    def resolve(self, query, **_):
+        lat, lon, label = self._lookup(query)
+
+        class _P:
+            pass
+
+        p = _P()
+        p.lat, p.lon, p.display_name = lat, lon, label
+        p.kind = "city"
+        return p
+
+    def search(self, query, **_):
+        return [self.resolve(query)]
+
+
 class TestRoadTripConfig:
     def test_schema_reports_configured_drive_default(self):
         skill = RoadTripPlannerSkill(
@@ -130,20 +247,59 @@ class TestRoadTripConfig:
         desc = schema.parameters["properties"]["hotel_type"]["description"]
         assert "luxury" in desc
 
-    def test_require_llm_refuses_without_llm(self):
+    def test_require_llm_refuses_when_neither_llm_nor_routing_is_available(self):
+        """No LLM *and* no routing means the placeholder plan -- so refuse.
+
+        Previously this test passed by accident: with no routing service
+        injected the skill fell through to the template, so the assertion held
+        for the wrong reason and the test still reached the network on the way.
+        Both services are now injected as explicit failures, which is what the
+        test is actually about.
+        """
         skill = RoadTripPlannerSkill(
-            llm_call=None, config=RoadTripPlannerConfig(require_llm=True)
+            llm_call=None,
+            config=RoadTripPlannerConfig(require_llm=True),
+            routing_service=_BrokenRouting(),
+            geocoding_service=_StubGeo(),
         )
         result = skill.execute(
             action="plan", origin="Toronto", destination="Montreal"
         )
         assert result["success"] is False
-        assert "requires the LLM" in result["output"]
+        assert "requires either the LLM" in result["output"]
         assert result["data"] is None
 
+    def test_require_llm_is_satisfied_by_a_computed_plan(self):
+        """A measured plan needs no LLM, so ``require_llm`` must allow it.
+
+        This is the behaviour change that motivated the DI seams: routing is a
+        service, not a language model, and refusing to plan without one would
+        throw away the one part of the answer that is actually grounded.
+        """
+        skill = RoadTripPlannerSkill(
+            llm_call=None,
+            config=RoadTripPlannerConfig(require_llm=True),
+            routing_service=_StubRouting(),
+            geocoding_service=_StubGeo(),
+        )
+        result = skill.execute(
+            action="plan", origin="Toronto", destination="Montreal"
+        )
+        assert result["success"] is True
+        assert result["data"]["source"] == "routing_service"
+        assert result["data"]["total_distance_miles"] > 0
+
     def test_without_require_llm_template_still_works(self):
-        """Default behaviour is unchanged: offline demo planning works."""
-        skill = RoadTripPlannerSkill(llm_call=None)
+        """Default behaviour is unchanged: offline demo planning still works.
+
+        With both services explicitly failing, the skill degrades to the
+        zero-mile template rather than erroring -- the pre-existing contract.
+        """
+        skill = RoadTripPlannerSkill(
+            llm_call=None,
+            routing_service=_BrokenRouting(),
+            geocoding_service=_StubGeo(),
+        )
         result = skill.execute(
             action="plan", origin="Toronto", destination="Montreal"
         )

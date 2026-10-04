@@ -1,0 +1,47 @@
+{
+  "_request": {
+    "url": "https://nominatim.openstreetmap.org/search",
+    "params": {
+      "q": "12167 Apopka Vineland Road, Orlando, FL",
+      "format": "jsonv2",
+      "limit": 5,
+      "addressdetails": 1
+    },
+    "query": "12167 Apopka Vineland Road, Orlando, FL"
+  },
+  "_captured_at": "2026-10-03T17:49:15.403094+00:00",
+  "_payload": [
+    {
+      "place_id": 302390746,
+      "licence": "Data © OpenStreetMap contributors, ODbL 1.0. http://osm.org/copyright",
+      "osm_type": "way",
+      "osm_id": 1409417787,
+      "lat": "28.5198801",
+      "lon": "-81.5084496",
+      "category": "highway",
+      "type": "secondary",
+      "place_rank": 26,
+      "importance": 0.053385565728236786,
+      "addresstype": "road",
+      "name": "Apopka Vineland Road",
+      "display_name": "Apopka Vineland Road, Metro West, Orlando, Orange County, Florida, 34734, United States",
+      "address": {
+        "road": "Apopka Vineland Road",
+        "neighbourhood": "Metro West",
+        "city": "Orlando",
+        "county": "Orange County",
+        "state": "Florida",
+        "ISO3166-2-lvl4": "US-FL",
+        "postcode": "34734",
+        "country": "United States",
+        "country_code": "us"
+      },
+      "boundingbox": [
+        "28.5163396",
+        "28.5227192",
+        "-81.5085659",
+        "-81.5063443"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,1130 @@
+{
+  "_request": {
+    "url": "https://router.project-osrm.org/route/v1/driving/-112.074000,33.448400;-106.768700,32.319900",
+    "params": {
+      "steps": "true",
+      "overview": "false",
+      "geometries": "geojson",
+      "alternatives": "false"
+    },
+    "origin": [
+      33.4484,
+      -112.074
+    ],
+    "destination": [
+      32.3199,
+      -106.7687
+    ]
+  },
+  "_captured_at": "2026-10-03T17:49:12.367627+00:00",
+  "_payload": {
+    "code": "Ok",
+    "routes": [
+      {
+        "legs": [
+          {
+            "steps": [
+              {
+                "geometry": {
+                  "type": "LineString",
+                  "coordinates": [
+                    [
+                      -112.073805,
+                      33.448426
+                    ],
+                    [
+                      -112.073813,
+                      33.448825
+                    ],
+                    [
+                      -112.073816,
+                      33.449257
+                    ],
+                    [
+                      -112.073816,
+                      33.449313
+                    ]
+                  ]
+                },
+                "maneuver": {
+                  "bearing_after": 359,
+                  "bearing_before": 0,
+                  "location": [
+                    -112.073805,
+                    33.448426
+                  ],
+                  "modifier": "left",
+                  "type": "depart"
+                },
+                "name": "North Central Avenue",
+                "duration": 12.1,
+                "distance": 98.4
+              },
+              {
+                "geometry": {
+                  "type": "LineString",
+                  "coordinates": [
+                    [
+                      -112.073816,
+                      33.449313
+                    ],
+                    [
+                      -112.073719,
+                      33.449313
+                    ],
+                    [
+                      -112.072683,
+                      33.449313
+                    ],
+                    [
+                      -112.072562,
+                      33.449313
+                    ]
+                  ]
+                },
+                "maneuver": {
+                  "bearing_after": 90,
+                  "bearing_before": 358,
+                  "location": [
+                    -112.073816,
+                    33.449313
+                  ],
+                  "modifier": "right",
+                  "type": "turn"
+                },
+                "name": "East Adams Street",
+                "duration": 20.9,
+                "distance": 116.6
+              },
+              {
+                "geometry": {
+                  "type": "LineString",
+                  "coordinates": [
+                    [
+                      -112.072562,
+                      33.449313
+                    ],
+                    [
+                      -112.072562,
+                      33.448761
+                    ],
+                    [
+                      -112.072559,
+                      33.448101
+                    ],
+                    [
+                      -112.072552,
+                      33.447253
+                    ],
+                    [
+                      -112.07255,
+                      33.446611
+                    ],
+                    [
+                      -112.072532,
+                      33.445567
+                    ],
+                    [
+                      -112.072527,
+                      33.444952
+                    ],
+                    [
+                      -112.072529,
+                      33.444238
+                    ],
+                    [
+                      -112.072518,
+                      33.443201
+                    ],
+                    [
+                      -112.072506,
+                      33.4423
+                    ],
+                    [
+                      -112.072506,
+                      33.442199
+                    ]
+                  ]
+                },
+                "maneuver": {
+                  "bearing_after": 180,
+                  "bearing_before": 90,
+                  "location": [
+                    -112.072562,
+                    33.449313
+                  ],
+                  "modifier": "right",
+                  "type": "turn"
+                },
+                "name": "North 1st Street",
+                "duration": 97.3,
+                "distance": 789.1
+              },
+              {
+                "geometry": {
+                  "type": "LineString",
+                  "coordinates": [
+                    [
+                      -112.072506,
+                      33.442199
+                    ],
+                    [
+                      -112.071305,
+                      33.442198
+                    ],
+                    [
+                      -112.070554,
+                      33.442197
+                    ],
+                    [
+                      -112.070027,
+                      33.442191
+                    ],
+                    [
+                      -112.069001,
+                      33.442187
+                    ],
+                    [
+                      -112.067564,
+                      33.442191
+                    ],
+                    [
+                      -112.066747,
+                      33.442181
+                    ],
+                    [
+                      -112.066201,
+                      33.442176
+                    ],
+                    [
+                      -112.065567,
+                      33.442173
+                    ],
+                    [
+                      -112.065468,
+                      33.442173
+                    ]
+                  ]
+                },
+                "maneuver": {
+                  "bearing_after": 90,
+                  "bearing_before": 178,
+                  "location": [
+                    -112.072506,
+                    33.442199
+                  ],
+                  "modifier": "left",
+                  "type": "turn"
+                },
+                "name": "East Lincoln Street",
+                "duration": 66.6,
+                "distance": 654.6
+              },
+              {
+                "geometry": {
+                  "type": "LineString",
+                  "coordinates": [
+                    [
+                      -112.065468,
+                      33.442173
+                    ],
+                    [
+                      -112.065305,
+                      33.440263
+                    ],
+                    [
+                      -112.065235,
+                      33.438549
+                    ],
+                    [
+                      -112.065238,
+                      33.437118
+                    ],
+                    [
+                      -112.065233,
+                      33.435432
+                    ],
+                    [
+                      -112.065222,
+                      33.433162
+                    ],
+                    [
+                      -112.065241,
+                      33.432201
+                    ],
+                    [
+                      -112.06528,
+                      33.430763
+                    ],
+                    [
+                      -112.065287,
+                      33.429316
+                    ],
+                    [
+                      -112.065284,
+                      33.428447
+                    ]
+                  ]
+                },
+                "maneuver": {
+                  "bearing_after": 175,
+                  "bearing_before": 90,
+                  "location": [
+                    -112.065468,
+                    33.442173
+                  ],
+                  "modifier": "right",
+                  "type": "turn"
+                },
+                "name": "South 7th Street",
+                "duration": 121.9,
+                "distance": 1523.2
+              },
+              {
+                "geometry": {
+                  "type": "LineString",
+                  "coordinates": [
+                    [
+                      -112.065284,
+                      33.428447
+                    ],
+                    [
+                      -112.065109,
+                      33.428468
+                    ],
+                    [
+                      -112.065008,
+                      33.428477
+                    ],
+                    [
+                      -112.064337,
+                      33.428525
+                    ]
+                  ]
+                },
+                "maneuver": {
+                  "bearing_after": 81,
+                  "bearing_before": 180,
+                  "location": [
+                    -112.065284,
+                    33.428447
+                  ],
+                  "modifier": "left",
+                  "type": "turn"
+                },
+                "name": "East Maricopa Freeway",
+                "duration": 8.2,
+                "distance": 88.5
+              },
+              {
+                "geometry": {
+                  "type": "LineString",
+                  "coordinates": [
+                    [
+                      -112.064337,
+                      33.428525
+                    ],
+                    [
+                      -112.06412,
+                      33.428584
+                    ],
+                    [
+                      -112.063275,
+                      33.428704
+                    ],
+                    [
+                      -112.062772,
+                      33.428762
+                    ],
+                    [
+                      -112.062436,
+                      33.428783
+                    ],
+                    [
+                      -112.062096,
+                      33.42879
+                    ],
+                    [
+                      -112.061704,
+                      33.428788
+                    ],
+                    [
+                      -112.061365,
+                      33.428775
+                    ],
+                    [
+                      -112.061177,
+                      33.428767
+                    ],
+                    [
+                      -112.060916,
+                      33.428807
+                    ]
+                  ]
+                },
+                "maneuver": {
+                  "bearing_after": 71,
+                  "bearing_before": 84,
+                  "location": [
+                    -112.064337,
+                    33.428525
+                  ],
+                  "modifier": "slight left",
+                  "type": "on ramp"
+                },
+                "name": "",
+                "duration": 27.7,
+                "distance": 321.3
+              },
+              {
+                "maneuver": {
+                  "bearing_after": 99,
+                  "bearing_before": 78,
+                  "location": [
+                    -112.060916,
+                    33.428807
+                  ],
+                  "modifier": "slight left",
+                  "type": "merge"
+                },
+                "geometry": {
+                  "type": "LineString",
+                  "coordinates": [
+                    [
+                      -112.060916,
+                      33.428807
+                    ],
+                    [
+                      -112.033344,
+                      33.426716
+                    ],
+                    [
+                      -112.01395,
+                      33.413945
+                    ],
+                    [
+                      -111.974026,
+                      33.409484
+                    ],
+                    [
+                      -111.967753,
+                      33.40206
+                    ],
+                    [
+                      -111.968157,
+                      33.373006
+                    ],
+                    [
+                      -111.972377,
+                      33.344465
+                    ],
+                    [
+                      -111.972334,
+                      33.304556
+                    ],
+                    [
+                      -111.971619,
+                      33.289668
+                    ],
+                    [
+                      -111.971156,
+                      33.287838
+                    ]
+                  ]
+                },
+                "ref": "I 17; US 60",
+                "name": "Maricopa Freeway",
+                "duration": 971.5,
+                "distance": 22580.3
+              },
+              {
+                "maneuver": {
+                  "bearing_after": 165,
+                  "bearing_before": 167,
+                  "location": [
+                    -111.971156,
+                    33.287838
+                  ],
+                  "modifier": "straight",
+                  "type": "new name"
+                },
+                "geometry": {
+                  "type": "LineString",
+                  "coordinates": [
+                    [
+                      -111.971156,
+                      33.287838
+                    ],
+                    [
+                      -111.951559,
+                      33.259566
+                    ],
+                    [
+                      -111.908937,
+                      33.204474
+                    ],
+                    [
+                      -111.788208,
+                      33.047717
+                    ],
+                    [
+                      -111.767092,
+                      33.019764
+                    ],
+                    [
+                      -111.696764,
+                      32.93282
+                    ],
+                    [
+                      -111.68725,
+                      32.864017
+                    ],
+                    [
+                      -111.685064,
+                      32.824053
+                    ],
+                    [
+                      -111.676837,
+                      32.812639
+                    ]
+                  ]
+                },
+                "ref": "I 10",
+                "name": "Phoenix–Casa Grande Highway",
+                "duration": 2299,
+                "distance": 60817.4
+              },
+              {
+                "maneuver": {
+                  "bearing_after": 125,
+                  "bearing_before": 126,
+                  "location": [
+                    -111.676837,
+                    32.812639
+                  ],
+                  "modifier": "straight",
+                  "type": "new name"
+                },
+                "geometry": {
+                  "type": "LineString",
+                  "coordinates": [
+                    [
+                      -111.676837,
+                      32.812639
+                    ],
+                    [
+                      -111.547239,
+                      32.733743
+                    ],
+                    [
+                      -111.505793,
+                      32.718883
+                    ],
+                    [
+                      -111.379395,
+                      32.637905
+                    ],
+                    [
+                      -111.270422,
+                      32.509111
+                    ],
+                    [
+                      -111.210247,
+                      32.457624
+                    ],
+                    [
+                      -111.131298,
+                      32.401042
+                    ],
+                    [
+                      -111.07005,
+                      32.340756
+                    ],
+                    [
+                      -111.01469,
+                      32.276427
+                    ],
+                    [
+                      -111.010834,
+                      32.271802
+                    ]
+                  ]
+                },
+                "ref": "I 10",
+                "name": "Casa Grande–Tucson Highway",
+                "duration": 3351,
+                "distance": 87933.5
+              },
+              {
+                "maneuver": {
+                  "bearing_after": 144,
+                  "bearing_before": 144,
+                  "location": [
+                    -111.010834,
+                    32.271802
+                  ],
+                  "modifier": "straight",
+                  "type": "new name"
+                },
+                "geometry": {
+                  "type": "LineString",
+                  "coordinates": [
+                    [
+                      -111.010834,
+                      32.271802
+                    ],
+                    [
+                      -111.005829,
+                      32.26297
+                    ],
+                    [
+                      -111.000809,
+                      32.258916
+                    ],
+                    [
+                      -110.993821,
+                      32.251203
+                    ],
+                    [
+                      -110.984809,
+                      32.238342
+                    ],
+                    [
+                      -110.981118,
+                      32.225043
+                    ],
+                    [
+                      -110.979744,
+                      32.215092
+                    ],
+                    [
+                      -110.979598,
+                      32.202268
+                    ],
+                    [
+                      -110.97781,
+                      32.195362
+                    ],
+                    [
+                      -110.975972,
+                      32.192131
+                    ]
+                  ]
+                },
+                "ref": "I 10",
+                "name": "North Freeway",
+                "duration": 415.7,
+                "distance": 9745.6
+              },
+              {
+                "maneuver": {
+                  "bearing_after": 151,
+                  "bearing_before": 151,
+                  "location": [
+                    -110.975972,
+                    32.192131
+                  ],
+                  "modifier": "straight",
+                  "type": "new name"
+                },
+                "geometry": {
+                  "type": "LineString",
+                  "coordinates": [
+                    [
+                      -110.975972,
+                      32.192131
+                    ],
+                    [
+                      -110.952185,
+                      32.181443
+                    ],
+                    [
+                      -110.893088,
+                      32.144518
+                    ],
+                    [
+                      -110.841708,
+                      32.104137
+                    ],
+                    [
+                      -110.68058,
+                      32.001511
+                    ],
+                    [
+                      -110.630388,
+                      31.998213
+                    ],
+                    [
+                      -110.545067,
+                      31.982991
+                    ],
+                    [
+                      -110.47122,
+                      31.968301
+                    ],
+                    [
+                      -110.340307,
+                      31.965955
+                    ]
+                  ]
+                },
+                "ref": "I 10",
+                "name": "Tucson–Benson Highway",
+                "duration": 2644,
+                "distance": 68144.2
+              },
+              {
+                "maneuver": {
+                  "bearing_after": 73,
+                  "bearing_before": 73,
+                  "location": [
+                    -110.340307,
+                    31.965955
+                  ],
+                  "modifier": "straight",
+                  "type": "new name"
+                },
+                "geometry": {
+                  "type": "LineString",
+                  "coordinates": [
+                    [
+                      -110.340307,
+                      31.965955
+                    ],
+                    [
+                      -110.332955,
+                      31.96801
+                    ],
+                    [
+                      -110.32823,
+                      31.970853
+                    ],
+                    [
+                      -110.316442,
+                      31.976104
+                    ],
+                    [
+                      -110.30727,
+                      31.978388
+                    ],
+                    [
+                      -110.296823,
+                      31.978295
+                    ],
+                    [
+                      -110.284078,
+                      31.971558
+                    ],
+                    [
+                      -110.273829,
+                      31.966351
+                    ],
+                    [
+                      -110.266574,
+                      31.965186
+                    ],
+                    [
+                      -110.265019,
+                      31.965113
+                    ]
+                  ]
+                },
+                "ref": "I 10",
+                "name": "Pearl Harbor Memorial Highway",
+                "duration": 293.7,
+                "distance": 7866.9
+              },
+              {
+                "maneuver": {
+                  "bearing_after": 90,
+                  "bearing_before": 92,
+                  "location": [
+                    -110.265019,
+                    31.965113
+                  ],
+                  "modifier": "straight",
+                  "type": "new name"
+                },
+                "geometry": {
+                  "type": "LineString",
+                  "coordinates": [
+                    [
+                      -110.265019,
+                      31.965113
+                    ],
+                    [
+                      -110.082545,
+                      32.054375
+                    ],
+                    [
+                      -109.912082,
+                      32.198498
+                    ],
+                    [
+                      -109.83067,
+                      32.280153
+                    ],
+                    [
+                      -109.61975,
+                      32.361837
+                    ],
+                    [
+                      -109.449282,
+                      32.317225
+                    ],
+                    [
+                      -109.340576,
+                      32.294088
+                    ],
+                    [
+                      -109.235778,
+                      32.265331
+                    ],
+                    [
+                      -109.050563,
+                      32.227886
+                    ],
+                    [
+                      -109.048393,
+                      32.227259
+                    ]
+                  ]
+                },
+                "ref": "I 10",
+                "name": "Benson–Steins Pass Highway",
+                "duration": 5043.2,
+                "distance": 135237.4
+              },
+              {
+                "maneuver": {
+                  "bearing_after": 108,
+                  "bearing_before": 109,
+                  "location": [
+                    -109.048393,
+                    32.227259
+                  ],
+                  "modifier": "straight",
+                  "type": "new name"
+                },
+                "geometry": {
+                  "type": "LineString",
+                  "coordinates": [
+                    [
+                      -109.048393,
+                      32.227259
+                    ],
+                    [
+                      -108.839877,
+                      32.303284
+                    ],
+                    [
+                      -108.591963,
+                      32.303422
+                    ],
+                    [
+                      -108.319008,
+                      32.18994
+                    ],
+                    [
+                      -107.876225,
+                      32.256017
+                    ],
+                    [
+                      -107.688517,
+                      32.281541
+                    ],
+                    [
+                      -107.370961,
+                      32.242586
+                    ],
+                    [
+                      -107.121873,
+                      32.249365
+                    ],
+                    [
+                      -106.901209,
+                      32.275882
+                    ],
+                    [
+                      -106.890232,
+                      32.279786
+                    ]
+                  ]
+                },
+                "ref": "I 10",
+                "name": "Pearl Harbor Memorial Highway",
+                "duration": 8167.3,
+                "distance": 216042.7
+              },
+              {
+                "maneuver": {
+                  "bearing_after": 70,
+                  "bearing_before": 66,
+                  "location": [
+                    -106.890232,
+                    32.279786
+                  ],
+                  "modifier": "slight right",
+                  "type": "off ramp"
+                },
+                "geometry": {
+                  "type": "LineString",
+                  "coordinates": [
+                    [
+                      -106.890232,
+                      32.279786
+                    ],
+                    [
+                      -106.881795,
+                      32.282911
+                    ],
+                    [
+                      -106.8669,
+                      32.291937
+                    ],
+                    [
+                      -106.851218,
+                      32.301701
+                    ],
+                    [
+                      -106.830131,
+                      32.309809
+                    ],
+                    [
+                      -106.814431,
+                      32.310571
+                    ],
+                    [
+                      -106.803506,
+                      32.31156
+                    ],
+                    [
+                      -106.786363,
+                      32.315564
+                    ],
+                    [
+                      -106.777705,
+                      32.316747
+                    ],
+                    [
+                      -106.77739,
+                      32.317011
+                    ]
+                  ]
+                },
+                "ref": "US 70",
+                "name": "",
+                "duration": 697.2,
+                "distance": 11881
+              },
+              {
+                "geometry": {
+                  "type": "LineString",
+                  "coordinates": [
+                    [
+                      -106.77739,
+                      32.317011
+                    ],
+                    [
+                      -106.776264,
+                      32.317962
+                    ],
+                    [
+                      -106.775796,
+                      32.318261
+                    ],
+                    [
+                      -106.775265,
+                      32.318612
+                    ],
+                    [
+                      -106.774892,
+                      32.318934
+                    ],
+                    [
+                      -106.774478,
+                      32.319463
+                    ],
+                    [
+                      -106.774141,
+                      32.319675
+                    ],
+                    [
+                      -106.773531,
+                      32.319941
+                    ],
+                    [
+                      -106.773028,
+                      32.320161
+                    ],
+                    [
+                      -106.772134,
+                      32.32058
+                    ],
+                    [
+                      -106.771937,
+                      32.320707
+                    ]
+                  ]
+                },
+                "maneuver": {
+                  "bearing_after": 42,
+                  "bearing_before": 45,
+                  "location": [
+                    -106.77739,
+                    32.317011
+                  ],
+                  "modifier": "straight",
+                  "type": "new name"
+                },
+                "name": "Spruce Avenue",
+                "duration": 49.4,
+                "distance": 666.6
+              },
+              {
+                "geometry": {
+                  "type": "LineString",
+                  "coordinates": [
+                    [
+                      -106.771937,
+                      32.320707
+                    ],
+                    [
+                      -106.771571,
+                      32.320344
+                    ],
+                    [
+                      -106.771453,
+                      32.320228
+                    ],
+                    [
+                      -106.771345,
+                      32.320122
+                    ],
+                    [
+                      -106.771104,
+                      32.319884
+                    ],
+                    [
+                      -106.770914,
+                      32.319696
+                    ],
+                    [
+                      -106.770513,
+                      32.3193
+                    ],
+                    [
+                      -106.770198,
+                      32.319008
+                    ]
+                  ]
+                },
+                "maneuver": {
+                  "bearing_after": 139,
+                  "bearing_before": 52,
+                  "location": [
+                    -106.771937,
+                    32.320707
+                  ],
+                  "modifier": "right",
+                  "type": "turn"
+                },
+                "name": "North Solano Drive",
+                "duration": 19.7,
+                "distance": 249.6
+              },
+              {
+                "geometry": {
+                  "type": "LineString",
+                  "coordinates": [
+                    [
+                      -106.770198,
+                      32.319008
+                    ],
+                    [
+                      -106.768876,
+                      32.319592
+                    ],
+                    [
+                      -106.768589,
+                      32.319717
+                    ]
+                  ]
+                },
+                "maneuver": {
+                  "bearing_after": 61,
+                  "bearing_before": 136,
+                  "location": [
+                    -106.770198,
+                    32.319008
+                  ],
+                  "modifier": "left",
+                  "type": "turn"
+                },
+                "name": "Avenida Encantada",
+                "duration": 24.5,
+                "distance": 170.7
+              },
+              {
+                "geometry": {
+                  "type": "LineString",
+                  "coordinates": [
+                    [
+                      -106.768589,
+                      32.319717
+                    ],
+                    [
+                      -106.768589,
+                      32.319717
+                    ]
+                  ]
+                },
+                "maneuver": {
+                  "bearing_after": 0,
+                  "bearing_before": 63,
+                  "location": [
+                    -106.768589,
+                    32.319717
+                  ],
+                  "modifier": "left",
+                  "type": "arrive"
+                },
+                "name": "Avenida Encantada",
+                "duration": 0,
+                "distance": 0
+              }
+            ],
+            "weight": 24330.9,
+            "summary": "Pearl Harbor Memorial Highway, Benson–Steins Pass Highway",
+            "duration": 24330.9,
+            "distance": 624927.6
+          }
+        ],
+        "weight_name": "routability",
+        "weight": 24330.9,
+        "duration": 24330.9,
+        "distance": 624927.6
+      }
+    ],
+    "waypoints": [
+      {
+        "hint": "O4pbg____38HAAAABwAAAIIAAABQAAAAUEu_QAAAAADOUedCqMXEQgcAAAAHAAAAggAAAFAAAAAvfwAAs-NR-eph_gHw4lH50GH-ARAALxUAAAAA",
+        "location": [
+          -112.073805,
+          33.448426
+        ],
+        "name": "North Central Avenue",
+        "distance": 18.36334379
+      },
+      {
+        "hint": "V-qWgeD1loErAAAAUQAAAAAAAAAAAAAAMfjyQeihXkIAAAAAAAAAACsAAABRAAAAAAAAAAAAAAAvfwAAM9ei-eUo7QHE1qL5nCntAQAA7wMAAAAA",
+        "location": [
+          -106.768589,
+          32.319717
+        ],
+        "name": "Avenida Encantada",
+        "distance": 22.82662049
+      }
+    ]
+  }
+}

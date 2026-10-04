@@ -968,6 +968,29 @@ class TestPhase3Prompts:
 # ---------------------------------------------------------------------------
 
 class TestRoadTripPlanner:
+    @pytest.fixture(autouse=True)
+    def _offline(self, monkeypatch):
+        """Force every routing/geocoding service in this class to fail.
+
+        The skill can now reach OSRM and Nominatim, so without this a test that
+        merely *constructs* it would quietly make a live network call.  Several
+        tests here do exactly that, and the results were invisible: they passed
+        or failed on whatever the live provider happened to return that day.
+
+        Failing the services outright is the honest default -- it exercises the
+        documented degradation path and keeps the suite deterministic.  Tests
+        that want real numbers inject a stub explicitly.
+        """
+        from src.plugins.skills import road_trip_planner as rtp
+
+        def _no_routing(*_args, **_kwargs):
+            raise RuntimeError("network disabled in tests")
+
+        monkeypatch.setattr(rtp, "_routing", lambda self: _no_routing, raising=False)
+        monkeypatch.setattr(
+            rtp, "_geocoding", lambda self: _no_routing, raising=False
+        )
+
     def test_plan_trip_basic(self):
         from src.plugins.skills.road_trip_planner import RoadTripPlannerSkill
         skill = RoadTripPlannerSkill()
@@ -990,7 +1013,18 @@ class TestRoadTripPlanner:
         assert "required" in result["output"].lower() or "origin" in result["output"].lower()
 
     def test_plan_trip_with_llm(self):
+        """The LLM's *judgement* is kept; its *arithmetic* is discarded.
+
+        The mock below confidently reports 1,200 miles and 18 hours.  The
+        skill now measures the route instead, so those numbers must lose --
+        which is the entire point of the wiring.  The assertion is therefore
+        that the computed figures won, not that they match the mock.
+
+        Services are injected so this test cannot reach the network.
+        """
         from src.plugins.skills.road_trip_planner import RoadTripPlannerSkill
+        from tests.test_planner_config import _StubGeo, _StubRouting
+
         def mock_llm(prompt, system=""):
             return json.dumps({
                 "total_distance_miles": 1200,
@@ -1020,7 +1054,11 @@ class TestRoadTripPlanner:
                 ],
             })
 
-        skill = RoadTripPlannerSkill(llm_call=mock_llm)
+        skill = RoadTripPlannerSkill(
+            llm_call=mock_llm,
+            routing_service=_StubRouting(),
+            geocoding_service=_StubGeo(),
+        )
         result = skill.execute(
             action="plan",
             origin="New York",
@@ -1028,8 +1066,18 @@ class TestRoadTripPlanner:
             travel_date="2027-01-10",
         )
         assert result["success"] is True
-        assert result["data"]["total_distance_miles"] == 1200
-        assert len(result["data"]["days"]) == 2
+        data = result["data"]
+
+        # Measured, not invented: the mock's 1200/18 must NOT survive.
+        assert data["source"] == "routing_service"
+        assert data["total_distance_miles"] != 1200
+        assert data["total_driving_hours"] != 18
+        assert data["total_distance_miles"] > 0
+        assert data["total_driving_hours"] > 0
+
+        # The LLM's contribution — its stop narrative — is still merged in.
+        stop_names = [s.get("name") for s in data["days"][0]["stops"]]
+        assert any("Lunch" in (n or "") for n in stop_names), stop_names
 
     def test_add_stop(self):
         from src.plugins.skills.road_trip_planner import RoadTripPlannerSkill
@@ -1088,6 +1136,371 @@ class TestRoadTripPlanner:
         assert schema.name == "road_trip_planner"
         assert "plan" in str(schema.parameters)
         assert "add_stop" in str(schema.parameters)
+        assert "get_table" in str(schema.parameters)
+
+
+class TestRoadTripPlannerPlanWiring:
+    """The planner is wired to :mod:`src.llm.plan_render` and :mod:`src.llm.trip_plan`.
+
+    The point of these is *agreement*: the dict summary, the rendered table and
+    the persisted plan must all describe the same trip. Before the wiring each
+    computed its own day boundaries and its own mileage, and the ``distance_at``
+    off-by-one meant the summary was quietly an hour short of the table.
+
+    ⚠️ No network: routing and geocoding are injected stubs.
+    """
+
+    @staticmethod
+    def _long_route():
+        """A ten-hour, 600-mile route so day splitting actually happens."""
+        from src.llm.routing import Route, RoutePoint, RouteStep
+        points = tuple(
+            RoutePoint(lat=39.0 + i * 0.4, lon=-76.0 + i * 0.6) for i in range(41)
+        )
+        steps = tuple(
+            RouteStep(
+                distance_m=24140.0, duration_s=900.0, ref="I 95", name=f"seg{i}",
+                lat=39.0 + i * 0.1, lon=-76.0 + i * 0.15,
+            )
+            for i in range(40)
+        )
+        return Route(
+            points=points, steps=steps,
+            total_distance_m=24140.0 * 40, total_duration_s=900.0 * 40,
+            fetched_at="x", provider="osrm",
+        ).with_offsets(points, steps)
+
+    def _skill(self, route=None):
+        from src.plugins.skills.road_trip_planner import RoadTripPlannerSkill
+        from tests.test_planner_config import _StubGeo
+
+        the_route = route if route is not None else self._long_route()
+
+        class _Routing:
+            def route(self, *args, **kwargs):
+                return the_route
+
+            def suggest_breaks(self, rt, *, start_s=0.0, end_s=None):
+                finish = rt.total_duration_s if end_s is None else end_s
+                midpoint = (start_s + finish) / 2.0
+                if midpoint >= finish or midpoint <= start_s:
+                    return []
+                point = rt.point_at(midpoint - start_s, from_s=start_s)
+                # ⚠️ These keys must match ``RouteService.suggest_breaks``
+                # (``at_s`` / ``where`` / ``nearby_exits`` / ``point``).  An
+                # earlier version of this stub published ``offset_s``/``lat``/
+                # ``lon``/``exits`` — a shape that exists nowhere but in a test
+                # — so the planner read 0.0 for every break offset and this
+                # stub agreed with the bug instead of catching it.
+                return [{"at_s": midpoint,
+                         "after_driving_s": midpoint - start_s,
+                         "point": point.to_dict(),
+                         "where": point.snapped_name or point.name,
+                         "nearby_exits": []}]
+
+        return RoadTripPlannerSkill(
+            routing_service=_Routing(), geocoding_service=_StubGeo(),
+        )
+
+    def _plan(self, **kwargs):
+        params = dict(
+            origin="Baltimore", destination="Savannah",
+            travel_date="2027-01-10", max_drive_hours_per_day=6.0,
+        )
+        params.update(kwargs)
+        return self._skill().execute(action="plan", **params)
+
+    # -- conservation ----------------------------------------------------
+
+    def test_per_day_hours_sum_to_the_total(self):
+        data = self._plan()["data"]
+        total = sum(d["driving_hours"] for d in data["days"])
+        assert total == pytest.approx(data["total_driving_hours"], abs=0.06)
+
+    def test_per_day_miles_sum_to_the_total(self):
+        # The regression this wiring exists to prevent: a summary that reads
+        # plausibly while being an hour short of the table beside it.
+        data = self._plan()["data"]
+        total = sum(d["distance_miles"] for d in data["days"])
+        assert total == pytest.approx(data["total_distance_miles"], abs=0.5)
+
+    def test_days_are_split_at_the_configured_cap(self):
+        data = self._plan(max_drive_hours_per_day=6.0)["data"]
+        assert len(data["days"]) == 2
+        assert data["days"][0]["driving_hours"] == pytest.approx(6.0)
+
+    def test_the_last_day_takes_the_remainder(self):
+        data = self._plan(max_drive_hours_per_day=6.0)["data"]
+        assert data["days"][-1]["driving_hours"] == pytest.approx(4.0)
+
+    def test_dates_are_consecutive(self):
+        data = self._plan()["data"]
+        assert [d["date"] for d in data["days"]] == ["2027-01-10", "2027-01-11"]
+
+    def test_the_last_day_names_the_destination(self):
+        data = self._plan()["data"]
+        assert "Savannah" in data["days"][-1]["end"]
+
+    def test_only_the_first_day_names_the_origin(self):
+        data = self._plan()["data"]
+        assert "Baltimore" in data["days"][0]["start"]
+        assert data["days"][-1]["start"] == "(onward)"
+
+    # -- the table agrees with the summary -------------------------------
+
+    def test_get_table_renders_a_markdown_table(self):
+        skill = self._skill()
+        skill.execute(action="plan", origin="Baltimore", destination="Savannah",
+                      travel_date="2027-01-10", max_drive_hours_per_day=6.0)
+        table = skill.execute(action="get_table")
+        assert table["success"] is True
+        assert table["output"].startswith("| Date")
+        assert "2027-01-10" in table["output"]
+
+    def test_get_table_agrees_with_the_summary_mileage(self):
+        skill = self._skill()
+        result = skill.execute(
+            action="plan", origin="Baltimore", destination="Savannah",
+            travel_date="2027-01-10", max_drive_hours_per_day=6.0,
+        )
+        table = skill.execute(action="get_table")["output"]
+        # The table's own per-day miles must add to the summary's total.
+        cells = [
+            cell.strip() for line in table.splitlines()[2:]
+            for cell in line.split("|")[1:-1]
+        ]
+        miles = []
+        for cell in cells:
+            if "mi)" in cell:
+                miles.append(float(cell.split("(")[1].split("mi")[0]))
+        assert sum(miles) == pytest.approx(
+            result["data"]["total_distance_miles"], abs=1.0
+        )
+
+    def test_get_table_without_a_plan_fails_cleanly(self):
+        result = self._skill().execute(action="get_table")
+        assert result["success"] is False
+        assert "plan" in result["output"].lower()
+
+    def test_get_table_carries_a_summary(self):
+        skill = self._skill()
+        skill.execute(action="plan", origin="Baltimore", destination="Savannah",
+                      travel_date="2027-01-10")
+        assert skill.execute(action="get_table")["data"]["summary"]
+
+    # -- the plan document ------------------------------------------------
+
+    def test_a_trip_plan_is_built_alongside_the_summary(self):
+        skill = self._skill()
+        skill.execute(action="plan", origin="Baltimore", destination="Savannah",
+                      travel_date="2027-01-10", max_drive_hours_per_day=6.0)
+        plan = skill._current_trip_plan
+        assert plan is not None
+        assert plan.route is not None
+        assert len(plan.days) == 2
+
+    def test_the_trip_plan_carries_the_named_endpoints(self):
+        skill = self._skill()
+        skill.execute(action="plan", origin="Baltimore", destination="Savannah",
+                      travel_date="2027-01-10")
+        plan = skill._current_trip_plan
+        assert plan.route_origin
+        assert plan.route_destination
+        assert plan.name
+
+    def test_the_trip_plan_has_a_clock(self):
+        skill = self._skill()
+        skill.execute(action="plan", origin="Baltimore", destination="Savannah",
+                      travel_date="2027-01-10", max_drive_hours_per_day=6.0)
+        plan = skill._current_trip_plan
+        assert all(d.depart_at for d in plan.days)
+        assert all(d.arrive_at for d in plan.days)
+
+    def test_the_trip_plan_starts_with_the_whole_route_ahead(self):
+        # The 585-of-600 bug: at offset 0 the plan claimed 585 miles remained.
+        skill = self._skill()
+        result = skill.execute(
+            action="plan", origin="Baltimore", destination="Savannah",
+            travel_date="2027-01-10",
+        )
+        plan = skill._current_trip_plan
+        assert plan.remaining_miles() == pytest.approx(
+            result["data"]["total_distance_miles"] * 1609.344, abs=200.0,
+        )
+
+    # -- degradation -----------------------------------------------------
+
+    def test_an_llm_only_plan_still_renders_a_table(self):
+        """No routing service: the table degrades to lines, not an error."""
+        from src.plugins.skills.road_trip_planner import RoadTripPlannerSkill
+
+        class _NoRouting:
+            def route(self, *a, **k):
+                raise RuntimeError("routing unavailable")
+
+        skill = RoadTripPlannerSkill(routing_service=_NoRouting())
+        skill.execute(action="plan", origin="A", destination="B")
+        table = skill.execute(action="get_table")
+        assert table["success"] is True
+        assert table["output"]
+
+    def test_an_llm_plan_builds_no_trip_plan(self):
+        # Only a measured route has offsets worth persisting; an invented one
+        # must not become a plan document that looks measured.
+        from src.plugins.skills.road_trip_planner import RoadTripPlannerSkill
+
+        class _NoRouting:
+            def route(self, *a, **k):
+                raise RuntimeError("routing unavailable")
+
+        skill = RoadTripPlannerSkill(routing_service=_NoRouting())
+        skill.execute(action="plan", origin="A", destination="B")
+        assert skill._current_trip_plan is None
+
+    def test_a_routing_outage_still_plans(self):
+        from src.plugins.skills.road_trip_planner import RoadTripPlannerSkill
+
+        class _Broken:
+            def route(self, *a, **k):
+                raise RuntimeError("outage")
+
+        skill = RoadTripPlannerSkill(routing_service=_Broken())
+        result = skill.execute(action="plan", origin="A", destination="B")
+        assert result["success"] is True
+
+
+class TestEndpointResolution:
+    """The retry ladder around Nominatim's wrong rank-1 answers.
+
+    ⚠️ No network: the geocoder is a stub replaying **measured** Nominatim
+    responses. The real ones are in the docstrings below; a stub is used so the
+    behaviour is pinned without asking anyone's server for anything on every
+    test run.
+    """
+
+    # Measured from Nominatim 2026-10-03. "Richmond VA" ranks an Australian
+    # suburb first and returns only TWO candidates, neither in Virginia --
+    # so scanning more candidates cannot fix it, only retrying without the
+    # region token can.
+    RICHMOND_VA_BAD = [
+        ("Richmond Vale, Cessnock, New South Wales, Australia", "New South Wales", 0.16),
+        ("Richmond Vale, Saint Thomas, Surrey County, Jamaica", None, 0.13),
+    ]
+    RICHMOND_BARE = [
+        ("Richmond, Virginia, United States", "Virginia", 0.675),
+        ("Richmond, Metro Vancouver, British Columbia, Canada", "British Columbia", 0.549),
+    ]
+    SAVANNAH_GA_BAD = [
+        ("Savannah Gate, Oakville, Ontario, Canada", "Ontario", 0.053),
+    ]
+    SAVANNAH_BARE = [
+        ("Savannah, Chatham County, Georgia, United States", "Georgia", 0.63),
+    ]
+
+    @staticmethod
+    def _geo(table):
+        """A geocoding stub serving *table*: {query: [(name, state, imp)]}."""
+        from src.llm.geocoding import GeoError, Place
+
+        def make(name, state, imp):
+            address = {"state": state} if state else {}
+            return Place(display_name=name, lat=37.5, lon=-77.4,
+                         kind="city", importance=imp, address=address)
+
+        class _Geo:
+            def search(self, query, limit=1, **kw):
+                return [make(*row) for row in table.get(query, [])][:limit]
+
+            def resolve(self, query, **kw):
+                found = self.search(query, limit=1)
+                if not found:
+                    raise GeoError(f"no match for {query!r}")
+                return found[0]
+
+        return _Geo()
+
+    @staticmethod
+    def _skill(geo):
+        from src.plugins.skills.road_trip_planner import RoadTripPlannerSkill
+        from tests.test_planner_config import _StubRouting
+        return RoadTripPlannerSkill(
+            routing_service=_StubRouting(), geocoding_service=geo,
+        )
+
+    def test_a_wrong_rank_one_is_retried_without_the_region(self):
+        # The bug: "Richmond VA" planned 0 miles because rank 1 was Australia.
+        geo = self._geo({
+            "Richmond VA": self.RICHMOND_VA_BAD,
+            "Richmond": self.RICHMOND_BARE,
+            "Baltimore MD": [("Baltimore, Maryland, United States", "Maryland", 0.71)],
+        })
+        skill = self._skill(geo)
+        place = skill._resolve_endpoint("Richmond VA")
+        assert "Virginia" in place.display_name
+
+    def test_the_retry_still_refuses_the_wrong_state(self):
+        # Widening must not reintroduce the Savannah bug: if the ONLY
+        # candidate for the stripped query is in the wrong region, refuse.
+        geo = self._geo({
+            "Savannah GA": self.SAVANNAH_GA_BAD,
+            "Savannah": [("Savannah, Ontario, Canada", "Ontario", 0.4)],
+        })
+        from src.llm.geocoding import GeoError
+        with pytest.raises(GeoError):
+            self._skill(geo)._resolve_endpoint("Savannah GA")
+
+    def test_the_original_savannah_case_still_resolves_correctly(self):
+        geo = self._geo({
+            "Savannah GA": self.SAVANNAH_GA_BAD,
+            "Savannah": self.SAVANNAH_BARE,
+        })
+        place = self._skill(geo)._resolve_endpoint("Savannah GA")
+        assert "Georgia" in place.display_name
+
+    def test_the_error_names_what_was_rejected(self):
+        # A silent failure here is what produced the "0 miles" report: the user
+        # could not tell a bad city from an unreachable service.
+        geo = self._geo({"Richmond VA": self.RICHMOND_VA_BAD, "Richmond": []})
+        from src.llm.geocoding import GeoError
+        with pytest.raises(GeoError) as exc:
+            self._skill(geo)._resolve_endpoint("Richmond VA")
+        assert "Richmond Vale" in str(exc.value)
+
+    def test_a_correct_rank_one_needs_no_retry(self):
+        from src.llm.geocoding import Place
+
+        calls = []
+
+        class _Geo:
+            def search(self, query, limit=1, **kw):
+                calls.append(query)
+                if query == "Raleigh NC":
+                    return [Place(display_name="Raleigh, Wake County, North "
+                                              "Carolina, United States",
+                                  lat=35.7, lon=-78.6, kind="city",
+                                  importance=0.647,
+                                  address={"state": "North Carolina"})]
+                return []
+
+            def resolve(self, query, **kw):
+                found = self.search(query, limit=1)
+                if not found:
+                    from src.llm.geocoding import GeoError
+                    raise GeoError(query)
+                return found[0]
+
+        place = self._skill(_Geo())._resolve_endpoint("Raleigh NC")
+        assert "North Carolina" in place.display_name
+        assert calls == ["Raleigh NC"], "should not have retried"
+
+    def test_the_query_is_never_mangled_for_a_street_address(self):
+        from src.plugins.skills.road_trip_planner import _strip_region
+        # A house number is not a region and must survive intact.
+        assert _strip_region("123 Main St") == "123 Main St"
+        assert _strip_region("Savannah GA") == "Savannah"
+        assert _strip_region("Richmond Virginia") == "Richmond"
+        # A bare place name is untouched.
+        assert _strip_region("Washington") == "Washington"
 
 
 # ---------------------------------------------------------------------------

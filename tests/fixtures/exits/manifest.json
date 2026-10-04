@@ -1,0 +1,58 @@
+[
+  {
+    "tag": "i-75",
+    "slug": "i-75-florida-exit-101",
+    "url": "https://www.pit-stop-app.com/guide/i-75-florida-exit-101",
+    "status": 200,
+    "bytes": 22192,
+    "tables": 4
+  },
+  {
+    "tag": "i-90",
+    "slug": "i-90-idaho-exit-0",
+    "url": "https://www.pit-stop-app.com/guide/i-90-idaho-exit-0",
+    "status": 200,
+    "bytes": 10508,
+    "tables": 0
+  },
+  {
+    "tag": "i-81",
+    "slug": "i-81-maryland-exit-1",
+    "url": "https://www.pit-stop-app.com/guide/i-81-maryland-exit-1",
+    "status": 200,
+    "bytes": 22600,
+    "tables": 4
+  },
+  {
+    "tag": "ca-1",
+    "slug": "ca-1-california-exit-1",
+    "url": "https://www.pit-stop-app.com/guide/ca-1-california-exit-1",
+    "status": 200,
+    "bytes": 19579,
+    "tables": 4
+  },
+  {
+    "tag": "us-1",
+    "slug": "us-1-connecticut-exit-10",
+    "url": "https://www.pit-stop-app.com/guide/us-1-connecticut-exit-10",
+    "status": 200,
+    "bytes": 17088,
+    "tables": 4
+  },
+  {
+    "tag": "letter-suffix",
+    "slug": "i-10-alabama-exit-15a",
+    "url": "https://www.pit-stop-app.com/guide/i-10-alabama-exit-15a",
+    "status": 200,
+    "bytes": 20842,
+    "tables": 4
+  },
+  {
+    "tag": "i-95",
+    "slug": "i-95-new-york-exit-2",
+    "url": "https://www.pit-stop-app.com/guide/i-95-new-york-exit-2",
+    "status": 200,
+    "bytes": 24922,
+    "tables": 4
+  }
+]

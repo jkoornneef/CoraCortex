@@ -1,0 +1,46 @@
+{
+  "_request": {
+    "url": "https://nominatim.openstreetmap.org/search",
+    "params": {
+      "q": "Savannah GA",
+      "format": "jsonv2",
+      "limit": 5,
+      "addressdetails": 1
+    },
+    "query": "Savannah GA"
+  },
+  "_captured_at": "2026-10-03T17:49:16.049391+00:00",
+  "_payload": [
+    {
+      "place_id": 351560385,
+      "licence": "Data © OpenStreetMap contributors, ODbL 1.0. http://osm.org/copyright",
+      "osm_type": "way",
+      "osm_id": 96318366,
+      "lat": "43.4129063",
+      "lon": "-79.7028082",
+      "category": "highway",
+      "type": "residential",
+      "place_rank": 26,
+      "importance": 0.05339222781719688,
+      "addresstype": "road",
+      "name": "Savannah Gate",
+      "display_name": "Savannah Gate, Oakville, Halton Region, Ontario, L6L 1Z6, Canada",
+      "address": {
+        "road": "Savannah Gate",
+        "city": "Oakville",
+        "county": "Halton Region",
+        "state": "Ontario",
+        "ISO3166-2-lvl4": "CA-ON",
+        "postcode": "L6L 1Z6",
+        "country": "Canada",
+        "country_code": "ca"
+      },
+      "boundingbox": [
+        "43.4124423",
+        "43.4132642",
+        "-79.7033121",
+        "-79.7024164"
+      ]
+    }
+  ]
+}

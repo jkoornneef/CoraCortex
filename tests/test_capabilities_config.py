@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from src.config import CAPABILITIES_FILENAME, AppConfig
+from src.config import CAPABILITIES_FILENAME, AppConfig, RoadTripPlannerConfig
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CAPS = REPO_ROOT / "config" / "capabilities_plugins.yaml"
@@ -254,3 +254,185 @@ class TestShippedFiles:
         for path in (APP_YAML, APP_YAML_SAMPLE):
             data = yaml.safe_load(path.read_text(encoding="utf-8"))
             assert "skill_docs" in data, f"{path.name} lost its skill_docs block"
+
+
+class TestDailyTimingDefaults:
+    """The daily driving window, inflation, and dwell figures.
+
+    These exist so a day can be *derived* rather than interrogated: given the
+    window, the cap, and how long stops take, the split between driving and
+    stopped is arithmetic.  A regression here means the planner silently goes
+    back to asking three questions, or worse, quietly invents a schedule.
+    """
+
+    def _load(self, root: Path, body: str) -> AppConfig:
+        return AppConfig.from_file(
+            _write(
+                root,
+                "app:\n  logging_level: INFO\n",
+                "capabilities_plugins:\n  road_trip_planner:\n" + body,
+            )
+        )
+
+    def test_window_defaults_when_absent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._load(Path(tmp), "    enabled: true\n")
+            rt = cfg.road_trip_planner
+            assert rt.earliest_on_road == "08:00"
+            assert rt.latest_end_drive == "21:00"
+            # 08:00 -> 21:00 is the 13h window the day arithmetic relies on.
+            assert rt.max_drive_hours_per_day == 8.0
+
+    def test_window_and_cap_are_overridable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._load(
+                Path(tmp),
+                "    earliest_on_road: \"06:30\"\n"
+                "    latest_end_drive: \"20:00\"\n"
+                "    max_drive_hours_per_day: 9\n",
+            )
+            rt = cfg.road_trip_planner
+            assert rt.earliest_on_road == "06:30"
+            assert rt.latest_end_drive == "20:00"
+            assert rt.max_drive_hours_per_day == 9.0
+
+    def test_inflation_and_break_load(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._load(
+                Path(tmp),
+                "    drive_time_inflation_pct: 150\n"
+                "    break_duration_min: 5\n",
+            )
+            rt = cfg.road_trip_planner
+            assert rt.drive_time_inflation_pct == 150.0
+            assert rt.break_duration_min == 5.0
+
+    def test_inflation_defaults_to_no_correction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._load(Path(tmp), "    enabled: true\n")
+            assert cfg.road_trip_planner.drive_time_inflation_pct == 100.0
+
+    def test_meals_block_is_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._load(
+                Path(tmp),
+                "    meals:\n"
+                "      lunch_sitdown_min: 40\n"
+                "      dinner_fast_min: 15\n",
+            )
+            meals = cfg.road_trip_planner.meals
+            assert meals.lunch_sitdown_min == 40.0
+            assert meals.dinner_fast_min == 15.0
+            # Unmentioned slots keep their defaults rather than going to 0.
+            assert meals.breakfast_sitdown_min == 30.0
+            assert meals.dinner_sitdown_min == 60.0
+
+    def test_effort_fields_load(self):
+        """The guidance / hard-max / driver ladder.
+
+        These are three separate numbers on purpose: conflating "I would
+        rather not" with "impossible" is how a planner talks someone into a
+        drive they cannot safely make.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._load(
+                Path(tmp),
+                "    max_drive_hours_per_day: 9\n"
+                "    drive_hours_hard_max: 12\n"
+                "    extra_driver_hours: 1.5\n"
+                "    min_slack_hours: 2\n",
+            )
+            rt = cfg.road_trip_planner
+            assert rt.max_drive_hours_per_day == 9.0
+            assert rt.drive_hours_hard_max == 12.0
+            assert rt.extra_driver_hours == 1.5
+            assert rt.min_slack_hours == 2.0
+
+    def test_hard_max_exceeds_guidance_by_default(self):
+        """A sane ladder always has the limit above the comfortable figure."""
+        rt = RoadTripPlannerConfig()
+        assert rt.drive_hours_hard_max > rt.max_drive_hours_per_day
+
+    def test_shipped_yaml_declares_the_whole_ladder(self):
+        """Live and sample must agree on every effort key.
+
+        A missing key means a new install silently plans to a different day
+        length than the one being developed against.
+        """
+        live = yaml.safe_load(CAPS.read_text(encoding="utf-8"))
+        sample = yaml.safe_load(CAPS_SAMPLE.read_text(encoding="utf-8"))
+        live_rt = live["capabilities_plugins"]["road_trip_planner"]
+        sample_rt = sample["capabilities_plugins"]["road_trip_planner"]
+        for key in (
+            "max_drive_hours_per_day",
+            "drive_hours_hard_max",
+            "extra_driver_hours",
+            "min_slack_hours",
+        ):
+            assert key in live_rt, f"live capabilities_plugins.yaml lost {key}"
+            assert key in sample_rt, f"sample lost {key}"
+            assert live_rt[key] == sample_rt[key], f"{key} differs between files"
+
+    def test_min_slack_defaults_are_sane(self):
+        """Too little slack tires; the floor must be a real floor."""
+        rt = RoadTripPlannerConfig()
+        assert rt.min_slack_hours > 0
+        assert rt.min_slack_hours < rt.drive_hours_hard_max
+
+    def test_meals_never_none_even_without_a_block(self):
+        """`meals` is the one collection field, so it needs a real default.
+
+        A `None` here would push a `None` check into every reader, and the
+        most likely failure is an AttributeError deep inside day building
+        rather than at config load.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._load(Path(tmp), "    enabled: true\n")
+            assert cfg.road_trip_planner.meals is not None
+            assert cfg.road_trip_planner.meals.lunch_sitdown_min == 45.0
+
+    def test_bare_dataclass_also_defaults_meals(self):
+        """Constructing the dataclass with no YAML must behave the same."""
+        rt = RoadTripPlannerConfig()
+        assert rt.meals is not None
+        assert rt.earliest_on_road == "08:00"
+        assert rt.drive_time_inflation_pct == 100.0
+        assert rt.drive_hours_hard_max == 11.0
+        assert rt.extra_driver_hours == 1.0
+        assert rt.min_slack_hours == 1.5
+
+    def test_partial_meals_block_never_yields_none(self):
+        """A `meals:` key with nothing under it must not break loading."""
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._load(Path(tmp), "    meals:\n")
+            assert cfg.road_trip_planner.meals.lunch_sitdown_min == 45.0
+
+    def test_shipped_yaml_files_agree_on_timing_keys(self):
+        """Live and sample must not drift on the daily-driving block.
+
+        The sample is what a new install copies, so a key present in one and
+        not the other is a silent behavioural difference between installs.
+        """
+        live = yaml.safe_load(CAPS.read_text(encoding="utf-8"))
+        sample = yaml.safe_load(CAPS_SAMPLE.read_text(encoding="utf-8"))
+        live_rt = live["capabilities_plugins"]["road_trip_planner"]
+        sample_rt = sample["capabilities_plugins"]["road_trip_planner"]
+        for key in (
+            "earliest_on_road",
+            "latest_end_drive",
+            "max_drive_hours_per_day",
+            "drive_time_inflation_pct",
+            "break_duration_min",
+            "meals",
+        ):
+            assert key in live_rt, f"live capabilities_plugins.yaml lost {key}"
+            assert key in sample_rt, f"sample lost {key}"
+        assert set(live_rt["meals"]) == set(sample_rt["meals"])
+
+    def test_shipped_files_load_with_the_new_fields(self):
+        """The real config files must parse and populate, not just parse."""
+        cfg = AppConfig.from_file(APP_YAML)
+        rt = cfg.road_trip_planner
+        assert rt.earliest_on_road and rt.latest_end_drive
+        assert rt.meals is not None
+        assert rt.drive_time_inflation_pct > 0

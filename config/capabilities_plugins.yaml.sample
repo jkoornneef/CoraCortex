@@ -106,13 +106,111 @@ capabilities_plugins:
     fallback_country: ""            # last resort, e.g. "CA"
     data_file: "./data/weather_cache.json"
 
+  # ── Routing (road-trip ground truth) ──────────────────────────────
+  # Real distances/driving times so the planner stops asking an LLM to invent
+  # them.  A service consumed by road_trip_planner — not an agent tool.
+  # ⚠️ Static road graph: NO live traffic, construction, or border waits.
+  routing:
+    enabled: true
+    failover_order: ["osrm", "ors"]
+    # A route is fetched ONCE per trip; everything after is arithmetic on it.
+    cache_ttl_hours: 168           # a week; 0 forces a refetch every call
+    timeout: 15
+    # Break suggestions every N driving hours: safety + a natural refuelling
+    # point, in one mechanism.  0 disables.
+    break_every_hours: 2.5
+    data_file: "./data/route_cache.json"
+    providers:
+      osrm:
+        enabled: true
+        # Public demo server: no stated rate limit, no SLA — dev only.
+        # Self-host osrm/osrm-backend and repoint base_url for real use.
+        base_url: "https://router.project-osrm.org"
+        profile: "driving"
+      ors:
+        enabled: false             # needs a free key: openrouteservice.org/dev
+        base_url: "https://api.openrouteservice.org"
+        api_key: ""
+
+  # ── Highway exits (what's at each exit) ───────────────────────────
+  # The routing service above knows WHICH exits a route passes.  This knows
+  # WHAT IS AT THEM -- gas, food, hotels, things to see -- which is the half
+  # that turns "there's an exit 27" into somewhere to actually stop.
+  #
+  # Not a service with a fallback chain: it is a LOCAL DATABASE, imported once
+  # from a static dataset and then read offline.  No trip-time network calls,
+  # and nothing to be rate-limited by while you are driving.
+  #
+  # ⚠️ Source data is OpenStreetMap (ODbL): attribution required, and derived
+  # databases carry share-alike obligations.  Fine for personal use; a real
+  # consideration if this ever ships.  The "worth the stop" marker and phone
+  # numbers may carry rights beyond ODbL, so they are separate columns.
+  exits:
+    enabled: true
+    # ── Which highways to keep data for ────────────────────────────────
+    # A SEED LIST, not a filter.  The corridors a trip actually needs are
+    # inferred from the route's own road references, so this only decides
+    # what is ready before your first drive -- listing i-90 here does not
+    # stop i-80 being imported when you route down it.
+    #
+    # Spells however you like: i95 / I-95 / i 95 / interstate 95 all mean
+    # the same road and are normalised to "i-95" before use.  Anything
+    # unrecognised is logged and skipped rather than being an error.
+    corridors:
+      - i-75
+    data_file: "./data/exits.db"
+    # ⚠️ ONE REQUEST PER SECOND, and this is a FLOOR, not a default to tune.
+    # The source's robots.txt documents a crawler that walked 1,400 URLs
+    # overnight and cost the site a Google demotion.  We are deliberately a
+    # smaller, slower, resumable visitor than that.
+    min_interval_s: 1.0
+    timeout: 20
+    # A dense urban exit can list 70+ places.  Capping keeps a full import to a
+    # sensible database size; the near and editorially-recommended ones are
+    # what survive, which are the ones worth surfacing.
+    max_places_per_exit: 120
+    base_url: "https://www.pit-stop-app.com"
+    # Identifying User-Agent, as their usage expectations require.  This is
+    # also the only way an operator there can see who is calling.
+    user_agent: "CoraCortex/1.0 (road-trip planner; +https://github.com/coracortex)"
+
   # ── Road trip planner (composite skill) ───────────────────────────
   # Coordinates calendar_ops / todo_ops / web_search into a single plan.
   # A composite SkillPlugin, NOT an orchestrator — that family lives in
   # config/orchestrator_plugins.json.  The vacation orchestrator calls this.
   road_trip_planner:
     enabled: true
-    max_drive_hours_per_day: 8    # fatigue/safety cap per driving day
+    # Daily driving defaults.  earliest_on_road..latest_end_drive is the day's
+    # usable WINDOW, and window = wheel_s + stop_s.  One equation, two unknowns:
+    # giving either settles the day.  Blank = unconstrained.
+    earliest_on_road: "08:00"   # "HH:MM" local, before driving starts
+    latest_end_drive: "21:00"   # "HH:MM" local, when driving ends for the day
+    # Guidelines, NOT promises: durations come from a static road graph with
+    # no live traffic.  Finishing 17:15 against a 17:00 guideline is fine and
+    # is not reported as a problem.  Past this tolerance the day genuinely
+    # does not fit, and the user is told with options rather than refused.
+    end_time_tolerance_min: 30
+    # Wheel-time GUIDANCE, not a cap.  Typical solo ordering: 8h comfortable,
+    # 9h fine, 10h doable but not often, 11h the limit.  Push past the
+    # comfortable figure freely; only drive_hours_hard_max actually refuses.
+    max_drive_hours_per_day: 8
+    drive_hours_hard_max: 11    # absolute ceiling, scaled by driver count
+    extra_driver_hours: 1.0     # each additional driver adds this much
+    # Fatigue comes from skipping breaks, so this is a FLOOR on stop time.
+    # "Push it" may shorten stops but never below this.
+    min_slack_hours: 1.5
+    # Personal speed correction; 150 = map's 30 min is really 45.
+    # Applied at read time, never baked into the shared route cache.
+    drive_time_inflation_pct: 100
+    break_duration_min: 15      # 15 = comfort stop, 5 = fuel/coffee
+    # Meal dwell times, split by venue (a drive-through is not a sit-down).
+    meals:
+      breakfast_sitdown_min: 30
+      breakfast_fast_min: 15
+      lunch_sitdown_min: 45
+      lunch_fast_min: 20
+      dinner_sitdown_min: 60
+      dinner_fast_min: 25
     default_hotel_type: "mid-range"
     # true = fail rather than return a degenerate template plan (0 miles,
     # 0 hours, no hotels).  Recommended for real trip planning.

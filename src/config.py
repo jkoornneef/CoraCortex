@@ -350,6 +350,249 @@ class WeatherConfig:
 
 
 @dataclass
+class RouteConfig:
+    """Configuration for road routing (the road-trip planner's ground truth).
+
+    Lives in ``config/capabilities_plugins.yaml`` under
+    ``capabilities_plugins.routing``.
+
+    Durations come from a **static road graph with no live traffic**, so a
+    route duration is a "no traffic" figure.  That is the number every mapping
+    product shows as its baseline, but it must be labelled as such rather than
+    presented as a promise — the same honesty rule the LLM-generated estimates
+    this replaces failed to follow.
+
+    Parameters
+    ----------
+    enabled:
+        Master switch for routing.
+    failover_order:
+        Provider names, tried in order.  An empty list disables routing.
+    cache_ttl_hours:
+        Hours a cached route stays fresh.  The default is deliberately long
+        (**168**, one week) because road networks change rarely and a route is
+        the one expensive call the planner makes — re-fetching it per trip
+        would defeat the whole "fetch once, walk it" design.  ``0`` forces a
+        refetch every call.
+    timeout:
+        Per-request timeout in seconds.
+    data_file:
+        Where the route cache is written.
+    break_every_hours:
+        Suggested interval between breaks, in hours of driving.  ``0``
+        disables break suggestions entirely.
+
+        One periodic mechanism serving **two** purposes, which is why it is a
+        single knob rather than two: a break is a **safety** pause — long
+        stretches of driving without stopping are a real fatigue risk — and it
+        is also the natural **refuelling** cadence, so the driver can fuel up
+        during the break instead of needing a separate fuel reminder.  A
+        suggestion, never a constraint: a driver who wants to push through is
+        free to, and the day's total is simply reported higher.
+    providers:
+        Per-provider settings, keyed by name.  ``osrm`` takes ``base_url`` and
+        ``profile``; ``ors`` takes ``base_url`` and ``api_key``.
+    """
+
+    enabled: bool = True
+    failover_order: list = None
+    cache_ttl_hours: float = 168
+    timeout: int = 15
+    data_file: str = "./data/route_cache.json"
+    break_every_hours: float = 2.5
+    providers: dict = None
+
+    def __post_init__(self):
+        if self.failover_order is None:
+            # OSRM first: it needs no API key and has no quota, so it is the
+            # default that works with zero configuration.  ORS is the failover
+            # and the source of the services OSRM lacks (isochrones, POIs).
+            self.failover_order = ["osrm", "ors"]
+        if self.providers is None:
+            self.providers = {}
+
+
+@dataclass
+class GeoConfig:
+    """Configuration for place resolution (addresses, businesses, towns).
+
+    Lives in ``config/capabilities_plugins.yaml`` under
+    ``capabilities_plugins.geocoding``.
+
+    Distinct from :class:`WeatherConfig`'s ``geocode_url``: weather geocoding
+    resolves **city names** for a forecast, while this resolves the specific
+    places a road trip is anchored to — a Costco, a travel plaza, a hotel.
+    "Orlando" is far too coarse to verify a stop against.
+
+    Parameters
+    ----------
+    enabled:
+        Master switch for place resolution.
+    failover_order:
+        Provider names, tried in order.  An empty list disables lookups.
+    cache_ttl_hours:
+        Hours a resolved place stays fresh.  Long by default: a road trip
+        re-resolves the same names repeatedly, and the cache is what keeps a
+        verification pass from re-fetching the whole plan on the return leg.
+        ``0`` forces a refetch every call.
+    timeout:
+        Per-request timeout in seconds.
+    min_interval_s:
+        Minimum seconds between provider requests.  Nominatim's public
+        instance asks for **one per second** with an identifying User-Agent;
+        this is a usage-policy requirement, not a tuning knob, and
+        :class:`~src.llm.geocoding._RateLimiter` enforces it in the provider
+        path.  Raise it if you point ``base_url`` at a self-hosted instance.
+    data_file:
+        Where the place cache is written.
+    providers:
+        Per-provider settings, keyed by name.
+    """
+
+    enabled: bool = True
+    failover_order: list = None
+    cache_ttl_hours: float = 720
+    timeout: int = 10
+    min_interval_s: float = 1.0
+    data_file: str = "./data/geo_cache.json"
+    providers: dict = None
+
+    def __post_init__(self):
+        if self.failover_order is None:
+            # Nominatim first: it is the only one of the two that resolves
+            # addresses and businesses, which is what the planner needs.
+            # open_meteo is the failover because the repo already depends on it
+            # for weather, so it costs nothing to keep town lookups working.
+            self.failover_order = ["nominatim", "open_meteo"]
+        if self.providers is None:
+            self.providers = {}
+
+
+@dataclass
+class ExitConfig:
+    """Highway exits and the places at them -- the "what's at exit 27?" data.
+
+    Lives in ``config/capabilities_plugins.yaml`` under
+    ``capabilities_plugins.exits``.
+
+    Distinct from :class:`RouteConfig`, which knows *which exits a route
+    passes* but nothing about what is at them.  This points at the local copy
+    of that dataset.
+
+    Parameters
+    ----------
+    enabled:
+        Master switch.  When false, exit lookups return nothing and the
+        planner falls back to break suggestions with no places attached.
+    corridors:
+        Highways to **pre-warm** the local database for.  A list of plain
+        strings in whatever spelling a human would type -- ``"i95"``,
+        ``"I-95"``, ``"i 95"`` and ``"interstate 95"`` all work, because they
+        are normalised to ``"i-95"`` before use (see
+        :func:`src.llm.exits.normalise_highway`).
+
+        This is a *seed list, not a filter*.  The corridors a trip actually
+        needs are inferred from the route's own road references, so the seed
+        only decides what is ready before the first drive.  Listing I-90 here
+        does not prevent I-80 from being imported when you route down it.
+    data_file:
+        SQLite file holding exits and places.  Written once by the importer,
+        then read-only at trip time.
+    min_interval_s:
+        Minimum seconds between requests **to the source**, enforced in the
+        importer.  The source's robots.txt documents a crawler that walked
+        1,400 URLs overnight and cost the site a Google demotion, so one per
+        second is a floor rather than a default to tune upward.
+    timeout:
+        Per-request timeout in seconds, for the importer.
+    max_places_per_exit:
+        Cap on places stored per exit.  A dense urban exit can list 70+; the
+        interesting ones are near the exit and flagged editorial.  Keeps the
+        database a sensible size on a full import.
+    base_url:
+        Source site.  Changing this is a config change, not a code change.
+    user_agent:
+        Identifying User-Agent sent to the source.  Required by their usage
+        expectations and the only way an operator can see who is calling.
+    """
+
+    enabled: bool = True
+    corridors: list = None
+    data_file: str = "./data/exits.db"
+    min_interval_s: float = 1.0
+    timeout: int = 20
+    max_places_per_exit: int = 120
+    base_url: str = "https://www.pit-stop-app.com"
+    user_agent: str = (
+        "CoraCortex/1.0 (road-trip planner; +https://github.com/coracortex)"
+    )
+
+    def __post_init__(self):
+        if self.corridors is None:
+            # Seeded with Interstates rather than every one of the 213
+            # published corridors: these are the long-haul ones a road trip
+            # planner is most likely to route down, and anything else is
+            # inferred from the route on first use.
+            self.corridors = ["i-75", "i-77", "i-81", "i-90"]
+
+    def normalised_corridors(self) -> list:
+        """The seed list in canonical form, deduplicated, invalid entries dropped.
+
+        A typo in the config should not raise at plan time -- it should simply
+        not be imported.  Anything unrecognised is logged and skipped.
+        """
+        from src.llm.exits import normalise_highway
+
+        out: list = []
+        for raw in self.corridors or []:
+            canonical = normalise_highway(raw)
+            if canonical:
+                if canonical not in out:
+                    out.append(canonical)
+            else:
+                logger.warning(
+                    "Ignoring unrecognised corridor %r in exits.corridors "
+                    "(expected something like i-95, US-1 or ca-1)", raw
+                )
+        return out
+
+
+@dataclass
+class MealTimes:
+    """How long a meal stop takes, in minutes.
+
+    Split by *meal* and by *venue* rather than one figure, because the number
+    that matters for planning is how long the wheel is **stopped**, and a
+    drive-through on the way to somewhere is a completely different commitment
+    from sitting down to eat.
+
+    A plan that assumed a 45-minute sit-down lunch at every stop would
+    systematically over-promise on long days; a fast-food stop is genuinely
+    20 minutes and should be allowed to occupy a short day.
+    """
+
+    breakfast_sitdown_min: float = 30.0
+    breakfast_fast_min: float = 15.0
+    lunch_sitdown_min: float = 45.0
+    lunch_fast_min: float = 20.0
+    dinner_sitdown_min: float = 60.0
+    dinner_fast_min: float = 25.0
+
+
+# Field name -> default, so ``from_file()`` can read the ``meals:`` block
+# generically instead of repeating six ``float(...)`` lookups.  Kept next to
+# the dataclass so adding a meal slot is a two-line change.
+_MEAL_FIELD_DEFAULTS: tuple[tuple[str, float], ...] = (
+    ("breakfast_sitdown_min", 30.0),
+    ("breakfast_fast_min", 15.0),
+    ("lunch_sitdown_min", 45.0),
+    ("lunch_fast_min", 20.0),
+    ("dinner_sitdown_min", 60.0),
+    ("dinner_fast_min", 25.0),
+)
+
+
+@dataclass
 class RoadTripPlannerConfig:
     """Configuration for the road trip planner skill.
 
@@ -363,10 +606,97 @@ class RoadTripPlannerConfig:
         registry, so it never appears in the tool schemas offered to the LLM
         and the vacation orchestrator's drive-to-port path finds nothing.
     max_drive_hours_per_day:
-        Default driving cap when the caller does not supply one.  This is a
-        fatigue-and-safety-relevant figure: a long day of driving is a real
-        risk, so it is configurable rather than buried in the schema
-        description.  Per-call values from the tool schema still win.
+        Default wheel time when the caller does not supply one.
+
+        This is **wheel time only** — time actually driving, EXCLUDING breaks,
+        meals and any other stop.  A 9.5-hour day here means 9.5 hours on the
+        road plus whatever is spent stopped, so the day ends *later* than 9.5
+        hours after departure.
+
+        ⚠️ **This is GUIDANCE, not a cap.**  It is the hours a driver is
+        *comfortable* with, and it is deliberately exceeded when the user asks
+        ("push it, we have nine hours left").  Two distinct ceilings bound it
+        instead:
+
+        * :attr:`drive_hours_hard_max` — the absolute limit.  Beyond it the
+          day is refused with options, not silently planned.
+        * :attr:`extra_driver_hours` — each additional driver raises what is
+          achievable, because a second person at the wheel is a different
+          fatigue calculation, not just a bigger number.
+
+        The gap between them is not a failure state, it is a *reporting* state:
+        :class:`~src.llm.day_window.EffortAssessment` names which band a day
+        falls into so the plan can say "that's a long one" rather than refusing.
+    drive_hours_hard_max:
+        Absolute ceiling on wheel time, in hours, regardless of drivers or the
+        user's request.  Past this the day is genuinely not viable.
+
+        Kept separate from :attr:`max_drive_hours_per_day` because conflating
+        "I would rather not" with "impossible" is how a planner talks someone
+        into a drive they cannot safely make.
+    extra_driver_hours:
+        Wheel time each additional driver makes achievable, in hours.
+
+        A second driver is not simply a bigger number — they need their own
+        breaks, so the day also gains a driver-change stop.  Modelling only the
+        hours would quietly plan a day nobody can actually complete.
+    min_slack_hours:
+        Guidance on the **least** time that must be spent stopped in a day.
+
+        Fatigue comes from *skipping* breaks, not from taking them: "push it"
+        shortens every stop to buy more wheel time, and past a point the day
+        is technically shorter and completely exhausting.  This is the floor
+        that stops it.
+
+        It bounds "push it" from below — pushing may reduce slack, never below
+        this.  It is guidance rather than a hard floor for the same reason
+        :attr:`max_drive_hours_per_day` is: the planner names the tension
+        ("that leaves under two hours stopped all day") and lets the user
+        decide.
+    earliest_on_road:
+        Local time-of-day before which driving does not start, ``"HH:MM"``.
+        Blank means unconstrained.
+    latest_end_drive:
+        Local time-of-day by which driving for the day is finished,
+        ``"HH:MM"``.  Blank means unconstrained.
+
+        **This is a guideline, not a hard stop.**  Finishing at 17:15 against
+        a 17:00 guideline is acceptable and must not be reported as a problem:
+        every figure here comes from a static road graph with no live traffic,
+        so an exact-looking violation is noise, not a fault.  Overshoot up to
+        :attr:`end_time_tolerance_min` is silently accepted.
+
+        Deliberately *not* a bedtime or an arrival time — it is the moment the
+        wheel stops for the day, so a long dinner afterwards does not push the
+        next day's start earlier.
+    end_time_tolerance_min:
+        How far past :attr:`latest_end_drive` (or a user-stated finish time)
+        is still acceptable, in minutes.  Beyond this the day genuinely does
+        not fit and the user is told, rather than it being silently absorbed.
+
+        Zero would be pedantic, not strict: the inputs are estimates, so a
+        hard boundary at the exact minute manufactures false failures.
+    drive_time_inflation_pct:
+        Personal correction for how fast the driver actually goes versus the
+        map's estimate.  ``150`` means "every 30 minutes the map says is
+        really 45".
+
+        This is applied when **reading** the route, never when parsing or
+        caching it.  The route cache is keyed on origin/destination/profile/via
+        and is shared across plans, so baking the factor into a cached route
+        would poison every other plan and would double-apply on the second read
+        of the same route.  Inflating at derivation time keeps the cached
+        geometry and durations canonical.
+
+        Note the interaction with :attr:`max_drive_hours_per_day`: that figure
+        is real wheel time, so inflation **reduces how far you get** in a day
+        rather than extending the day.
+    break_duration_min:
+        Minutes spent at a suggested break.  ``15`` is a comfort stop; ``5``
+        is a fuel-and-coffee pause.  Used to compute how much of the day's
+        window is unavailable for driving.
+    meals:
+        Per-meal dwell times, split by venue.  See :class:`MealTimes`.
     default_hotel_type:
         ``budget``, ``mid-range``, or ``luxury``.
     require_llm:
@@ -384,10 +714,26 @@ class RoadTripPlannerConfig:
     """
 
     enabled: bool = True
-    max_drive_hours_per_day: float = 8.0
+    # -- wheel time: GUIDANCE, bounded by a hard max and raised by drivers --
+    max_drive_hours_per_day: float = 8.0      # comfortable
+    drive_hours_hard_max: float = 11.0       # absolute ceiling
+    extra_driver_hours: float = 1.0           # per additional driver
+    min_slack_hours: float = 1.5             # too FEW stops is tiring
+    earliest_on_road: str = "08:00"
+    latest_end_drive: str = "21:00"
+    end_time_tolerance_min: float = 30.0
+    drive_time_inflation_pct: float = 100.0
+    break_duration_min: float = 15.0
+    meals: "MealTimes" = None
     default_hotel_type: str = "mid-range"
     require_llm: bool = False
     default_local_currency: str = ""
+
+    def __post_init__(self):
+        # The only collection-valued field on this dataclass; scalars carry
+        # real defaults and are deliberately left alone.
+        if self.meals is None:
+            self.meals = MealTimes()
 
 
 @dataclass
@@ -836,6 +1182,20 @@ class AppConfig:
     # connectors, a different plugin family.
     currency: CurrencyConfig = None
     weather: WeatherConfig = None
+    # Road routing — the road-trip planner's ground-truth layer.  Not an
+    # agent tool and not a SkillPlugin: it is a service consumed by
+    # RoadTripPlannerSkill, like currency/weather are consumed by skills.
+    routing: RouteConfig = None
+    # Place resolution — turns the addresses and business names a road trip is
+    # written in ("El Panadero Restaurant", "12167 Apopka Vinelnd Rd") into
+    # coordinates.  Separate from weather's city geocoding, which is far too
+    # coarse for verifying a specific stop.
+    geocoding: GeoConfig = None
+    # Highway exits and the places at them -- the "what's at exit 27?" dataset.
+    # Imported on demand for the corridors a route actually touches, then read
+    # locally.  Separate from routing, which knows which exits a route passes
+    # but nothing about what is there.
+    exits: ExitConfig = None
     # Composite (multi-skill) planners.  Same capabilities_plugins file as
     # the lookup skills above: they are registered into the skill registry,
     # not the orchestrator registry.
@@ -892,6 +1252,10 @@ class AppConfig:
             self.currency = CurrencyConfig()
         if self.weather is None:
             self.weather = WeatherConfig()
+        if self.routing is None:
+            self.routing = RouteConfig()
+        if self.geocoding is None:
+            self.geocoding = GeoConfig()
         if self.road_trip_planner is None:
             self.road_trip_planner = RoadTripPlannerConfig()
         if self.flight_planner is None:
@@ -997,7 +1361,11 @@ class AppConfig:
         web_search_data = capabilities_data.get("web_search", {}) or {}
         currency_data = capabilities_data.get("currency", {}) or {}
         weather_data = capabilities_data.get("weather", {}) or {}
+        routing_data = capabilities_data.get("routing", {}) or {}
+        geocoding_data = capabilities_data.get("geocoding", {}) or {}
+        exits_data = capabilities_data.get("exits", {}) or {}
         road_trip_data = capabilities_data.get("road_trip_planner", {}) or {}
+        meals_data = road_trip_data.get("meals", {}) or {}
         flight_data = capabilities_data.get("flight_planner", {}) or {}
         # Skill documents are configured under their own top-level key —
         # NOT in the capabilities file, which holds code-backed plugins.
@@ -1242,11 +1610,94 @@ class AppConfig:
                     )
                 ),
             ),
+            routing=RouteConfig(
+                enabled=bool(routing_data.get("enabled", True)),
+                failover_order=routing_data.get(
+                    "failover_order"
+                ) or ["osrm", "ors"],
+                cache_ttl_hours=float(
+                    routing_data.get("cache_ttl_hours", 168)
+                ),
+                timeout=int(routing_data.get("timeout", 15)),
+                break_every_hours=float(
+                    routing_data.get("break_every_hours", 2.5)
+                ),
+                data_file=str(
+                    routing_data.get("data_file", "./data/route_cache.json")
+                ),
+                providers=routing_data.get("providers") or {},
+            ),
+            geocoding=GeoConfig(
+                enabled=bool(geocoding_data.get("enabled", True)),
+                failover_order=geocoding_data.get(
+                    "failover_order"
+                ) or ["nominatim", "open_meteo"],
+                cache_ttl_hours=float(
+                    geocoding_data.get("cache_ttl_hours", 720)
+                ),
+                timeout=int(geocoding_data.get("timeout", 10)),
+                min_interval_s=float(
+                    geocoding_data.get("min_interval_s", 1.0)
+                ),
+                data_file=str(
+                    geocoding_data.get("data_file", "./data/geo_cache.json")
+                ),
+                providers=geocoding_data.get("providers") or {},
+            ),
+            exits=ExitConfig(
+                enabled=bool(exits_data.get("enabled", True)),
+                corridors=exits_data.get("corridors"),
+                data_file=str(exits_data.get("data_file", "./data/exits.db")),
+                min_interval_s=float(exits_data.get("min_interval_s", 1.0)),
+                timeout=int(exits_data.get("timeout", 20)),
+                max_places_per_exit=int(
+                    exits_data.get("max_places_per_exit", 120)
+                ),
+                base_url=str(
+                    exits_data.get("base_url", "https://www.pit-stop-app.com")
+                ),
+                # user_agent carries a sensible identifying default, so an
+                # explicitly blank config value must not erase it -- that
+                # would leave us unidentified to the source site.
+                user_agent=str(
+                    exits_data.get("user_agent", "") or ""
+                ) or ExitConfig.user_agent,
+            ),
             road_trip_planner=RoadTripPlannerConfig(
                 enabled=bool(road_trip_data.get("enabled", True)),
                 max_drive_hours_per_day=float(
                     road_trip_data.get("max_drive_hours_per_day", 8)
                 ),
+                drive_hours_hard_max=float(
+                    road_trip_data.get("drive_hours_hard_max", 11)
+                ),
+                extra_driver_hours=float(
+                    road_trip_data.get("extra_driver_hours", 1)
+                ),
+                min_slack_hours=float(
+                    road_trip_data.get("min_slack_hours", 1.5)
+                ),
+                earliest_on_road=str(
+                    road_trip_data.get("earliest_on_road", "08:00") or ""
+                ),
+                latest_end_drive=str(
+                    road_trip_data.get("latest_end_drive", "21:00") or ""
+                ),
+                end_time_tolerance_min=float(
+                    road_trip_data.get("end_time_tolerance_min", 30)
+                ),
+                drive_time_inflation_pct=float(
+                    road_trip_data.get("drive_time_inflation_pct", 100)
+                ),
+                break_duration_min=float(
+                    road_trip_data.get("break_duration_min", 15)
+                ),
+                meals=MealTimes(
+                    **{
+                        field_name: float(meals_data.get(field_name, default))
+                        for field_name, default in _MEAL_FIELD_DEFAULTS
+                    }
+                ) if meals_data else MealTimes(),
                 default_hotel_type=str(
                     road_trip_data.get("default_hotel_type", "mid-range")
                 ),
@@ -1449,6 +1900,27 @@ class AppConfig:
                 onedrive_vision_model=ms_data.get("onedrive", {}).get("vision_model"),
             ),
         )
+
+    def trip_plans_db_path(self) -> Path:
+        """Absolute path to the trip-plan SQLite database.
+
+        Resolved against ``data_root`` for the same reason as
+        :meth:`exits_db_path` — the database belongs beside the other state,
+        not wherever the process happened to start.
+        """
+        return self.data_root / "trip_plans.db"
+
+    def exits_db_path(self) -> Path:
+        """Absolute path to the exits SQLite database.
+
+        Resolved against ``data_root`` rather than the process working
+        directory, so the database lands beside the other caches instead of
+        wherever the app happened to be launched from.
+        """
+        configured = Path(self.exits.data_file)
+        if configured.is_absolute():
+            return configured
+        return self.data_root / configured.name
 
     def ensure_directories(self):
         """Create necessary directories"""

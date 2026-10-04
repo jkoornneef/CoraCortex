@@ -231,3 +231,9 @@ __marimo__/
 
 # Rotating app log
 data/cora.log*
+
+# Exit data imported from pit-stop-app.com (ODbL); regenerate with
+# scripts/import_exits.py rather than committing it.
+data/exits.db
+data/pit_stop_sitemap.xml
+data/trip_plans.db

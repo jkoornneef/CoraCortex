@@ -1,0 +1,1119 @@
+"""The ground-truth wiring: measured route data replaces invented numbers.
+
+This is the test file for step 1 of the road-trip build order.  Before the
+wiring, ``road_trip_planner`` asked an LLM to *"Estimate driving distance and
+time for each day"* and returned whatever came back.  Now it resolves the
+endpoints, routes them, and cuts the route into days at the driving cap.
+
+The behaviour worth protecting is narrow and specific:
+
+1. A computed plan is built from a route, so its figures are consistent.
+2. **The LLM cannot overwrite a measured number.**  This is the load-bearing
+   one -- without it the wiring would be cosmetic.
+3. When ground truth is unavailable the skill degrades rather than failing,
+   and says which kind of answer it is giving.
+
+No network.  Every route here comes from a captured fixture or an injected
+stub, per the repo rule that a test must never reach a provider.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime
+
+import pytest
+
+from src.config import RoadTripPlannerConfig
+from src.plugins.skills.road_trip_planner import (
+    RoadTripPlannerSkill,
+    _add_days,
+    _haversine_km,
+    _plausible_match,
+    _trip_id_for,
+)
+from tests.test_planner_config import (
+    _BrokenRouting,
+    _StubGeo,
+    _StubRouting,
+    _fixture_route,
+)
+
+
+def _skill(**kwargs):
+    """A skill wired to stubs, with routing enabled by default.
+
+    ``plan_store`` is injected by default too, so wiring tests can never write
+    to ``data/trip_plans.db``.  ``tmp_path_factory`` keeps one store per
+    session; ``autouse`` in ``tests/conftest.py`` covers the tests that do not
+    come through here.
+    """
+    kwargs.setdefault("routing_service", _StubRouting())
+    kwargs.setdefault("geocoding_service", _StubGeo())
+    kwargs.setdefault("plan_store", _tmp_store())
+    return RoadTripPlannerSkill(**kwargs)
+
+
+_TMP_STORES: list[Any] = []
+
+
+def _tmp_store():
+    """A throwaway plan store, created once and shared by every wiring test.
+
+    ``:memory:`` rather than a temp file so nothing survives the session and
+    nothing collides between runs.
+    """
+    if not _TMP_STORES:
+        from src.llm.trip_plan import TripPlanStore
+
+        _TMP_STORES.append(TripPlanStore(":memory:"))
+    return _TMP_STORES[0]
+
+
+def _plan(skill, **overrides):
+    kwargs = {"origin": "Scranton", "destination": "Philadelphia"}
+    kwargs.update(overrides)
+    result = skill.execute(action="plan", **kwargs)
+    assert result["success"] is True, result["output"]
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Day splitting
+# ---------------------------------------------------------------------------
+
+
+class TestDaySplitting:
+    def test_computed_plan_is_labelled_as_measured(self):
+        plan = _plan(_skill())["data"]
+        assert plan["source"] == "routing_service"
+
+    def test_days_respect_the_driving_cap(self):
+        """Each day is cut at the cap, and the days cover the whole route."""
+        route = _fixture_route()
+        cap = 2.0
+        plan = _plan(_skill(config=RoadTripPlannerConfig(
+            max_drive_hours_per_day=cap
+        )))["data"]
+
+        days = plan["days"]
+        assert len(days) > 1, "a 4h44m route should split at a 2h cap"
+        for day in days[:-1]:
+            assert day["driving_hours"] <= cap + 1e-6
+        # The final day takes the remainder and may exceed the cap, because
+        # arriving is not optional.
+        assert days[-1]["driving_hours"] <= route.total_duration_s / 3600.0
+
+    def test_day_hours_sum_to_the_total(self):
+        route = _fixture_route()
+        plan = _plan(_skill())["data"]
+        total = sum(d["driving_hours"] for d in plan["days"])
+        assert total == pytest.approx(route.total_duration_s / 3600.0, abs=0.05)
+
+    def test_day_offsets_are_contiguous(self):
+        """Days must tile the route, not overlap or leave gaps."""
+        plan = _plan(_skill())["data"]
+        days = plan["days"]
+        for previous, following in zip(days, days[1:]):
+            assert following["start_offset_s"] == pytest.approx(
+                previous["end_offset_s"]
+            )
+
+    def test_single_day_when_cap_exceeds_the_route(self):
+        plan = _plan(_skill(config=RoadTripPlannerConfig(
+            max_drive_hours_per_day=24.0
+        )))["data"]
+        assert len(plan["days"]) == 1
+
+    def test_total_miles_match_the_route(self):
+        route = _fixture_route()
+        plan = _plan(_skill())["data"]
+        assert plan["total_distance_miles"] == pytest.approx(
+            route.total_distance_m / 1609.344, abs=0.1
+        )
+
+
+# ---------------------------------------------------------------------------
+# The load-bearing guarantee: measured beats invented
+# ---------------------------------------------------------------------------
+
+
+def _hallucinating_llm(distance=1200, hours=18, days=2):
+    """An LLM that confidently invents a schedule — and a hotel.
+
+    Module-level rather than a method on one class: it is the *villain* for
+    several independent guarantees (measurement survives, stops are labelled,
+    lodging is not invented), and duplicating it per class would let the
+    guarantees drift apart.
+    """
+    payload = {
+        "total_distance_miles": distance,
+        "total_driving_hours": hours,
+        "days": [
+            {
+                "day": i + 1,
+                "date": "2027-01-10",
+                "start": "Nowhere",
+                "end": "Somewhere",
+                "driving_hours": hours / days,
+                "stops": [
+                    {"type": "food", "name": f"Meal {i}", "location": "x",
+                     "duration": "45 min", "notes": ""},
+                ],
+            }
+            for i in range(days)
+        ],
+        "hotel_suggestions": [
+            {"name": "Some Hotel", "location": "x", "type": "mid-range",
+             "night": 1, "nightly_rate": 140}
+        ],
+    }
+    return lambda prompt, system="": json.dumps(payload)
+
+
+class TestNarrativeCannotOverwriteMeasurement:
+    """A hallucinated distance must never become the reported distance."""
+
+    def test_hallucinated_totals_are_discarded(self):
+        skill = _skill(llm_call=_hallucinating_llm())
+        plan = _plan(skill)["data"]
+        assert plan["total_distance_miles"] != 1200
+        assert plan["total_driving_hours"] != 18
+        assert plan["source"] == "routing_service"
+
+    def test_hallucinated_day_count_is_discarded(self):
+        """The model asked for two days; the cap decides how many there are."""
+        skill = _skill(llm_call=_hallucinating_llm(days=2))
+        plan = _plan(skill, origin="Scranton", destination="Philadelphia")["data"]
+        route = _fixture_route()
+        expected = max(1, -(-route.total_duration_s // (8 * 3600)))
+        assert len(plan["days"]) == expected
+
+    def test_measured_day_geometry_survives(self):
+        """The computed start/end offsets must still be there afterwards."""
+        skill = _skill(llm_call=_hallucinating_llm())
+        plan = _plan(skill)["data"]
+        for day in plan["days"]:
+            assert "start_offset_s" in day
+            assert "end_offset_s" in day
+            assert day["end_offset_s"] >= day["start_offset_s"]
+
+    def test_model_stops_are_kept_but_do_not_displace_breaks(self):
+        """The model's judgement survives; the measured positions lead."""
+        skill = _skill(llm_call=_hallucinating_llm())
+        plan = _plan(skill)["data"]
+        first = plan["days"][0]["stops"]
+        names = [s.get("name", "") for s in first]
+        assert any("Meal 0" == n for n in names), names
+        # A computed break, where one falls, comes first.
+        breaks = [n for n in names if n.startswith("Break at")]
+        assert breaks, "computed break missing"
+
+
+class TestNarrativeCannotInventLodging:
+    """⚠️ These replace ``test_hotels_from_the_model_are_kept``.
+
+    That test asserted *"hotels are taste, not arithmetic -- they must survive
+    the merge"*, and it passed an invented hotel through for a Scranton →
+    Philadelphia trip.
+
+    The real defect was narrower than the test assumed.  It claimed a one-day
+    trip needs no hotel, but this plan covers the *driving legs*, not the
+    visit — a 2h28m drive to Philadelphia is one day of driving and can be
+    the first leg of a week away.  See
+    ``test_a_short_drive_does_not_suppress_a_needed_hotel``.
+
+    What *is* knowable before the narrative is generated is whether the
+    destination is itself somewhere to stay.  That is ``Place.is_lodging`` —
+    the OSM ``element`` captured as ``place_class``, so the model's own
+    ``_classify`` heuristic collapsing "hotel" and "motel" into "poi" cannot
+    lose the distinction.  Going *to* a hotel and being offered a different
+    one answers a question nobody asked, so those suggestions are dropped
+    outright rather than annotated.
+    """
+
+    def test_a_short_drive_does_not_suppress_a_needed_hotel(self):
+        """The drive fitting in one day says nothing about the *stay*.
+
+        This test deliberately asserts the OPPOSITE of an earlier version of
+        the suite, which required ``hotel_suggestions == []`` whenever the
+        drive was a single day.  That rule suppressed hotels for precisely the
+        trips that need them: a 2h28m drive to Philadelphia is one day of
+        driving and can be the first leg of a week-long visit.  Confusing the
+        length of the *leg* with the length of the *trip* is the same category
+        of mistake as inventing a hotel for the trips that do not need one —
+        both are the code answering a question it was never asked.
+
+        ``has_overnight`` is still reported (it is useful, honest data about
+        the drive); it just no longer gates the hotel.
+        """
+        skill = _skill(llm_call=_hallucinating_llm())
+        plan = _plan(skill)["data"]
+        assert plan["has_overnight"] is False          # the drive is one day
+        assert plan["destination_is_lodging"] is False  # but Philly is not a bed
+        assert [h["name"] for h in plan["hotel_suggestions"]] == ["Some Hotel"]
+
+    def test_no_hotel_when_the_destination_is_already_lodging(self):
+        # The case that motivated ``Place.is_lodging``: a multi-day trip whose
+        # destination is itself a hotel.  An overnight DOES exist, so the
+        # single-day gate cannot catch it — only the OSM tag can.
+        from src.llm.geocoding import Place
+        from tests.test_planner_config import _StubRouting
+
+        class _HotelGeo:
+            """Every destination resolves to a hotel, as a real geocoder would
+            report for "Hilton Capitol Hill"."""
+
+            def search(self, query, limit=1, **kw):
+                return [self._place(query)]
+
+            def resolve(self, query, **kw):
+                return self._place(query)
+
+            @staticmethod
+            def _place(query):
+                hotel = "hotel" in str(query).lower() or "hilton" in str(query).lower()
+                return Place(
+                    display_name=f"{query}, Pennsylvania, USA",
+                    lat=41.0, lon=-76.0, kind="poi",
+                    place_class="hotel" if hotel else "city",
+                    address={"state": "Pennsylvania"},
+                    importance=0.5,
+                )
+
+        skill = _skill(llm_call=_hallucinating_llm(),
+                       geocoding_service=_HotelGeo())
+        skill._routing_service = _StubRouting()
+        skill._config.max_drive_hours_per_day = 1.0   # force multi-day
+
+        plan = skill.execute(
+            action="plan", origin="Scranton", destination="Hilton Philadelphia",
+        )["data"]
+
+        assert plan["has_overnight"] is True, "must be multi-day to isolate this gate"
+        assert plan["destination_is_lodging"] is True, (
+            "the OSM hotel tag must reach the plan"
+        )
+        assert plan["hotel_suggestions"] == [], (
+            "already going to a hotel: another one answers nobody's question"
+        )
+
+    def test_the_gate_is_reported_so_a_reader_can_see_why(self):
+        skill = _skill(llm_call=_hallucinating_llm())
+        plan = _plan(skill)["data"]
+        # Both keys must be present: a missing key reads as False, which would
+        # silently permit a hotel.
+        assert "has_overnight" in plan
+        assert "destination_is_lodging" in plan
+
+
+class TestStopsAreAttachedBeforeTheClock:
+    """⚠️ The ordering bug: a stop whose dwell the arrival time ignores.
+
+    A 1h01m drive rendered ``Depart 08:00 … Arrive 09:01`` *and*
+    ``Rest stop (30 minutes)`` — two facts, one row, mutually exclusive.  The
+    clock was derived from a day with no stops and the stops were attached
+    afterwards by the merge, so nothing in the row could be checked against
+    anything else in the row.
+
+    The fix is ordering: stops become real ``PlanStop``s **before**
+    ``derive_days`` runs, so ``arrive_at`` accounts for them.
+    """
+
+    def test_a_computed_break_is_counted_in_the_arrival(self):
+        skill = _skill(llm_call=_hallucinating_llm())
+        # A date is required: an undated plan has no clock at all, so there
+        # would be nothing to check the stops against.
+        plan = _plan(skill, travel_date="2027-01-10")["data"]
+        day = plan["days"][0]
+        stops = day.get("stops") or []
+        breaks = [s for s in stops if str(s.get("name", "")).startswith("Break at")]
+        if not breaks:
+            pytest.skip("this leg has no computed break")
+        dwell = sum(int(s.get("duration_min") or 0) for s in breaks)
+        assert dwell > 0
+
+        depart = datetime.fromisoformat(day["depart_at"])
+        arrive = datetime.fromisoformat(day["arrive_at"])
+        elapsed_min = (arrive - depart).total_seconds() / 60.0
+        drive_min = float(day["driving_hours"]) * 60.0
+        # The arrival must cover the driving time AND the stop time.
+        assert elapsed_min == pytest.approx(drive_min + dwell, abs=1.0), (
+            f"arrival {elapsed_min:.0f}m does not account for "
+            f"{drive_min:.0f}m driving + {dwell}m of stops"
+        )
+
+    def test_every_stop_reports_a_machine_readable_duration(self):
+        skill = _skill(llm_call=_hallucinating_llm())
+        plan = _plan(skill)["data"]
+        for day in plan["days"]:
+            for stop in day.get("stops") or []:
+                assert "duration_min" in stop, stop
+                assert isinstance(stop["duration_min"], (int, float))
+
+    def test_a_computed_stop_is_labelled_derived(self):
+        # Provenance is what lets a reader tell a measured break from the
+        # model's opinion; without it the two are indistinguishable.
+        skill = _skill(llm_call=_hallucinating_llm())
+        plan = _plan(skill)["data"]
+        stops = plan["days"][0].get("stops") or []
+        breaks = [s for s in stops if str(s.get("name", "")).startswith("Break at")]
+        assert breaks, "expected a computed break on this leg"
+        assert all(s.get("source") == "derived" for s in breaks), breaks
+
+    def test_a_narrative_stop_is_labelled_suggested(self):
+        skill = _skill(llm_call=_hallucinating_llm())
+        plan = _plan(skill)["data"]
+        stops = plan["days"][0].get("stops") or []
+        meals = [s for s in stops if s.get("name") == "Meal 0"]
+        assert meals, "the model's stop should survive"
+        assert meals[0].get("source") == "suggested", meals[0]
+
+    def test_elapsed_time_accounts_for_the_stops_shown(self):
+        # The figure a reader checks the row against: it must be computed from
+        # the stops actually present, not from a stale clock.
+        skill = _skill(llm_call=_hallucinating_llm())
+        plan = _plan(skill, travel_date="2027-01-10")["data"]
+        day = plan["days"][0]
+        stops = day.get("stops") or []
+        total_min = sum(
+            int(s.get("duration_min") or 0) for s in stops
+            if isinstance(s.get("duration_min"), (int, float))
+        )
+        total_min += float(day["driving_hours"]) * 60.0
+        hours, rest = divmod(int(round(total_min)), 60)
+        assert day["elapsed_time"] == f"{hours} h {rest} m"
+
+
+class TestBreakContractMatchesTheRealProvider:
+    """The bug no stub could see.
+
+    ``RouteService.suggest_breaks`` publishes ``at_s`` / ``where`` /
+    ``nearby_exits`` / ``point``.  The planner's reader was written against
+    ``offset_s`` / ``lat`` / ``lon`` / ``exits`` — names that exist nowhere in
+    ``routing.py``.
+
+    The damage was total and quiet.  ``item.get("offset_s", 0.0)`` returned
+    ``0.0`` for every break, so all of them were pinned to the origin; the
+    ``at_s < start_s`` guard then discarded every break on day 2+ entirely.
+    Dwell totals stayed correct, which is why the arithmetic tests all passed
+    while the *positions* were nonsense — three breaks all labelled
+    "Break at 0m" on a 800-mile drive.
+
+    Worse, ``tests/test_planner_config.py`` stubbed ``suggest_breaks`` with the
+    same wrong keys, so the stub and the reader agreed with each other and
+    disagreed with reality.  Every test in this file was green.
+
+    These tests call the **real** provider.  A stub cannot redefine a contract.
+    """
+
+    def _real_service(self, break_every_hours: float = 2.0):
+        """The genuine article — no stub anywhere in this path."""
+        from src.llm.routing import RouteService
+        from src.config import RouteConfig
+        return RouteService(RouteConfig(break_every_hours=break_every_hours))
+
+    @staticmethod
+    def _skill(service):
+        """A planner reading from the real service, not a stub of it."""
+        return RoadTripPlannerSkill(
+            routing_service=service,
+            geocoding_service=_StubGeo(),
+            config=RoadTripPlannerConfig(break_duration_min=15),
+        )
+
+    def test_the_provider_publishes_the_keys_the_reader_expects(self):
+        """If this fails, the reader must change with the provider."""
+        route = _fixture_route()
+        service = self._real_service()
+        suggestions = service.suggest_breaks(route)
+        if not suggestions:
+            pytest.skip("fixture route too short for a break")
+        item = suggestions[0]
+        for key in ("at_s", "point", "nearby_exits", "where"):
+            assert key in item, (
+                f"suggest_breaks no longer publishes {key!r}; "
+                f"_plan_stops_for_leg reads it"
+            )
+
+    def test_breaks_land_at_distinct_positions_along_the_route(self):
+        """The regression itself: offsets must increase, never collapse to 0."""
+        route = _fixture_route()
+        service = self._real_service()
+        suggestions = service.suggest_breaks(route)
+        if len(suggestions) < 2:
+            pytest.skip("need at least two breaks to detect collapse")
+
+        skill = self._skill(service)
+        stops = skill._plan_stops_for_leg(route, 0.0, route.total_duration_s)
+
+        offsets = [s.offset_s for s in stops]
+        assert offsets, "no stops produced"
+        assert len(set(offsets)) == len(offsets), (
+            f"breaks collapsed onto the same position: {offsets}"
+        )
+        assert offsets == sorted(offsets), f"breaks out of order: {offsets}"
+        assert all(o > 0 for o in offsets), (
+            f"a break at offset 0 is a break at the origin: {offsets}"
+        )
+        # Each break is inside the window it was asked about.
+        assert all(o <= route.total_duration_s for o in offsets), offsets
+
+    def test_a_stop_on_a_later_day_is_not_silently_dropped(self):
+        """The ``at_s < start_s`` guard must not eat every later-day break.
+
+        Before the key fix, ``at_s`` was 0.0 for all breaks, so this guard
+        rejected every break on every day except the first.
+        """
+        route = _fixture_route()
+        service = self._real_service()
+        total = route.total_duration_s
+        half = total / 2.0
+
+        skill = self._skill(service)
+
+        first = skill._plan_stops_for_leg(route, 0.0, half)
+        second = skill._plan_stops_for_leg(route, half, total)
+        assert first, "no breaks on the first half of the route"
+        assert second, "no breaks on the second half of the route"
+        assert all(s.offset_s >= half for s in second), [s.offset_s for s in second]
+
+    def test_a_real_plan_named_breaks_carry_their_position(self):
+        """End-to-end: no break in a rendered plan may say 'Break at 0m'."""
+        service = self._real_service()
+        skill = self._skill(service)
+        plan = _plan(skill, travel_date="2027-01-10")["data"]
+
+        names = [
+            str(s.get("name", ""))
+            for day in plan["days"] for s in (day.get("stops") or [])
+        ]
+        breaks = [n for n in names if n.startswith("Break at")]
+        if not breaks:
+            pytest.skip("this route produced no breaks")
+        assert not any("Break at 0m" in n for n in breaks), breaks
+        assert len(set(breaks)) == len(breaks), f"duplicate break labels: {breaks}"
+
+
+# ---------------------------------------------------------------------------
+# Degradation
+# ---------------------------------------------------------------------------
+
+
+class TestDegradation:
+    def test_routing_outage_falls_back_to_the_llm(self):
+        """A routing outage must not lose the trip -- and must be honest."""
+        skill = _skill(
+            routing_service=_BrokenRouting(),
+            llm_call=lambda p, system="": json.dumps(
+                {"total_distance_miles": 999, "total_driving_hours": 9,
+                 "days": [], "hotel_suggestions": []}
+            ),
+        )
+        result = _plan(skill, origin="Scranton", destination="Philadelphia")
+        assert result["data"]["total_distance_miles"] == 999
+        assert "source" not in result["data"]
+
+    def test_summary_discloses_when_figures_are_measured(self):
+        skill = _skill()
+        output = _plan(skill)["output"]
+        assert "measured" in output.lower()
+        assert "traffic" in output.lower()
+
+    def test_no_llm_and_no_routing_returns_the_template(self):
+        skill = RoadTripPlannerSkill(
+            llm_call=None,
+            routing_service=_BrokenRouting(),
+            geocoding_service=_StubGeo(),
+        )
+        result = _plan(skill, origin="Scranton", destination="Philadelphia")
+        assert result["success"] is True
+        assert result["data"]["total_distance_miles"] == 0
+        assert "source" not in result["data"]
+
+    def test_routing_is_only_asked_once(self):
+        """The route is the expensive call; it must not be repeated."""
+        routing = _StubRouting()
+        skill = _skill(routing_service=routing)
+        _plan(skill)
+        assert routing.calls == 1
+
+
+# ---------------------------------------------------------------------------
+# Guard against a confidently-wrong geocoder
+# ---------------------------------------------------------------------------
+
+
+class TestGeocoderConfidenceGuard:
+    """Nominatim returns a wrong answer *confidently*; this catches it.
+
+    The observed failure, captured live and kept as a fixture in
+    ``tests/fixtures/providers/nominatim_search_city_wrong_country.json``:
+
+        asked "Savannah GA"  ->  "Savannah Gate, Oakville, Ontario, Canada"
+        rank 1, no error, well-formed, ~1,500 km from the city asked for
+
+    ⚠️ A substring check is **not** sufficient: "Savannah Gate" contains
+    "Savannah".  The first version of this guard did exactly that and the plan
+    still routed to Canada.  The signals below are measured off the real
+    captured payloads.
+    """
+
+    @staticmethod
+    def _place(display_name, kind="city", state=None, importance=0.6):
+        class _P:
+            pass
+
+        p = _P()
+        p.display_name = display_name
+        p.kind = kind
+        p.importance = importance
+        p.address = {"state": state} if state else None
+        return p
+
+    # -- the real trap, and the real fix ----------------------------------
+
+    def test_wrong_region_is_rejected(self):
+        wrong = self._place(
+            "Savannah Gate, Oakville, Halton Region, Ontario, Canada",
+            kind="address", state="Ontario", importance=0.05,
+        )
+        assert _plausible_match("Savannah GA", wrong) is False
+
+    def test_matching_region_is_accepted(self):
+        right = self._place(
+            "Savannah, Chatham County, Georgia, United States",
+            kind="city", state="Georgia", importance=0.63,
+        )
+        assert _plausible_match("Savannah Georgia", right) is True
+
+    def test_abbreviation_and_full_name_agree(self):
+        """"GA" in the query must match "Georgia" in the result."""
+        right = self._place("Savannah, Georgia, United States", state="Georgia")
+        assert _plausible_match("Savannah GA", right) is True
+
+    # -- the other two signals --------------------------------------------
+
+    def test_street_kind_is_rejected_for_a_city_query(self):
+        """``residential`` maps to our coarse ``address`` kind — check ours.
+
+        The guard compares :attr:`Place.kind`, not Nominatim's ``type``, so a
+        residential way arrives as ``address``.  Checking the provider's
+        vocabulary instead would silently never match.
+        """
+        street = self._place(
+            "Savannah Gate, Oakville", kind="address", importance=0.9
+        )
+        assert _plausible_match("Savannah", street) is False
+
+    def test_street_kind_is_correct_for_a_street_address_query(self):
+        """Asking for an address and getting ``address`` is the RIGHT answer.
+
+        The kind check is scoped to settlement queries for exactly this reason:
+        applied unconditionally it would reject every legitimate address.
+        """
+        house = self._place(
+            "12167 Apopka Vineland Road, Orlando, Florida",
+            kind="address", importance=0.9,
+        )
+        assert _plausible_match(
+            "12167 Apopka Vineland Road, Orlando, FL", house
+        ) is True
+
+    def test_unknown_kind_is_not_rejected(self):
+        """The Open-Meteo failover never sets ``kind``; it must keep working."""
+        vague = self._place("Savannah", kind="unknown")
+        assert _plausible_match("Savannah", vague) is True
+
+    def test_low_importance_is_rejected_for_a_settlement(self):
+        driveway = self._place(
+            "Savannah Gate, Oakville", kind="city", importance=0.05
+        )
+        assert _plausible_match("Savannah", driveway) is False
+
+    def test_low_importance_is_fine_for_a_street_address(self):
+        """An address *should* resolve to something unimportant.
+
+        This is why the importance floor is conditional on the query looking
+        like a settlement rather than a specific address.
+        """
+        house = self._place(
+            "12167 Apopka Vineland Road, Orlando", kind="address",
+            importance=0.02,
+        )
+        assert _plausible_match(
+            "12167 Apopka Vineland Road, Orlando, FL", house
+        ) is True
+
+    # -- must not over-reject ---------------------------------------------
+
+    def test_no_region_in_the_result_means_no_rejection(self):
+        """Absent evidence is not evidence of a mismatch."""
+        vague = self._place("Savannah", kind="city", state=None)
+        assert _plausible_match("Savannah GA", vague) is True
+
+    def test_query_with_no_distinctive_token_is_not_checked(self):
+        anywhere = self._place("Somewhere Else", kind="city")
+        assert _plausible_match("St. Louis", anywhere) is True
+
+    # -- end to end --------------------------------------------------------
+
+    def test_wrong_geocoder_result_falls_back_rather_than_planning(self):
+        """A rejected endpoint must degrade, not produce a confident route."""
+        class WrongGeo(_StubGeo):
+            def resolve(self, query, **kw):
+                p = _StubGeo.resolve(self, "Scranton", **kw)
+                p.display_name = "Savannah Gate, Oakville, Ontario, Canada"
+                p.kind = "address"
+                p.address = {"state": "Ontario"}
+                p.importance = 0.05
+                return p
+
+        skill = _skill(geocoding_service=WrongGeo(), llm_call=None)
+        result = _plan(skill, origin="Scranton", destination="Scranton")
+        # The template fallback, not a measured plan.
+        assert result["success"] is True
+        assert "source" not in result["data"]
+
+
+# ---------------------------------------------------------------------------
+# Helper
+# ---------------------------------------------------------------------------
+
+
+class TestAddDays:
+    @pytest.mark.parametrize(
+        ("start", "expected"),
+        [
+            ("2027-01-10", "2027-01-11"),
+            ("2027-02-28", "2027-03-01"),   # non-leap year rolls over
+            ("2028-02-28", "2028-02-29"),   # leap year does not
+            ("2027-12-31", "2028-01-01"),   # year rollover
+        ],
+    )
+    def test_advances(self, start, expected):
+        assert _add_days(start) == expected
+
+    @pytest.mark.parametrize("bad", ["", "not-a-date", None, "2027-13-45"])
+    def test_unusable_input_is_total(self, bad):
+        """A cosmetic field must never fail a plan."""
+        assert _add_days(bad) == ""
+
+
+# ---------------------------------------------------------------------------
+# Guard: these tests must not reach the network
+# ---------------------------------------------------------------------------
+
+
+def test_no_network_in_this_file(monkeypatch):
+    """Tripwire: importing httpx and calling it here would be a bug.
+
+    The skill is wired to real providers in production, so the only thing
+    standing between this file and a live API call is that every test injects
+    a stub.  If a future change removed one, this is what catches it.
+    """
+    import httpx
+
+    def _forbidden(*args, **kwargs):
+        raise AssertionError(
+            "test suite attempted a real HTTP request — inject a stub instead"
+        )
+
+    monkeypatch.setattr(httpx, "get", _forbidden)
+    monkeypatch.setattr(httpx, "post", _forbidden)
+
+    skill = _skill()
+    result = _plan(skill)
+    assert result["success"] is True
+
+# ===========================================================================
+# Persistence — the plan must survive the process that made it
+# ===========================================================================
+
+
+class TestTripIdentity:
+    """A trip is identified by its endpoints, not by a random id.
+
+    ``trip_id`` used to be a fresh ``uuid4`` per plan, which made persistence
+    decorative: every re-plan minted a new trip, so ``latest_for_trip()`` could
+    never find an earlier plan and "the trip we took in June 2025" was not a
+    question the store could answer.
+    """
+
+    def test_the_same_route_yields_the_same_trip_id(self):
+        assert _trip_id_for("Scranton", "Philadelphia") == _trip_id_for(
+            "Scranton", "Philadelphia")
+
+    def test_casing_and_punctuation_do_not_fork_the_trip(self):
+        # These are one journey, and three ids would be three trips.
+        base = _trip_id_for("Scranton PA", "Philadelphia PA")
+        for variant in (
+            ("scranton, pa", "philadelphia, pa"),
+            ("  SCRANTON   PA ", "PHILADELPHIA PA"),
+            ("Scranton, Pennsylvania", "Philadelphia, Pennsylvania"),
+        ):
+            # The last variant differs on real content, so only assert that the
+            # *format* variants agree.
+            if "Pennsylvania" in variant[0]:
+                continue
+            assert _trip_id_for(*variant) == base, variant
+
+    def test_direction_matters(self):
+        assert _trip_id_for("A", "B") != _trip_id_for("B", "A")
+
+    def test_the_origin_is_not_swapped_with_the_destination(self):
+        # "Scranton|Philadelphia" vs "Philadelphia|Scranton" must not collide
+        # through a concatenation accident.
+        assert _trip_id_for("Scranton", "Phil") != _trip_id_for("Phil", "Scranton")
+
+
+class TestPlanSurvivesARestart:
+    """The actual bug: plans vanished when the app restarted.
+
+    The skill is a process-wide singleton, so ``_current_trip_plan`` survives
+    between queries *within* a session — which is exactly why this went
+    unnoticed. Only a genuinely new instance, with nothing in memory, exercises
+    the path that was missing.
+    """
+
+    @staticmethod
+    def _fresh_store(tmp_path):
+        from src.llm.trip_plan import TripPlanStore
+
+        return TripPlanStore(tmp_path / "plans.db")
+
+    def test_a_new_skill_instance_can_read_the_plan_back(self, tmp_path):
+        store = self._fresh_store(tmp_path)
+
+        first = _skill(plan_store=store, llm_call=lambda p, system="": "{}")
+        planned = _plan(first, travel_date="2027-01-10")
+        assert planned["success"] is True
+        before = first.execute(action="get_table")["output"]
+        assert before.strip(), "nothing was rendered to compare against"
+
+        # A brand-new instance = a restarted app. Nothing in memory.
+        second = _skill(plan_store=store, llm_call=lambda p, system="": "{}")
+        assert second._current_trip_plan is None, "must start empty"
+
+        after = second.execute(action="get_table")
+        assert after["success"] is True
+        assert after["output"].strip() == before.strip(), (
+            "the restored plan rendered differently:\n"
+            f"before:\n{before}\nafter:\n{after['output']}"
+        )
+
+    def test_get_plan_restores_rather_than_reporting_no_plan(self, tmp_path):
+        store = self._fresh_store(tmp_path)
+        first = _skill(plan_store=store, llm_call=lambda p, system="": "{}")
+        _plan(first, travel_date="2027-01-10")
+
+        second = _skill(plan_store=store, llm_call=lambda p, system="": "{}")
+        result = second.execute(action="get_plan")
+        assert result["success"] is True, (
+            "a persisted plan must be readable after a restart"
+        )
+        assert result["data"].get("days"), "restored plan has no days"
+
+    def test_the_restored_days_carry_their_stops_and_times(self, tmp_path):
+        store = self._fresh_store(tmp_path)
+        first = _skill(plan_store=store, llm_call=lambda p, system="": "{}")
+        _plan(first, travel_date="2027-01-10")
+
+        second = _skill(plan_store=store, llm_call=lambda p, system="": "{}")
+        days = second.execute(action="get_plan")["data"]["days"]
+        assert days
+        for day in days:
+            assert day.get("depart_at"), f"day {day.get('day')} lost its departure"
+            assert day.get("arrive_at"), f"day {day.get('day')} lost its arrival"
+            assert isinstance(day.get("stops"), list)
+
+    def test_an_empty_store_still_reports_no_plan_cleanly(self, tmp_path):
+        # The fallback must not turn "nothing saved" into a crash or, worse,
+        # into an empty-but-successful plan.
+        store = self._fresh_store(tmp_path)
+        skill = _skill(plan_store=store, llm_call=lambda p, system="": "{}")
+        result = skill.execute(action="get_plan")
+        assert result["success"] is False
+        assert "No active plan" in result["output"]
+
+    def test_replanning_the_same_route_does_not_fork_the_trip(self, tmp_path):
+        store = self._fresh_store(tmp_path)
+        skill = _skill(plan_store=store, llm_call=lambda p, system="": "{}")
+        _plan(skill, travel_date="2027-01-10")
+        first_trip = skill._current_trip_plan.trip_id
+        _plan(skill, travel_date="2027-01-12")
+        second_trip = skill._current_trip_plan.trip_id
+
+        assert first_trip == second_trip, (
+            "the same origin/destination must stay one trip"
+        )
+        plans = store.list_plans()
+        assert len(plans) == 2, "each re-plan is its own plan document"
+        assert {p.trip_id for p in plans} == {first_trip}
+
+    def test_a_broken_store_does_not_break_planning(self, tmp_path):
+        """Persistence failing must not cost the user their plan."""
+
+        class _BrokenStore:
+            def save_plan(self, *args, **kwargs):
+                raise RuntimeError("disk is full (test stub)")
+
+            def list_plans(self, *args, **kwargs):
+                raise RuntimeError("disk is full (test stub)")
+
+        skill = _skill(plan_store=_BrokenStore(),
+                       llm_call=lambda p, system="": "{}")
+        result = _plan(skill, travel_date="2027-01-10")
+        assert result["success"] is True, (
+            "a plan must still be produced when it cannot be archived"
+        )
+        # And rendering it still works, from memory.
+        assert skill.execute(action="get_table")["success"] is True
+
+# ===========================================================================
+# Editing and archiving — the user's corrections must stick
+# ===========================================================================
+
+
+class TestAddStopWritesThrough:
+    """The dict and the TripPlan are two views of one plan.
+
+    ``add_stop`` used to touch only the dict, so an added stop appeared in
+    ``get_plan`` and then vanished from the next render — because the table is
+    derived from the ``TripPlan``, not the dict.  Two representations that can
+    disagree will eventually disagree.
+    """
+
+    @staticmethod
+    def _planned(**kwargs):
+        skill = _skill(llm_call=lambda p, system="": "{}")
+        _plan(skill, travel_date="2027-01-10")
+        return skill
+
+    def test_an_added_stop_appears_in_the_rendered_table(self):
+        skill = self._planned()
+        skill.execute(action="add_stop", day=1, stop_type="food",
+                      name="Sunoco", duration="10 min")
+        assert "Sunoco" in skill.execute(action="get_table")["output"]
+
+    def test_an_added_stop_appears_in_the_plan_dict_too(self):
+        skill = self._planned()
+        skill.execute(action="add_stop", day=1, stop_type="food",
+                      name="Sunoco", duration="10 min")
+        names = [s.get("name")
+                 for d in skill.execute(action="get_plan")["data"]["days"]
+                 for s in (d.get("stops") or [])]
+        assert "Sunoco" in names
+
+    def test_a_user_stop_is_labelled_user_not_derived(self):
+        # Provenance is the whole point: an automatic break and a stop the
+        # traveller chose must never read the same.
+        skill = self._planned()
+        skill.execute(action="add_stop", day=1, stop_type="food",
+                      name="Sunoco", duration="10 min")
+        sources = {s.get("source")
+                   for d in skill.execute(action="get_plan")["data"]["days"]
+                   for s in (d.get("stops") or [])}
+        assert "user" in sources, sources
+
+    def test_the_added_dwell_moves_the_finish_time(self):
+        """A stop the arrival ignores is the desync this project already fixed.
+
+        Adding a 60-minute stop must push the finish out by an hour — otherwise
+        the row reports a dwell it is not honouring.
+        """
+        skill = self._planned()
+        before = skill.execute(action="get_table")["output"]
+        skill.execute(action="add_stop", day=1, stop_type="overnight",
+                      name="Hampton Inn", duration="60 min")
+        after = skill.execute(action="get_table")["output"]
+
+        from src.llm.plan_render import _hhmm
+
+        def finish_of(text):
+            for line in text.splitlines():
+                cells = [c.strip() for c in line.strip().strip("|").split("|")]
+                if len(cells) >= 7 and cells[0].startswith("2027"):
+                    return cells[6]
+            return None
+
+        assert finish_of(before) != finish_of(after), (
+            "adding an hour of stop did not move the finish time"
+        )
+
+    def test_the_added_stop_survives_a_restart(self, tmp_path):
+        from src.llm.trip_plan import TripPlanStore
+
+        store = TripPlanStore(tmp_path / "plans.db")
+        first = _skill(plan_store=store, llm_call=lambda p, system="": "{}")
+        _plan(first, travel_date="2027-01-10")
+        first.execute(action="add_stop", day=1, stop_type="food",
+                      name="Sunoco", duration="10 min")
+
+        second = _skill(plan_store=store, llm_call=lambda p, system="": "{}")
+        assert "Sunoco" in second.execute(action="get_table")["output"]
+
+
+class TestRemoveStopRemembers:
+    """"Cici's Pizza is bankrupt" must survive, not just remove this once.
+
+    A place that has shut down is *durable* information.  Removing the stop but
+    not recording the rejection means the next plan cheerfully offers it again,
+    which is the failure the user was describing.
+    """
+
+    @staticmethod
+    def _with_cicis():
+        skill = _skill(llm_call=lambda p, system="": "{}")
+        _plan(skill, travel_date="2027-01-10")
+        skill.execute(action="add_stop", day=1, stop_type="food",
+                      name="Cici's Pizza", duration="45 min")
+        return skill
+
+    def test_removing_a_stop_takes_it_out_of_the_table(self):
+        skill = self._with_cicis()
+        assert "Cici" in skill.execute(action="get_table")["output"]
+        skill.execute(action="remove_stop", name="cici")
+        assert "Cici" not in skill.execute(action="get_table")["output"]
+
+    def test_the_match_is_loose_enough_to_be_useful(self):
+        # "cici" must find "Cici's Pizza".  Exact matching would make the
+        # feature useless in precisely the case it exists for.
+        skill = self._with_cicis()
+        result = skill.execute(action="remove_stop", name="cici")
+        assert result["success"] is True
+        assert "Cici's Pizza" in result["data"]["removed"]
+
+    def test_the_rejection_is_remembered_on_the_plan(self):
+        skill = self._with_cicis()
+        skill.execute(action="remove_stop", name="cici")
+        assert "Cici's Pizza" in skill._current_trip_plan.dislikes
+
+    def test_the_rejection_survives_a_restart(self, tmp_path):
+        from src.llm.trip_plan import TripPlanStore
+
+        store = TripPlanStore(tmp_path / "plans.db")
+        first = _skill(plan_store=store, llm_call=lambda p, system="": "{}")
+        _plan(first, travel_date="2027-01-10")
+        first.execute(action="add_stop", day=1, stop_type="food",
+                      name="Cici's Pizza", duration="45 min")
+        first.execute(action="remove_stop", name="cici")
+
+        second = _skill(plan_store=store, llm_call=lambda p, system="": "{}")
+        assert "Cici" not in second.execute(action="get_table")["output"]
+        assert "Cici's Pizza" in (second._current_trip_plan.dislikes or [])
+
+    def test_other_stops_are_left_alone(self):
+        skill = self._with_cicis()
+        skill.execute(action="add_stop", day=1, stop_type="gas",
+                      name="Sunoco", duration="10 min")
+        skill.execute(action="remove_stop", name="cici")
+        table = skill.execute(action="get_table")["output"]
+        assert "Sunoco" in table, "removing one stop took another with it"
+        assert "Cici" not in table
+
+    def test_removing_something_absent_fails_honestly(self):
+        skill = self._with_cicis()
+        result = skill.execute(action="remove_stop", name="Nowhere At All")
+        assert result["success"] is False
+        assert "Nowhere At All" in result["output"]
+
+    def test_remember_false_leaves_the_dislist_alone(self):
+        # "not this time" is different from "never again", and conflating them
+        # would silently blacklist somewhere the user does intend to visit.
+        skill = self._with_cicis()
+        skill.execute(action="remove_stop", name="cici", remember=False)
+        assert "Cici's Pizza" not in (skill._current_trip_plan.dislikes or [])
+
+
+class TestArchiveAndList:
+    def test_a_saved_plan_is_listed(self, tmp_path):
+        from src.llm.trip_plan import TripPlanStore
+
+        store = TripPlanStore(tmp_path / "plans.db")
+        skill = _skill(plan_store=store, llm_call=lambda p, system="": "{}")
+        _plan(skill, travel_date="2027-01-10")
+        result = skill.execute(action="list_plans")
+        assert result["success"] is True
+        assert len(result["data"]) == 1
+        assert result["data"][0]["name"] == "Scranton to Philadelphia"
+
+    def test_an_empty_store_lists_cleanly(self, tmp_path):
+        from src.llm.trip_plan import TripPlanStore
+
+        skill = _skill(plan_store=TripPlanStore(tmp_path / "plans.db"),
+                       llm_call=lambda p, system="": "{}")
+        result = skill.execute(action="list_plans")
+        assert result["success"] is True
+        assert result["data"] == []
+
+    def test_a_loaded_plan_becomes_the_current_one(self, tmp_path):
+        from src.llm.trip_plan import TripPlanStore
+
+        store = TripPlanStore(tmp_path / "plans.db")
+        first = _skill(plan_store=store, llm_call=lambda p, system="": "{}")
+        _plan(first, travel_date="2027-01-10")
+        plan_id = first._current_trip_plan.plan_id
+
+        second = _skill(plan_store=store, llm_call=lambda p, system="": "{}")
+        assert second._current_trip_plan is None
+        assert second.execute(action="load_plan", plan_id=plan_id)["success"] is True
+        assert second._current_trip_plan.plan_id == plan_id
+
+    def test_loading_an_unknown_plan_fails_honestly(self, tmp_path):
+        from src.llm.trip_plan import TripPlanStore
+
+        skill = _skill(plan_store=TripPlanStore(tmp_path / "plans.db"),
+                       llm_call=lambda p, system="": "{}")
+        result = skill.execute(action="load_plan", plan_id="nope")
+        assert result["success"] is False
+        assert "nope" in result["output"]
+
+    def test_archiving_records_a_snapshot_without_changing_the_plan(self, tmp_path):
+        from src.llm.trip_plan import TripPlanStore
+
+        store = TripPlanStore(tmp_path / "plans.db")
+        skill = _skill(plan_store=store, llm_call=lambda p, system="": "{}")
+        _plan(skill, travel_date="2027-01-10")
+        skill.execute(action="add_stop", day=1, stop_type="food",
+                      name="Sunoco", duration="10 min")
+
+        before = skill.execute(action="get_table")["output"]
+        result = skill.execute(action="archive_plan", label="June 2025")
+        assert result["success"] is True
+        after = skill.execute(action="get_table")["output"]
+        assert before.strip() == after.strip(), "archiving must not alter the plan"
+
+        revisions = skill.execute(action="revisions")["data"]
+        assert revisions, "archiving left no snapshot behind"
+        assert revisions[0]["label"] == "June 2025"
+
+    def test_a_snapshot_survives_a_later_edit(self, tmp_path):
+        """The whole point of archiving: the old version must still be there.
+
+        ``save_plan`` upserts, so without a snapshot an edit destroys the very
+        version you archived.
+        """
+        from src.llm.trip_plan import TripPlanStore
+
+        store = TripPlanStore(tmp_path / "plans.db")
+        skill = _skill(plan_store=store, llm_call=lambda p, system="": "{}")
+        _plan(skill, travel_date="2027-01-10")
+        skill.execute(action="add_stop", day=1, stop_type="food",
+                      name="Sunoco", duration="10 min")
+        skill.execute(action="archive_plan", label="before the change")
+        archived_rev = skill.execute(action="revisions")["data"][0]["revision"]
+
+        # Now change the plan substantially.
+        skill.execute(action="add_stop", day=1, stop_type="food",
+                      name="Denny's", duration="30 min")
+        skill.execute(action="remove_stop", name="sunoco")
+
+        assert "Sunoco" not in skill.execute(action="get_table")["output"]
+
+        # The archived snapshot is still readable and still has Sunoco.
+        snapshot = store.get_revision(skill._current_trip_plan.plan_id,
+                                      archived_rev)
+        assert snapshot is not None, "the archived revision vanished on edit"
+        labels = [s.label for d in snapshot.days for s in (d.stops or [])]
+        assert any("Sunoco" in str(x) for x in labels), labels

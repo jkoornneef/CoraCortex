@@ -1,0 +1,14 @@
+{
+  "_request": {
+    "url": "https://nominatim.openstreetmap.org/search",
+    "params": {
+      "q": "rest area I-95 Georgia",
+      "format": "jsonv2",
+      "limit": 5,
+      "addressdetails": 1
+    },
+    "query": "rest area I-95 Georgia"
+  },
+  "_captured_at": "2026-10-03T17:49:13.960664+00:00",
+  "_payload": []
+}

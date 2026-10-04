@@ -1,0 +1,137 @@
+{
+  "fixtures": [
+    {
+      "name": "nominatim_search_address_generic",
+      "request": {
+        "url": "https://nominatim.openstreetmap.org/search",
+        "params": {
+          "q": "12167 Apopka Vineland Road, Orlando, FL",
+          "format": "jsonv2",
+          "limit": 5,
+          "addressdetails": 1
+        },
+        "query": "12167 Apopka Vineland Road, Orlando, FL"
+      },
+      "captured_at": "2026-10-03T17:49:15.403094+00:00"
+    },
+    {
+      "name": "nominatim_search_chilis_orlando",
+      "request": {
+        "url": "https://nominatim.openstreetmap.org/search",
+        "params": {
+          "q": "Chili's Orlando FL",
+          "format": "jsonv2",
+          "limit": 5,
+          "addressdetails": 1
+        },
+        "query": "Chili's Orlando FL"
+      },
+      "captured_at": "2026-10-03T17:49:12.978279+00:00"
+    },
+    {
+      "name": "nominatim_search_city_real",
+      "request": {
+        "url": "https://nominatim.openstreetmap.org/search",
+        "params": {
+          "q": "Savannah Georgia",
+          "format": "jsonv2",
+          "limit": 5,
+          "addressdetails": 1
+        },
+        "query": "Savannah Georgia"
+      },
+      "captured_at": "2026-10-03T17:49:17.365166+00:00"
+    },
+    {
+      "name": "nominatim_search_city_wrong_country",
+      "request": {
+        "url": "https://nominatim.openstreetmap.org/search",
+        "params": {
+          "q": "Savannah GA",
+          "format": "jsonv2",
+          "limit": 5,
+          "addressdetails": 1
+        },
+        "query": "Savannah GA"
+      },
+      "captured_at": "2026-10-03T17:49:16.049391+00:00"
+    },
+    {
+      "name": "nominatim_search_rest_stop_generic",
+      "request": {
+        "url": "https://nominatim.openstreetmap.org/search",
+        "params": {
+          "q": "rest area I-95 Georgia",
+          "format": "jsonv2",
+          "limit": 5,
+          "addressdetails": 1
+        },
+        "query": "rest area I-95 Georgia"
+      },
+      "captured_at": "2026-10-03T17:49:13.960664+00:00"
+    },
+    {
+      "name": "osrm_route_i10_az_to_nm",
+      "request": {
+        "url": "https://router.project-osrm.org/route/v1/driving/-112.074000,33.448400;-106.768700,32.319900",
+        "params": {
+          "steps": "true",
+          "overview": "false",
+          "geometries": "geojson",
+          "alternatives": "false"
+        },
+        "origin": [
+          33.4484,
+          -112.074
+        ],
+        "destination": [
+          32.3199,
+          -106.7687
+        ]
+      },
+      "captured_at": "2026-10-03T17:49:12.367627+00:00"
+    },
+    {
+      "name": "osrm_route_i80_pa",
+      "request": {
+        "url": "https://router.project-osrm.org/route/v1/driving/-76.450000,41.054400;-79.995900,40.440600",
+        "params": {
+          "steps": "true",
+          "overview": "false",
+          "geometries": "geojson",
+          "alternatives": "false"
+        },
+        "origin": [
+          41.0544,
+          -76.45
+        ],
+        "destination": [
+          40.4406,
+          -79.9959
+        ]
+      },
+      "captured_at": "2026-10-03T17:49:11.307984+00:00"
+    },
+    {
+      "name": "osrm_route_i95_md_to_ga",
+      "request": {
+        "url": "https://router.project-osrm.org/route/v1/driving/-76.612200,39.290400;-81.091000,32.080000",
+        "params": {
+          "steps": "true",
+          "overview": "false",
+          "geometries": "geojson",
+          "alternatives": "false"
+        },
+        "origin": [
+          39.2904,
+          -76.6122
+        ],
+        "destination": [
+          32.08,
+          -81.091
+        ]
+      },
+      "captured_at": "2026-10-03T17:49:10.099787+00:00"
+    }
+  ]
+}

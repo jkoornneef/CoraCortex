@@ -140,6 +140,125 @@ capabilities_plugins:
     # NOTE: Open-Meteo's free tier is 10,000 calls/day.  At current_ttl_hours: 1
     # that is ~24 calls per cached location per day — not a practical limit.
 
+  # ── Routing (road-trip ground truth) ──────────────────────────────
+  # Real distances and driving times, so the road-trip planner stops asking an
+  # LLM to invent them.  NOT an agent tool and NOT a SkillPlugin: it is a
+  # service consumed by road_trip_planner, the way weather/currency are
+  # consumed by skills.  Configured here because this file owns the
+  # capabilities family.
+  #
+  # ⚠️ Durations come from a STATIC road graph — NO live traffic, no
+  # construction, no border wait times.  Treat them as "no traffic" estimates
+  # and say so when presenting them.
+  routing:
+    enabled: true
+    # osrm first: no API key, no quota, works with zero configuration.
+    # ors is the failover and adds isochrones/elevation/POIs (OSRM has none).
+    failover_order: ["osrm", "ors"]
+    # A route is the one EXPENSIVE call the planner makes — everything after
+    # it ("where are we at 12:14?", widen the window) is arithmetic on cached
+    # data.  Road networks change rarely, so this is a WEEK by default.
+    # Set 0 to force a refetch every call.
+    cache_ttl_hours: 168
+    timeout: 15
+    # Suggested break interval, in hours of driving.  ONE knob serving TWO
+    # purposes: (1) safety — long stretches without stopping are a real
+    # fatigue risk; (2) refuelling — a break is the natural moment to fuel, so
+    # this REPLACES a separate fuel reminder rather than sitting beside one.
+    # A suggestion, never a constraint: set 0 to disable, and a driver who
+    # wants to push through always can.
+    break_every_hours: 2.5
+    data_file: "./data/route_cache.json"
+    providers:
+      osrm:
+        enabled: true
+        # Public demo server: NO stated rate limit and NO SLA — development
+        # only.  Self-host (docker image osrm/osrm-backend, 2-clause BSD) and
+        # point base_url at it for real use; that is a config change, not a
+        # code change.
+        base_url: "https://router.project-osrm.org"
+        profile: "driving"
+      ors:
+        # Off by default: needs a free account, and its per-request caps are
+        # tighter than OSRM's (50 waypoints, 6,000 km).  Enable once you have
+        # a key from https://openrouteservice.org/dev/#/home — it is the
+        # failover and the source of isochrones/POIs.
+        enabled: false
+        base_url: "https://api.openrouteservice.org"
+        api_key: ""
+
+  # ── Geocoding (places, addresses, businesses) ─────────────────────
+  # Turns what a road trip is actually written in — "El Panadero Restaurant",
+  # "12167 Apopka Vinelnd Rd, Orlando, FL" — into coordinates.
+  # NOT the same as weather's geocode_url: weather resolves CITY names for a
+  # forecast; this resolves specific places, which is what verifying a stop
+  # needs.  "Orlando" is far too coarse to check a Costco against a route.
+  geocoding:
+    enabled: true
+    # nominatim resolves addresses AND businesses; open_meteo (already a
+    # dependency via weather) is the failover for town-level lookups.
+    failover_order: ["nominatim", "open_meteo"]
+    cache_ttl_hours: 720          # a month; the same places recur all trip
+    timeout: 10
+    # ⚠️ Nominatim's public instance asks for ONE request per second with a
+    # real User-Agent.  This is a usage-policy requirement, not tuning, and it
+    # is enforced in the provider path — so verifying a 40-row plan is
+    # genuinely slow (~80 lookups ≈ 80s).  Self-host Nominatim and repoint
+    # base_url for volume; that is a config change, not a code change.
+    min_interval_s: 1.0
+    data_file: "./data/geo_cache.json"
+    providers:
+      nominatim:
+        enabled: true
+        base_url: "https://nominatim.openstreetmap.org"
+        user_agent: "CoraCortex/1.0 (road-trip planner; +https://github.com/coracortex)"
+      open_meteo:
+        enabled: true
+        base_url: "https://geocoding-api.open-meteo.com/v1"
+
+  # ── Highway exits (what's at each exit) ───────────────────────────
+  # The routing service above knows WHICH exits a route passes.  This knows
+  # WHAT IS AT THEM -- gas, food, hotels, things to see -- which is the half
+  # that turns "there's an exit 27" into somewhere to actually stop.
+  #
+  # Not a service with a fallback chain: it is a LOCAL DATABASE, imported once
+  # from a static dataset and then read offline.  No trip-time network calls,
+  # and nothing to be rate-limited by while you are driving.
+  #
+  # ⚠️ Source data is OpenStreetMap (ODbL): attribution required, and derived
+  # databases carry share-alike obligations.  Fine for personal use; a real
+  # consideration if this ever ships.  The "worth the stop" marker and phone
+  # numbers may carry rights beyond ODbL, so they are separate columns.
+  exits:
+    enabled: true
+    # ── Which highways to keep data for ────────────────────────────────
+    # A SEED LIST, not a filter.  The corridors a trip actually needs are
+    # inferred from the route's own road references, so this only decides
+    # what is ready before your first drive -- listing i-90 here does not
+    # stop i-80 being imported when you route down it.
+    #
+    # Spells however you like: i95 / I-95 / i 95 / interstate 95 all mean
+    # the same road and are normalised to "i-95" before use.  Anything
+    # unrecognised is logged and skipped rather than being an error.
+    corridors:
+      - i-75
+      - i-81
+    data_file: "./data/exits.db"
+    # ⚠️ ONE REQUEST PER SECOND, and this is a FLOOR, not a default to tune.
+    # The source's robots.txt documents a crawler that walked 1,400 URLs
+    # overnight and cost the site a Google demotion.  We are deliberately a
+    # smaller, slower, resumable visitor than that.
+    min_interval_s: 1.0
+    timeout: 20
+    # A dense urban exit can list 70+ places.  Capping keeps a full import to a
+    # sensible database size; the near and editorially-recommended ones are
+    # what survive, which are the ones worth surfacing.
+    max_places_per_exit: 120
+    base_url: "https://www.pit-stop-app.com"
+    # Identifying User-Agent, as their usage expectations require.  This is
+    # also the only way an operator there can see who is calling.
+    user_agent: "CoraCortex/1.0 (road-trip planner; +https://github.com/coracortex)"
+
   # ── Road trip planner (composite skill) ───────────────────────────
   # Coordinates calendar_ops / todo_ops / web_search into a single plan.
   # A composite SkillPlugin, not an orchestrator — the orchestrator family
@@ -148,9 +267,61 @@ capabilities_plugins:
   # orchestrator; being called by an orchestrator does not make it one.
   road_trip_planner:
     enabled: true
-    # Fatigue/safety cap used when the caller does not pass
-    # max_drive_hours_per_day.  Lower it if you want short days.
+    # ── Daily driving defaults ──────────────────────────────────────────
+    # earliest_on_road .. latest_end_drive is the day's usable WINDOW.
+    # max_drive_hours_per_day is the WHEEL time proposed for it.
+    #
+    #     window = wheel_s + stop_s
+    #
+    # One equation, two unknowns — so specifying either settles the day, and
+    # that is why a day can be proposed without asking the user anything.
+    # "Push it" buys wheel time out of the stops; "take it easy" spends the
+    # window's spare capacity on longer stops instead of extra distance.
+    # Blank time = unconstrained.
+    earliest_on_road: "08:00"     # local time-of-day, "HH:MM"
+    latest_end_drive: "21:00"     # local time-of-day the wheel stops for the day
+    # These are GUIDELINES, not promises.  Every duration here comes from a
+    # static road graph with no live traffic, so finishing at 17:15 against a
+    # 17:00 guideline is perfectly acceptable and is NOT reported as a problem.
+    # Overshoot is absorbed silently up to this many minutes; beyond it the
+    # day genuinely does not fit and the user is told, with options.
+    # Zero would be pedantic rather than strict — it manufactures false
+    # failures out of estimation noise.
+    end_time_tolerance_min: 30
+    # ── Wheel-time guidance ─────────────────────────────────────────────
+    # ⚠️ max_drive_hours_per_day is GUIDANCE, not a cap.  It is the hours you
+    # are comfortable with, and it is deliberately exceeded when you ask
+    # ("push it, we have nine hours left").  What actually refuses a day is
+    # drive_hours_hard_max below.
+    #
+    # Typical solo ordering:  8h comfortable, 9h fine, 10h doable but not
+    # often, 11h the limit.  Each extra driver lifts every band, because a
+    # shared wheel is a different fatigue calculation, not just a bigger
+    # number — and they need their own breaks too.
     max_drive_hours_per_day: 8
+    drive_hours_hard_max: 11         # absolute ceiling; past it, options
+    extra_driver_hours: 1.0          # each additional driver adds this much
+    # Fatigue comes from SKIPPING breaks, not from taking them, so this is a
+    # FLOOR on stop time.  "Push it" may shorten the stops but never below it.
+    min_slack_hours: 1.5
+    # Personal speed correction for how you actually drive vs the map's
+    # estimate.  150 = every 30 min the map says is really 45 min.
+    # Applied when READING a route, never when caching it, so the shared
+    # route cache stays canonical.  Note this REDUCES how far you get in a
+    # day rather than lengthening the day.
+    drive_time_inflation_pct: 100
+    # How long a suggested break occupies the wheel being stopped.
+    # 15 = comfort stop; 5 = fuel and coffee.
+    break_duration_min: 15
+    # Meal dwell times.  Split by venue because a drive-through is a
+    # genuinely different commitment from sitting down to eat.
+    meals:
+      breakfast_sitdown_min: 30
+      breakfast_fast_min: 15
+      lunch_sitdown_min: 45
+      lunch_fast_min: 20
+      dinner_sitdown_min: 60
+      dinner_fast_min: 25
     default_hotel_type: "mid-range"   # budget | mid-range | luxury
     # true  = refuse to plan when the LLM is unavailable
     # false = fall back to a template plan

@@ -15,6 +15,14 @@ There are two categories of skills:
 A single skill may be both: ``CalendarOpsSkill`` can list events (context)
 *and* create events (action).
 
+⚠️ ``execute_from_query`` — the default plugin-first entry point used by
+``main.py`` — used to reference a ``logger`` that this module never defined.
+It raised ``NameError: name 'logger' is not defined`` on the *success* path
+(after a successful extraction), and the resulting handler raised the same
+``NameError`` again from the ``except`` branch, masking the original. Any skill
+relying on the default implementation therefore failed in the app while passing
+every test, because nothing tested this method. Keep the module logger defined.
+
 Lifecycle
 ---------
 1. Instantiate with any config / dependencies.
@@ -28,9 +36,12 @@ Lifecycle
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import logging
 from typing import Any
 
 from src.core.contracts import Evidence, SkillCapability, SkillSchema
+
+logger = logging.getLogger(__name__)
 
 
 class SkillPlugin(ABC):

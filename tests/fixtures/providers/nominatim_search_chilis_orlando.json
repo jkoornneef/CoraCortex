@@ -1,0 +1,183 @@
+{
+  "_request": {
+    "url": "https://nominatim.openstreetmap.org/search",
+    "params": {
+      "q": "Chili's Orlando FL",
+      "format": "jsonv2",
+      "limit": 5,
+      "addressdetails": 1
+    },
+    "query": "Chili's Orlando FL"
+  },
+  "_captured_at": "2026-10-03T17:49:12.978279+00:00",
+  "_payload": [
+    {
+      "place_id": 301194537,
+      "licence": "Data © OpenStreetMap contributors, ODbL 1.0. http://osm.org/copyright",
+      "osm_type": "way",
+      "osm_id": 136663302,
+      "lat": "28.4626777",
+      "lon": "-81.3091403",
+      "category": "amenity",
+      "type": "restaurant",
+      "place_rank": 30,
+      "importance": 7.306095979243179e-05,
+      "addresstype": "amenity",
+      "name": "Chili's",
+      "display_name": "Chili's, 6949, Semoran Boulevard, Airport North, Orlando, Orange County, Florida, 32812, United States",
+      "address": {
+        "amenity": "Chili's",
+        "house_number": "6949",
+        "road": "Semoran Boulevard",
+        "neighbourhood": "Airport North",
+        "city": "Orlando",
+        "county": "Orange County",
+        "state": "Florida",
+        "ISO3166-2-lvl4": "US-FL",
+        "postcode": "32812",
+        "country": "United States",
+        "country_code": "us"
+      },
+      "boundingbox": [
+        "28.4625573",
+        "28.4627604",
+        "-81.3092974",
+        "-81.3089832"
+      ]
+    },
+    {
+      "place_id": 302239348,
+      "licence": "Data © OpenStreetMap contributors, ODbL 1.0. http://osm.org/copyright",
+      "osm_type": "way",
+      "osm_id": 140789642,
+      "lat": "28.4563567",
+      "lon": "-81.4704211",
+      "category": "amenity",
+      "type": "restaurant",
+      "place_rank": 30,
+      "importance": 7.306095979243179e-05,
+      "addresstype": "amenity",
+      "name": "Chili's",
+      "display_name": "Chili's, 7021, International Drive, Florida Center, Orlando, Orange County, Florida, 32819, United States",
+      "address": {
+        "amenity": "Chili's",
+        "house_number": "7021",
+        "road": "International Drive",
+        "neighbourhood": "Florida Center",
+        "city": "Orlando",
+        "county": "Orange County",
+        "state": "Florida",
+        "ISO3166-2-lvl4": "US-FL",
+        "postcode": "32819",
+        "country": "United States",
+        "country_code": "us"
+      },
+      "boundingbox": [
+        "28.4562347",
+        "28.4564811",
+        "-81.4705272",
+        "-81.4703149"
+      ]
+    },
+    {
+      "place_id": 301896685,
+      "licence": "Data © OpenStreetMap contributors, ODbL 1.0. http://osm.org/copyright",
+      "osm_type": "way",
+      "osm_id": 73491323,
+      "lat": "28.3879492",
+      "lon": "-81.5070160",
+      "category": "amenity",
+      "type": "restaurant",
+      "place_rank": 30,
+      "importance": 5.4974441138277524e-05,
+      "addresstype": "amenity",
+      "name": "Chili's",
+      "display_name": "Chili's, 12172, Apopka Vineland Road, Orlando, Orange County, Florida, 32836, United States",
+      "address": {
+        "amenity": "Chili's",
+        "house_number": "12172",
+        "road": "Apopka Vineland Road",
+        "city": "Orlando",
+        "county": "Orange County",
+        "state": "Florida",
+        "ISO3166-2-lvl4": "US-FL",
+        "postcode": "32836",
+        "country": "United States",
+        "country_code": "us"
+      },
+      "boundingbox": [
+        "28.3878538",
+        "28.3880911",
+        "-81.5071525",
+        "-81.5068794"
+      ]
+    },
+    {
+      "place_id": 302245528,
+      "licence": "Data © OpenStreetMap contributors, ODbL 1.0. http://osm.org/copyright",
+      "osm_type": "way",
+      "osm_id": 1177436633,
+      "lat": "28.5525930",
+      "lon": "-81.4816271",
+      "category": "amenity",
+      "type": "restaurant",
+      "place_rank": 30,
+      "importance": 5.2232394903441176e-05,
+      "addresstype": "amenity",
+      "name": "Chili's",
+      "display_name": "Chili's, 7385, West Colonial Drive, Orlando, Orange County, Florida, 32818, United States",
+      "address": {
+        "amenity": "Chili's",
+        "house_number": "7385",
+        "road": "West Colonial Drive",
+        "city": "Orlando",
+        "county": "Orange County",
+        "state": "Florida",
+        "ISO3166-2-lvl4": "US-FL",
+        "postcode": "32818",
+        "country": "United States",
+        "country_code": "us"
+      },
+      "boundingbox": [
+        "28.5524655",
+        "28.5527309",
+        "-81.4817395",
+        "-81.4815148"
+      ]
+    },
+    {
+      "place_id": 301181469,
+      "licence": "Data © OpenStreetMap contributors, ODbL 1.0. http://osm.org/copyright",
+      "osm_type": "way",
+      "osm_id": 617453174,
+      "lat": "28.3914886",
+      "lon": "-81.2449835",
+      "category": "amenity",
+      "type": "restaurant",
+      "place_rank": 30,
+      "importance": 5.0907911802807925e-05,
+      "addresstype": "amenity",
+      "name": "Chili's",
+      "display_name": "Chili's, Narcoossee Road, Narcoossee Groves, Lake Nona, Orlando, Orange County, Florida, 32832, United States",
+      "address": {
+        "amenity": "Chili's",
+        "road": "Narcoossee Road",
+        "neighbourhood": "Narcoossee Groves",
+        "suburb": "Lake Nona",
+        "city": "Orlando",
+        "county": "Orange County",
+        "state": "Florida",
+        "ISO3166-2-lvl4": "US-FL",
+        "postcode": "32832",
+        "country": "United States",
+        "country_code": "us"
+      },
+      "boundingbox": [
+        "28.3913914",
+        "28.3916227",
+        "-81.2451166",
+        "-81.2448502"
+      ]
+    }
+  ]
+}
