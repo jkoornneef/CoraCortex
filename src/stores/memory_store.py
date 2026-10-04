@@ -28,6 +28,78 @@ from src.helper.atomic_write import atomic_write_text
 
 logger = logging.getLogger(__name__)
 
+#: Structured keys an LLM review is allowed to write.
+#:
+#: ⚠️ **This is enforced in code, not requested in a prompt.** The review
+#: prompt has always said "use ONLY these structured key names" and listed
+#: eight of them, but nothing checked the reply — ``data.update()`` merged
+#: whatever arrived. A single Washington→Miami planning conversation wrote
+#: ``user_location: {departure_city, destination_city, route, stops, hotel}``:
+#: an entire itinerary, in the key the weather skill reads as *where the user
+#: is*, and ``currency: "CAD"`` for a trip being planned in the United States.
+#: Every later prompt in the system then carried a stale trip it had no
+#: business knowing about.
+#:
+#: So a memory key is legitimate only if code reads it. That is the test, and
+#: it is why this list is short: it holds the code-owned settings plus the
+#: user-fact keys the prompt documents. Everything else is rejected, which
+#: means a new memory key now requires a deliberate code change rather than
+#: a model's decision.
+#:
+#: **Itineraries do not belong here at all.** A plan is a document with an
+#: identity, revisions and a place to be looked up again; memory is a flat
+#: key/value bag with no notion of a second trip. Plans live in
+#: :class:`~src.llm.trip_plan.TripPlanStore`, and durable *facts* a trip
+#: teaches us go to a wiki page — see :mod:`src.plugins.orchestrators.vacation`.
+ALLOWED_STRUCTURED_KEYS = frozenset({
+    # -- code-owned settings -------------------------------------------
+    "agent_name",      # src/main.py:541, written at startup
+    "timezone",        # src/llm/time_awareness.py:112
+    "currency",        # default currency for conversions
+    # -- durable user facts (documented in _MEMORY_REVIEW_QUESTION) -----
+    "user_name",
+    "user_nickname",
+    "user_DOB",
+    "user_pronouns",
+    "user_marital_status",
+    "user_significant_other",
+    "user_children",
+    "user_pet",
+    # -- read by weather / config as a fallback -------------------------
+    # ⚠️ A *place*, not a journey. "Baltimore MD" is legitimate; an object
+    # with departure_city/destination_city/route/stops is an itinerary and
+    # is rejected by the shape check below.
+    "user_location",
+})
+
+
+def reject_non_memory_keys(data: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Drop keys that are not code-owned memory keys.
+
+    Returns ``(kept, rejected)``. Rejecting rather than raising is
+    deliberate: the caller is an LLM review, and a review that proposes one
+    bad key should still be able to save the good ones.
+
+    ``user_location`` additionally has to *look* like a place. A dict carrying
+    ``departure_city``, ``destination_city``, ``route`` or ``stops`` is a trip
+    plan written into the wrong key — the exact shape that prompted this
+    guard — so it is refused even though the key itself is legitimate.
+    """
+    kept: dict[str, Any] = {}
+    rejected: list[str] = []
+    for key, value in data.items():
+        if key not in ALLOWED_STRUCTURED_KEYS:
+            rejected.append(key)
+            continue
+        if key == "user_location" and isinstance(value, dict):
+            trip_keys = {"departure_city", "destination_city", "route",
+                         "stops", "hotel", "itinerary", "legs"}
+            if trip_keys & set(value):
+                rejected.append(key)
+                continue
+        kept[key] = value
+    return kept, rejected
+
 
 def format_memory_context(structured: dict[str, Any], freeform: str) -> str:
     """Render structured + freeform memory for injection into an LLM prompt."""
@@ -188,14 +260,29 @@ class MemoryStore:
         dict — a reply that only mentions a subset of keys leaves the rest
         untouched. Freeform notes are replaced wholesale. Returns ``True``
         if anything was written, ``False`` if the reply was unusable.
+
+        ⚠️ Keys outside :data:`ALLOWED_STRUCTURED_KEYS` are dropped before
+        the merge. The review prompt asks for a fixed key set, but a request
+        is not a boundary — and an unfiltered merge let one trip planning
+        conversation write a whole itinerary into ``user_location``, where the
+        weather skill would later read it as the user's home address.
         """
         new_structured, new_freeform = split_memory_update(reply)
         if new_structured is None and new_freeform is None:
             return False
 
+        if new_structured:
+            new_structured, rejected = reject_non_memory_keys(new_structured)
+            if rejected:
+                logger.info(
+                    "Memory review proposed non-memory key(s) %s; dropped. "
+                    "Plans belong in the trip store, not memory.",
+                    ", ".join(sorted(rejected)),
+                )
+
         with self._lock:
             changed = False
-            if new_structured is not None:
+            if new_structured:
                 data = self._load_structured()
                 data.update(new_structured)
                 self._save_structured(data)
@@ -232,6 +319,15 @@ class MemoryStore:
             candidate = new_structured.pop("_meta", None)
             if isinstance(candidate, dict):
                 meta = candidate
+            # Same allowlist as ``apply_llm_reply``: this path merges
+            # untrusted structured output too, so it cannot be the one place
+            # a trip-shaped key gets in.
+            new_structured, rejected = reject_non_memory_keys(new_structured)
+            if rejected:
+                logger.info(
+                    "Statement extraction proposed non-memory key(s) %s; dropped.",
+                    ", ".join(sorted(rejected)),
+                )
 
         with self._lock:
             if new_structured:

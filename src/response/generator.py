@@ -726,6 +726,34 @@ class ResponseGenerator:
         citations = " ".join(f"[{evidence_id}]" for evidence_id in evidence_ids)
         return f"{response.rstrip()}\n\nSources: {citations}"
 
+    #: Longest answer text handed to the wiki-proposal prompt.  See
+    #: :meth:`_bound_for_prompt` for why this exists and why the number is
+    #: generous rather than tight.
+    _WIKI_PROMPT_ANSWER_CHARS = 1200
+
+    @classmethod
+    def _bound_for_prompt(cls, text: str, *, limit: int | None = None) -> str:
+        """Truncate *text* to *limit*, keeping the head and stating the cut.
+
+        Head-only, deliberately.  For the wiki proposal the head of an answer is
+        the conclusion — the part a durable page would actually record — while
+        the tail is usually a table, a citation footer, or the offer of a
+        follow-up.  Keeping the tail instead would spend the budget on the
+        least useful part.
+
+        The cut is announced in the text ("[truncated]").  A prompt that
+        silently drops half its input gets a confident proposal about half a
+        page, and nothing downstream can tell the difference.
+        """
+        cap = limit if limit is not None else cls._WIKI_PROMPT_ANSWER_CHARS
+        if not text or len(text) <= cap:
+            return text
+        return (
+            text[:cap].rstrip()
+            + "\n\n[truncated — the full answer continues but is not shown. "
+              "Propose a page only for what is visible above.]"
+        )
+
     def propose_wiki_write(
         self,
         query: str,
@@ -745,11 +773,26 @@ class ResponseGenerator:
             for item in evidence
             if item.get("evidence_id")
         }
+        # ⚠️ The answer is BOUNDED before it goes in the prompt.  Measured
+        # 2026-10-04: a 4,003-character answer (a three-day road-trip itinerary)
+        # took **182 seconds** here — two 60s timeouts, then success — on a call
+        # whose entire job is to decide whether a wiki page is worth writing.
+        # The user had already received their answer; they were paying for this.
+        #
+        # The cause is the same one behind the original 240s plan hang: the
+        # model is being asked to *restate material it was handed*.  A wiki
+        # proposal needs the CONCLUSION, not every table row, and the head of an
+        # answer is where the conclusion is.  So the head is kept and the tail
+        # is dropped, with the truncation stated rather than hidden — a prompt
+        # that silently omits half its input produces a confident proposal
+        # about half a page.
+        answer_for_prompt = self._bound_for_prompt(clean_answer)
+
         prompt = f"""
         Propose a durable wiki conclusion from this answer and its evidence.
 
         Query: {query}
-        Answer: {clean_answer}
+        Answer: {answer_for_prompt}
 
         Available evidence IDs (use ONLY these exact IDs in "sources"):
         {json.dumps(sorted(allowed_sources))}

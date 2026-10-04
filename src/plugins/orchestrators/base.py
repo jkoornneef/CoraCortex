@@ -58,12 +58,26 @@ class OrchestratorResponse:
     context_for_llm:
         Optional extra context the orchestrator wants the synthesis LLM
         to incorporate if normal pipeline processing follows.
+    needs_choice:
+        A structured question the orchestrator is asking the user, when the
+        question has *discrete options* the user should pick between —
+        e.g. the overnight hotel proposal from the road trip planner.
+
+        This is deliberately separate from ``message``: ``message`` is prose
+        written for a human reading a transcript, and prose cannot carry a
+        clickable, stable identifier. A host that can render controls (the
+        Gradio picker) reads this; a host that cannot (email, the plain web
+        API) ignores it and shows ``message`` alone, which already lists the
+        same options in reading order. See ``notes/vacation_orchestrator_
+        architecture.md`` §4.1a — the option ``ref`` is an opaque id the user
+        never sees or types.
     """
 
     message: str
     actions_taken: list[str] = field(default_factory=list)
     needs_input: bool = False
     context_for_llm: str = ""
+    needs_choice: dict | None = None
 
 
 class OrchestratorPlugin(ABC):

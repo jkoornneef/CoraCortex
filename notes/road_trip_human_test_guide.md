@@ -212,7 +212,44 @@ came back on the next plan, because the rejection was never recorded.
 
 ---
 
-## Stage 5 — the exits (optional, uses the internet)
+## Stage 5 — where you'll sleep (3 min) ✅ NEW
+
+The planner now *proposes* overnights from the exit corpus, and you pick.
+
+> **"Plan me a drive from Washington DC to Miami FL on 2027-02-10"**
+> Then: **"where should I stay the first night?"**
+
+You should get a list of real hotels near where day 1 ends, each showing how
+far from the exit it is and roughly how current the listing is.
+
+✅ **Check:**
+- **The list is real.** Names, distances, and links must match what the link
+  says when you open it. A hotel that doesn't exist is worse than no list.
+- **Say a number.** Reply **"2"** (or just click the second button). The hotel
+  is added to day 1 as an overnight.
+- ⚠️ **The arrival times must not move.** Adding a hotel names where the day
+  *ends*; it does not spend time. If every row shifts, say so — that was a real
+  bug where a 12-hour stay pushed the finish to 04:00 the next morning.
+- **Name your own hotel.** Reply with something not on the list, e.g.
+  *"The SpringHill Suites, 123 Main St"*. It should be added **exactly as you
+  typed it**, not snapped to the nearest match. Being "helpful" by substituting
+  a different property is the failure we're guarding against.
+- **The offer changes nothing on its own.** After asking, look at the table —
+  it must be byte-identical until you actually choose.
+
+⚠️ **This stage exists because of a real bug found on 2026-10-03.** Two, in
+fact. The reply was being resolved against a *recomputed* day 1 instead of the
+day you were actually shown — so answering "2" added a hotel literally named
+`2`. And the free-text guard was inverted, so naming your own hotel was always
+refused while a strict list silently invented one.
+
+**Note:** you can only be offered an overnight for a day that **isn't the
+last** — the last day ends at your destination. On a short trip there is
+correctly nothing to suggest, and it will say so rather than inventing a stop.
+
+---
+
+## Stage 6 — the exits (optional, uses the internet)
 
 **The exits are already imported** (2026-10-03): **883 exits / 41,213 places**
 for I-95 — about 47 venues per exit. Check:

@@ -88,6 +88,7 @@ from src.llm.modality import LLMPermissionRequest, ModelCapabilities, ModelRoute
 from src.llm.model_router import ModelRouter, RoutedModel
 from src.llm.rights import RightsRequest, resolve_rights
 from src.llm.usage import usage_kwargs_for as _usage_kwargs
+from src.llm.llm_trace import trace_call
 
 logger = logging.getLogger(__name__)
 
@@ -484,6 +485,20 @@ def _model_key(route) -> str:
     return f"{provider}/{model}" if provider and model else ""
 
 
+def _trace_done(trace: dict, response: str, model_key: str) -> None:
+    """Hand the reply to an open :func:`trace_call` block.
+
+    Called at each ``return`` of :func:`llm_call` rather than wrapping the
+    body, because the context manager has to survive the many early exits and
+    the two-phase branch.  A falsy ``trace`` means tracing is off, and a
+    silent tracer must never break a real call.
+    """
+    if trace is None:
+        return
+    trace["response"] = response
+    trace["model"] = model_key
+
+
 def _prepare_history(history: list | None, model: str | None) -> list | None:
     """Strip private keys and reconcile tool turns across a model switch.
 
@@ -707,6 +722,27 @@ def llm_call(
     route = model_router._configured_route(route_name)
     routed_model = model_router._model(route)
     capability_notice = ""
+
+    # Console trace of this call: the prompt on the way in, the head of the
+    # reply and the elapsed time on the way out.  Opt in with CORA_TRACE_LLM=1.
+    #
+    # Opened here — after the model is resolved, before any branch — so the
+    # model identity is known and every path below is covered.  The prompt
+    # shown is the user prompt plus any system prompt that will be prepended
+    # to it, which is how the model actually receives it.
+    #
+    # ⚠️ Opened with ``__enter__`` and closed by ``_trace_done`` at each
+    # return, not with a ``with`` block, because this function has many exits
+    # plus the two-phase branch.  A missing close leaves the "waiting…"
+    # marker on screen forever — which is exactly the "was the process killed
+    # mid-call?" signal, so a dangling marker is the intended failure mode.
+    _trace = trace_call(
+        label=route_name or "llm_call",
+        model=_model_key(route),
+        prompt=prompt,
+        system=system,
+    )
+    t = _trace.__enter__()
 
     # ── Time awareness ───────────────────────────────────────────────
     # Prefix the user message with a [now: ...] header so the model has a
@@ -939,6 +975,7 @@ def llm_call(
         # Usage recording for the memory reflection pass happens inside
         # resolve_skill_for_prompt, which is also where the `memory: true`
         # opt-in is known.
+        _trace_done(t, response, _model_key(route))
         return _with_capability_notice(response, capability_notice), history_out
 
     # ── Single-phase (default) ───────────────────────────────────────────
@@ -997,4 +1034,5 @@ def llm_call(
             )
         history_out = history or []
 
+    _trace_done(t, response, _model_key(route))
     return _with_capability_notice(response, capability_notice), history_out

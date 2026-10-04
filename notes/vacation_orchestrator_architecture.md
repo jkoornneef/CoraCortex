@@ -130,11 +130,77 @@ Do not rebuild these — they are the reason the component is worth embedding.
 
 - Collapse the two renderers into one.
 - The chat reply becomes the **table**, not prose about the table.
+- **Progressive disclosure**, decided 2026-10-03: the summary and the detail are
+  **the same table with two columns removed**, never two renderers.
+
+  | View | Columns |
+  |---|---|
+  | Summary (default) | `Date \| Leave \| From \| To \| Drive \| Arrive` |
+  | Detail (on request) | `+ Status \| Notes` — Notes carries the exact stops |
+
 - No LLM polish pass. A model asked to "make it nicer" can round "1 hour 1
   minute" to "about an hour" — which reintroduces exactly the class of bug we
-  just removed. Prose quality is bought with template design (emoji headers,
-  column order), not with a model.
+  just removed. Prose quality is bought with template design, not with a model.
 - **Rationale:** the user reads only facts code produced.
+
+### 4.1a Choosing an overnight — a UI-agnostic *choice request* *(new)*
+
+The planner **proposes** overnights from the exit store; the user picks. The
+picked hotel then becomes a **named day boundary**, which is what fixes the
+blank `From`/`To` cells — OSRM names only the route endpoints, so an interior
+point has no name to show unless the traveller supplies one.
+
+> ⚠️ Exit number is **not** a selector. Measured: **583 of 829** exits with
+> lodging carry **7 or more** properties. An exit number narrows nothing on two
+> thirds of the corridor. It survives only as a locating hint when the user names
+> a hotel we cannot match.
+
+**Provisional boundaries are correct and re-splitting is the feature.**
+This is what people already do with a map — *"I'm thinking of a stop somewhere
+around here"* — then "the other side of Atlanta", "day 2 should be an easy day".
+So a provisional boundary is shown, visibly marked, and moving it re-splits every
+later day. Budget for that to be fast and obviously correct rather than alarming.
+
+**The contract is data, not widgets.** The skill must not import Gradio, or the
+vacation orchestrator cannot embed it:
+
+```python
+{
+  "success": True,
+  "needs_choice": {
+     "kind": "overnight",
+     "question": "Where do you want to stop tonight?",
+     "options": [
+        {"ref": "1", "guid": "…", "name": "…", "location": "…",
+         "exit_ref": "I-95 exit 133", "distance_mi": 0.4,
+         "url": "…", "imported_at": "2026-10-03"},
+     ],
+     "allow_free_text": True,
+     "free_text_hint": "Or name a hotel you have booked",
+  },
+  "output": "<same content as a text table, for hosts that render only text>",
+  "data": <plan, unchanged>,
+}
+```
+
+- Standalone Gradio app → `gr.Radio(buttons=True)` + a Textbox for "other"
+- Vacation orchestrator (chat-only) → prints the options; the user replies "1"
+- **Both use the same `ref`/`guid`**, so a token means the same thing in either
+  presentation
+
+**Ordering is part of the contract.** Options must be ordered
+**deterministically** (`distance_mi`, then name) and the selection token
+**carried on the option** — never derived from a list index at parse time.
+Otherwise the list re-sorts between turns, "1" names a different hotel, and the
+plan silently books the wrong one. This is the same failure class as the
+National Mall stop: a plausible-looking specific answer that is wrong.
+
+**Raw OSM lodging data is dirty** and must be filtered before it is shown as
+bookable — measured on `data/exits.db`: 7,636 lodging rows across 829 exits, but
+including `hotel bar` and `hotel supply service` subtypes, a Masonic lodge, an
+Italian American club, an art gallery, and marketing phrases such as
+`Discover luxury`. Every proposal carries its source `url` so the user can check
+it. Per the staleness decision, age is **labelled**, not used to hide data.
 
 ### 4.2 `Trip` is flat; the cruise is a sequence
 

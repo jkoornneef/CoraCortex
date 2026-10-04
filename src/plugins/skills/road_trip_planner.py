@@ -362,6 +362,8 @@ class RoadTripPlannerSkill(SkillPlugin):
         routing_service: Any = None,
         geocoding_service: Any = None,
         plan_store: Any = None,
+        exit_store: Any = None,
+        wiki_store: Any = None,
     ) -> None:
         self._llm_call = llm_call
         self._config = config or RoadTripPlannerConfig()
@@ -376,13 +378,64 @@ class RoadTripPlannerSkill(SkillPlugin):
         # life of this process; the skill is a singleton, so ``_current_plan``
         # survives between queries but dies with the app.
         self._plan_store = plan_store
+        # And for the exit corpus, which powers the overnight proposals.
+        # Optional by design: the trip plans perfectly well without it.
+        self._exit_store = exit_store
+        # And for the wiki, where this trip's own page lives.
+        #
+        # ⚠️ The wiki — not ``memory.json`` — is where trip content belongs.
+        # Shared memory is a flat key/value bag with no notion of a second
+        # trip, so a second trip silently overwrites the first; the wiki gives
+        # every trip a page keyed on its ``plan_id``. Optional, like the exit
+        # corpus: a missing wiki means no trip page, not a failed trip.
+        self._wiki_store = wiki_store
+
         # Both halves of the current plan.  ``_current_plan`` is the dict the
         # LLM reconcile path and the existing actions consume; ``_current_trip_plan``
         # is the same trip as a :class:`TripPlan`, which is what ``get_table``
         # renders and what gets persisted.  They are built together in one place
         # so they cannot describe different trips.
+        #
+        # ⚠️ These two lines were **dead code** until now. They sat after the
+        # ``return`` of ``_wiki()`` — a method inserted into the middle of
+        # ``__init__`` — so a freshly constructed skill had neither attribute
+        # until a plan happened to be built. It went unnoticed because the only
+        # reads happened *after* an assignment: ``_restore_current_plan`` and
+        # every action guard on truthiness, and ``getattr`` hid the rest.
+        # Anything that must answer "is there an active plan?" before one has
+        # been created now gets ``AttributeError`` instead of ``None``.
         self._current_plan: dict[str, Any] = {}
         self._current_trip_plan: Any = None
+        # The overnight offer the traveller is currently answering, so the reply
+        # is read against the list they were shown rather than a freshly
+        # computed one that may have scrolled to a different day.
+        self._pending_choice: dict[str, Any] | None = None
+
+    def _wiki(self) -> Any:
+        """Return the wiki store, or ``None`` when there is not one.
+
+        Never raises. The wiki is a nice-to-have record of a trip; the trip
+        itself must plan and render without it, exactly as a missing exit
+        corpus does.
+        """
+        if self._wiki_store is None:
+            try:
+                from src.config import AppConfig
+                from src.wiki.store import WikiStore
+
+                # ⚠️ ``wiki_root`` sits directly on ``AppConfig`` — it is read
+                # from the ``storage:`` *section of the YAML*, but it is not
+                # nested under a ``.storage`` attribute. Written as
+                # ``AppConfig.from_file().storage.wiki_root`` this raised
+                # AttributeError on every call, the ``except`` swallowed it,
+                # and the trip page was never written — with only an ``info``
+                # line to say so.
+                root = AppConfig.from_file().wiki_root
+                self._wiki_store = WikiStore(root)
+            except Exception as exc:  # noqa: BLE001 — optional by design
+                logger.warning("Trip wiki unavailable: %s", exc)
+                return None
+        return self._wiki_store
 
     def _routing(self) -> Any:
         """Return the routing service, building it from config on demand."""
@@ -416,6 +469,21 @@ class RoadTripPlannerSkill(SkillPlugin):
             self._plan_store = get_store()
         return self._plan_store
 
+    def _exits(self) -> Any:
+        """Return the exit corpus store, or ``None`` when it is not imported.
+
+        Same lazy DI seam as the routing and plan stores, and the same
+        discipline: **a missing corpus is not an error**. It means the
+        road-trip data was never imported on this machine, so there is nothing
+        to propose and the caller carries on driving. The plugin must not
+        refuse to plan a trip because an optional dataset happens to be absent.
+        """
+        if self._exit_store is None:
+            from src.llm.exits import get_store as get_exit_store
+
+            self._exit_store = get_exit_store()
+        return self._exit_store
+
     def _save_current_plan(self, *, bump_revision: bool = False) -> Any:
         """Write the current :class:`TripPlan` to the store.
 
@@ -435,7 +503,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         return trip_plan
 
     def _restore_current_plan(self) -> Any:
-        """Reload the most recent plan for this trip, e.g. after a restart.
+        """Reload a plan when none is active, e.g. after a restart.
 
         The skill is a singleton, so ``_current_trip_plan`` is normally already
         set — this only does anything in a *new* process, which is precisely
@@ -444,6 +512,11 @@ class RoadTripPlannerSkill(SkillPlugin):
         The dict form is rebuilt from the ``TripPlan`` rather than stored
         separately, because two serialisations of one plan are two things that
         can disagree, and the dict is what the actions and the summary read.
+
+        ⚠️ **Which** plan is restored matters. With several trips saved,
+        "most recently updated" is a guess, and acting on a guess means editing
+        the wrong trip — so the choice is stated in the log rather than made
+        quietly, and :meth:`_active_plan_id` lets a caller ask.
         """
         trip_plan = self._current_trip_plan
         if trip_plan is not None:
@@ -452,7 +525,7 @@ class RoadTripPlannerSkill(SkillPlugin):
             store = self._store()
             candidates = store.list_plans(limit=1)
         except Exception as exc:  # noqa: BLE001
-            logger.info("Could not read saved trip plans: %s", exc)
+            logger.warning("Could not read saved trip plans: %s", exc)
             return None
         if not candidates:
             return None
@@ -460,7 +533,9 @@ class RoadTripPlannerSkill(SkillPlugin):
         self._current_trip_plan = trip_plan
         self._current_plan = self._plan_dict_from(trip_plan)
         logger.info(
-            "Restored trip plan %s (%s) from the store",
+            "Restored trip plan %s (%s) from the store as the active plan. "
+            "If that is not the trip you meant, call load_plan with the "
+            "plan_id you want.",
             trip_plan.plan_id, trip_plan.name,
         )
         return trip_plan
@@ -631,8 +706,11 @@ class RoadTripPlannerSkill(SkillPlugin):
             "create_todos": self._create_todos,
             "list_plans": self._list_plans,
             "load_plan": self._load_plan,
+            "active_plan": self._active_plan,
             "archive_plan": self._archive_plan,
             "revisions": self._revisions,
+            "suggest_stay": self._suggest_stay,
+            "choose_stay": self._choose_stay,
         }
         handler = dispatch.get(action)
         if handler is None:
@@ -743,6 +821,19 @@ class RoadTripPlannerSkill(SkillPlugin):
                 origin, destination, travel_date, max_drive_hours_per_day,
             )
 
+        # ── Advice from the exit corpus ───────────────────────────────
+        # Three narrow ranking calls, each with its own progress label. Every
+        # name they return already exists in ``data/exits.db``, so the model
+        # can only reorder — see ``_rank_places_near_day``.
+        #
+        # ⚠️ Never let advice failures break the plan. The schedule is already
+        # correct and rendered; a missing suggestion is a smaller problem than
+        # a failed trip.
+        try:
+            self._rank_places_near_day(plan.get("days") or [])
+        except Exception as exc:  # noqa: BLE001
+            logger.info("Place ranking skipped: %s", exc)
+
         # Convert any costed items into the trip's local currency using the
         # currency skill's public API — a direct call, so this costs no LLM
         # time and the figures are real rates rather than model guesses.
@@ -754,81 +845,160 @@ class RoadTripPlannerSkill(SkillPlugin):
 
         self._current_plan = plan
 
-        # Build summary.  When the figures were measured rather than invented,
-        # say so -- a plan whose mileage came from a road network should not
-        # be phrased identically to one a language model made up, because the
-        # two carry very different confidence.
+        # ── This trip's own wiki page ───────────────────────────────────
+        # ⚠️ Deliberately the *wiki*, not shared memory. ``memory.json`` merges
+        # into one dict and replaces ``memory.md`` wholesale, so a second trip
+        # overwrites the first — and a stale itinerary then reaches the
+        # calculator, email and wiki. Here it is keyed on ``plan_id``, so two
+        # trips coexist and neither pollutes the main system.
+        #
+        # Written from the plan's own measured fields. No LLM, because this is
+        # a record of what was decided, not prose about it.
+        try:
+            self._record_trip_page(plan, origin=origin, destination=destination)
+        except Exception as exc:  # noqa: BLE001 — a record is not the trip
+            # ⚠️ ``warning``, not ``info``. This call was originally wired with
+            # the wrong keyword and the resulting ``TypeError`` vanished into
+            # an ``info`` log — the trip planned fine, the page silently never
+            # appeared, and nothing looked broken. A swallowed exception that
+            # returns success is the worst failure mode available.
+            logger.warning("Could not record the trip page: %s", exc)
+
+        # ── The reply is rendered, not written ───────────────────────────
+        # ⚠️ This used to be prose composed here and handed to the model to
+        # rephrase. That handed the itinerary's wording to the same small
+        # model that had already invented a 3-hour National Mall stop, and a
+        # reply that reads well is exactly what makes a wrong number survive
+        # review. The user asked for this to be code-rendered.
+        #
+        # So the text below is produced by ``plan_render`` from the
+        # ``TripPlan`` — the same function the table action uses. There is no
+        # second place where a time or a stop is written by hand, and no LLM in
+        # the path between the route and the sentence describing it.
+        return {
+            "success": True,
+            "output": self._render_reply(plan, origin, destination),
+            "data": plan,
+        }
+
+    def _record_trip_page(
+        self, plan: dict[str, Any], *, origin: str, destination: str
+    ) -> bool:
+        """Write this trip's own wiki page from the plan's measured fields.
+
+        Every number below comes from the routing engine via the plan dict.
+        **No LLM is involved**, deliberately: this page is the record of what
+        was decided, and the earlier version of this codebase proved that a
+        small model asked to *describe* a plan will happily invent a three-hour
+        National Mall stop that the schedule does not contain.
+
+        Renders only what the plan actually says. A day with no chosen hotel
+        gets no hotel line rather than an "unspecified" one, which is what put
+        ``{"name": "unspecified"}`` into memory and then into the weather
+        skill's idea of where the user lives.
+        """
+        from src.plugins.skills.trip_memory import write_trip_page
+
+        trip_plan = self._current_trip_plan
+        if trip_plan is None:
+            return False
+        plan_id = str(getattr(trip_plan, "plan_id", "") or "")
+        if not plan_id:
+            return False
+
+        lines = [
+            f"# {origin} → {destination}",
+            "",
+            f"- **Distance:** ~{plan.get('total_distance_miles')} mi",
+            f"- **Driving:** ~{plan.get('total_driving_time') or plan.get('total_driving_hours')}",
+        ]
+        days = plan.get("days") or []
+        if days:
+            lines.append(f"- **Days:** {len(days)}")
+        lines.append("")
+
+        for day in days:
+            number = day.get("day")
+            date = day.get("date") or ""
+            depart = (day.get("depart_at") or "")[:16].replace("T", " ")
+            arrive = (day.get("arrive_at") or "")[:16].replace("T", " ")
+            lines.append(
+                f"## Day {number}" + (f" — {date}" if date else "")
+            )
+            lines.append(f"- {day.get('start') or '?'} → {day.get('end') or '?'}")
+            if depart and arrive:
+                lines.append(f"- Depart {depart}, arrive {arrive}")
+            drive = day.get("driving_time") or ""
+            miles = day.get("distance_miles")
+            if drive or miles:
+                lines.append(f"- {drive}" + (f" ({miles} mi)" if miles else ""))
+            # Only what the plan holds. An overnight with no chosen hotel is
+            # simply an overnight, not a hotel with a placeholder name.
+            hotel = day.get("hotel") or {}
+            hotel_name = str(hotel.get("name") or "").strip()
+            if hotel_name and hotel_name.lower() != "unspecified":
+                lines.append(f"- Staying: {hotel_name}")
+            for place in day.get("suggested_places") or []:
+                name = str(place.get("name") or "").strip()
+                if name:
+                    reason = str(place.get("reason") or "").strip()
+                    lines.append(f"- Suggested: {name}" + (f" — {reason}" if reason else ""))
+            lines.append("")
+
+        return write_trip_page(
+            self._wiki(),
+            plan_id,
+            title=f"{origin} to {destination} Road Trip",
+            body="\n".join(lines),
+            metadata={
+                "origin": origin,
+                "destination": destination,
+                "distance_miles": plan.get("total_distance_miles"),
+            },
+        )
+
+    def _render_reply(
+        self, plan: dict[str, Any], origin: str, destination: str
+    ) -> str:
+        """Render the reply for a freshly computed plan.
+
+        Prefers the measured ``TripPlan`` and its table.  Falls back to a
+        minimal line for the LLM-only and simple-plan paths, which build a dict
+        rather than a positioned plan — better an honest one-liner than a
+        spurious "no plan".
+        """
+        from src.llm.plan_render import render_markdown_table, render_summary_table
+
+        trip_plan = self._current_trip_plan
+        table = ""
+        if trip_plan is not None and getattr(trip_plan, "days", None):
+            table = render_summary_table(trip_plan) or render_markdown_table(trip_plan)
+
         total_days = len(plan.get("days", []))
         total_miles = plan.get("total_distance_miles", 0)
         total_hours = plan.get("total_driving_hours", 0)
         measured = plan.get("source") == "routing_service"
 
-        summary = (
-            f"Road trip: {origin} → {destination}\n"
-            f"Distance: ~{total_miles} miles, ~{total_hours} hours driving\n"
-            f"Duration: {total_days} day{'s' if total_days != 1 else ''}\n"
-        )
+        header = f"**{origin} → {destination}** — ~{total_miles} mi, ~{total_hours}h driving"
         if measured:
-            summary += (
-                "Distances and times are measured from the road network, not "
-                "estimated. They do not include traffic or construction.\n"
+            # A measured plan and an invented one carry different confidence,
+            # so they must not be phrased identically.
+            header += (
+                "\n\n_Distances and times are measured from the road network; "
+                "they exclude traffic and construction._"
             )
 
-        if plan.get("days"):
-            for day in plan["days"]:
-                day_num = day.get("day", "?")
-                start = day.get("start", "?")
-                end = day.get("end", "?")
-                hours = day.get("driving_hours", 0)
-                leg = f"{start} → {end}" if start and end else "→ (unlabelled)"
-                summary += (
-                    f"  Day {day_num}: {leg} — depart {day.get('depart_at') or '?'}"
-                    f", arrive {day.get('arrive_at') or '?'}"
-                    f" ({day.get('driving_time') or day.get('elapsed_time') or '?'}"
-                    f" driving, {hours}h, {day.get('distance_miles')} mi)\n"
-                )
-                # ⚠️ The stop list is printed explicitly, including when it is
-                # empty, and the *absence* of stops is stated as fact.
-                #
-                # Leaving it implicit is what produced the National Mall: the
-                # summary said "(1.01h, 0 stops)" at best — or nothing at all —
-                # so the model saw an unexplained gap in an otherwise complete
-                # itinerary and filled it with a landmark. A blank is an
-                # invitation; an explicit "no stops" is an answer.
-                stops = day.get("stops") or []
-                if stops:
-                    for stop in stops:
-                        summary += (
-                            f"      stop: {stop.get('name', '?')}"
-                            f" — {stop.get('duration') or stop.get('duration_min')}"
-                            f" min\n"
-                        )
-                else:
-                    summary += (
-                        "      no stops on this leg — the traveller is "
-                        "driving straight through\n"
-                    )
-                advice = day.get("suggested_places") or []
-                if advice:
-                    summary += (
-                        "      (suggestions, NOT part of the schedule: "
-                        + "; ".join(
-                            str(a.get("name", "?")) for a in advice
-                            if isinstance(a, dict)
-                        )
-                        + ")\n"
-                    )
-            summary += (
-                "\nThe departure and arrival times above already account for "
-                "every stop listed. Do not add stops, and do not restate or "
-                "recompute any time.\n"
-            )
+        if not table:
+            return header
 
-        return {
-            "success": True,
-            "output": summary,
-            "data": plan,
-        }
+        # The legs at a glance, then the offer of detail. Both views are the
+        # same renderer with two columns removed, so the detail can never
+        # disagree with the summary the user just read.
+        return (
+            f"{header}\n\n{table}\n\n"
+            "Ask for the **details** to see every stop, with exact times, "
+            "exits and distances."
+        )
 
     def _localise_costs(
         self, plan: dict[str, Any], local_currency: str
@@ -1029,16 +1199,24 @@ class RoadTripPlannerSkill(SkillPlugin):
             "hotel": "overnight", "lodging": "overnight", "motel": "overnight",
             "campground": "overnight", "break": "rest", "rest": "rest",
         }.get(str(stop_type or "").strip().lower(), str(stop_type or ""))
+        kind = _coerce_enum(StopKind, kind_text, StopKind.TIMING)
         plan_day.stops.append(PlanStop(
             stop_id=f"user-{stop_type}-{int(offset)}-{len(plan_day.stops)}",
-            kind=_coerce_enum(StopKind, kind_text, StopKind.TIMING),
+            kind=kind,
             offset_s=offset,
             label=name or "Unnamed stop",
             dwell_s=int(round((_parse_duration_min(duration) or 0.0) * 60.0)),
             # ``user`` is the point of this: an automatic stop and a chosen one
             # must never read the same.
             source="user",
-            meal="" if not location else str(location),
+            # ⚠️ ``meal`` names the sitting, not the venue, and is only
+            # meaningful for a meal. Writing a URL there put a source link in a
+            # field that renders as a meal — provenance, mislabelled. A venue's
+            # location goes in ``exit_ref`` and its source link in ``exit_url``,
+            # both of which the renderer already shows.
+            meal=str(location) if kind is StopKind.MEAL else "",
+            exit_ref=str(notes or ""),
+            exit_url=str(location or ""),
         ))
 
         # Recompute the clock so the new dwell is reflected, and persist.
@@ -1161,24 +1339,83 @@ class RoadTripPlannerSkill(SkillPlugin):
             f"({r['days']} day(s), updated {r['updated_at']})"
             for r in rows
         ]
+        active = self._active_plan_id()
+        listing = "\n".join(
+            ("* " if r["plan_id"] == active else "  ") + line
+            for r, line in zip(rows, lines)
+        )
+        header = f"{len(rows)} saved plan(s):"
+        if active:
+            header += f"\n(* = the plan actions will change)"
         return {
             "success": True,
-            "output": f"{len(rows)} saved plan(s):\n" + "\n".join(lines),
+            "output": header + "\n" + listing,
             "data": rows,
         }
 
+    def _active_plan_id(self) -> str:
+        """The ``plan_id`` that actions currently apply to, or ``""``.
+
+        ⚠️ This exists because "which trip am I working on?" had no answer.
+        The skill is a singleton holding one ``_current_plan``, so after
+        planning a second trip every later action — add a stop, show details,
+        pick a hotel — applied to **the most recent one**, silently. Nothing
+        in any reply said so, and the numbers still looked plausible.
+
+        So the active plan is now explicit, reported by ``list_plans``, and
+        switchable with ``load_plan``. A stale value is the failure this
+        prevents, so it reads the live object rather than caching an id.
+        """
+        return str(getattr(self._current_trip_plan, "plan_id", "") or "")
+
+    def _active_plan(self, **_: Any) -> dict[str, Any]:
+        """Report which plan actions will change right now.
+
+        The cheap half of "which trip am I working on?". Called on its own it
+        answers that; called before an edit it makes the target unambiguous.
+        """
+        plan_id = self._active_plan_id()
+        trip_plan = self._current_trip_plan
+        if not plan_id or trip_plan is None:
+            return {
+                "success": False,
+                "output": "No active trip. Plan one, or load_plan with a plan_id.",
+                "data": None,
+            }
+        days = getattr(trip_plan, "days", None) or []
+        return {
+            "success": True,
+            "output": (
+                f"Active plan {plan_id}: {trip_plan.name} "
+                f"({len(days)} day(s)). Actions will change this one."
+            ),
+            "data": {
+                "plan_id": plan_id,
+                "name": getattr(trip_plan, "name", ""),
+                "days": len(days),
+            },
+        }
+
     def _load_plan(self, plan_id: str = "", **_: Any) -> dict[str, Any]:
-        """Make a saved plan the current one."""
+        """Make a saved plan the current one — i.e. switch which trip we work on.
+
+        This is the "make that one active" operation. Planning a second trip
+        does *not* archive the first — it is already saved, and switching back
+        is one call — so the reply says so explicitly, because the user's
+        mental model after "plan me a trip for next month" is usually that the
+        first trip is still there somewhere and still theirs.
+        """
         if not plan_id:
             return {
                 "success": False,
                 "output": "load_plan needs a plan_id. Use list_plans to see them.",
                 "data": None,
             }
+        previous = self._active_plan_id()
         try:
             trip_plan = self._store().get_plan(plan_id)
         except Exception as exc:  # noqa: BLE001
-            logger.info("Could not load plan %s: %s", plan_id, exc)
+            logger.warning("Could not load plan %s: %s", plan_id, exc)
             return {"success": False, "output": f"Could not load that plan: {exc}",
                     "data": None}
         if trip_plan is None:
@@ -1189,9 +1426,12 @@ class RoadTripPlannerSkill(SkillPlugin):
             }
         self._current_trip_plan = trip_plan
         self._current_plan = self._plan_dict_from(trip_plan)
+        message = f"Loaded plan {plan_id}: {trip_plan.name}. This is now the active plan."
+        if previous and previous != plan_id:
+            message += f" (Switched from {previous}.)"
         return {
             "success": True,
-            "output": f"Loaded plan {plan_id}: {trip_plan.name}.",
+            "output": message,
             "data": self._current_plan,
         }
 
@@ -1263,6 +1503,421 @@ class RoadTripPlannerSkill(SkillPlugin):
             "data": rows,
         }
 
+    # ---------------------------------------------------------------------------
+# Proposing an overnight
+# ---------------------------------------------------------------------------
+
+    def _corridors(self, trip_plan: Any) -> list[str]:
+        """The pit-stop corridors this route actually drives, biggest first.
+
+        Read off the route's own ``ref`` values rather than a maintained list,
+        so a route that never touches a corridor does not get its exits
+        consulted.  ``corridors_for_route`` handles OSRM's semicolon-joined
+        refs (``"I 17;US 60"``) and keeps the roads merely crossed as well as
+        the one being driven — which is what we want, because an exit on a
+        parallel highway is still a plausible place to stop.
+        """
+        route = getattr(trip_plan, "route", None)
+        if route is None:
+            return []
+        try:
+            from src.llm.exits import corridors_for_route
+
+            return corridors_for_route(getattr(route, "steps", None) or [])
+        except Exception as exc:  # noqa: BLE001 — a corridor is optional detail
+            logger.info("Could not derive corridors for route: %s", exc)
+            return []
+
+    def _exit_near(self, offset_s: float, *, within_s: float = 5400.0) -> Any:
+        """The imported exit closest to *offset_s* along the route, or ``None``.
+
+        ⚠️ **Neither side of this join has coordinates.** The exit corpus stores
+        ``highway, state, exit_number, milepost, url, slug, cross_streets,
+        imported_at`` — no lat/lon, because the source publishes *distance from
+        the ramp* rather than a position. An earlier version measured haversine
+        distance to every exit and therefore returned ``None`` on **every**
+        call, silently: the itinerary still worked, so nothing looked broken.
+
+        What *is* available on both sides is the exit **number**, and the route
+        publishes its exits **in time order** (``Route.exits()`` yields steps
+        carrying ``cum_duration_s`` and an ``exits`` label like ``"84A"``). So
+        the join is: take the exit the route passes nearest the boundary, then
+        look that number up on each corridor the route drives.
+
+        The alternative — labelling a boundary from the nearest *named road
+        step* — was tried and produced a confidently wrong answer, because
+        OSRM's step geometry has multi-hour gaps. The exit list is exact.
+
+        ``within_s`` bounds it: an exit ninety minutes either side of the
+        boundary is "where the day ends"; one three hours away is not, and
+        offering it would be a fabricated location.
+        """
+        trip_plan = self._current_trip_plan
+        store = self._exits()
+        if store is None or trip_plan is None:
+            return None
+
+        route = getattr(trip_plan, "route", None)
+        if route is None:
+            return None
+
+        try:
+            steps = list(route.exits() or [])
+        except Exception as exc:  # noqa: BLE001
+            logger.info("Route published no exit list: %s", exc)
+            return None
+        if not steps:
+            return None
+
+        # Expand each step's label into individual exit numbers: OSRM writes
+        # "2C; 2A" when two ramps share a junction.
+        numbered: list[tuple[float, str]] = []
+        for step in steps:
+            at_s = float(getattr(step, "cum_duration_s", 0.0) or 0.0)
+            raw = getattr(step, "exits", None)
+            if isinstance(raw, (list, tuple)):
+                labels = [str(x) for x in raw]
+            else:
+                labels = re.split(r"[;,]", str(raw or ""))
+            for label in labels:
+                label = label.strip()
+                if label:
+                    numbered.append((at_s, label))
+        if not numbered:
+            return None
+
+        at_s, number = min(numbered, key=lambda pair: abs(pair[0] - offset_s))
+        if abs(at_s - offset_s) > float(within_s):
+            logger.info(
+                "No exit within %.0f min of the day boundary (nearest is %.1f h)",
+                within_s / 60.0, abs(at_s - offset_s) / 3600.0,
+            )
+            return None
+
+        # An exit number is only unique within (highway, state). The route's
+        # corridors give the candidates; the state is resolved by whichever
+        # corridor actually has that number.
+        for corridor in self._corridors(trip_plan):
+            try:
+                found = store.exits_by_number(corridor, [number])
+            except Exception as exc:  # noqa: BLE001
+                logger.info("corridor %s lookup failed: %s", corridor, exc)
+                continue
+            if found:
+                return found[0]
+        return None
+
+    def _rank_places_near_day(
+        self, days: list[dict[str, Any]], max_per_category: int = 3,
+    ) -> None:
+        """Fill ``suggested_places`` from the exit corpus, one category at a time.
+
+        The corpus knows which real places sit at which exit. The model's only
+        job is to *order and explain* a shortlist it is handed — never to name
+        one. That inverts the earlier failure: a hallucinated venue is not
+        merely unlikely, it is impossible, because :func:`apply_ranking` drops
+        any pick whose name is not in the candidate list.
+
+        Three separate calls, one per category. Asking for hotels, attractions
+        and restaurants in a single prompt invites the model to blend them and
+        to fill a short category with an invented name; and the progress badge
+        gets a truthful label for each, so three slow calls read as work rather
+        than as a hang.
+
+        ``days`` is the mutable list of day dicts — the shape the summary and
+        the LLM path both read. ``suggested_places`` never lives on
+        :class:`~src.llm.trip_plan.PlanDay`; it is a concern of the rendered
+        dict, so this edits that dict in place.
+        """
+        if not self._llm_call or len(days) < 2:
+            return  # a one-day plan has no overnight boundary to rank around
+
+        from src.llm.place_ranking import (
+            CATEGORY_LABELS,
+            apply_ranking,
+            build_ranking_prompt,
+            candidates_for,
+        )
+
+        # (day index, exit) for every day that ends somewhere with places.
+        targets: list[tuple[int, Any]] = []
+        for index, day in enumerate(days[:-1]):
+            exit_ = self._exit_near(self._day_end_offset(day))
+            if exit_ is not None:
+                targets.append((index, exit_))
+        if not targets:
+            return
+
+        for category in ("attraction", "food", "lodging"):
+            day_index, exit_ = targets[-1]  # the last overnight is the one being chosen
+            places = candidates_for(exit_, category)
+            if not places:
+                continue
+            current_set(
+                ProgressStage.FETCHING,
+                detail=CATEGORY_LABELS.get(category, "Ranking places"),
+            )
+            try:
+                response = self._llm_call(
+                    build_ranking_prompt(
+                        exit_, category, places,
+                        context=(
+                            f"The traveller ends day {day_index + 1} here, "
+                            f"having driven from "
+                            f"{days[day_index].get('start') or 'their start'}."
+                        ),
+                    ),
+                    system=(
+                        f"{CATEGORY_LABELS.get(category, 'Rank places')}. "
+                        "Use only the names given. Return JSON only."
+                    ),
+                )
+                picks = (self._parse_json(response) or {}).get("picks") or []
+            except Exception as exc:  # noqa: BLE001 — advice is never load-bearing
+                logger.info("Place ranking unavailable for %s: %s", category, exc)
+                continue
+
+            chosen = apply_ranking(picks, places, limit=max_per_category)
+            if not chosen:
+                continue
+            existing = days[day_index].get("suggested_places") or []
+            days[day_index]["suggested_places"] = list(existing) + [
+                dict(p, source="ranked") for p in chosen
+            ]
+
+    @staticmethod
+    def _day_end_offset(day: Any) -> float:
+        """Seconds from trip start to the end of *day*, dict or dataclass."""
+        for key in ("end_offset_s", "arrive_offset_s", "end_offset"):
+            value = day.get(key) if isinstance(day, dict) else getattr(day, key, None)
+            if isinstance(value, (int, float)):
+                return float(value)
+        return 0.0
+
+    def _propose_overnight(self, day_index: int) -> dict[str, Any] | None:
+        """Build a choice request for the end of day *day_index*, or ``None``.
+
+        Returns ``None`` whenever there is nothing honest to offer — no corpus,
+        no exit near the boundary, no lodgings worth showing.  Silence is the
+        correct answer far more often than a list, and a one-item "shortlist"
+        is worse than nothing because it reads as a recommendation.
+        """
+        trip_plan = self._current_trip_plan
+        if trip_plan is None or not getattr(trip_plan, "days", None):
+            return None
+        days = trip_plan.days
+        if day_index < 0 or day_index >= len(days) - 1:
+            # The last day's end is the destination; there is no overnight to
+            # propose unless the destination is not already somewhere to stay.
+            return None
+
+        day = days[day_index]
+        boundary_s = float(getattr(day, "end_offset_s", 0.0) or 0.0)
+        exit_ = self._exit_near(boundary_s)
+        if exit_ is None:
+            return None
+
+        try:
+            from src.llm.stay_proposals import propose_overnight
+
+            request = propose_overnight(exit_, offset_s=boundary_s)
+        except Exception as exc:  # noqa: BLE001 — an offer is never load-bearing
+            logger.info("Overnight proposal unavailable: %s", exc)
+            return None
+        if request is not None:
+            # Which day this offer is about, so the answer goes to the same day.
+            request["day_index"] = day_index
+        return request
+
+    def _suggest_stay(
+        self,
+        day: int | None = None,
+        limit: int = 5,
+        **_: Any,
+    ) -> dict[str, Any]:
+        """Offer somewhere to stop the night, and ask the traveller to choose.
+
+        This is a **question**, not an edit.  It does not add a stop, does not
+        move any time, and does not split a day: a hotel is a preference, and
+        the code has no standing to pick one.  What code *can* do is find the
+        real properties near the end of the day, which is why this exists.
+
+        The reply carries a ``needs_choice`` block for hosts that can render
+        widgets, and the same content as text for hosts that cannot.  Both
+        present the identical ordered list, so "2" means the same hotel either
+        way.
+        """
+        if not self._current_plan:
+            self._restore_current_plan()
+        trip_plan = self._current_trip_plan
+
+        if trip_plan is None or not getattr(trip_plan, "days", None):
+            return {
+                "success": False,
+                "output": "No active plan. Use 'plan' first.",
+                "data": None,
+            }
+
+        days = trip_plan.days
+        if day is None:
+            # Default to the first overnight we can actually answer. Offering
+            # "nothing to suggest" when day 2 has a perfectly good list is the
+            # unhelpful kind of correct — the traveller asked where to stop and
+            # we declined while holding the answer.
+            index = 0
+            for position in range(len(days) - 1):
+                if self._propose_overnight(position) is not None:
+                    index = position
+                    break
+        else:
+            index = max(0, int(day) - 1)
+
+        request = self._propose_overnight(index)
+        if request is None:
+            where = days[index].date or f"day {index + 1}"
+            # No list to answer, so there is nothing pending to answer.
+            self._pending_choice = None
+            return {
+                "success": True,
+                "output": (
+                    f"Nothing to suggest for the night of {where} — there is no "
+                    f"lodging near where that day ends on this route.\n\n"
+                    f"Name a hotel you have booked and it will be added to the plan."
+                ),
+                "data": None,
+            }
+
+        from src.llm.stay_proposals import render_choice_text
+
+        request["limit"] = limit
+        # Remember it: the reply must be read against *this* list.
+        self._pending_choice = request
+        return {
+            "success": True,
+            "output": render_choice_text(request),
+            "data": request,
+            # Rendered by the host, never by the skill: this component must stay
+            # usable from a chat-only orchestrator and from a test.
+            "needs_choice": request,
+        }
+
+    def _choose_stay(
+        self,
+        choice: str = "",
+        day: int | None = None,
+        remember: bool = True,
+        **_: Any,
+    ) -> dict[str, Any]:
+        """Accept the traveller's answer to an overnight offer.
+
+        ``choice`` is either a ``ref`` from the list they were shown ("2") or a
+        hotel they name themselves.  A name we do not recognise is **not**
+        resolved to the nearest match — it is added as the traveller typed it,
+        because they have told us what they booked and second-guessing a person
+        about their own reservation is the wrong kind of helpful.
+        """
+        if not self._current_plan:
+            self._restore_current_plan()
+        if not self._current_plan:
+            return {
+                "success": False,
+                "output": "No active plan. Use 'plan' first.",
+                "data": None,
+            }
+        if not str(choice or "").strip():
+            return {
+                "success": False,
+                "output": "choose_stay needs an answer — a number, or the name.",
+                "data": None,
+            }
+
+        trip_plan = self._current_trip_plan
+        days = trip_plan.days if trip_plan is not None else []
+        if not days:
+            return {
+                "success": False,
+                "output": "No active plan. Use 'plan' first.",
+                "data": None,
+            }
+
+        # ⚠️ Resolve against **the request the traveller was actually shown**.
+        #
+        # ``_suggest_stay`` scans forward for the first day it can answer, so on
+        # a route whose first day boundary has no exit nearby it offers day 2.
+        # Recomputing "day 1" here resolved the reply against a *different*
+        # (empty) list, and the answer "2" was then taken as a hotel name —
+        # adding a stop called "2". The user answered a question about one
+        # list; the answer must be read against that list.
+        request = self._pending_choice or self._propose_overnight(
+            max(0, int(day) - 1) if day is not None else 0
+        )
+        index = int((request or {}).get("day_index") or 0)
+        # The offer has now been answered, whatever the outcome.
+        self._pending_choice = None
+
+        if index >= len(days) - 1:
+            return {
+                "success": False,
+                "output": (
+                    "The last day ends at the destination, so there is no "
+                    "overnight to choose there."
+                ),
+                "data": None,
+            }
+
+        chosen = None
+        problem = None
+        if request:
+            from src.llm.stay_proposals import resolve_choice
+
+            chosen, problem = resolve_choice(request, str(choice))
+
+        if chosen is None:
+            if problem == "ambiguous":
+                return {
+                    "success": False,
+                    "output": (
+                        f"That matches more than one option: {choice!r}. "
+                        f"Which one did you mean?"
+                    ),
+                    "data": None,
+                }
+            if request and problem == "not_found":
+                return {
+                    "success": False,
+                    "output": (
+                        f"{choice!r} is not one of the options near where that "
+                        f"day ends. Nearest exit is "
+                        f"{request.get('exit_ref') or 'unknown'} in "
+                        f"{request.get('state') or 'an unknown state'} — which "
+                        f"exit number is it near?"
+                    ),
+                    "data": None,
+                }
+            # No list at all: the traveller named a hotel. Take their word.
+            chosen = {
+                "ref": "named",
+                "name": str(choice).strip(),
+                "exit_ref": (request or {}).get("exit_ref", ""),
+                "url": "",
+                "age_note": "named by you",
+            }
+
+        # ⚠️ Zero dwell, deliberately. An overnight is where the day *ends*, not
+        # time spent inside it — ``derive_days`` sums every stop's dwell into
+        # the arrival, so a 12-hour hotel stay would report finishing at 04:00
+        # the next morning. The night is accounted for by the next day's start,
+        # and the stop's purpose is to name the boundary.
+        return self._add_stop(
+            day=index + 1,
+            stop_type="overnight",
+            name=chosen.get("name", ""),
+            duration="0 min",
+            notes=chosen.get("exit_ref", ""),
+            location=chosen.get("url", ""),
+            remember=remember,
+        )
+
     def _remove_stop(
         self,
         day: int | None = None,
@@ -1295,8 +1950,17 @@ class RoadTripPlannerSkill(SkillPlugin):
         # Match on the name, case-insensitively and as a substring, so
         # "cici" finds "Cici's Pizza".  Exact-only matching would make the
         # feature useless in the one case it exists for.
+        #
+        # ⚠️ BOTH lists are scanned.  This used to read ``stops`` only, which
+        # meant the rejection could not reach the places the ranking actually
+        # offers — those live in ``suggested_places``, deliberately not stops,
+        # so "not Cici's" after a ranking pass returned "No stop matching".
+        # Every existing test added Cici's as a real stop, so the suite was
+        # green over a path that did not work in the case it exists for.
         needle = str(name).strip().lower()
         removed: list[str] = []
+        removed_stops = 0
+        removed_suggestions = 0
         for entry in self._current_plan.get("days", []):
             if day is not None and entry.get("day") != day:
                 continue
@@ -1305,20 +1969,44 @@ class RoadTripPlannerSkill(SkillPlugin):
                 label = str(stop.get("name", "") or "")
                 if needle and needle in label.lower():
                     removed.append(label)
+                    removed_stops += 1
                 else:
                     kept.append(stop)
-            if removed:
+            if len(kept) != len(entry.get("stops", []) or []):
                 entry["stops"] = kept
+
+            suggestions = entry.get("suggested_places") or []
+            kept_suggestions = []
+            for place in suggestions:
+                label = str(place.get("name", "") or "")
+                if needle and needle in label.lower():
+                    removed.append(label)
+                    removed_suggestions += 1
+                else:
+                    kept_suggestions.append(place)
+            if len(kept_suggestions) != len(suggestions):
+                entry["suggested_places"] = kept_suggestions
+
+        # De-duplicate while preserving order: the same place can be both a
+        # stop and a suggestion, and the reply should name it once.
+        seen: set[str] = set()
+        removed = [n for n in removed if not (n in seen or seen.add(n))]
 
         if not removed:
             where = f" on Day {day}" if day is not None else ""
             return {
                 "success": False,
-                "output": f"No stop matching {name!r}{where} in the current plan.",
+                "output": (
+                    f"No stop or suggestion matching {name!r}{where} in the "
+                    "current plan."
+                ),
                 "data": None,
             }
 
         # Mirror onto the positioned plan so the table agrees with the dict.
+        # Only stops live there — ``suggested_places`` never reaches PlanDay —
+        # so passing the deduped list is safe: names with no matching stop are
+        # simply not found by the mirror.
         self._remove_stop_from_trip_plan(removed)
 
         if remember:
@@ -1331,13 +2019,26 @@ class RoadTripPlannerSkill(SkillPlugin):
                 trip_plan.dislikes = dislikes
                 self._save_current_plan(bump_revision=True)
 
+        # Say what was removed, and of what kind. "1 stop" when a suggestion
+        # was dropped reads as though nothing happened.
+        parts = []
+        if removed_stops:
+            parts.append(f"{removed_stops} stop(s)")
+        if removed_suggestions:
+            parts.append(f"{removed_suggestions} suggestion(s)")
+
         return {
             "success": True,
             "output": (
-                f"Removed {len(removed)} stop(s): {', '.join(removed)}."
+                f"Removed {', '.join(parts)}: {', '.join(removed)}."
                 + (" Won't suggest them again." if remember else "")
             ),
-            "data": {"removed": removed, "remembered": bool(remember)},
+            "data": {
+                "removed": removed,
+                "remembered": bool(remember),
+                "removed_stops": removed_stops,
+                "removed_suggestions": removed_suggestions,
+            },
         }
 
     def _remove_stop_from_trip_plan(self, labels: list[str]) -> None:
@@ -1907,6 +2608,13 @@ class RoadTripPlannerSkill(SkillPlugin):
         # ``stops``, never shifts a time, and is never rendered as part of the
         # itinerary. The user picks what they actually do; our job is to tell
         # them where they will be and when.
+        #
+        # The advisory prompt no longer asks the model to re-emit the schedule
+        # (it timed out three times at 60s doing exactly that), so it returns
+        # only ``day`` plus advice. Both advice shapes are accepted:
+        # ``suggested_places`` (what the prompt asks for) and ``stops`` (what an
+        # older prompt — or any other caller — still sends). Either way the
+        # content lands in ``suggested_places`` and never in ``stops``.
         computed_days = computed.get("days") or []
         narrative_days = (narrative or {}).get("days") or []
         dropped_stops = 0
@@ -1918,10 +2626,20 @@ class RoadTripPlannerSkill(SkillPlugin):
                 if not isinstance(extra, dict):
                     continue
                 narrative_stops = extra.get("stops")
-                if not isinstance(narrative_stops, list) or not narrative_stops:
+                narrative_places = extra.get("suggested_places")
+                if not isinstance(narrative_stops, list):
+                    narrative_stops = []
+                if not isinstance(narrative_places, list):
+                    narrative_places = []
+                if not narrative_stops and not narrative_places:
                     continue
                 # Keep the advice, quarantine it out of the timeline.
                 advice: list[dict[str, Any]] = list(day.get("suggested_places") or [])
+                for place in narrative_places:
+                    if isinstance(place, dict):
+                        tagged = dict(place)
+                        tagged["source"] = "suggested"
+                        advice.append(tagged)
                 for stop in narrative_stops:
                     if not isinstance(stop, dict):
                         continue
@@ -2033,55 +2751,62 @@ distances are estimates, not measured.
 """
 
         prompt = f"""
-Plan a road trip from {origin} to {destination}.
-
-Travel date: {travel_date or 'flexible'}
-Return date: {return_date or 'one-way trip'}
-Max driving per day: {max_hours} hours
-Hotel type: {hotel_type}
-Food preferences: {food_prefs or 'no preference'}
-Preferences: {prefs_text or 'none specified'}
 {facts_block}
-Do NOT invent stops, restaurants, gas stations or attractions. This is a
-driving plan: the route, the departure time and the arrival time above are the
-whole itinerary, and nothing may be added to them. If you want to mention a
-place the traveller might enjoy, put it in "suggested_places" with a one-line
-reason — a separate field that is advice, not schedule. Never present a
-suggested place as something the plan stops at, and never give it a duration.
+The schedule above is FINAL and already correct. Do NOT restate it, re-emit
+it, or return any of it as JSON — the code owns it and will render it. Do not
+echo dates, towns, distances or durations back: a previous version asked for
+that and the model spent three 60-second timeouts copying a table it had
+already been given.
 
-Return a JSON object with this structure:
+All you are adding is ADVICE, per day: places the traveller might enjoy near
+where that day ends, and a hotel if the destination is not already somewhere
+to stay.
+
+Return a JSON object with this structure and nothing else:
 {{
-    "total_distance_miles": number,
-    "total_driving_hours": number,
     "days": [
-        {{
-            "day": 1,
-            "date": "YYYY-MM-DD",
-            "start": "city",
-            "end": "city",
-            "driving_hours": number,
-            "stops": [],
-            "suggested_places": [
-                {{"name": "name", "location": "address/city", "reason": "why"}}
-            ]
-        }}
+        {{"day": 1, "suggested_places": [
+            {{"name": "name", "location": "address or city", "reason": "why"}}
+        ]}}
     ],
     "hotel_suggestions": [
         {{"name": "...", "location": "...", "type": "...", "night": 1}}
     ]
 }}
 
-"stops" is always an empty list. Return JSON only.
+"day" is just the day number. Omit "date", "start", "end", "driving_hours"
+and "stops" entirely — they are not yours to fill in.
+
+Do NOT invent a place. If you are not confident a place exists, name no place
+at all — an empty list is a better answer than a wrong name. Return JSON only,
+and keep it short.
 """
         try:
             response = self._llm_call(
                 prompt,
-                system="Plan a road trip. Return JSON only.",
+                system="Suggest places for a road trip. Return JSON only.",
             )
-            return self._parse_json(response)
+            parsed = self._parse_json(response)
+            if not isinstance(parsed, dict):
+                return {}
+            if measured:
+                # The model is an *advisor* now, not an author. Its schedule
+                # numbers are discarded rather than trusted, so a stray
+                # "driving_hours" cannot overwrite a measured one — and
+                # ``total_*`` is dropped outright because the caller would
+                # otherwise read a made-up distance as the trip's.
+                return {
+                    "days": parsed.get("days") or [],
+                    "hotel_suggestions": parsed.get("hotel_suggestions") or [],
+                }
+            # No measured schedule exists, so there is nothing to be advisor
+            # *about*: this response is the only plan there is, and dropping its
+            # totals would leave the caller with nothing to show. Degradation
+            # path — an imperfect plan beats no plan.
+            return parsed
         except Exception as exc:
             logger.warning("LLM plan generation failed: %s", exc)
-            return self._generate_simple_plan(origin, destination, travel_date, max_hours)
+            return {}
 
     def _generate_simple_plan(
         self,

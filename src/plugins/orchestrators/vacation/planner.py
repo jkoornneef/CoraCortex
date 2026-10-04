@@ -82,6 +82,212 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         self._extractor = TripExtractor()
         self._trip: Trip | None = None
         self._config = config or VacationConfig()
+        #: The overnight question currently awaiting an answer, or ``None``.
+        #:
+        #: ⚠️ Deliberately **per-orchestrator, not per-turn**. A pending choice
+        #: is offered on turn N and answered on turn N+1, so anything scoped to
+        #: a single call (like ``ToolExchange``) would be discarded before the
+        #: user could reply. The orchestrator is already per-conversation
+        #: long-lived state — the same lifetime this needs.
+        self._pending_choice: dict | None = None
+
+    @property
+    def pending_choice(self) -> dict | None:
+        """The overnight question awaiting an answer, or ``None``.
+
+        Read by the host (the Gradio picker) to render the options.  The
+        ``ref`` in each option is an opaque id: the user clicks a button or
+        types the hotel's name, and the host sends that back — never a bare
+        ordinal, which would collide with an exit number on the same screen.
+        """
+        return self._pending_choice
+
+    def _maybe_handle_stay(
+        self,
+        message: str,
+        road_trip_skill: Any,
+        trip: Trip,
+    ) -> OrchestratorResponse | None:
+        """Answer an overnight question, or offer one.
+
+        Returns ``None`` when the message is not about sleeping anywhere, so
+        the caller falls through to its normal planning path.  Otherwise
+        returns the response to send — with ``needs_choice`` attached when a
+        list of options is being offered.
+
+        Three cases, in order:
+
+        1. The skill already has a question out and the user is answering it
+           (``_pending_choice`` set, and the message looks like an answer).
+        2. The user asks where to stay and nothing is pending — make an offer.
+        3. Anything else — not our business.
+        """
+        text = str(message or "").strip()
+        if not text:
+            return None
+
+        asks_about_stay = self._asks_about_stay(text)
+        skill_pending = getattr(road_trip_skill, "_pending_choice", None)
+
+        # 1. Answering: there is a question outstanding and this looks like a
+        #    reply to it.
+        #
+        #    ⚠️ This is checked **before** the "are they asking?" test, and it
+        #    must stay that way. A reply very often contains a stay word — the
+        #    traveller picked "Fairfield Inn", so their answer literally
+        #    contains "Inn". Testing for a question first routed every such
+        #    answer back into a fresh proposal, so the choice was silently
+        #    ignored and the picker never closed.
+        if skill_pending and (
+            not self._is_fresh_stay_question(text)
+            and self._looks_like_an_answer(text)
+        ):
+            result = road_trip_skill.execute(action="choose_stay", choice=text)
+            self._pending_choice = None
+            if result.get("success"):
+                return OrchestratorResponse(
+                    message=str(result.get("output") or ""),
+                    actions_taken=[f"Booked overnight: {self._stop_label(road_trip_skill)}"],
+                    needs_input=True,
+                )
+            # The answer was not usable — put the question back so the user
+            # can try again rather than losing the list.
+            self._pending_choice = dict(skill_pending)
+            return OrchestratorResponse(
+                message=str(result.get("output") or "I didn't catch that."),
+                needs_input=True,
+                needs_choice=dict(skill_pending),
+            )
+
+        # 2. Asking where to stay.  Re-offers when the traveller asks again
+        #    while an offer is already out ("actually, what about night 3?").
+        if asks_about_stay and (not skill_pending or self._is_fresh_stay_question(text)):
+            result = road_trip_skill.execute(action="suggest_stay")
+            request = result.get("needs_choice")
+            if request:
+                self._pending_choice = dict(request)
+                return OrchestratorResponse(
+                    message=str(result.get("output") or ""),
+                    needs_input=True,
+                    needs_choice=dict(request),
+                )
+            # Nothing near that day.  Say so plainly rather than inventing a
+            # hotel; the skill's own wording explains why.
+            return OrchestratorResponse(
+                message=str(result.get("output") or "I have no suggestion for that night."),
+                needs_input=True,
+            )
+
+        return None
+
+    @staticmethod
+    def _stop_label(road_trip_skill: Any) -> str:
+        """The name of the overnight just filed, for the actions log."""
+        plan = getattr(road_trip_skill, "_current_trip_plan", None)
+        for day in getattr(plan, "days", []) or []:
+            for stop in reversed(list(getattr(day, "stops", []) or [])):
+                if getattr(stop, "source", "") == "user":
+                    return getattr(stop, "label", "") or "overnight"
+        return "overnight"
+
+    @staticmethod
+    def _asks_about_stay(text: str) -> bool:
+        """True when the message is asking where to sleep.
+
+        Keyword-based rather than an LLM call: this is a routing decision on
+        a short, closed set of phrasings, and an extra model call per turn to
+        decide it costs more than it is worth.
+
+        ⚠️ Matched on **word boundaries**. A substring match on ``"inn"`` reads
+        "Miami", "dining" and "morning" as hotel questions, and ``"night"``
+        reads "tonight" and "midnight" — so an ordinary question about the
+        weather would open the hotel picker over the top of it. The user's
+        whole trip is a driving trip; "inn" and "night" occur inside ordinary
+        English constantly.
+        """
+        import re
+
+        lowered = text.lower()
+        words = set(re.findall(r"[a-z']+", lowered))
+        stay_words = {
+            "stay", "staying", "sleep", "sleeping", "hotel", "hotels",
+            "motel", "motels", "night", "nights", "lodging", "inn", "inns",
+            "accommodation", "overnight",
+        }
+        if words & stay_words:
+            return True
+        # A multi-word phrase the word set cannot express.
+        return any(
+            phrase in lowered
+            for phrase in ("where to sleep", "place to stay", "stay the night",
+                           "book a room", "booked a room")
+        )
+
+    @staticmethod
+    def _is_fresh_stay_question(text: str) -> bool:
+        """True when the traveller is asking *again*, not answering.
+
+        An outstanding offer means almost every message is a reply — including
+        ones containing "Inn" or "hotel". The exception is a message that
+        opens a *new* question: "actually, where should we stay on night 3?".
+        Those are recognisable because they ask rather than answer — a
+        question word or an explicit "instead"/"rather"/"change".
+
+        Getting this wrong in either direction is bad: treat a fresh question
+        as an answer and the picker closes on the wrong night; treat an answer
+        as a fresh question and the choice is discarded.
+        """
+        lowered = text.lower()
+        fresh_markers = (
+            "actually", "instead", "rather", "change", "different",
+            "what about", "how about", "what if", "let's try", "lets try",
+        )
+        if any(marker in lowered for marker in fresh_markers):
+            return True
+        # A question with no "?" is still a question when it asks where/which.
+        asking_words = ("where", "which", "what", "suggest", "recommend",
+                        "find", "any idea", "options")
+        return any(word in lowered for word in asking_words)
+
+    @staticmethod
+    def _looks_like_an_answer(text: str) -> bool:
+        """True when the message reads as a reply to the outstanding question.
+
+        ⚠️ An acknowledgement is judged **word-wise**: a reply is filler only
+        when *every* word is filler ("ok thanks", "sounds good thank you").
+        Whole-string matching missed every multi-word courtesy, and booking a
+        hotel because the traveller said "ok thanks" is exactly the failure
+        this guards against.
+
+        Word-wise matching is safe in the other direction too, because a real
+        selection always contains a word that is **not** filler: "Fairfield
+        Inn please" keeps "fairfield" and stays an answer. Matching on filler
+        words alone — never on the absence of a stay word — is what makes that
+        true.
+
+        ⚠️ A **bare digit** is always a selection. The regex extracts no words
+        from "2", so a word-only test read it as empty and threw the answer
+        away — and typing a number is the single most common way to answer.
+        """
+        import re
+
+        text = text.strip()
+        if not text:
+            return False
+        if re.fullmatch(r"\d+[.)]?", text):
+            return True
+        words = re.findall(r"[a-z']+", text.lower())
+        if not words:
+            return False
+        filler = {
+            "ok", "okay", "thanks", "thank", "you", "sure", "yes", "no",
+            "yep", "nope", "got", "it", "sounds", "good", "fine", "cool",
+            "great", "problem", "np", "will", "do", "right", "understood",
+            "done", "please", "appreciate", "much", "cheers", "ta", "alright",
+        }
+        if all(word in filler for word in words):
+            return False
+        return True
 
     # -- OrchestratorPlugin interface ---------------------------------------
 
@@ -1092,6 +1298,30 @@ Respond with JSON only: {{"intent": "..."}}
         trip = self._trip
         msg_lower = message.lower().strip()
 
+        # ⚠️ An overnight question is answered **before** the keyword dispatch
+        # below, and that ordering is load-bearing.
+        #
+        # The dispatch sends a message to the road-trip handler only when it
+        # contains "drive"/"road trip"/"driving"/"route". "Where should I
+        # stay?" contains none of them, so it fell through to the default
+        # menu and the hotel picker was unreachable — the offer worked, the
+        # tests passed, and the feature could not be reached by a user. Every
+        # unit test passed because each one called ``_handle_road_trip``
+        # directly, bypassing the very dispatch that decides who runs.
+        #
+        # ``_maybe_handle_stay`` returns ``None`` for anything that is not
+        # about sleeping, so running it first cannot steal another intent.
+        # A stay question also beats the road-trip branch on purpose: "where
+        # should we stay on the drive?" is a hotel question, not a request to
+        # re-plan the drive.
+        road_trip_skill = (
+            skill_registry.get("road_trip_planner") if skill_registry else None
+        )
+        if road_trip_skill is not None:
+            stay_reply = self._maybe_handle_stay(message, road_trip_skill, trip)
+            if stay_reply is not None:
+                return stay_reply
+
         # Detect intent within preparation phase
         if any(kw in msg_lower for kw in ["pack", "packing list", "what to bring"]):
             return self._handle_packing_list(
@@ -1204,6 +1434,13 @@ Respond with JSON only: {{"intent": "..."}}
             # config/capabilities_plugins.yaml.  Hardcoding them here
             # silently overrode that configuration.
             origin = trip.model_extra.get("home_city", "Home")
+
+            # NOTE: the pending-overnight check lives in
+            # ``_handle_preparation``, *before* the keyword dispatch, because
+            # this handler is only reached for messages containing
+            # "drive"/"road trip"/"driving"/"route" — and "where should I
+            # stay?" contains none of those. Do not re-add it here; a second
+            # call would offer the same night twice.
             result = road_trip_skill.execute(
                 action="plan",
                 origin=origin,

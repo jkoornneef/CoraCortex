@@ -342,22 +342,24 @@ class TestShortDriveCannotGrowAnAttraction:
         assert not any("National Mall" in n or "Waffle House" in n for n in names)
 
     def test_the_summary_states_the_schedule_explicitly(self):
-        """⚠️ An absent stop list is an invitation to fill it.
+        """⚠️ The reply is rendered code, not prose an LLM may bend.
 
-        The summary used to read "(1.01h, 0 stops)" at best. A blank in an
-        otherwise complete itinerary reads as something missing, and the model
-        filled it with a landmark. It must now (a) carry the times, and (b) say
-        in words that the times already account for every stop, so there is
-        nothing left for the model to add.
+        The reply used to be a text summary handed to the model to rephrase,
+        which is how a wrong time survived into a confident-sounding answer.
+        It is now the same table ``get_table`` renders, so the itinerary the
+        user reads is the itinerary code computed — and the arithmetic on it
+        (Leave + Drive, with any stop dwell, lands on Arrive) is checkable by
+        reading the row.
         """
         result = self._plan(self._mall_llm())
         summary = result["output"]
-        assert "already account for" in summary, summary
-        # Times must be present, or the model has to guess them.
-        assert "depart" in summary and "arrive" in summary, summary
-        # A leg either lists its computed stops or states it has none — never
-        # leaves the question open.
-        assert ("stop:" in summary) or ("no stops on this leg" in summary), summary
+        # It's a table, not a paragraph.
+        assert "| Date | Leave |" in summary, summary
+        assert "| Date | Leave | From | To | Drive | Arrive |" in summary, summary
+        # The times are in the reply itself, not left to be inferred.
+        assert "08:00" in summary and "12:59" in summary, summary
+        # And the detail view is one question away.
+        assert "details" in summary.lower(), summary
 
     def test_the_summary_separates_advice_from_schedule(self):
         """A suggested place is rendered on an advice line, never a stop line."""
@@ -1233,6 +1235,114 @@ class TestRemoveStopRemembers:
         skill = self._with_cicis()
         skill.execute(action="remove_stop", name="cici", remember=False)
         assert "Cici's Pizza" not in (skill._current_trip_plan.dislikes or [])
+
+
+class TestRemoveStopReachesSuggestions:
+    """⚠️ The rejection mechanism could not reach the places ranking produces.
+
+    ``remove_stop`` iterated ``days[].stops`` and nothing else. But the places
+    the ranking offers — the ones the traveller is actually being asked about
+    when they say "not Cici's" — land in ``days[].suggested_places``, which is
+    deliberately NOT a stop: it is advice, rendered on its own line and never
+    pretending to be scheduled.
+
+    So the feature existed, was tested, and was unreachable in the one case it
+    exists for. Every pre-existing test added Cici's via ``add_stop``, i.e. as
+    a real stop, so the suite was green while the path was broken. These tests
+    inject a suggestion directly — standing in for the ranking step, which is
+    covered elsewhere — and assert on the plan dict, which is the
+    authoritative state (the table renders ``TripPlan``, and suggestions never
+    live on it).
+    """
+
+    @staticmethod
+    def _with_suggestions(skill=None, names=("Cici's Pizza", "Chili's", "Taco Bell")):
+        skill = skill or _skill(llm_call=lambda p, system="": "{}")
+        _plan(skill, travel_date="2027-01-10")
+        day = skill._current_plan["days"][0]
+        day["suggested_places"] = [
+            {"name": n, "reason": "on the way", "source": "ranked"}
+            for n in names
+        ]
+        return skill
+
+    @staticmethod
+    def _suggested_names(skill):
+        return [
+            str(p.get("name") or "")
+            for d in skill._current_plan["days"]
+            for p in (d.get("suggested_places") or [])
+        ]
+
+    def test_removing_a_suggestion_succeeds(self):
+        # The bug in one line: this used to return success=False with
+        # "No stop matching 'cici' in the current plan."
+        skill = self._with_suggestions()
+        result = skill.execute(action="remove_stop", name="cici")
+        assert result["success"] is True, result["output"]
+
+    def test_the_suggestion_is_actually_gone(self):
+        skill = self._with_suggestions()
+        skill.execute(action="remove_stop", name="cici")
+        assert "Cici's Pizza" not in self._suggested_names(skill)
+
+    def test_the_match_is_loose_enough_to_be_useful(self):
+        skill = self._with_suggestions()
+        result = skill.execute(action="remove_stop", name="cici")
+        assert "Cici's Pizza" in result["data"]["removed"]
+
+    def test_a_suggestion_rejection_is_remembered_on_the_plan(self):
+        skill = self._with_suggestions()
+        skill.execute(action="remove_stop", name="cici")
+        assert "Cici's Pizza" in (skill._current_trip_plan.dislikes or [])
+
+    def test_remember_false_leaves_the_dislist_alone(self):
+        skill = self._with_suggestions()
+        skill.execute(action="remove_stop", name="cici", remember=False)
+        assert "Cici's Pizza" not in (skill._current_trip_plan.dislikes or [])
+
+    def test_other_suggestions_are_left_alone(self):
+        skill = self._with_suggestions()
+        skill.execute(action="remove_stop", name="cici")
+        remaining = self._suggested_names(skill)
+        assert "Chili's" in remaining and "Taco Bell" in remaining, remaining
+
+    def test_one_name_removes_it_wherever_it_appears(self):
+        # The traveller said "no Cici's" — not "no Cici's on the day it was
+        # ranked". If it appears as both a stop and a suggestion, both go.
+        skill = self._with_suggestions()
+        skill.execute(action="add_stop", day=1, stop_type="food",
+                      name="Cici's Pizza", duration="45 min")
+        skill.execute(action="remove_stop", name="cici")
+        assert "Cici's Pizza" not in self._suggested_names(skill)
+        stop_names = [s.get("name")
+                      for d in skill._current_plan["days"]
+                      for s in (d.get("stops") or [])]
+        assert "Cici's Pizza" not in stop_names, stop_names
+
+    def test_removing_something_absent_still_fails_honestly(self):
+        skill = self._with_suggestions()
+        result = skill.execute(action="remove_stop", name="Nowhere At All")
+        assert result["success"] is False
+        assert "Nowhere At All" in result["output"]
+
+    def test_the_day_filter_still_applies_to_suggestions(self):
+        # A day-scoped removal must not reach suggestions on another day.
+        # Two days are needed, so the driving cap is set low enough to split
+        # the 4h44m fixture route.
+        skill = self._with_suggestions(
+            skill=_skill(llm_call=lambda p, system="": "",
+                         config=RoadTripPlannerConfig(
+                             max_drive_hours_per_day=2.0)),
+            names=("Cici's Pizza",),
+        )
+        later = skill._current_plan["days"][1]
+        later["suggested_places"] = [{"name": "Cici's Pizza", "source": "ranked"}]
+        skill.execute(action="remove_stop", name="cici", day=1)
+        names = [str(p.get("name") or "")
+                 for d in skill._current_plan["days"]
+                 for p in (d.get("suggested_places") or [])]
+        assert names == ["Cici's Pizza"], names
 
 
 class TestArchiveAndList:

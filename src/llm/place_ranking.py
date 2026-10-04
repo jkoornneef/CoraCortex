@@ -1,0 +1,263 @@
+"""Rank real places from the exit corpus, one category per LLM call.
+
+Why one call per category
+-------------------------
+A single prompt asking for hotels *and* attractions *and* restaurants returns
+a worse answer than three narrow ones, and the failure is quiet: the model
+blends the categories, invents a plausible name to fill a slot, and the
+invented name is indistinguishable from a real one in the output. Measured on
+this machine (2026-10-04), one combined call asking for the full day structure
+timed out three times at 60s; a bounded single-category call answered in 10s.
+
+So each call is deliberately narrow:
+
+* **one category** per call (``lodging``, ``attraction``, ``food``),
+* **a candidate list the code already knows is real**, so the model's job is
+  to *order and explain*, never to *name*,
+* **a hard cap on output**, so it cannot run until the request times out.
+
+The last point is the important one. Every name in the result came from
+:mod:`src.llm.exits`, so a hallucinated venue is not merely unlikely — it is
+structurally impossible: a returned name that is not in ``candidates`` is
+dropped, not rendered.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+#: Corpus category -> the label shown while this category is being ranked.
+CATEGORY_LABELS = {
+    "lodging": "Ranking hotels",
+    "attraction": "Ranking attractions",
+    "food": "Ranking restaurants",
+}
+
+#: Never send more than this to the model. A long list invites a long answer,
+#: and a long answer is what times out.
+MAX_CANDIDATES = 12
+
+#: Attraction subtypes that are for children, dropped before the model sees
+#: them.
+#:
+#: ⚠️ **This filter exists because the model will not do it.** Measured
+#: 2026-10-04: given the 15 exit-129 attractions with "the user is not with
+#: children", mistral returned **all 15**, with the three playgrounds ranked
+#: #8, #9 and #10 — each carrying a sentence about why the user would not want
+#: it ("since the user is not with children, this might not be their first
+#: choice"). It *explains* irrelevance instead of omitting, so a prompt
+#: instruction to exclude does nothing except add 15 rows of noise to read.
+#:
+#: The taxonomy is small on purpose: the I-95 corpus has just **20 distinct
+#: attraction subtypes**, so this is an exhaustive list, not a heuristic. If a
+#: new subtype appears it is kept by default and ranked like anything else —
+#: an unknown venue is not assumed to be a playground.
+CHILD_ATTRACTION_SUBTYPES = frozenset({
+    "playground",
+    "amusement park",
+    "water park",
+    "theme park",
+    "theme_park",
+    "zoo",
+})
+
+#: Substrings that mark a venue as child-oriented even when its subtype is
+#: something else. Observed in real corpus names: "(J. Hood Wright Park
+#: Playground) Children's Play Area" carries subtype ``playground``, but
+#: "Children's Museum" would not be caught by subtype alone.
+_CHILD_NAME_HINTS = (
+    "playground", "play area", "children's", "childrens", "kids ",
+    "theme park", "amusement",
+)
+
+#: Ranked output is capped in code, never by asking the model to be brief.
+#: See :func:`apply_ranking`.
+MAX_PICKS = 5
+
+
+def is_child_oriented(place: Any) -> bool:
+    """True when *place* is a venue aimed at children.
+
+    Checks the subtype first, then the name, because the corpus is
+    inconsistent: "Children's Play Area" is filed under ``playground`` while
+    a similarly childish venue could be filed under anything.
+
+    ⚠️ Deliberately conservative. This drops rows from a list the user may
+    legitimately want — someone travelling *with* grandchildren would lose
+    them. That trade is the user's explicit call (2026-10-04): the honest
+    version of the playground question depends on who is travelling, which the
+    planner does not know, so it removes the obvious cases and lets the
+    traveller ask for the rest back.
+    """
+    subtype = str(getattr(place, "subtype", "") or "").strip().lower()
+    if subtype in CHILD_ATTRACTION_SUBTYPES:
+        return True
+    name = str(getattr(place, "name", "") or "").strip().lower()
+    return any(hint in name for hint in _CHILD_NAME_HINTS)
+
+
+def apply_static_filter(places: list[Any]) -> list[Any]:
+    """Drop venues we can rule out without asking anyone.
+
+    Applies to attractions only. Lodging and food are not filtered: there is
+    no "childish hotel", and removing a restaurant because its subtype is
+    ``burger`` would be the code taste-making on the user's behalf, which is
+    the opposite of the point.
+    """
+    return [p for p in places if not is_child_oriented(p)]
+
+
+def candidates_for(
+    exit_, category: str, *, limit: int = MAX_CANDIDATES, static_filter: bool = True,
+) -> list[Any]:
+    """The real places of one category at one exit, nearest first.
+
+    ⚠️ The static filter runs **here**, before the prompt is built, not on the
+    model's answer. Measured 2026-10-04: asked to rank while "not with
+    children", mistral returned every playground anyway, ranked low and
+    annotated with why the user would not want them. Filtering the *output*
+    would have worked; filtering the *input* is cheaper, keeps the prompt
+    readable, and means the model spends its attention on venues the user
+    could actually choose.
+
+    ``static_filter=False`` is the escape hatch for a traveller who *does* want
+    them, and the reason the flag exists rather than being hardcoded.
+    """
+    try:
+        places = exit_.places_in(category)
+    except Exception:  # noqa: BLE001 — a store shape we don't recognise
+        return []
+    usable = [p for p in places if str(getattr(p, "name", "") or "").strip()]
+    if static_filter and category == "attraction":
+        usable = apply_static_filter(usable)
+    usable.sort(key=lambda p: (p.distance_mi is None, p.distance_mi or 0.0))
+    return usable[:limit]
+
+
+def _describe(place: Any) -> str:
+    bits = [str(getattr(place, "name", "")).strip()]
+    subtype = str(getattr(place, "subtype", "") or "").strip()
+    if subtype:
+        bits.append(f"({subtype})")
+    distance = getattr(place, "distance_mi", None)
+    if isinstance(distance, (int, float)):
+        bits.append(f"{distance:.1f} mi")
+    return " ".join(bits)
+
+
+def build_ranking_prompt(
+    exit_,
+    category: str,
+    places: list[Any],
+    *,
+    context: str = "",
+) -> str:
+    """A prompt that can only reorder ``places``.
+
+    The instruction is explicit that unknown names must be omitted rather than
+    invented, because "rank these" is otherwise read as "list some".
+    """
+    label = CATEGORY_LABELS.get(category, "Ranking places")
+    listing = "\n".join(f"  - {_describe(p)}" for p in places)
+    return f"""{label} near {exit_.label()}, {exit_.state}.
+
+{context}
+Here are the only places available. Choose and order the best ones.
+
+{listing}
+
+Rules:
+- Use ONLY names from the list above. If something is not listed, leave it out.
+  Never suggest a place from memory — a wrong name is worse than a short list.
+- Return at most 5, best first.
+- One short reason each, in the traveller's terms (why they'd want it).
+
+Return JSON only:
+{{"picks": [{{"name": "exact name from the list", "reason": "why"}}]}}
+"""
+
+
+def normalise_name(name: Any) -> str:
+    """A comparison key for a venue name, tolerant of the model's spelling.
+
+    ⚠️ **Without this, the guard threw away the best answer it ever got.**
+    Measured 2026-10-04: given the real I-95 exit-129 list, mistral ranked
+    "**The** Cloisters Museum and Garden" first. The corpus stores it as
+    "Cloisters Museum and Garden". Exact-match comparison classified that as an
+    invented venue and silently dropped the model's **top pick**, leaving a
+    worse list that still looked plausible — a failure with no visible symptom.
+
+    Three normalisations, each earning its place against observed output:
+
+    * **casefold** — trivially needed.
+    * **collapse whitespace** — models re-wrap long names when they echo them
+      back inside prose rather than JSON.
+    * **drop a leading article** ("the", "a", "an") — observed on a real name,
+      and the article is the most likely decoration, because English speakers
+      add it automatically.
+
+    What this deliberately does **not** do: fuzzy-match, stem, or allow
+    substring hits. The guard's whole value is that a name is either a real
+    candidate or it is dropped, and "close enough" is how a real venue becomes
+    a different real venue. A near-miss that survives the article rule is still
+    dropped, which is the correct failure — the code falls back to its own
+    ordering rather than rendering something unverified.
+    """
+    text = " ".join(str(name or "").split()).casefold().strip()
+    for article in ("the ", "a ", "an "):
+        if text.startswith(article):
+            text = text[len(article):]
+            break
+    return text.strip()
+
+
+def apply_ranking(
+    picks: list[dict[str, Any]],
+    places: list[Any],
+    *,
+    limit: int = 5,
+) -> list[dict[str, Any]]:
+    """Keep only picks that name a real candidate, in the model's order.
+
+    The membership check is the whole point of this module: it is the boundary
+    between "the model chose" and "the model invented".
+    """
+    by_name: dict[str, Any] = {}
+    for place in places:
+        key = normalise_name(getattr(place, "name", ""))
+        if key and key not in by_name:
+            by_name[key] = place
+
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for pick in picks or []:
+        if not isinstance(pick, dict):
+            continue
+        name = str(pick.get("name") or "").strip()
+        key = normalise_name(name)
+        place = by_name.get(key)
+        if place is None or key in seen:
+            continue
+        seen.add(key)
+        # ⚠️ The rendered name is the **corpus** spelling, never the model's.
+        # The model may write "The Cloisters Museum and Garden" for an entry
+        # stored as "Cloisters Museum and Garden"; resolving back to the
+        # candidate means a near-miss still displays the name we can actually
+        # vouch for, and the model's embellishment never reaches the user.
+        entry = place.to_dict() if hasattr(place, "to_dict") else {"name": name}
+        entry["category"] = category_of(place)
+        reason = str(pick.get("reason") or "").strip()
+        if reason:
+            entry["reason"] = reason
+        out.append(entry)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def category_of(place: Any) -> str:
+    return str(getattr(place, "category", "") or "other")

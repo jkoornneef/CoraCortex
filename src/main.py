@@ -33,6 +33,14 @@ from src.conversation import ConversationService, ConversationStore
 from src.conversation.state import ConversationRegistry
 from src.conversation.subagent import Relation, SubagentRunner
 from src.scheduler import TaskScheduler
+from src.ui.choice_picker import (
+    CHOICE_PICKER_CSS,
+    OTHER_LABEL,
+    label_to_ref,
+    option_labels,
+    question_text,
+    resolve_free_text_hint,
+)
 from src.tasks import TaskDefinition, TaskStore
 from src.wiki import WikiStore
 from src.knowledge_sources import KnowledgeSourceStore
@@ -75,7 +83,18 @@ _MEMORY_REVIEW_SYSTEM = (
     "transcript: quoted third parties, email addresses, sender headers, "
     "signatures, and URLs are never the user's name. If unsure whether "
     "something is about the user, omit it — forgetting is cheap, a wrong "
-    "memory persists."
+    "memory persists.\n"
+    # ⚠️ Added after a planning conversation wrote a whole itinerary into
+    # memory. Code now *drops* keys outside the allowed set, so such a reply
+    # is discarded rather than stored — but the reply is still wasted work,
+    # and the freeform half is not filtered, so it can still leak there.
+    "NEVER record a plan, itinerary, route, booking or trip. Memory is a flat "
+    "set of durable facts about the user; a trip is a document with its own "
+    "storage, its own identity and a history of revisions, and a second trip "
+    "would silently overwrite the first here. If the user expresses a lasting "
+    "preference DURING a trip (a hotel they liked, a kind of food they love, "
+    "a museum they always enjoy), record the *preference* as a user fact — "
+    "never the trip's dates, cities or stops."
 )
 _MEMORY_REVIEW_QUESTION = (
     "Based on this conversation, what should be added or updated in memory?\n\n"
@@ -817,6 +836,88 @@ class PersonalAssistant:
 
         self.last_grounded_interaction = None
     
+    @property
+    def pending_choice(self) -> dict | None:
+        """The structured question awaiting an answer, or ``None``.
+
+        Read by the host after a turn to render clickable options.  The
+        orchestrator is the authority when it is active (it owns the
+        multi-turn conversation and the skill's own ``_pending_choice``), and
+        the road-trip skill is the fallback so a direct skill turn still
+        offers a picker.  Both hold the *same* request object; whichever is
+        answered, the answer is routed back to the skill.
+
+        Returns the request dict (the same shape the skill returns under
+        ``needs_choice``); see ``notes/vacation_orchestrator_architecture.md``
+        §4.1a.  ``None`` means "nothing to choose" — the host should clear any
+        picker.
+        """
+        orch = self.registry.orchestrator_registry.get_active()
+        orch_choice = getattr(orch, "pending_choice", None) if orch else None
+        if orch_choice:
+            return orch_choice
+        return getattr(self.road_trip_planner, "_pending_choice", None) \
+            if getattr(self, "road_trip_planner", None) else None
+
+    def chat_with_choice(self, query: str, history: list) -> tuple[str, dict | None]:
+        """Run one chat turn and also return any pending choice.
+
+        Returns ``(answer, choice)`` for the Gradio host: ``answer`` is the
+        normal string reply, ``choice`` is the structured question to render
+        as buttons (or ``None``).  ``chat`` remains the plain-string entry
+        point used by every other channel; it simply drops the second value.
+        """
+        answer = self.chat(query, history)
+        return answer, self.pending_choice
+
+    #: Which skill action answers a given picker ``kind``.
+    #:
+    #: ⚠️ The picker is generic; the *dispatch* used to be hardcoded to
+    #: ``choose_stay``, which meant any second question — "how long should I
+    #: remember that?" — would have its answer fed to the hotel-booking action
+    #: and try to book a duration. The kind travels on the request precisely
+    #: so the answer reaches the handler that understands it.
+    #:
+    #: A kind with no entry here is answered by ``_default_choice_action``,
+    #: which refuses rather than guessing — an unrouted answer is a programming
+    #: gap, and booking something arbitrary is worse than saying so.
+    _CHOICE_ACTIONS: dict[str, str] = {"overnight": "choose_stay"}
+
+    @classmethod
+    def _default_choice_action(cls, kind: str) -> str | None:
+        """The action for *kind*, or ``None`` when nothing is wired for it."""
+        return cls._CHOICE_ACTIONS.get(str(kind or "").strip())
+
+    def choose(self, ref_or_name: str, history: list | None = None) -> str:
+        """Answer the outstanding choice on behalf of a host that rendered it.
+
+        The Gradio picker calls this with the option's opaque id (or, when the
+        user typed their own answer, the text).  It routes the answer to the
+        skill action registered for the request's ``kind`` and returns the
+        reply to show.  Kept separate from ``chat`` so the click path never
+        re-enters the intent classifier — "2" is an answer to a question, not
+        a new request to interpret.
+        """
+        choice = self.pending_choice
+        if not choice:
+            return "Nothing to choose right now."
+        skill = getattr(self, "road_trip_planner", None)
+        if skill is None:
+            return "The trip planner is not available."
+        kind = str(choice.get("kind") or "").strip()
+        action = self._default_choice_action(kind)
+        if not action:
+            return (
+                f"I don't know how to record that answer yet "
+                f"(question kind {kind or 'unknown'!r})."
+            )
+        result = skill.execute(action=action, choice=str(ref_or_name or ""))
+        # Clear the orchestrator's copy too, or the picker stays on screen.
+        orch = self.registry.orchestrator_registry.get_active()
+        if orch is not None and hasattr(orch, "_pending_choice"):
+            orch._pending_choice = None
+        return str(result.get("output") or "")
+
     def chat(self, query: str, history: list) -> str:
         """Main chat entry point — persisted via the shared conversation service.
 
@@ -3158,8 +3259,67 @@ with gr.Blocks() as demo:
 
             progress_timer = gr.Timer(0.5, active=True)
 
+            # A structured question with discrete options (the overnight
+            # hotel proposal) is rendered here as clickable buttons plus an
+            # "Other" box, rather than being flattened into prose the user
+            # would have to re-read and retype.  The ref — never the ordinal —
+            # is what gets sent back, so a reordered list can never book the
+            # wrong hotel.  Hidden whenever there is nothing to choose.
+            choice_question = gr.Markdown("", visible=False)
+            choice_options = gr.Radio(
+                choices=[],
+                label="",
+                # ⚠️ Not ``buttons=True``. In Gradio 6.28 ``buttons`` is
+                # ``list[Button] | None`` — it takes real Button components and
+                # renders the Radio *as* those buttons, which is not
+                # repaintable: ``gr.update(choices=[...])`` silently drops the
+                # new choices, so a second offer would keep showing the first
+                # offer's hotels. That is a wrong-hotel bug wearing a UI
+                # costume. A string-choices Radio repaints cleanly and has
+                # ``.select``; the stacked-button look comes from
+                # CHOICE_PICKER_CSS below.
+                interactive=True,
+                visible=False,
+                elem_id="stay_choice_picker",
+            )
+            choice_other = gr.Textbox(
+                # ⚠️ Generic copy on purpose. This box serves every picker, not
+                # just the overnight one, and a "Hotel name, address…" hint
+                # shown under a scope question would be nonsense. The
+                # question-specific prompt arrives as a ``placeholder`` from
+                # the request (see ``_chat_turn``).
+                label="Or give your own answer",
+                placeholder="…",
+                visible=False,
+                lines=1,
+            )
+            choice_status = gr.Markdown("", visible=False)
+
+            def _chat_turn(message, history):
+                """Run a chat turn, then repaint the picker if it offered one."""
+                answer, choice = assistant.chat_with_choice(message, history)
+                labels = option_labels(choice)
+                return (
+                    answer,
+                    gr.update(value=question_text(choice), visible=bool(labels)),
+                    gr.update(
+                        choices=labels,
+                        value=None,
+                        visible=bool(labels),
+                    ),
+                    gr.update(
+                        visible=bool(labels),
+                        placeholder=resolve_free_text_hint(choice) or "…",
+                        value="",
+                    ),
+                    gr.update(value="", visible=False),
+                )
+
             chatbot = gr.ChatInterface(
-                assistant.chat,
+                _chat_turn,
+                additional_outputs=[
+                    choice_question, choice_options, choice_other, choice_status,
+                ],
                 examples=[
                     "When did we visit Aruba?",
                     "How much was the drill at Costco?",
@@ -3167,6 +3327,58 @@ with gr.Blocks() as demo:
                     "What's the weather in Toronto right now?"
                 ],
                 title="Ask me anything about your personal knowledge or the web"
+            )
+
+            def _choose(label):
+                """Act on a clicked option (or a typed-in own hotel)."""
+                choice = assistant.pending_choice
+                if not choice:
+                    return gr.update(value="", visible=False), gr.update(
+                        choices=[], value=None, visible=False
+                    ), gr.update(value="", visible=False), gr.update(
+                        value="That question has already been answered.", visible=True
+                    )
+                ref = label_to_ref(choice, label)
+                if ref == OTHER_LABEL:
+                    # Don't guess — hand the traveller the box and wait.  The
+                    # prompt is the request's own hint, so a question that is
+                    # not about hotels doesn't tell them to name a hotel.
+                    hint = resolve_free_text_hint(choice) or "Type your answer."
+                    return gr.update(value="", visible=False), gr.update(
+                        choices=[], value=None, visible=False
+                    ), gr.update(visible=True, value="", placeholder=hint), gr.update(
+                        value=f"{hint} Then press Enter.",
+                        visible=True,
+                    )
+                reply = assistant.choose(ref or label)
+                return gr.update(value="", visible=False), gr.update(
+                    choices=[], value=None, visible=False
+                ), gr.update(value="", visible=False), gr.update(
+                    value=reply, visible=True
+                )
+
+            def _choose_named(name):
+                """Act on a hotel the traveller typed themselves."""
+                if not str(name or "").strip():
+                    return gr.update()
+                reply = assistant.choose(str(name).strip())
+                return gr.update(value="", visible=False), gr.update(
+                    choices=[], value=None, visible=False
+                ), gr.update(value="", visible=False), gr.update(
+                    value=reply, visible=True
+                )
+
+            choice_options.select(
+                _choose,
+                inputs=choice_options,
+                outputs=[choice_question, choice_options, choice_other, choice_status],
+                show_progress="hidden",
+            )
+            choice_other.submit(
+                _choose_named,
+                inputs=choice_other,
+                outputs=[choice_question, choice_options, choice_other, choice_status],
+                show_progress="hidden",
             )
             progress_timer.tick(_tick_progress, outputs=progress_badge, show_progress="hidden")
             save_wiki_btn = gr.Button("Save Last Answer to Wiki")
@@ -3839,7 +4051,9 @@ if __name__ == "__main__":
     try:
         assistant.start_web_api_server()
         assistant.start_email_idle()
-        demo.launch(share=False)
+        # ``css`` goes here, not on ``Blocks``: Gradio 6 moved it off the
+        # constructor and warns if it is passed there.
+        demo.launch(share=False, css=CHOICE_PICKER_CSS)
     except KeyboardInterrupt:
         logger.info("KeyboardInterrupt — shutting down")
     finally:
