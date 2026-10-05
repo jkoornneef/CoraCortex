@@ -128,6 +128,21 @@ class Conversation:
     time_state: TimeState = field(default_factory=TimeState)
     plugin_mode: PluginMode | None = None
 
+    #: The subject-change question awaiting an answer, if any.
+    #:
+    #: ⚠️ Added 2026-10-04.  Plugin Mode resolves ambiguity by *silently*
+    #: releasing the message, and a user who typed "can I see details" got a
+    #: synthesised reply about document search with no signal that the trip had
+    #: been dropped.  Holding the question here is what makes it visible.
+    #: ``None`` means "not asking", which is the normal state and the one the
+    #: fast path checks first.
+    #:
+    #: Deliberately on the conversation, not the assistant: the question is
+    #: about *this* conversation's plugin, so it must not be a process-wide
+    #: singleton (see the note on ``publish_mode`` below for why that mirror
+    #: exists and why it must not be routed on).
+    plugin_mode_question: dict | None = None
+
     @property
     def label(self) -> str:
         """Short identifier for logs."""

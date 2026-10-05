@@ -185,6 +185,9 @@ class _Assistant:
         self.registry.get_skill = lambda name: self.registry.skill_registry.get(name)
         self.action_classifier = classifier
         self._plugin_mode_answered = False
+        # ⚠️ Set, not ``getattr``-ed: the shipped ``choose`` path reads this
+        # directly and a test that skipped it would pass for the wrong reason.
+        self._subject_question_conversation = None
 
     from src.main import PersonalAssistant as _Base
 
@@ -196,6 +199,11 @@ class _Assistant:
     _proposal_is_pointless = _Base._proposal_is_pointless
     _plugin_mode_turn_just_answered = _Base._plugin_mode_turn_just_answered
     _active_trip_plan_id = _Base._active_trip_plan_id
+    # ⚠️ Added 2026-10-04 — the subject-change question and its two answers.
+    _ask_if_subject_changed = _Base._ask_if_subject_changed
+    _resolve_subject_question = _Base._resolve_subject_question
+    _apply_subject_answer = _Base._apply_subject_answer
+    _choose_subject_question = _Base._choose_subject_question
 
     del _Base
 
@@ -280,23 +288,68 @@ class TestTheFollowUpReachesThePlugin:
 
 class TestTheVetoReleasesTheMessage:
     def test_declining_pre_check_runs_the_classifier_as_tiebreaker(self):
+        """A decline escalates; the tiebreaker still runs first.
+
+        ⚠️ Changed 2026-10-04. This used to assert the turn returned ``None``
+        (silent release). It now asks instead, because a silent release is what
+        lost the *"can I see details"* turn: the plugin and the classifier both
+        declined, the mode was cleared without telling anyone, and the message
+        became a sixty-second answer about the wrong subject.
+
+        The classifier still runs and still wins if it nominates the plugin —
+        the question is only for when both decline.
+        """
         skill = _StubSkill(owns=False)
         clf = _StubClassifier(_plan())  # classifier also says no
         a = _Assistant(skill, clf)
         conv = _conversation()
 
-        assert a._plugin_mode_turn("do I have a recipe for smoked chicken", conv) is None
+        reply = a._plugin_mode_turn("do I have a recipe for smoked chicken", conv)
+
+        assert reply is not None, "released silently again"
+        assert "changing the subject" in reply.lower()
         assert clf.calls == 1, "the tiebreaker did not run"
         assert skill.calls == 0
+        assert conv.plugin_mode is not None, "the mode must be held while asking"
 
-    def test_the_mode_is_cleared_when_the_message_belongs_elsewhere(self):
-        a = _Assistant(_StubSkill(owns=False), _StubClassifier(_plan()))
+    def test_a_confident_veto_still_releases_without_asking(self):
+        """⚠️ The distinction that keeps this from being noisy.
+
+        A **veto** (``not_mine``) is the plugin saying "this is plainly another
+        domain" — a confident no, and exactly what the recipe question gets
+        from the real road-trip skill, whose ``_OFF_TOPIC_SUBJECTS`` lists
+        *recipe*. That must release silently and re-dispatch, as before.
+
+        Only a **decline** is uncertainty, and only uncertainty is worth a
+        question. Were a veto to ask as well, every off-topic message would
+        raise a picker, which is worse than the silent release it replaced.
+        """
+        skill = _StubSkill(owns=True, veto=True)
+        a = _Assistant(skill, _StubClassifier(_plan()))
         conv = _conversation()
 
-        a._plugin_mode_turn("do I have a recipe for smoked chicken", conv)
+        reply = a._plugin_mode_turn("do I have a recipe for smoked chicken", conv)
 
-        assert conv.plugin_mode is None
-        assert current_mode() is None
+        assert reply is None, "a confident veto must re-dispatch, not ask"
+        assert conv.plugin_mode is None, "a veto must release the mode"
+        assert conv.plugin_mode_question is None, "a veto must not raise a question"
+
+    def test_the_real_skill_vetoes_a_recipe_question_silently(self):
+        """The real skill's own veto, exercised end to end.
+
+        ``_OFF_TOPIC_SUBJECTS`` contains *recipe*, so the shipped planner
+        disowns this before any cue list is consulted — which is why the
+        recipe case does not produce a picker in practice.
+        """
+        skill = RoadTripPlannerSkill(llm_call=None)
+        skill._current_plan = dict(PLAN)
+        a = _Assistant(skill, _StubClassifier(_plan(skills=["road_trip_planner"])))
+        conv = _conversation("road_trip_planner")
+
+        result = skill.execute_from_query("do I have a recipe for smoked chicken")
+
+        assert result.get("not_mine") is True
+        assert skill._is_clearly_off_topic("do I have a recipe for smoked chicken")
 
     def test_a_too_strict_pre_check_is_rescued_by_the_classifier(self):
         """The pre-check is an optimisation, not a gate.
@@ -476,6 +529,505 @@ class TestRoadTripOwnsItsFollowUps:
 
         assert result["not_mine"] is True
         assert result["success"] is False
+
+
+class TestTheDetailsRequestIsHonoured:
+    """⚠️ Added 2026-10-04 after a live failure.
+
+    The summary reply ends with *"Ask for the **details** to see every stop"*.
+    Asking for it dropped out of plugin mode, went to the classifier, which
+    returned ``skills=()``, and the mode cleared.
+
+    Two distinct defects, and fixing only the first still fails:
+
+    1. ``owns_message`` did not know "details" — a word the plugin itself puts
+       in front of the user.
+    2. Even once owned, ``_mentions_a_change`` is False for a request that
+       names no edit, so the user would be told "I could not tell what to
+       change" instead of being shown the table.
+    """
+
+    @pytest.mark.parametrize("phrase", [
+        "can I see details", "show me the details", "details",
+        "can we see the details", "more details",
+        "exact times and exits", "show me the stops", "what are the stops",
+    ])
+    def test_it_owns_the_view_request(self, phrase):
+        """Defect 1 — the pre-check must not decline the plugin's own word."""
+        assert RoadTripPlannerSkill(llm_call=None).owns_message(phrase) is True
+
+    @pytest.mark.parametrize("phrase", [
+        "can I see details", "show me the details",
+        "exact times and exits", "show me the stops",
+    ])
+    def test_a_view_request_is_not_asked_what_to_change(self, phrase):
+        """Defect 2 — a view must not be mistaken for an unparseable edit."""
+        skill = RoadTripPlannerSkill(llm_call=None)
+        skill._current_plan = dict(PLAN)
+
+        assert skill._wants_detail(phrase) is True
+        assert skill._mentions_a_change(phrase) is False
+
+    def test_the_view_branch_wins_over_the_broad_more_cue(self):
+        """"more details" *does* match the change cue "more ".
+
+        So the ordering in ``execute_from_query`` is load-bearing: the view
+        check runs first precisely because the change cues are deliberately
+        broad and would otherwise swallow it.
+        """
+        skill = RoadTripPlannerSkill(llm_call=None)
+        skill._current_plan = dict(PLAN)
+        captured = {}
+
+        def _fake_table(**_):
+            captured["hit"] = True
+            return {"success": True, "output": "table", "data": {}}
+
+        skill._get_table = _fake_table
+
+        result = skill.execute_from_query("more details")
+
+        assert skill._mentions_a_change("more details") is True, \
+            "this test assumes the broad cue still matches; if that changes, \
+the ordering it justifies needs revisiting"
+        assert captured.get("hit") is True, "the view branch lost to 'more '"
+        assert result["success"] is True
+
+    @pytest.mark.parametrize("phrase", [
+        "add more days", "add a stop at the top of the pass",
+        "remove the last stop", "make it 3 days instead",
+        "can we change that to max 6.5 hours driving per day",
+        "cap it at 5 hours a day",
+    ])
+    def test_an_edit_is_never_treated_as_a_view(self, phrase):
+        """"More details" matches the broad "more " change cue; edits must win.
+
+        This is the regression that makes the ordering load-bearing rather
+        than incidental.
+        """
+        skill = RoadTripPlannerSkill(llm_call=None)
+        assert skill._wants_detail(phrase) is False
+
+    def test_a_view_request_renders_the_table(self):
+        """End to end: the message produces stops, not a clarification."""
+        skill = RoadTripPlannerSkill(llm_call=None)
+        skill._current_plan = dict(PLAN)
+        captured = {}
+
+        def _fake_table(**_):
+            captured["called"] = True
+            return {"success": True, "output": "| Date | Drive |\n|---|---|",
+                    "data": {}}
+
+        skill._get_table = _fake_table
+
+        result = skill.execute_from_query("can I see details")
+
+        assert captured.get("called") is True, "the view branch did not fire"
+        assert result["success"] is True
+
+    def test_an_unrelated_message_is_still_vetoed_before_the_view_branch(self):
+        """The view branch must not answer a recipe question with a table."""
+        skill = RoadTripPlannerSkill(llm_call=None)
+        skill._current_plan = dict(PLAN)
+
+        result = skill.execute_from_query("do I have a recipe for smoked chicken")
+
+        assert result.get("not_mine") is True
+
+    def test_a_view_word_on_its_own_is_not_off_topic(self):
+        """``_is_clearly_off_topic`` must stay narrower than the view intent."""
+        skill = RoadTripPlannerSkill(llm_call=None)
+        assert skill._is_clearly_off_topic("can I see details") is False
+
+    @pytest.mark.parametrize("phrase,category", [
+        ("where are the hotels", "lodging"),
+        ("show me hotels", "lodging"),
+        ("any motels near the route", "lodging"),
+        ("where should we stay", "lodging"),
+        ("what restaurants are there", "food"),
+        ("any good food nearby", "food"),
+        ("where to eat", "food"),
+        ("show me the attractions", "attraction"),
+        ("what venues are there", "attraction"),
+        ("things to do in Raleigh", "attraction"),
+        ("anything to do along the way", "attraction"),
+        ("show me the stops", "stops"),
+        ("what are the stops", "stops"),
+        ("can I see details", None),
+    ])
+    def test_it_recognises_which_slice_is_asked_for(self, phrase, category):
+        """The user's request: stops, hotels, restaurants, attractions, venues."""
+        skill = RoadTripPlannerSkill(llm_call=None)
+        assert skill._view_category(phrase) == category
+
+    def test_a_specific_category_beats_the_umbrella_word(self):
+        """"show me the stops and hotels" is a lodging question, not "stops"."""
+        skill = RoadTripPlannerSkill(llm_call=None)
+        assert skill._view_category("show me the stops and hotels") == "lodging"
+
+    @pytest.mark.parametrize("phrase", [
+        "add a hotel in Raleigh",
+        "add a restaurant stop",
+        "remove the hotel stop",
+    ])
+    def test_adding_a_category_named_place_is_an_edit(self, phrase):
+        """"add a hotel" names a category *and* an edit verb; the edit wins.
+
+        This is the case where a naive category match would silently answer a
+        change with a listing instead of performing it.
+        """
+        skill = RoadTripPlannerSkill(llm_call=None)
+        assert skill._wants_detail(phrase) is False
+
+    def test_a_bare_do_is_not_a_view_cue(self):
+        """"do" alone matched "do I have a recipe for smoked chicken".
+
+        A short word that also opens an unrelated question cannot own a
+        message. Recorded because it was a live false positive.
+        """
+        skill = RoadTripPlannerSkill(llm_call=None)
+        assert skill.owns_message("do I have a recipe for smoked chicken") is False
+        assert skill._wants_detail("do I have a recipe for smoked chicken") is False
+
+    def test_a_multi_word_cue_can_own_what_its_words_cannot(self):
+        """"things to do" is a view; its individual words are all generic.
+
+        ``_OWNED_CUES`` is a word set, so this phrase can only be matched by
+        the separate phrase check.
+        """
+        skill = RoadTripPlannerSkill(llm_call=None)
+        assert skill.owns_message("anything to do along the way") is True
+
+    @pytest.mark.parametrize("phrase", [
+        "things to see", "what to see", "anything to see", "stuff to see",
+        "stuff to do", "experiences", "any experiences", "what experiences",
+        "good experiences", "experiential",
+    ])
+    def test_the_users_own_words_are_captured(self, phrase):
+        """"things to see" and "experiences" — the words people actually use.
+
+        Measured 2026-10-04: "what to see" was view-detected but *not* owned,
+        so the mode dropped before the view branch was reached; "experiences"
+        was neither owned nor a view, so it was not captured at all. The corpus
+        vocabulary (``attraction``, ``lodging``) is not the user's vocabulary.
+        """
+        skill = RoadTripPlannerSkill(llm_call=None)
+        assert skill.owns_message(phrase) is True, "not owned — mode would drop"
+        assert skill._wants_detail(phrase) is True, "not a view — would replan"
+        assert skill._view_category(phrase) == "attraction"
+
+    @pytest.mark.parametrize("phrase", [
+        "do you see what I mean",
+        "do I have a recipe for smoked chicken",
+    ])
+    def test_bare_do_and_see_are_not_view_cues(self, phrase):
+        """Both bare words were tried and both matched unrelated questions.
+
+        A word that also opens an unrelated question cannot be a view cue: it
+        makes the trip plugin answer "see the itinerary" to a message about a
+        recipe or a conversational aside.
+        """
+        skill = RoadTripPlannerSkill(llm_call=None)
+        assert skill._wants_detail(phrase) is False
+        assert skill.owns_message(phrase) is False
+
+    def test_a_cue_never_matches_inside_another_word(self):
+        """"eat" is a substring of "weather".
+
+        Measured: substring matching made *"what is the weather like"* a
+        restaurants question, and it was answered with a table of stops. This
+        pins the fix — word-boundary matching — rather than the one symptom.
+        """
+        skill = RoadTripPlannerSkill(llm_call=None)
+        assert skill._wants_detail("what is the weather like") is False
+        assert skill.owns_message("what is the weather like") is False
+        assert skill._view_category("what is the weather like") is None
+
+    @pytest.mark.parametrize("phrase", [
+        "where are the hotels", "what restaurants are there",
+        "show me the attractions", "things to see",
+    ])
+    def test_word_boundaries_do_not_break_real_views(self, phrase):
+        """The substring fix must not cost the cues that legitimately match."""
+        skill = RoadTripPlannerSkill(llm_call=None)
+        assert skill._wants_detail(phrase) is True
+
+    def test_a_category_with_no_data_falls_back_to_the_table(self):
+        """A one-day plan has no ranked hotels; that must degrade, not fail.
+
+        ``_rank_places_near_day`` returns early for ``len(days) < 2``, so
+        ``suggested_places`` is empty. The user asking for hotels must get the
+        plan rather than an error.
+        """
+        skill = RoadTripPlannerSkill(llm_call=None)
+        skill._current_plan = dict(PLAN)
+        fallback = {"success": True, "output": "full table", "data": {}}
+        skill._get_table = lambda **_: fallback
+
+        result = skill.execute_from_query("where are the hotels")
+
+        assert result is fallback, "empty category must fall back to the table"
+        assert result["success"] is True
+
+
+class TestTheSubjectChangeQuestion:
+    """⚠️ Added 2026-10-04, after the second live failure of the same shape.
+
+    With a trip open the user typed *"can I see details"*.  The plugin's cue
+    lists did not know the word; the classifier, asked to break the tie,
+    returned ``skills=()``; the mode was **cleared silently** and the message
+    went through RAG and synthesis — roughly sixty seconds to answer a question
+    about document search.
+
+    Nothing was wrong at any single step.  The plugin cannot know that
+    "details" means its own table, and the classifier cannot know that
+    "details" refers to a plan it never saw.  So the disagreement is put to the
+    user, who is the only party that knows which it was.
+
+    The polarity is fixed by the user: **Yes = still the trip**, **No = new
+    subject**.  Yes is listed first because it is the recoverable mistake.
+    """
+
+    def _declining(self):
+        """A mode-holding plugin that disowns everything, plus a tiebreaker
+        classifier that agrees with it — the exact live configuration."""
+        return _StubSkill(owns=False), _StubClassifier(_plan())
+
+    def test_it_asks_instead_of_releasing_silently(self):
+        skill, clf = self._declining()
+        a = _Assistant(skill, clf)
+        conv = _conversation()
+
+        reply = a._plugin_mode_turn("can I see details", conv)
+
+        assert reply is not None, "fell through to the normal pipeline again"
+        assert "changing the subject" in reply.lower()
+        assert conv.plugin_mode is not None, "the mode was released without asking"
+        assert conv.plugin_mode_question is not None
+        assert "can I see details" in reply, "the message must be quoted back"
+
+    def test_the_ambiguous_message_is_not_also_answered(self):
+        """Asking must not *also* run the plugin.
+
+        Otherwise the user gets the question and an answer, and cannot tell
+        which one the mode will honour.
+        """
+        skill, clf = self._declining()
+        a = _Assistant(skill, clf)
+        conv = _conversation()
+
+        a._plugin_mode_turn("can I see details", conv)
+
+        assert skill.calls == 0, "the held message must not be executed"
+
+    def test_yes_keeps_the_mode_and_asks_what_to_change(self):
+        skill, clf = self._declining()
+        a = _Assistant(skill, clf)
+        conv = _conversation()
+        a._plugin_mode_turn("can I see details", conv)
+
+        reply = a._resolve_subject_question(conv, "yes")
+
+        assert reply is not None
+        assert conv.plugin_mode is not None, "Yes must not release the mode"
+        assert conv.plugin_mode_question is None, "the question must close"
+        assert skill.calls == 1, "the plugin must get to answer into the mode"
+
+    def test_no_releases_the_mode(self):
+        skill, clf = self._declining()
+        a = _Assistant(skill, clf)
+        conv = _conversation()
+        a._plugin_mode_turn("can I see details", conv)
+
+        reply = a._resolve_subject_question(conv, "no")
+
+        assert reply is not None
+        assert conv.plugin_mode is None, "No must release the mode"
+        assert conv.plugin_mode_question is None
+        assert skill.calls == 0, "the held message must not be executed"
+
+    def test_free_text_keeps_the_mode_and_goes_to_the_plugin(self):
+        """"actually make it 5 hours a day" is an answer *and* an instruction.
+
+        Forcing it through a binary would ignore what the user just said, so it
+        is routed to the plugin rather than discarded by the question.
+        """
+        skill, clf = self._declining()
+        a = _Assistant(skill, clf)
+        conv = _conversation()
+        a._plugin_mode_turn("can I see details", conv)
+
+        reply = a._resolve_subject_question(conv, "actually make it 5 hours a day")
+
+        assert reply is not None
+        assert conv.plugin_mode is not None, "free text must not release the mode"
+        assert skill.calls == 1, "the instruction must reach the plugin"
+
+    def test_a_click_and_a_word_agree(self):
+        """The picker path and the typed path must not diverge.
+
+        Two code paths answering one question would eventually disagree, and
+        nothing in the UI would reveal which one was authoritative.
+        """
+        from src.llm import mode_rejection
+
+        skill, clf = self._declining()
+        a = _Assistant(skill, clf)
+        conv = _conversation()
+        a._plugin_mode_turn("can I see details", conv)
+
+        clicked = a._choose_subject_question(conv.plugin_mode_question,
+                                            mode_rejection.YES)
+        assert conv.plugin_mode is not None
+        assert clicked is not None
+
+    def test_a_click_on_no_releases_too(self):
+        from src.llm import mode_rejection
+
+        skill, clf = self._declining()
+        a = _Assistant(skill, clf)
+        conv = _conversation()
+        a._plugin_mode_turn("can I see details", conv)
+
+        a._choose_subject_question(conv.plugin_mode_question, mode_rejection.NO)
+
+        assert conv.plugin_mode is None
+
+    def test_the_question_is_renderable_as_buttons(self):
+        """It must use the existing picker contract, or it will not render."""
+        from src.ui.choice_picker import option_labels, option_refs
+
+        skill, clf = self._declining()
+        a = _Assistant(skill, clf)
+        conv = _conversation()
+        a._plugin_mode_turn("can I see details", conv)
+
+        request = conv.plugin_mode_question
+        labels = option_labels(request)
+        refs = option_refs(request)
+
+        assert len(labels) == 2, "Yes and No, stacked"
+        assert len(refs) == len(labels)
+        assert any("Yes" in text for text in labels)
+        assert any("No" in text for text in labels)
+
+    def test_the_text_fallback_shows_no_bare_None(self):
+        """Email and web have no buttons, so they render the numbered text.
+
+        ``render_choice_text`` printed ``**None**`` beside a label for a
+        generic request, because the hotel path stores ``ref`` and this stores
+        ``id``. A ``**None**`` next to an option reads as a broken option.
+        """
+        from src.llm import mode_rejection
+        from src.llm.stay_proposals import render_choice_text
+
+        request = mode_rejection.build(
+            message="can I see details", plugin_name="road_trip_planner")
+        text = render_choice_text(request)
+
+        assert "None" not in text
+        assert "**keep**" in text and "**release**" in text
+
+    def test_the_prompt_never_shows_a_registry_identifier(self):
+        """``road_trip_planner`` reads as a variable in a decision prompt."""
+        from src.llm import mode_rejection
+
+        request = mode_rejection.build(
+            message="can I see details", plugin_name="road_trip_planner")
+        assert "road_trip_planner" not in request["question"]
+        assert "Road trip planner" in request["question"]
+
+    def test_a_message_the_plugin_claims_never_asks(self):
+        """The picker must not appear when there is no ambiguity.
+
+        A question on every turn would be worse than the silent release it
+        replaced.
+        """
+        skill = _StubSkill(owns=True, reply="here it is")
+        clf = _StubClassifier(_plan())
+        a = _Assistant(skill, clf)
+        conv = _conversation()
+
+        reply = a._plugin_mode_turn("add a stop in Wilmington", conv)
+
+        assert reply == "here it is"
+        assert conv.plugin_mode_question is None
+
+    def test_the_classifier_can_still_rescue_the_message(self):
+        """The tiebreaker is unchanged: if it nominates the plugin, that wins.
+
+        The subject question is for when *both* decline, not a replacement for
+        the cheap tiebreaker that already works.
+        """
+        skill = _StubSkill(owns=False, reply="rescued by the classifier")
+        clf = _StubClassifier(_plan(skills=["stub_plugin"]))
+        a = _Assistant(skill, clf)
+        conv = _conversation()
+
+        reply = a._plugin_mode_turn("can I see details", conv)
+
+        assert reply == "rescued by the classifier"
+        assert conv.plugin_mode_question is None, "no question when the tie broke"
+
+    def test_an_explicit_never_mind_still_escapes_without_asking(self):
+        """"Never mind" is not ambiguous — the user has already decided."""
+        skill, clf = self._declining()
+        a = _Assistant(skill, clf)
+        conv = _conversation()
+
+        reply = a._plugin_mode_turn("never mind", conv)
+
+        assert reply is None, "an explicit release must not raise a question"
+        assert conv.plugin_mode is None
+
+    def test_a_stale_question_is_dropped_when_the_mode_is_gone(self):
+        """A restart must not leave a question that cannot be answered."""
+        from src.llm import mode_rejection
+
+        skill, clf = self._declining()
+        a = _Assistant(skill, clf)
+        conv = _conversation()
+        a._plugin_mode_turn("can I see details", conv)
+
+        conv.plugin_mode = None
+        reply = a._resolve_subject_question(conv, "yes")
+
+        assert reply is None, "an unanswerable question must not block the turn"
+        assert conv.plugin_mode_question is None
+
+
+class TestTheAnswerParser:
+    """The typed-answer reader. Small, but it decides whether a mode is kept."""
+
+    @pytest.mark.parametrize("text", [
+        "yes", "Yes", "YES", "yeah", "yep", "keep it", "same", "still the trip",
+        "that's right", "correct", "yes please",
+    ])
+    def test_yes_is_recognised(self, text):
+        from src.llm import mode_rejection
+        assert mode_rejection.is_answer(text) == mode_rejection.YES
+
+    @pytest.mark.parametrize("text", [
+        "no", "No", "nope", "nah", "something else", "new topic", "different",
+        "no, it's about my email",
+    ])
+    def test_no_is_recognised(self, text):
+        from src.llm import mode_rejection
+        assert mode_rejection.is_answer(text) == mode_rejection.NO
+
+    @pytest.mark.parametrize("text", [
+        "", "   ", "can I see details", "actually make it 5 hours a day",
+        "who is my dentist",
+    ])
+    def test_anything_else_is_not_forced_through_the_binary(self, text):
+        """Free text keeps the mode and reaches the plugin.
+
+        Reading a decision out of a sentence is the parser's worst failure: it
+        releases a mode the user wanted kept, on a guess about punctuation.
+        """
+        from src.llm import mode_rejection
+        assert mode_rejection.is_answer(text) is None
 
 
 class TestCalendarAndTodoAreUnaffected:

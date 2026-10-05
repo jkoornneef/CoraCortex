@@ -229,8 +229,13 @@ def render_choice_text(request: dict[str, Any]) -> str:
     if not request:
         return ""
     lines = [str(request.get("question") or "Choose one:"), ""]
-    for option in request.get("options") or []:
-        bits = [f"**{option.get('ref')}**", str(option.get("label") or "")]
+    for index, option in enumerate(request.get("options") or [], start=1):
+        # ``ref`` is the hotel path's alias; generic requests carry ``id``.
+        # Falling back to the option's position keeps the numbered form usable
+        # for every choice — printing ``**None**`` next to a label reads as a
+        # bug in the option itself, which is worse than omitting the marker.
+        marker = option.get("ref") or option.get("id") or index
+        bits = [f"**{marker}**", str(option.get("label") or "")]
         if option.get("age_note"):
             bits.append(str(option["age_note"]))
         # The exit is already inside ``label``'s source fields, but a host that

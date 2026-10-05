@@ -394,7 +394,114 @@ class RoadTripPlannerSkill(SkillPlugin):
         # "day"/"days" on their own: "make it 3 days instead" is a re-cut of
         # the existing itinerary, and a trip is measured in days.
         "day", "days", "day trip", "drive time",
+        # ⚠️ Added 2026-10-04.  The summary reply ends with *"Ask for the
+        # **details** to see every stop"* — so "details" is a word this plugin
+        # itself puts in front of the user.  It was missing from the cues, so
+        # "can I see details" was declined, sent to the classifier, which
+        # returned ``skills=()``, and the mode was cleared.  A plugin that
+        # advertises a word must recognise it.
+        "details", "detail", "exits", "exit", "expand", "expanded",
+        # ⚠️ Added 2026-10-04 at the user's request.  Each names a *view* of
+        # the trip.  Without these the message is declined, sent to the
+        # classifier, and the mode is cleared — for a question only this
+        # plugin can answer, because only it knows what is on screen.
+        "hotel", "hotels", "motel", "motels", "lodging", "inn", "inns",
+        "restaurant", "restaurants", "attraction", "attractions",
+        "venue", "venues", "sights", "sightseeing", "activities",
+        # ⚠️ Added 2026-10-04.  "experiences" / "stuff to do" were both
+        # missing: measured, "what experiences" owned nothing and read as no
+        # view at all, so it fell out of plugin mode.  A user planning a
+        # holiday says "experiences" as often as "attractions" — the corpus
+        # vocabulary and the user's vocabulary are not the same list.
+        "experience", "experiences", "experiential",
     })
+
+    #: Multi-word cues, matched against the whole message rather than its word
+    #: set.  A phrase is here only when its words are *individually* too
+    #: generic to own a message: "things to do" cannot be a word-set cue
+    #: because "things", "to" and "do" each open unrelated sentences
+    #: ("do I have a recipe...").
+    _OWNED_PHRASES: frozenset[str] = frozenset({
+        "things to do", "what to do", "anything to do", "what else",
+        "anything else", "stuff to do", "stuff to see", "things to see",
+        "anything to see", "what to see", "what experiences",
+        "any experiences", "good experiences", "experiences",
+        "where to stay", "where we stay", "somewhere to stay",
+        "where to eat", "somewhere to eat", "somewhere to stop",
+        "on the way", "along the way", "places to go", "anything else to do",
+        "see the stops", "see the hotels", "see the details",
+    })
+
+    #: Requests to *see* the plan rather than to change it.  These are a
+    #: distinct intent from :meth:`_mentions_a_change` and must be handled
+    #: separately: "show me the stops" names nothing to edit, so the change
+    #: path would answer "I could not tell what to change" — refusing a
+    #: request the plugin can satisfy in one render.
+    _VIEW_CUES: frozenset[str] = frozenset({
+        "details", "detail", "exits", "expand", "expanded", "elaborate",
+        "itinerary", "schedule", "stops", "stop", "break", "breaks", "rest",
+        # ⚠️ Added 2026-10-04 at the user's request: "make sure I can also ask
+        # for the stops, hotels, restaurants, attractions, venues".  Each of
+        # these is a *view* of the trip, so each must hold the mode open --
+        # previously they fell through to the classifier, which has no idea
+        # what is on screen.
+        "hotel", "hotels", "motel", "motels", "lodging", "place", "places",
+        "stay", "stays", "restaurant", "restaurants", "food", "eat",
+        "attraction", "attractions", "venue", "venues", "sights",
+        # ⚠️ NO bare "see" here, and the bare "do" that preceded it — both were
+        # tried and both are wrong.  "see" matches *"do you see what I mean"*,
+        # and "do" matches *"do I have a recipe for smoked chicken"*: an aside
+        # about something else, which this plugin would then try to answer with
+        # an itinerary.  A word that also opens an unrelated question is not a
+        # view cue.  The unambiguous multi-word forms below do the job.
+        "things to do", "to do in", "activities", "sightseeing",
+        "anything to do", "anything else", "what else",
+        "stuff to do", "stuff to see", "anything to see", "what to see",
+        "things to see", "what experiences", "any experiences",
+        "good experiences",
+        # Bare singulars are safe here, unlike "do"/"see": "experience" and
+        # "experiential" do not open any unrelated question a person would
+        # send while a trip is open.
+        "experience", "experiences", "experiential",
+    })
+
+    #: Verbs that *edit* the trip.  A view request carrying one of these is a
+    #: change wearing a question's clothes — "add more days" is not a request
+    #: to see the itinerary — so the edit path must win.
+    _EDIT_CUES: frozenset[str] = frozenset({
+        "add", "remove", "delete", "drop", "skip", "change", "swap", "move",
+        "shorten", "lengthen", "reduce", "increase", "cap", "limit",
+        "instead", "reschedule", "extend", "start", "book", "make",
+    })
+
+    #: What a view request is *about*, mapped to the vocabulary the corpus and
+    #: the renderer actually use.  ``None`` means "not a category question" —
+    #: the caller shows the whole table instead.
+    _VIEW_CATEGORIES: tuple[tuple[str, frozenset[str]], ...] = (
+        ("lodging", frozenset({
+            "hotel", "hotels", "motel", "motels", "lodging", "inn", "inns",
+            "where to stay", "place to sleep", "overnight", "stay",
+        })),
+        ("food", frozenset({
+            "restaurant", "restaurants", "food", "eat", "eating", "meal",
+            "meals", "lunch", "dinner", "breakfast", "diner", "cafe", "coffee",
+        })),
+        ("attraction", frozenset({
+            "attraction", "attractions", "venue", "venues", "sights",
+            "sightseeing", "things to do", "anything to do", "activities",
+            "to do in", "what else", "anything else", "places to go",
+            # "things to see" and "experiences" are attraction requests in
+            # ordinary English.  Neither is in the corpus vocabulary, and a
+            # view the user cannot express in our words is a view they cannot
+            # reach.
+            "things to see", "stuff to see", "anything to see", "what to see",
+            "experience", "experiences", "experiential",
+            "stuff to do", "what experiences",
+        })),
+        # "stops" is the umbrella word for every stop on the plan, which is
+        # what the table's Notes column already renders.
+        ("stops", frozenset({"stop", "stops", "stopping", "break", "breaks"})),
+    )
 
     #: Replies to a question the trip itself asked.  These must stay with the
     #: plugin: the classifier has no idea what "yes" refers to.
@@ -451,8 +558,21 @@ class RoadTripPlannerSkill(SkillPlugin):
             return True
         if low in self._BARE_REFERENCES:
             return True
+        # ⚠️ Multi-word cues are checked on the raw text, not the word set.
+        # ``_OWNED_CUES`` is a word set, so a phrase like "things to do" could
+        # never match it — the words "things" and "to" are both generic, and
+        # "do" alone is far too broad (it matches "do I have a recipe...").
+        # Checking phrases separately keeps the word set tight without losing
+        # the natural phrasings people actually use.
+        if any(phrase in low for phrase in self._OWNED_PHRASES):
+            return True
         words = set(re.findall(r"[a-z']+", low))
-        return bool(words & self._OWNED_CUES)
+        if words & self._OWNED_CUES:
+            return True
+        # Single-word *phrases* from the view set (e.g. "experiences") are
+        # matched on word boundaries too, so a cue can never fire as a
+        # substring — the "eat" in "weather" bug again.
+        return self._has_cue(low, self._OWNED_CUES)
 
     #: Concrete subjects that belong to another part of the assistant.  Naming
     #: one is what makes a message *clearly* off-topic rather than merely
@@ -3467,6 +3587,23 @@ class RoadTripPlannerSkill(SkillPlugin):
                 "data": None,
             }
 
+        # ── View, don't change ──────────────────────────────────────────
+        # ⚠️ Added 2026-10-04.  "can I see details" names no edit at all, so it
+        # fell through to the ask below and the user was told "I could not tell
+        # what to change" — for a request the plugin can satisfy from the plan
+        # it already holds.
+        #
+        # ⚠️ This check must sit **before** the ``_mentions_a_change`` branch,
+        # not inside its negative.  It was originally nested there, which meant
+        # any message the broad change cues matched never reached it: *"more
+        # details"* matches the ``"more "`` cue, so the view branch was dead
+        # code for exactly the phrasing that needed it most.
+        #
+        # Placed after the veto so an unrelated message is still re-dispatched
+        # rather than answered with a table.
+        if self._wants_detail(query):
+            return self._view_render(query)
+
         if not self._mentions_a_change(query):
             return {
                 "success": False,
@@ -3541,6 +3678,158 @@ class RoadTripPlannerSkill(SkillPlugin):
         # trip nobody asked to change, which is the exact failure this path
         # exists to prevent. Listed because it was tried and removed.
         return any(cue in text for cue in cues)
+
+    def _wants_detail(self, query: str) -> bool:
+        """Is this a request to *view* the plan in full, not to change it?
+
+        ⚠️ Added 2026-10-04.  The summary reply offers *"Ask for the
+        **details**"*, but there was no path that could honour it:
+        ``owns_message`` did not know the word, and had it known it,
+        ``_mentions_a_change`` would have been False, so the user would have
+        been told *"I could not tell what to change"* — for a request whose
+        answer is a single table render.
+
+        Ordering matters: :meth:`_mentions_a_change` is deliberately broad and
+        matches *"more "* , so *"more details"* trips it.  Hence the explicit
+        edit check — a view word plus an edit verb is a change, and only a
+        view word on its own is a view.
+        """
+        text = (query or "").casefold()
+        if not self._has_cue(text, self._VIEW_CUES):
+            return False
+        return not self._has_cue(text, self._EDIT_CUES)
+
+    @staticmethod
+    def _has_cue(text: str, cues) -> bool:
+        """Is any cue in *cues* present as a **word or phrase** in *text*?
+
+        ⚠️ Added 2026-10-04.  Plain substring matching produced a live
+        nonsense result: ``"eat"`` is a substring of ``"weather"``, so
+        *"what is the weather like"* was read as a request for restaurants and
+        answered with a table.
+
+        Word-boundary matching costs one regex and removes the whole class.
+        Multi-word cues still match, because the pattern allows spaces between
+        words, so ``"things to do"`` continues to work as a phrase.
+        """
+        if not text:
+            return False
+        return any(re.search(rf"\b{re.escape(cue)}\b", text) for cue in cues)
+
+    def _view_category(self, query: str) -> str | None:
+        """Which slice of the trip is being asked about, if any.
+
+        ``"hotels"`` and ``"restaurants"`` both count as views but want
+        different answers, so :meth:`_wants_detail` cannot be the whole
+        decision.  Returns ``None`` for a view with no category word
+        ("details"), meaning "show the whole table".
+
+        Multi-word cues are checked before single words, and the order below is
+        deliberate: "stops" is the umbrella for every stop on the plan, so it
+        must lose to a specific category even when both appear ("show me the
+        stops and where to stay").
+        """
+        text = (query or "").casefold()
+        for category, cues in self._VIEW_CATEGORIES:
+            if self._has_cue(text, cues):
+                return category
+        return None
+
+    def _view_render(self, query: str) -> dict[str, Any] | None:
+        """Answer a view request, or return ``None`` to fall back.
+
+        Falls back for two honest reasons: the message names no category, or it
+        names one this plan has no data for.  The fallback is the full table,
+        which is *more* information rather than a different question — so a
+        missing category degrades into "here is everything" instead of into
+        "I don't know what you mean".
+        """
+        category = self._view_category(query)
+        if category in (None, "stops"):
+            return self._get_table()
+
+        rendered = self._render_category(category)
+        return rendered if rendered is not None else self._get_table()
+
+    def _render_category(self, category: str) -> dict[str, Any] | None:
+        """Render one category of the active plan, or ``None`` if empty.
+
+        ``None`` is a real outcome, not an error: a one-day plan has no
+        overnight boundary, so no hotels were ever ranked
+        (``_rank_places_near_day`` returns early for ``len(days) < 2``).  Saying
+        "none for this trip" would be a better answer than an empty table, so
+        the caller gets ``None`` and decides.
+        """
+        trip_plan = self._current_trip_plan or self._restore_current_plan()
+        if trip_plan is None:
+            return None
+
+        lines: list[str] = []
+        if category == "lodging":
+            lines = self._category_lines_from_places(trip_plan, "lodging")
+            if not lines:
+                lines = self._overnight_lines(trip_plan)
+        else:
+            lines = self._category_lines_from_places(trip_plan, category)
+
+        if not lines:
+            return None
+
+        header = {
+            "lodging": "**Places to stay**",
+            "food": "**Places to eat**",
+            "attraction": "**Worth seeing**",
+        }[category]
+        body = "\n".join(f"- {line}" for line in lines)
+        return {
+            "success": True,
+            "output": f"{header}\n\n{body}",
+            "data": {"category": category, "lines": lines},
+        }
+
+    def _category_lines_from_places(
+        self, trip_plan: Any, category: str
+    ) -> list[str]:
+        """``suggested_places`` entries of *category*, as readable lines.
+
+        Reads the ranked corpus output rather than anything the model wrote
+        free-hand: these are real places at a real exit, which is the whole
+        point of ``apply_ranking`` dropping invented names.
+        """
+        from src.llm.trip_plan import PlanDay
+
+        out: list[str] = []
+        for day in (getattr(trip_plan, "days", None) or []):
+            places = getattr(day, "suggested_places", None) or []
+            for place in places:
+                if not isinstance(place, dict):
+                    continue
+                if place.get("category") != category:
+                    continue
+                name = str(place.get("name") or "").strip()
+                if not name:
+                    continue
+                bits = [name]
+                if place.get("exit_ref"):
+                    bits.append(f"exit {place['exit_ref']}")
+                if place.get("why"):
+                    bits.append(str(place["why"]))
+                out.append(" — ".join(bits))
+        return out
+
+    def _overnight_lines(self, trip_plan: Any) -> list[str]:
+        """The plan's own overnight stops, for when no hotel was ranked."""
+        from src.llm.trip_plan import StopKind
+
+        out: list[str] = []
+        for day in (getattr(trip_plan, "days", None) or []):
+            for stop in (getattr(day, "stops", None) or []):
+                if getattr(stop, "kind", None) is not StopKind.OVERNIGHT:
+                    continue
+                label = str(getattr(stop, "label", "") or "").strip()
+                if label:
+                    out.append(label)
+        return out
 
     def _extract_from_query(self, query: str) -> dict[str, Any]:
         """Extract parameters from the message alone, tolerating failure.

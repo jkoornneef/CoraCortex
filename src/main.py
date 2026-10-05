@@ -961,7 +961,15 @@ class PersonalAssistant:
         # skill; read by the post-reply wiki gate.  Declared here so the
         # attribute always exists (the gate must not need getattr).
         self._plugin_mode_answered = False
-    
+
+        # The conversation holding an outstanding subject-change question, or
+        # None.  A picker click carries only an opaque ref, so the conversation
+        # has to be remembered from the moment the question was asked.
+        # ⚠️ Set here so the attribute always exists — ``choose`` reads it
+        # directly, and a missing attribute would be an AttributeError on the
+        # first click rather than a graceful "I lost track of that".
+        self._subject_question_conversation = None
+
     @property
     def pending_choice(self) -> dict | None:
         """The structured question awaiting an answer, or ``None``.
@@ -978,6 +986,15 @@ class PersonalAssistant:
         §4.1a.  ``None`` means "nothing to choose" — the host should clear any
         picker.
         """
+        # ⚠️ Added 2026-10-04.  The subject question is checked FIRST, ahead of
+        # the orchestrator and the skill.  It is the question the user is
+        # looking at, and it is asked precisely when those two have both gone
+        # quiet — so consulting them first would let a stale hotel offer render
+        # instead of the question that was actually just asked.
+        subject = self._subject_question_conversation
+        if subject is not None and getattr(subject, "plugin_mode_question", None):
+            return subject.plugin_mode_question
+
         orch = self.registry.orchestrator_registry.get_active()
         orch_choice = getattr(orch, "pending_choice", None) if orch else None
         if orch_choice:
@@ -1010,7 +1027,19 @@ class PersonalAssistant:
     _CHOICE_ACTIONS: dict[str, str] = {
         "overnight": "choose_stay",
         "rejection_scope": "choose_scope",
+        # ⚠️ Added 2026-10-04.  A *click* on the subject-change question does
+        # not arrive as chat text — it arrives through ``choose`` with an
+        # opaque id — so it needs a dispatch entry, or the picker would render
+        # and then do nothing when used.  Routed to the same resolver the typed
+        # path uses, so a click and a word cannot diverge.
+        "plugin_mode_subject": "__subject_question__",
     }
+
+    #: Kinds handled by the assistant rather than by a skill action.  The
+    #: subject question is about the *conversation* — whether the mode should
+    #: be released — so there is no skill action for it; routing it to one would
+    #: imply the plugin can answer a question about itself.
+    _CHOICE_HOST_ACTIONS: frozenset[str] = frozenset({"__subject_question__"})
 
     @classmethod
     def _default_choice_action(cls, kind: str) -> str | None:
@@ -1030,9 +1059,7 @@ class PersonalAssistant:
         choice = self.pending_choice
         if not choice:
             return "Nothing to choose right now."
-        skill = getattr(self, "road_trip_planner", None)
-        if skill is None:
-            return "The trip planner is not available."
+
         kind = str(choice.get("kind") or "").strip()
         action = self._default_choice_action(kind)
         if not action:
@@ -1040,6 +1067,18 @@ class PersonalAssistant:
                 f"I don't know how to record that answer yet "
                 f"(question kind {kind or 'unknown'!r})."
             )
+
+        # ⚠️ Added 2026-10-04.  The subject question is answered by the
+        # assistant, not by a skill: the decision is whether to *release* the
+        # mode, which is conversation state and not something the plugin can be
+        # asked to do.  It is resolved through the same helper the typed path
+        # uses, so clicking and typing cannot disagree.
+        if action in self._CHOICE_HOST_ACTIONS:
+            return self._choose_subject_question(choice, str(ref_or_name or ""))
+
+        skill = getattr(self, "road_trip_planner", None)
+        if skill is None:
+            return "The trip planner is not available."
         result = skill.execute(action=action, choice=str(ref_or_name or ""))
         # Clear the orchestrator's copy too, or the picker stays on screen.
         orch = self.registry.orchestrator_registry.get_active()
@@ -2083,11 +2122,165 @@ class PersonalAssistant:
                 return reply
             return None
 
-        self._clear_plugin_mode(
-            conversation,
-            f"message belongs elsewhere ({mode.cleared_reason()})",
+        # ⚠️ Added 2026-10-04.  This used to clear the mode and return ``None``,
+        # re-dispatching the message through the full pipeline.  Both halves
+        # had already said "not mine" — the plugin's own cue lists and then the
+        # classifier — and neither was wrong about the *words*; they were only
+        # blind to the referent.  Releasing on that basis is how "can I see
+        # details" became a 60-second answer about document search.
+        #
+        # So the disagreement is escalated instead of resolved.  The mode is
+        # held, the message is held, and the user is asked: they are the only
+        # party who knows which it was.
+        return self._ask_if_subject_changed(
+            conversation, mode, query,
+            reason="plugin and classifier both declined",
         )
-        return None
+
+    def _ask_if_subject_changed(
+        self, conversation, mode, query: str, reason: str
+    ) -> str:
+        """Hold the message and ask whether it is still the plugin's.
+
+        ⚠️ Added 2026-10-04.  This replaced a silent release, and the reason is
+        visible in the transcript: the user asked *"can I see details"* with a
+        trip open, the plugin's cue lists did not know the word, the classifier
+        returned ``skills=()``, and the mode cleared.  The message then went
+        through RAG and synthesis — about 60 seconds to produce an answer about
+        document search for a question only the trip plugin could answer.
+
+        Nothing was *wrong* at each step; the steps were individually
+        reasonable and collectively lost the conversation.  The plugin cannot
+        know that "details" means its own table, and the classifier cannot know
+        that "details" refers to a plan it never saw.  So the ambiguity is put
+        to the user instead, who is the only party that knows.
+
+        The mode is **kept** while the question is outstanding.  Clearing it
+        would discard the very context the answer depends on: if the user says
+        *yes*, there must still be a mode to answer into.
+        """
+        from src.llm import mode_rejection
+
+        request = mode_rejection.build(
+            message=query,
+            plugin_name=mode.name,
+            reason=reason,
+        )
+        conversation.plugin_mode_question = request
+        # Remembered so a picker *click* can find the conversation again; see
+        # ``_choose_subject_question``. Not durable state — it mirrors the
+        # request and is only a lookup hint for the same process.
+        self._subject_question_conversation = conversation
+        logger.info(
+            "Plugin mode: %s is not sure about %r — asking whether the subject "
+            "changed (mode held)", mode.name, query[:60],
+        )
+        return request["question"]
+
+    def _resolve_subject_question(
+        self, conversation, query: str
+    ) -> str | None:
+        """Answer the outstanding subject question, or ``None`` if not ours.
+
+        Mirrors :meth:`_plugin_mode_turn`: this runs *first*, before the mode
+        is consulted, because while the question is outstanding the user's
+        answer is about the question and not about the trip.
+        """
+        request = getattr(conversation, "plugin_mode_question", None)
+        if not request:
+            return None
+
+        mode = getattr(conversation, "plugin_mode", None)
+        if mode is None:
+            # The mode went away underneath us; nothing to answer into.
+            conversation.plugin_mode_question = None
+            self._subject_question_conversation = None
+            return None
+        return self._apply_subject_answer(conversation, mode, query)
+
+    def _apply_subject_answer(
+        self, conversation, mode, answer: str
+    ) -> str:
+        """Resolve a subject-change answer and act on it. Shared by both paths.
+
+        Typed answers and picker clicks converge here deliberately. Two code
+        paths answering the same question would eventually disagree — one would
+        release the mode and the other would not, with nothing to tell which was
+        the real one.
+        """
+        from src.llm import mode_rejection
+
+        choice = mode_rejection.is_answer(answer)
+        conversation.plugin_mode_question = None
+        self._subject_question_conversation = None
+        if choice == mode_rejection.NO:
+            # "New topic" — release and let the message be handled normally.
+            conversation.plugin_mode_question = None
+            self._clear_plugin_mode(
+                conversation, f"user confirmed a new subject ({mode.cleared_reason()})")
+            logger.info(
+                "Plugin mode: %s released — the user confirmed a new subject",
+                mode.name,
+            )
+            return mode_rejection.RELEASE_PROMPT
+
+        # Both *Yes* and free text keep the mode and go back to the plugin,
+        # which asks what to change.  Free text is the more precise answer of
+        # the two and must not be forced through a binary: a user who types
+        # "actually make it 5 hours a day" has already said what they want, and
+        # asking them again would be ignoring them.
+        if choice == mode_rejection.YES:
+            logger.info(
+                "Plugin mode: %s kept — the user confirmed it is still on topic",
+                mode.name,
+            )
+        else:
+            logger.info(
+                "Plugin mode: %s kept — free-text answer to the subject "
+                "question", mode.name,
+            )
+
+        skill = self.registry.skill_registry.get(mode.name)
+        if skill is not None:
+            reply = self._run_verbatim_skill(
+                skill, answer, mode, conversation)
+            if reply is not None:
+                return reply
+
+        return mode_rejection.REPHRASE_PROMPT
+
+    def _choose_subject_question(
+        self, choice: dict, ref_or_name: str
+    ) -> str:
+        """Answer the subject question from a picker click.
+
+        The ref arrives opaque (``"keep"`` / ``"release"``), so it is mapped
+        back to a word and handed to the same resolver the typed path uses.
+        Re-implementing the mapping here would be the first step toward the two
+        paths disagreeing.
+        """
+        from src.llm import mode_rejection
+
+        # ⚠️ The click carries a ref, not a conversation.  The conversation is
+        # recorded when the question is *asked* (``_ask_if_subject_changed``),
+        # because that is the only moment we know it: guessing an id here
+        # would resolve the answer against whichever conversation happened to be
+        # registered, which is the wrong one as soon as two threads overlap.
+        conversation = self._subject_question_conversation
+        if conversation is None:
+            return "I lost track of that question — could you say that again?"
+        mode = getattr(conversation, "plugin_mode", None)
+        if mode is None:
+            conversation.plugin_mode_question = None
+            self._subject_question_conversation = None
+            return "That trip is closed now. What would you like to do?"
+
+        ref = str(ref_or_name or "").strip()
+        word = {
+            mode_rejection.YES: "yes",
+            mode_rejection.NO: "no",
+        }.get(ref, ref)
+        return self._apply_subject_answer(conversation, mode, word)
 
     def _run_verbatim_skill(self, skill, query: str, mode, conversation=None) -> str | None:
         """Execute a mode-holding plugin and return its reply, if it has one.
@@ -2099,6 +2292,17 @@ class PersonalAssistant:
           :meth:`_plugin_mode_turn`);
         * it returned ``not_mine`` — the veto that survives a wrong pre-check;
         * it failed, so its output is an apology rather than an answer.
+
+        ⚠️ No ``owns_message`` check here, deliberately.  That pre-check lives
+        in :meth:`_plugin_mode_turn` and its only job is to *avoid paying for
+        a skill run* on a message that looks like someone else's.  On this path
+        the skill has already been chosen, and running it is the point — so
+        the only question is whether it vetoes, which it answers from the
+        message itself rather than from a cue list.
+
+        That is what makes the subject question recoverable: a user who says
+        *"yes, still the trip"* hands back a message the cue lists would
+        reject, and the plugin still gets to look at it.
         """
         if getattr(skill, "name", "") not in _VERBATIM_REPLY_SKILLS:
             # Not safe to run here; step 5 owns the single execution.
@@ -2289,6 +2493,17 @@ class PersonalAssistant:
         #     plugin knows its own domain.
         # Uncertainty always resolves toward reclassification, so this can
         # never route worse than having no mode at all.
+        #
+        # ⚠️ Added 2026-10-04: the subject question resolves FIRST.  When the
+        # previous turn ended with "is this still about the trip?", the user's
+        # next message is an answer to *that*, so consulting the mode first
+        # would ask the cue lists to interpret a one-word reply like "yes" —
+        # exactly the referent-free message this whole mechanism exists to
+        # avoid.
+        subject_answer = self._resolve_subject_question(conversation, query)
+        if subject_answer is not None:
+            return subject_answer
+
         mode_response = self._plugin_mode_turn(query, conversation)
         if mode_response is not None:
             return mode_response
