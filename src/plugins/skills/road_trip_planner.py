@@ -2001,6 +2001,133 @@ class RoadTripPlannerSkill(SkillPlugin):
                 return found[0]
         return None
 
+    def _exits_forward_from(
+        self, offset_s: float, *, window_s: float
+    ) -> list[tuple[float, Any]]:
+        """Corpus exits from *offset_s* forward, each with its route offset.
+
+        The venue search walks this list looking for somewhere to eat, so the
+        order is the route's own time order — "the next exit, and the one after
+        that" — not a distance sort.
+
+        Why a walk and not :meth:`_exit_near`.  A meal is a place you must be
+        at, and the only places that exist are the ones in the corpus.  If the
+        exit nearest the ideal time has no restaurant, the next-nearest exit is
+        not a better answer — it is the *wrong* answer, because it names a
+        restaurant three minutes from where you planned to stop when there is a
+        perfectly good one five minutes further on.  ``_exit_near`` returns a
+        single exit and cannot express "or the next one, and the next".
+
+        Bounded by *window_s* from *offset_s* in **either** direction.  A meal
+        is allowed to slide (:data:`~src.llm.stop_lattice.MEAL_SLIDE_S`) but not
+        to teleport; an exit ninety minutes past a lunch window is dinner.
+        """
+        trip_plan = self._current_trip_plan
+        store = self._exits()
+        if store is None or trip_plan is None:
+            return []
+        route = getattr(trip_plan, "route", None)
+        if route is None:
+            return []
+
+        try:
+            steps = list(route.exits() or [])
+        except Exception as exc:  # noqa: BLE001
+            logger.info("Route published no exit list: %s", exc)
+            return []
+        if not steps:
+            return []
+
+        # Same expansion as ``_exit_near``: one route step can carry several
+        # ramp numbers ("2C; 2A") at the same point on the road.
+        numbered: list[tuple[float, str]] = []
+        for step in steps:
+            at_s = float(getattr(step, "cum_duration_s", 0.0) or 0.0)
+            raw = getattr(step, "exits", None)
+            labels = [str(x) for x in raw] if isinstance(raw, (list, tuple)) \
+                else re.split(r"[;,]", str(raw or ""))
+            for label in labels:
+                label = label.strip()
+                if label:
+                    numbered.append((at_s, label))
+
+        window = float(window_s)
+        near = [pair for pair in numbered if abs(pair[0] - offset_s) <= window]
+        # Forward-first: the traveller would rather eat a little late than turn
+        # around, so ties and near-ties resolve in the direction of travel.
+        near.sort(key=lambda pair: (pair[0] < offset_s, abs(pair[0] - offset_s)))
+
+        out: list[tuple[float, Any]] = []
+        for at_s, number in near:
+            for corridor in self._corridors(trip_plan):
+                try:
+                    found = store.exits_by_number(corridor, [number])
+                except Exception as exc:  # noqa: BLE001
+                    logger.info("corridor %s lookup failed: %s", corridor, exc)
+                    continue
+                if found:
+                    out.append((at_s, found[0]))
+                    break
+        return out
+
+    def _find_venue_for_meal(self, request: Any) -> "dict[str, Any] | None":
+        """Walk forward from the meal window looking for somewhere to eat.
+
+        Backs :mod:`src.llm.stop_lattice`: the meal's offset comes from *here*,
+        not from an ideal time, which is what makes the algorithm venue-first.
+        """
+        from src.llm import stop_lattice
+
+        exclude = self._rejected_names()
+        guidance = self._preference_guidance()
+        ideal = max(0.0, (float(request.earliest_offset_s)
+                          + float(request.latest_offset_s)) / 2.0)
+
+        # ⚠️ Meal -> corpus category.  ``MealRequest.meal`` is a *time* ("lunch",
+        # "dinner"); the corpus files restaurants under ``food``.  Passing the
+        # meal name straight through is a silent no-op: ``places_in`` filters on
+        # an exact category match, so "lunch" matches nothing and every exit
+        # looks empty — which reads as "no venue anywhere" rather than as a
+        # bug, and the meal would be dropped for the wrong reason.
+        category = {"lunch": "food", "dinner": "food"}.get(
+            request.meal, request.meal)
+
+        # The slide budget is the window's own half-width on each side plus the
+        # standing allowance, so a late window can still reach a little further.
+        slide = stop_lattice.MEAL_SLIDE_S
+
+        for at_s, exit_ in self._exits_forward_from(
+            ideal, window_s=slide + (float(request.latest_offset_s)
+                                      - float(request.earliest_offset_s))
+        ):
+            if not (request.earliest_offset_s - slide
+                    <= at_s <= request.latest_offset_s + slide):
+                continue
+            try:
+                from src.llm.place_ranking import candidates_for
+
+                places = candidates_for(exit_, category, exclude=exclude)
+            except Exception as exc:  # noqa: BLE001
+                logger.info("venue lookup failed at exit %s: %s", at_s, exc)
+                continue
+            if not places:
+                continue
+            # Corpus order, unranked: within a single exit's list the ordering
+            # is already curated, and a meal is a commit — asking the model to
+            # rank a one-line list costs a call and cannot improve it.
+            best = places[0]
+            name = str(getattr(best, "name", "") or "").strip()
+            if not name:
+                continue
+            return {
+                "name": name,
+                "offset_s": at_s,
+                "exit_ref": str(getattr(exit_, "exit_number", "") or ""),
+                "exit_url": str(getattr(exit_, "url", "") or ""),
+                "slide_s": abs(at_s - ideal),
+            }
+        return None
+
     def _rejected_names(self) -> set[str]:
         """Every name the traveller has rejected on the current plan.
 
@@ -3091,9 +3218,27 @@ class RoadTripPlannerSkill(SkillPlugin):
         # The stop is a real ``PlanStop`` with a real ``dwell_s``, so the clock
         # accounts for it and the summary, the table and the dict all agree.
         for day in days:
-            day.stops.extend(self._plan_stops_for_leg(
-                route, day.start_offset_s, day.end_offset_s,
-            ))
+            # ⚠️ Added 2026-10-04.  Try the clock-anchored lattice first — it
+            # places a real lunch, which the interval lattice cannot — and fall
+            # back to the routing service's suggestions when it produces nothing
+            # (no corpus, no meal window on a short hop).  Falling back rather
+            # than returning an empty list matters: an empty list would be a
+            # day with no stops at all, which reads as "you will not stop" and is
+            # the exact failure the lattice exists to prevent.
+            lattice = None
+            try:
+                lattice = self._lattice_stops_for_leg(
+                    route, day, day.start_offset_s, day.end_offset_s)
+            except Exception as exc:  # noqa: BLE001 — a stop is never load-bearing
+                logger.warning("Stop lattice failed for a day leg: %s", exc)
+                lattice = None
+
+            day.stops.extend(
+                lattice if lattice is not None
+                else self._plan_stops_for_leg(
+                    route, day.start_offset_s, day.end_offset_s,
+                )
+            )
 
         trip_plan = TripPlan(
             plan_id=uuid.uuid4().hex[:12],
@@ -3254,6 +3399,153 @@ class RoadTripPlannerSkill(SkillPlugin):
                 source="derived",
             ))
         return stops
+
+    def _lattice_stops_for_leg(
+        self, route: Any, day: Any, start_s: float, end_s: float
+    ) -> list[Any] | None:
+        """Clock-anchored meal and break stops for one day, or ``None``.
+
+        ⚠️ Added 2026-10-04.  The previous approach placed breaks on a pure
+        interval lattice from the routing service and **never placed a meal**:
+        a six-hour drive from 08:00 got breaks at 10:30 and 13:00 and no lunch,
+        on the day most in need of one.
+
+        The user's correction, and it is a correction of *ordering*, not just
+        of numbers::
+
+            You need to find a venue and then plan the stops — a venue might be
+            at 12:10 or 12:30 and that may change your other morning (and
+            afternoon) break times. If you have to have a 1:00 lunch, then you
+            may only need 1 rest before dinner. If you have a 12:00 lunch I may
+            need 2.
+
+        So the meal is resolved against the exit corpus **first**, and only then
+        are the surrounding gaps measured and filled.  Returns ``None`` — not an
+        empty list — when the day produced nothing, so the caller can fall back
+        to the interval lattice rather than shipping a day with no stops at all.
+
+        Not wired into the default path yet; see the note at the call site.
+        """
+        from src.llm import stop_lattice
+        from src.llm.trip_plan import PlanStop, StopKind
+
+        drive_s = float(end_s) - float(start_s)
+        if drive_s <= 0:
+            return None
+
+        depart_s = self._day_depart_seconds(day)
+        proposals = stop_lattice.plan_day(
+            depart_s=depart_s,
+            drive_s=drive_s,
+            interval_s=self._break_interval_s(),
+            break_dwell_s=self._break_duration_s(),
+            meal_dwell=self._meal_dwell_seconds(),
+            find_venue=self._find_venue_for_meal,
+        )
+        if not proposals:
+            return None
+
+        stops: list[Any] = []
+        for index, proposal in enumerate(proposals):
+            # The offset is route-absolute; proposals are relative to departure.
+            at_s = float(start_s) + proposal.offset_s
+            if at_s < start_s or at_s >= end_s:
+                continue
+            kind = StopKind.MEAL if proposal.kind == "meal" else StopKind.REST
+            if proposal.kind == "meal":
+                label = f"{proposal.meal.capitalize()} at {proposal.clock}"
+            else:
+                label = f"Break at {proposal.clock}"
+            if proposal.name:
+                where = proposal.name
+                if proposal.exit_ref:
+                    where += f" — exit {proposal.exit_ref}"
+                label += f" — {where}"
+            stops.append(PlanStop(
+                stop_id=f"{proposal.kind}-{start_s:.0f}-{index}",
+                kind=kind,
+                offset_s=at_s,
+                label=label,
+                exit_ref=proposal.exit_ref,
+                exit_url=proposal.exit_url,
+                dwell_s=int(proposal.dwell_s),
+                meal=proposal.meal,
+                # ``derived``: computed from the route and the corpus, never
+                # chosen by the traveller.
+                source="derived",
+            ))
+        return stops or None
+
+    def _day_depart_seconds(self, day: Any) -> float:
+        """Seconds past midnight at which *day* starts.
+
+        A day after the first departs when the traveller chooses to leave, not
+        at a wall-clock time, so this returns the plan's own start time when
+        there is one and otherwise 08:00 — the figure every existing plan is
+        measured against, and the one a traveller leaving for a long drive
+        actually uses.
+        """
+        raw = getattr(day, "depart_at", None)
+        if isinstance(raw, str) and raw.strip():
+            from src.llm.day_window import parse_hhmm
+
+            parsed = parse_hhmm(raw.strip())
+            if parsed is not None:
+                return float(parsed.hour * 3600 + parsed.minute * 60)
+        return float(self._config_day_depart_hour()) * 3600.0
+
+    def _config_day_depart_hour(self) -> float:
+        """The configured morning departure, in hours, defaulting to 08:00."""
+        for holder, attr in (
+            (getattr(self._config, "routing", None), "default_depart_hour"),
+            (getattr(self._config, "depart_hour", None), None),
+        ):
+            value = None
+            if holder is not None and attr:
+                value = getattr(holder, attr, None)
+            elif attr is None and holder is not None:
+                value = holder
+            try:
+                if value is not None:
+                    return float(value)
+            except (TypeError, ValueError):
+                continue
+        return 8.0
+
+    def _break_interval_s(self) -> float:
+        """Preferred gap between plain breaks, in seconds.
+
+        Read from ``routing.break_every_hours`` so the planner and the router
+        cannot disagree about how often a driver should stop.
+        """
+        routing_cfg = getattr(self._config, "routing", None)
+        hours = getattr(routing_cfg, "break_every_hours", None)
+        try:
+            value = float(hours)
+        except (TypeError, ValueError):
+            value = 2.5
+        return max(0.0, value) * 3600.0
+
+    def _meal_dwell_seconds(self) -> dict[str, int]:
+        """``{"lunch": seconds, "dinner": seconds}`` from the meal config.
+
+        ⚠️ Uses the *sit-down* durations.  A fast-food lunch is a legitimate
+        choice and this module has no way to know which the traveller wants
+        before offering them somewhere; the sit-down figure is the one that
+        keeps the day's arithmetic honest, and ``min_slack_hours`` absorbs the
+        optimism.
+        """
+        meals = getattr(self._config, "meals", None)
+        out: dict[str, int] = {}
+        for name, attr in (("lunch", "lunch_sitdown_min"),
+                           ("dinner", "dinner_sitdown_min"),
+                           ("breakfast", "breakfast_sitdown_min")):
+            minutes = getattr(meals, attr, None)
+            try:
+                out[name] = int(max(0.0, float(minutes)) * 60)
+            except (TypeError, ValueError):
+                continue
+        return out
 
     def _break_duration_s(self) -> int:
         """Configured break dwell, in seconds."""
@@ -3752,39 +4044,148 @@ class RoadTripPlannerSkill(SkillPlugin):
         return rendered if rendered is not None else self._get_table()
 
     def _render_category(self, category: str) -> dict[str, Any] | None:
-        """Render one category of the active plan, or ``None`` if empty.
+        """Answer a category question for the active route, ranking on demand.
 
-        ``None`` is a real outcome, not an error: a one-day plan has no
-        overnight boundary, so no hotels were ever ranked
-        (``_rank_places_near_day`` returns early for ``len(days) < 2``).  Saying
-        "none for this trip" would be a better answer than an empty table, so
-        the caller gets ``None`` and decides.
+        ⚠️ Rewritten 2026-10-04.  The previous version only read places ranked
+        at plan time, and plan-time ranking is gated on ``len(days) < 2`` — so
+        every category on a one-day plan returned nothing and silently fell
+        back to the full table.
+
+        That gate is wrong for food and attractions, and the user's correction
+        is the reason::
+
+            A 6 hour drive leaving at 8:00am is 4 hours in at 12:00 — lunch
+            time. You'll plan a lunch at 12:00 regardless of whether it's a
+            1 day or a 12 day drive.
+
+        Food and attractions anchor to **a point in the day**; only lodging
+        anchors to an overnight.  So the search point is computed from the
+        drive's own geometry (see :mod:`src.llm.route_places`) and the same
+        exit corpus is queried at that offset.
+
+        Already-ranked places still win when present: re-ranking something the
+        user has already been shown would be slower and could contradict the
+        list they acted on.
         """
         trip_plan = self._current_trip_plan or self._restore_current_plan()
         if trip_plan is None:
             return None
 
-        lines: list[str] = []
-        if category == "lodging":
-            lines = self._category_lines_from_places(trip_plan, "lodging")
-            if not lines:
-                lines = self._overnight_lines(trip_plan)
-        else:
-            lines = self._category_lines_from_places(trip_plan, category)
+        # Prefer what the plan already carries, so a place the user has seen
+        # keeps the wording it was shown with.
+        lines = self._category_lines_from_places(trip_plan, category)
+        if category == "lodging" and not lines:
+            lines = self._overnight_lines(trip_plan)
+        if lines:
+            return self._category_reply(category, lines, ranked=False)
+
+        ranked = self._rank_category_for_route(category)
+        if not ranked:
+            return None
+        return ranked
+
+    def _rank_category_for_route(self, category: str) -> dict[str, Any] | None:
+        """Find and rank *category* at the right point on the active route.
+
+        Returns ``None`` — the caller's cue to fall back to the table — when
+        there is no route, no corpus, nothing in this category near the anchor,
+        or no honest slack for an attraction.
+        """
+        from src.llm import route_places
+
+        trip_plan = self._current_trip_plan
+        route = getattr(trip_plan, "route", None) if trip_plan else None
+        if route is None:
+            return None
+
+        try:
+            total_drive_s = float(route.total_duration_s or 0.0)
+        except (TypeError, ValueError):
+            total_drive_s = 0.0
+        if total_drive_s <= 0.0:
+            return None
+
+        # The end of the last day: for a one-day trip this *is* the
+        # destination, which is exactly where lodging should be looked for.
+        last_end = self._day_end_offset(
+            (trip_plan.days or [None])[-1]) if getattr(trip_plan, "days", None) else 0.0
+
+        offset, at_destination = route_places.anchor_offset_s(
+            category, total_drive_s, last_end or total_drive_s)
+
+        if category == "attraction" and not route_places.has_slack_for_attraction(
+            total_drive_s, self._current_daily_cap_hours()
+        ):
+            logger.info(
+                "road_trip_planner: no attraction suggestions — the drive "
+                "fills the day (%0.1fh against a %s cap)",
+                total_drive_s / 3600.0, self._current_daily_cap_hours(),
+            )
+            return None
+
+        exit_ = self._exit_near(offset, within_s=route_places.ANCHOR_TOLERANCE_S)
+        if exit_ is None:
+            return None
+
+        result = route_places.rank(
+            category=category,
+            exit_=exit_,
+            llm_call=self._llm_call,
+            exclude=self._rejected_names(),
+            guidance=self._preference_guidance(),
+            offset_s=offset,
+            at_destination=at_destination,
+        )
+        if not result.options:
+            return None
+
+        lines = []
+        for place in result.options:
+            name = str(place.get("name") or "").strip()
+            if not name:
+                continue
+            bits = [name]
+            if place.get("exit_ref"):
+                bits.append(f"exit {place['exit_ref']}")
+            if place.get("why"):
+                bits.append(str(place["why"]))
+            lines.append(" — ".join(bits))
 
         if not lines:
             return None
+        return self._category_reply(category, lines, ranked=True,
+                                    at_destination=at_destination)
 
+    def _category_reply(
+        self, category: str, lines: list[str], *, ranked: bool,
+        at_destination: bool = False,
+    ) -> dict[str, Any]:
+        """Wrap category *lines* in the standard heading, with an honest note.
+
+        The note matters: these are real places at a real exit, but they are
+        *advice*, not part of the schedule. Saying so is what stops a list of
+        three restaurants reading as three bookings.
+        """
         header = {
             "lodging": "**Places to stay**",
             "food": "**Places to eat**",
             "attraction": "**Worth seeing**",
-        }[category]
+        }.get(category, "**Places**")
         body = "\n".join(f"- {line}" for line in lines)
+        note = (
+            "\n\n_Advice, not part of the schedule — these are real places at "
+            "exits on your route. Tell me to add one and it goes in the plan._"
+        )
+        if at_destination:
+            note = (
+                "\n\n_These are at your destination. A one-day trip does not "
+                "need a room unless you are staying over — ask and I will look "
+                "for one._"
+            ) if category == "lodging" else note
         return {
             "success": True,
-            "output": f"{header}\n\n{body}",
-            "data": {"category": category, "lines": lines},
+            "output": f"{header}\n\n{body}{note}",
+            "data": {"category": category, "lines": lines, "ranked": ranked},
         }
 
     def _category_lines_from_places(
@@ -3795,13 +4196,22 @@ class RoadTripPlannerSkill(SkillPlugin):
         Reads the ranked corpus output rather than anything the model wrote
         free-hand: these are real places at a real exit, which is the whole
         point of ``apply_ranking`` dropping invented names.
-        """
-        from src.llm.trip_plan import PlanDay
 
+        ⚠️ Read from ``self._current_plan``'s **dicts**, not from
+        ``trip_plan.days``.  ``suggested_places`` is a concern of the rendered
+        dict and deliberately never reaches :class:`PlanDay` (see
+        ``_remove_stop``, which says so explicitly).  An earlier draft walked
+        ``trip_plan.days`` with ``getattr(day, "suggested_places", None)``,
+        which is *always* ``None`` — so this returned an empty list for every
+        category on every plan, and the caller silently fell back to the full
+        table.  The bug was invisible precisely because the fallback is a
+        reasonable answer.
+        """
         out: list[str] = []
-        for day in (getattr(trip_plan, "days", None) or []):
-            places = getattr(day, "suggested_places", None) or []
-            for place in places:
+        for day in (self._current_plan or {}).get("days") or []:
+            if not isinstance(day, dict):
+                continue
+            for place in day.get("suggested_places") or []:
                 if not isinstance(place, dict):
                     continue
                 if place.get("category") != category:
