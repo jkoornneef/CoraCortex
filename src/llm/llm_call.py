@@ -485,7 +485,8 @@ def _model_key(route) -> str:
     return f"{provider}/{model}" if provider and model else ""
 
 
-def _trace_done(trace: dict, response: str, model_key: str) -> None:
+def _trace_done(trace: dict, response: str, model_key: str,
+                tools: list | None = None) -> None:
     """Hand the reply to an open :func:`trace_call` block.
 
     Called at each ``return`` of :func:`llm_call` rather than wrapping the
@@ -497,6 +498,8 @@ def _trace_done(trace: dict, response: str, model_key: str) -> None:
         return
     trace["response"] = response
     trace["model"] = model_key
+    if tools:
+        trace["tools"] = tools
 
 
 def _prepare_history(history: list | None, model: str | None) -> list | None:
@@ -975,7 +978,7 @@ def llm_call(
         # Usage recording for the memory reflection pass happens inside
         # resolve_skill_for_prompt, which is also where the `memory: true`
         # opt-in is known.
-        _trace_done(t, response, _model_key(route))
+        _trace_done(t, response, _model_key(route), resolved_tools)
         return _with_capability_notice(response, capability_notice), history_out
 
     # ── Single-phase (default) ───────────────────────────────────────────
@@ -1034,5 +1037,5 @@ def llm_call(
             )
         history_out = history or []
 
-    _trace_done(t, response, _model_key(route))
+    _trace_done(t, response, _model_key(route), resolved_tools)
     return _with_capability_notice(response, capability_notice), history_out

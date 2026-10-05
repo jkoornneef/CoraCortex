@@ -194,6 +194,23 @@ def make_session(**kwargs) -> ShoppingSession:
     return ShoppingSession(**defaults)
 
 
+def _three_candidates() -> list[ProductCandidate]:
+    """A pool that satisfies :data:`MIN_CANDIDATES`, so discovery is skipped.
+
+    Used by the preference-phase tests: with no candidates the chain would
+    enter candidate discovery, and an unmocked discovery means real web
+    searches from the test suite.
+    """
+    return [
+        ProductCandidate(
+            candidate_id=f"c{i}", title=f"Card {i}",
+            url=f"http://retailer.test/p/{i}", price=100.0 + i,
+            price_verified=True,
+        )
+        for i in range(1, 4)
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Requirement
 # ---------------------------------------------------------------------------
@@ -208,17 +225,49 @@ class TestRequirement:
         assert req.question_asked is False
         assert req.discovered_by == "user"
 
-    def test_is_satisfied_confirmed_and_rejected_only(self):
+    def test_is_satisfied_includes_stated(self):
+        """STATED is an answer — the user said it, we just did not prompt.
+
+        Excluded until 2026-10-05, which left a requirement holding a real
+        value (``psu_wattage=650, status=stated``) still counting as
+        unanswered, so it was re-asked every turn.
+
+        INFERRED stays unsatisfied: a model deduction is not a user
+        commitment and must not silence the question.
+        """
         req = Requirement(key="k", label="K")
         for status, expected in (
             (RequirementStatus.UNKNOWN, False),
-            (RequirementStatus.STATED, False),
+            (RequirementStatus.STATED, True),
             (RequirementStatus.INFERRED, False),
             (RequirementStatus.CONFIRMED, True),
             (RequirementStatus.REJECTED, True),
         ):
             req.status = status
             assert req.is_satisfied() is expected, status
+
+    def test_asked_requirement_never_blocks(self):
+        """Blocking exists to drive the question; once asked, it is spent.
+
+        Without this, an unanswered HARD requirement pins the session in
+        ``compatibility``: ``get_unanswered()`` stops offering it while
+        ``blocks()`` stays true, and the workflow cannot advance.
+        """
+        req = Requirement(
+            key="form_factor", label="Case form factor",
+            criticality=Criticality.HARD,
+            status=RequirementStatus.UNKNOWN,
+            question_asked=True,
+        )
+        assert not req.blocks()
+
+        unasked = Requirement(
+            key="length_mm", label="Max length",
+            criticality=Criticality.HARD,
+            status=RequirementStatus.UNKNOWN,
+            question_asked=False,
+        )
+        assert unasked.blocks()
 
     def test_rejected_satisfies_and_unblocks(self):
         req = Requirement(
@@ -784,12 +833,41 @@ class TestShoppingExtractor:
         )
         assert s.requirements == []
 
-    def test_record_answer_marks_unanswered_as_rejected(self):
+    def test_record_answer_leaves_unanswered_untouched(self):
+        """An unanswered requirement is NOT the user declining it.
+
+        This asserted ``REJECTED`` until 2026-10-05, which was wrong.
+        ``REJECTED`` means "the user explicitly does not care" — a stated
+        preference that SATISFIES a hard requirement.  Live, every requirement
+        the user actually answered came back as ``rejected /
+        "asked but not answered"``, so the record claimed the user had
+        rejected their own CPU.
+
+        Nothing needs to change here: ``question_asked`` already prevents a
+        re-ask (``ShoppingSession.get_unanswered`` filters on it), so the
+        status rewrite was both wrong and unnecessary.
+        """
         s = make_session()
         asked = Requirement(key="k", label="K", question_asked=True)
         s.requirements.append(asked)
         ShoppingExtractor.record_answer(s, "sure whatever", {})
-        assert asked.status is RequirementStatus.REJECTED
+        assert asked.status is RequirementStatus.UNKNOWN
+        assert asked.note == ""
+        # The re-ask guard is question_asked, not the status.
+        assert asked not in s.get_unanswered()
+
+    def test_record_answer_never_marks_a_real_answer_rejected(self):
+        """The live symptom, pinned: answers must not read as rejections."""
+        s = make_session()
+        cpu = Requirement(key="cpu_model", label="CPU model",
+                          question_asked=True)
+        s.requirements.append(cpu)
+        ShoppingExtractor.record_answer(
+            s, "My cpu is i7-11700K",
+            {"requirements": [{"key": "cpu_model", "value": "i7-11700K"}]},
+        )
+        assert cpu.status is RequirementStatus.CONFIRMED
+        assert cpu.note == ""
 
     def test_record_answer_confirms_matched_key(self):
         s = make_session()
@@ -1311,6 +1389,12 @@ class TestDiscoveryLoop:
         assert reloaded.discovery_rounds == 1
 
     def test_ask_more_false_converges(self, coord, store):
+        # Never let this reach the network: the coordinator now chains
+        # preferences -> discovery in one turn, so an unmocked discovery
+        # would issue real web searches from the test suite.
+        coord.set_discovery(MockDiscovery([]))
+        coord.set_fetcher(MockFetcher({}))
+
         llm = make_llm({
             "other attributes materially affect": json_dumps({
                 "new_requirements": [], "ask_more": False,
@@ -1320,26 +1404,42 @@ class TestDiscoveryLoop:
         s = make_session(category="refrigerator", item_name="refrigerator",
                          phase=ShoppingPhase.PREFERENCES.value,
                          budget_max=2000.0)
+        s.requirements = []
+        s.candidates = _three_candidates()
         store.save_session(s)
+        store.replace_candidates("s1", s.candidates, session=s)
         coord._session = None
+
         response = drive(coord, "that's all I can think of", llm)
-        assert response.needs_input is False
-        assert "research" in response.message.lower()
+
+        # The convergence itself: the attribute loop stopped.
         reloaded = store.get_active_session()
         assert reloaded is not None
         assert reloaded.ask_more is False
+        # ...and the turn did NOT die on the promise to research. It chained
+        # on to the next phase, which is the bug fixed 2026-10-05: the reply
+        # used to say "let me research now" and then simply stop.
+        assert reloaded.phase != ShoppingPhase.PREFERENCES.value
 
     def test_user_saying_enough_stops_the_loop(self, coord, store):
+        # See above — discovery must be offline here.
+        coord.set_discovery(MockDiscovery([]))
+        coord.set_fetcher(MockFetcher({}))
+
         llm = make_llm({"extract shopping details": json_dumps({"requirements": []})})
         s = make_session(category="refrigerator", item_name="refrigerator",
                          phase=ShoppingPhase.PREFERENCES.value,
                          budget_max=2000.0)
+        s.requirements = []
+        s.candidates = _three_candidates()
         store.save_session(s)
+        store.replace_candidates("s1", s.candidates, session=s)
         coord._session = None
         drive(coord, "that's enough", llm)
         reloaded = store.get_active_session()
         assert reloaded is not None
         assert reloaded.ask_more is False
+        assert reloaded.phase != ShoppingPhase.PREFERENCES.value
 
     def test_question_asked_prevents_reask(self, coord, store):
         llm = make_llm({
@@ -1442,9 +1542,14 @@ class TestSourcingPhase:
                          budget_max=1500.0, ask_more=False, discovery_rounds=99,
                          selected_id="c1", shortlist=["c1"])
         s.requirements = []
+        # Two pages discovery actually retrieved. A third offer pointing at a
+        # page we never saw must be stripped before it reaches the user.
         s.candidates = [
             ProductCandidate(candidate_id="c1", title="Card A",
-                             url="http://x/1", price=999.0, price_verified=True)
+                             url="http://costco/1", price=999.0,
+                             price_verified=True),
+            ProductCandidate(candidate_id="c2", title="Card A elsewhere",
+                             url="http://walmart/1"),
         ]
         store.save_session(s)
         store.replace_candidates("s1", s.candidates, session=s)
@@ -1460,6 +1565,9 @@ class TestSourcingPhase:
                      "price": 1279, "currency": "USD", "in_stock": True,
                      "is_store_only": True, "store_name": "Local store",
                      "note": None},
+                    {"retailer": "Best Buy", "url": "http://bestbuy/madeup",
+                     "price": 1199, "currency": "USD", "in_stock": True,
+                     "is_store_only": False, "store_name": None, "note": None},
                 ],
                 "recommendation": "Costco is cheaper.",
             })
@@ -1467,7 +1575,17 @@ class TestSourcingPhase:
         response = drive(coord, "where can I buy it?", llm)
         assert "Costco" in response.message
         assert "Walmart" in response.message
-        assert "costco/1" in response.message
+        retrieved, also = response.message.split("Also stocks this:")
+        # Retrieved pages keep their links ...
+        assert "costco/1" in retrieved
+        assert "walmart/1" in retrieved
+        # ... an unretreived one keeps the retailer but loses the link and
+        # every other claim about a page we never opened.
+        assert "bestbuy/madeup" not in response.message
+        assert "Best Buy" in also
+        # Our verified price wins over the model's figure.
+        assert "$999" in retrieved
+        assert "1,249" not in response.message and "1249" not in response.message
         assert response.needs_input is False
 
     def test_no_offers_returns_source_link(self, coord, store):
@@ -1627,6 +1745,72 @@ class TestCandidateDiscoveryUrls:
         profiles = profiles_for("underwater-basket-weaving")
         assert profiles
         assert profiles[0].bot_hostility is BotHostility.LOW
+
+    # -- market routing (added 2026-10-05: a Canadian shopper was shown US
+    # retailers, whose prices and stock are meaningless to them) --
+
+    def test_canadian_market_returns_only_canadian_retailers(self):
+        profiles = profiles_for("graphics_card", "CA")
+        assert profiles, "a Canadian market must have retailers"
+        for p in profiles:
+            assert p.country == "CA", f"{p.domain} is not a Canadian retailer"
+        domains = {p.domain for p in profiles}
+        assert "newegg.ca" in domains
+        assert not any(d.endswith(".com") for d in domains), (
+            "US domains leaked into the Canadian result"
+        )
+
+    def test_us_market_is_the_default(self):
+        """The default must not change for existing callers."""
+        profiles = profiles_for("graphics_card")
+        assert profiles
+        assert all(p.country == "US" for p in profiles)
+
+    def test_empty_country_falls_back_to_us(self):
+        assert [p.domain for p in profiles_for("graphics_card", "")] == [
+            p.domain for p in profiles_for("graphics_card")
+        ]
+
+    def test_unknown_canadian_category_uses_canadian_defaults(self):
+        """A category with no CA hint table must not borrow the US list."""
+        profiles = profiles_for("underwater-basket-weaving", "CA")
+        assert profiles
+        assert all(p.country == "CA" for p in profiles)
+
+    def test_country_guard_wins_over_a_hint_table_typo(self):
+        """The filter is applied after the table, so a bad entry cannot leak."""
+        from src.plugins.orchestrators.shopping import retailers as R
+
+        poisoned = dict(R._CATEGORY_HINTS)
+        poisoned["poisoned"] = ("target.com", "newegg.ca")
+        original = R._CATEGORY_HINTS_CA
+        R._CATEGORY_HINTS_CA = {**original, "poisoned": poisoned["poisoned"]}
+        try:
+            profiles = R.profiles_for("poisoned", "CA")
+        finally:
+            R._CATEGORY_HINTS_CA = original
+        assert profiles
+        assert all(p.country == "CA" for p in profiles), (
+            "the cross-market guard must survive a bad hint table"
+        )
+
+    def test_canadian_profiles_have_verified_search_urls(self):
+        """Every CA template was fetched before being written.
+
+        A search URL that 404s yields zero candidates and reads as "this
+        retailer doesn't stock it" — so an unverified template must not be
+        shipped.  The live check lives in the docstring of retailers.py.
+        """
+        from src.plugins.orchestrators.shopping.retailers import RETAILER_PROFILES
+        ca = [p for p in RETAILER_PROFILES if p.country == "CA"]
+        assert ca, "expected Canadian profiles"
+        for p in ca:
+            assert p.search_url_template, f"{p.domain} has no search template"
+            assert p.notes, f"{p.domain} needs notes for the extraction prompt"
+            # Template must be renderable, not a bare placeholder.
+            url = p.search_url("rtx 3060")
+            assert url.startswith("https://")
+            assert "rtx" in url
 
     def test_notes_for_known_domain(self):
         notes = CandidateDiscovery.notes_for("https://www.amazon.com/dp/B01")

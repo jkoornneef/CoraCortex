@@ -159,32 +159,100 @@ Return the question text only.
 def generate_followup(
     session: ShoppingSession,
     pending: list[Requirement],
+    intro: str = "",
 ) -> str:
-    """Prompt for a natural follow-up given what is still outstanding."""
+    """Prompt for a natural follow-up given what is still outstanding.
+
+    ⚠️ **Both halves of the requirement state must be shown.**  Live on
+    2026-10-05: with only ``pending`` rendered, the model saw
+
+        Outstanding considerations:
+        - CPU model (soft)
+
+    and re-asked for the CPU three times in a row, even though the stored
+    requirement already held ``value="i7-11700K"``.  The prompt said "never
+    repeats a question the user has already answered" while never telling the
+    model *which* questions those were — the answered values were in the
+    session row and never reached the prompt.
+
+    So the prompt now carries:
+      * what is still outstanding, and
+      * what is already known, with values.
+
+    The model can then honour the instruction it was always given.  A
+    requirement with a value is stated, not outstanding.
+    """
     ask = "\n".join(f"- {r.label} ({r.criticality.value})" for r in pending) or "(none)"
+
+    # ⚠️ Split by STATE, never by "not in this turn's pending list".
+    #
+    # ``pending`` is capped at MAX_QUESTIONS_PER_TURN.  Computing "known" as
+    # its complement silently filed every requirement beyond the cap under
+    # "do NOT ask about these again — the user has already had their chance",
+    # when they had never been asked at all.  Live on 2026-10-05 that silenced
+    # three hard requirements (case form factor, card length, CPU model).
+    pending_keys = {p.key for p in pending}
+    established = [
+        r for r in session.requirements
+        if r.key not in pending_keys and (r.is_satisfied() or r.question_asked)
+    ]
+    # Open, never asked, but beyond this turn's cap — they come next.
+    queued = [
+        r for r in session.requirements
+        if r.key not in pending_keys
+        and not r.is_satisfied()
+        and not r.question_asked
+    ]
+
+    def _lines(reqs: list[Requirement]) -> str:
+        if not reqs:
+            return "(none)"
+        return "\n".join(
+            f"- {r.label}: "
+            + (f"{r.value}" if r.value not in (None, "") else "(not specified)")
+            + f" [{r.status.value}]"
+            for r in reqs
+        )
+
+    ask = "\n".join(f"- {r.label} ({r.criticality.value})" for r in pending) or "(none)"
+
     budget = (
         f"up to {session.budget_max:g} {session.currency}"
         if session.budget_max is not None
         else "unknown"
     )
+    queue_block = (
+        f"\nStill to ask (NOT this turn, do not raise them now):\n"
+        f"{_lines(queued)}\n"
+        if queued
+        else ""
+    )
+    intro_block = f"""
+Context to open with (include it, in your own words):
+{intro}
+
+""" if intro else ""
     return f"""
 {session.to_context_block()}
 
 You are mid-conversation with someone shopping for {session.item_name or 'something'}.
 Their budget is {budget}.
-
-Outstanding considerations:
+{intro_block}
+Already established — do NOT ask about these again:
+{_lines(established)}
+{queue_block}
+Ask about ONLY these this turn:
 {ask}
 
 Generate a short, conversational reply that:
-- Briefly reflects what you now know (or states what you just learned this turn).
-- Asks about the outstanding considerations, or makes clear you are ready to research.
-- Mentions anything you researched or learned that they would find useful,
-  such as a realistic price range.
-- Never repeats a question the user has already answered.
+- Asks ONLY about the items listed under "Ask about ONLY these this turn".
+- NEVER asks about anything under "Already established" — including price
+  whenever a budget is stated above. A stated budget IS the price range.
+- Does NOT raise the "Still to ask" items; they come in a later turn.
+- Briefly reflects what you now know.
 
-Example tone: "Thanks. Most cards in this class draw 200-320W, so 450W is workable.
-What price range are you targeting?"
+Example tone: "Thanks — 320W at the top end, so your 650W supply has plenty
+of headroom. What form factor is the case: ATX, micro-ATX or mini-ITX?"
 
 Keep it to 1-3 sentences. Be warm and natural. No bullet lists, no headings.
 Return the message text only.
@@ -518,13 +586,68 @@ Keep it to 1-2 short paragraphs. Be direct.
 def find_retailers(
     session: ShoppingSession,
     candidate: ProductCandidate,
+    profiles: list | None = None,
 ) -> str:
-    """Prompt for finding where to buy the selected candidate."""
+    """Prompt for finding where to buy the selected candidate.
+
+    ⚠️ **The model is handed every URL we actually fetched, and may use only
+    those.**  Before 2026-10-05 this prompt carried a title, brand and model
+    and *no URLs at all*, while insisting "Include the direct URL for every
+    option."  With nothing to ground on, the model recalled purchase links
+    from memory — which is why every offer came back dead: Newegg returned a
+    200 serving a different product (RTX 2070 for an RTX 3060 Ti), Amazon
+    404'd outright, and the item number had been invented to match a correct-
+    looking slug.
+
+    A missing URL is now an acceptable answer: the model is told to name the
+    retailer and set ``url`` to null rather than fabricate a link.
+
+    ``profiles`` is the country-aware menu from
+    :func:`~src.plugins.orchestrators.shopping.retailers.profiles_for`.  It
+    was absent until 2026-10-05, so the offer list was whatever the model
+    happened to recall: Best Buy sits in that menu and was never named, and
+    Staples was never considered at all.  Passing it makes "who sells this,
+    in the user's market" a code-owned fact rather than a memory lookup.
+    """
     price = (
         f"{candidate.price:g} {candidate.currency}"
         if candidate.price_verified
         else "not verified"
     )
+
+    # Only URLs the app really retrieved.  Dedupe, candidate first so the
+    # selected product leads.
+    known: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for c in (candidate, *session.candidates):
+        url = (getattr(c, "url", "") or "").strip()
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        known.append((url, getattr(c, "title", "") or ""))
+    known_block = (
+        "\n".join(f"- {url}\n      {title}" for url, title in known)
+        or "(none — no product pages were fetched this session)"
+    )
+
+    # Retailers that carry this category in the user's market, straight from
+    # the profile table.  Omitted when the caller supplies none, so a
+    # two-argument call stays valid.
+    menu_block = ""
+    if profiles:
+        lines = "\n".join(f"- {p.name} ({p.domain})" for p in profiles)
+        menu_block = f"""
+Retailers that carry this category in the user's market, from our own table
+(prefer these — the list already accounts for their country):
+{lines}
+"""
+
+    # ⚠️ Prices are deliberately NOT collected from this call.  Sourcing never
+    # fetches the retailer pages, so the model has no price source: live on
+    # 2026-10-05 it returned 549.99 for three different retailers — identical,
+    # and matching no page we had read.  The app takes price from its own
+    # records instead (see ``_research_retailers``).
+
     return f"""
 {session.to_context_block()}
 
@@ -534,19 +657,29 @@ Find where the user can buy this product:
   Brand:   {candidate.brand or 'unknown'}
   Model:   {candidate.model or 'unknown'}
   Price:   {price}
+{menu_block}
+Product pages we actually fetched — the ONLY URLs you may report:
+{known_block}
 
 Rules:
-- Look for actual purchase options: specific product pages, and store-level
-  pages where the item is sold in physical stores.
-- Prefer retailers likely to carry it. Big-box and specialist both count.
+- Report a URL only if it appears in the list above. NEVER construct,
+  guess, or recall a purchase link from memory. A URL we did not fetch is
+  almost certainly wrong — dead, or a different product entirely.
+- Any URL outside that list is removed automatically before the user sees
+  it, so including one only wastes the turn.
+- It is fine to name a retailer with no link: set "url" to null. A store we
+  could not reach is still useful to a person who can visit it themselves.
+- Do NOT report prices. Sourcing never fetches retailer pages, so you have no
+  price source; the app reads price from its own records and builds the table
+  from them. Always return "price": null.
 - Distinguish online stock from in-store stock. In-store options must say so.
-- Only report a price that appears in the results. Use null otherwise.
-- Include the direct URL for every option.
+- If nothing is genuinely known, return an empty offers list rather than
+  filling the gap.
 
 Respond with JSON:
 {{
   "offers": [
-    {{"retailer": string, "url": string, "price": number|null,
+    {{"retailer": string, "url": string|null, "price": null,
       "currency": string, "in_stock": boolean|null,
       "is_store_only": boolean, "store_name": string|null,
       "note": string|null}}
@@ -555,6 +688,13 @@ Respond with JSON:
 }}
 
 The recommendation should say which option is best and why, in one sentence.
+It is rendered ABOVE a table the app builds from the rows you return, so:
+- Do NOT restate prices, retailers, links, or stock — the table already
+  shows them, and repeating them is where the two would disagree.
+- Say what the table cannot: which to pick and why, or why the list is
+  short (e.g. several retailers block automated visits).
+- If you have nothing worth adding beyond restating the rows, return an
+  empty string.
 
 Return JSON only.
 """
@@ -580,6 +720,11 @@ The user has settled on:
 
 Confirm the choice in one or two sentences, restating the key specs that match
 what they asked for. Do not invent a price, availability, or retailer.
+
+ALWAYS end with a question — the caller sets needs_input, so the badge tells
+the user a reply is awaited. A confirmation with no question mark leaves them
+with nothing to answer. Ask the natural next step: whether you should find
+where to buy it and roughly what it costs.
 
 Return the confirmation text only.
 """

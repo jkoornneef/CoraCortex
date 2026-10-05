@@ -819,6 +819,11 @@ class PersonalAssistant:
             self.road_trip_planner = RoadTripPlannerSkill(
                 llm_call=self._orchestrator_llm_call,
                 config=config.road_trip_planner,
+                # Created above with the other stores.  The skill asks the
+                # traveller whether the trip belongs on the calendar and, on
+                # a yes, writes the event itself — so it needs the store, not
+                # another skill's ``execute``.
+                calendar_store=self.calendar_store,
             )
             self.registry.register_skill(
                 "road_trip_planner", self.road_trip_planner
@@ -871,6 +876,10 @@ class PersonalAssistant:
                 browser_idle_timeout=(
                     orch_configs.shopping.browser_idle_timeout
                 ),
+                # Market from app.yaml locale — decides which retailers are
+                # searched. Left empty, profiles_for would always fall back to
+                # the US list and a Canadian shopper would be shown US prices.
+                country=config.locale.country,
             )
             self.registry.orchestrator_registry.register(self.shopping_coordinator)
             logger.info("Registered orchestrator: shopping_coordinator")
@@ -1027,6 +1036,11 @@ class PersonalAssistant:
     _CHOICE_ACTIONS: dict[str, str] = {
         "overnight": "choose_stay",
         "rejection_scope": "choose_scope",
+        # ⚠️ Added 2026-10-05.  "Do you want this added to your calendar?"
+        # arrives as an opaque id on a click, never as chat text, so it needs
+        # a dispatch entry of its own or the Yes/No buttons would render and
+        # then do nothing when pressed.
+        "calendar_add": "choose_calendar",
         # ⚠️ Added 2026-10-04.  A *click* on the subject-change question does
         # not arrive as chat text — it arrives through ``choose`` with an
         # opaque id — so it needs a dispatch entry, or the picker would render
@@ -2399,6 +2413,34 @@ class PersonalAssistant:
         logger.info("Plugin mode set: %s — %s", mode.cleared_reason(), reason or "unspecified")
         publish_mode(getattr(conversation, "conversation_id", ""), mode)
 
+    def _publish_orchestrator_mode(self, orch, conversation=None) -> None:
+        """Mirror an active orchestrator into the UI mode badge.
+
+        ⚠️ Display only, and deliberately NOT written to
+        ``conversation.plugin_mode``.  Orchestrator stickiness is not the
+        plugin-mode mechanism: an orchestrator is consulted at the top of
+        ``_answer_impl`` via ``registry.get_active()``, and recording it as a
+        plugin mode would make ``_plugin_mode_turn`` offer the message to a
+        *skill* as well, inviting a double dispatch.
+
+        The gap this closes: orchestrator stickiness was invisible.  A user
+        mid-shopping-session who asked "what's the weather?" would be answered
+        by the shopping coordinator, with nothing on screen saying why —
+        exactly the invisibility that made the 2026-10-05 misroute hard to
+        diagnose.  ``PluginMode.kind`` already anticipated "orchestrator".
+        """
+        if orch is None:
+            return
+        publish_mode(getattr(conversation, "conversation_id", ""), PluginMode(
+            kind="orchestrator",
+            name=orch.name,
+            reason=getattr(orch, "phase", "") or "workflow active",
+        ))
+
+    def _clear_orchestrator_mode(self, conversation=None) -> None:
+        """Drop the orchestrator badge when no orchestrator is active."""
+        publish_mode(getattr(conversation, "conversation_id", ""), None)
+
     def _answer_impl(self, query: str, history: list[dict[str, str]] | None = None,
                      conversation=None, exchange=None) -> str:
         """The actual pipeline.  See :meth:`_answer` for the wrapper."""
@@ -2428,6 +2470,11 @@ class PersonalAssistant:
         active_orch = self.registry.orchestrator_registry.get_active()
         if active_orch and active_orch.can_handle(query, history or []):
             logger.info("Orchestrator %s handling message", active_orch.name)
+            # Show which workflow owns the conversation.  Orchestrator
+            # stickiness intercepts *before* the classifier, so without this
+            # the user has no on-screen explanation for why their message was
+            # answered by a shopping/trip workflow.
+            self._publish_orchestrator_mode(active_orch, conversation)
             # A turn that lands right after the app asked a question is the
             # user *answering*, so label it as an adjustment rather than
             # restarting at "Understanding your message".
@@ -2467,6 +2514,12 @@ class PersonalAssistant:
                             or "answer the question above"
                         ),
                     )
+                # Republish: a handler may walk several phases in one turn
+                # (preferences -> discovery -> shortlist), and the badge was
+                # written BEFORE handle_message ran.  Live on 2026-10-05 the
+                # DB read "completed" while the badge still said "sourcing" —
+                # the user was told to answer a question already answered.
+                self._publish_orchestrator_mode(active_orch, conversation)
                 return response.message
             except Exception as exc:
                 logger.error("Orchestrator %s failed: %s", active_orch.name, exc)
@@ -2512,13 +2565,15 @@ class PersonalAssistant:
         current_set(ProgressStage.UNDERSTANDING)
         capabilities = self.registry.skill_registry.all_capabilities()
         action_plan = self.action_classifier.classify(query, capabilities)
-        logger.info("ActionPlan: intent=%s search=%s skills=%s ctx=%s",
+        logger.info("ActionPlan: intent=%s search=%s skills=%s ctx=%s orch=%s",
                      action_plan.intent.value, action_plan.search_type,
-                     action_plan.relevant_skills, action_plan.context_sources)
+                     action_plan.relevant_skills, action_plan.context_sources,
+                     action_plan.activate_orchestrator)
         print(f"ActionPlan: intent={action_plan.intent.value} "
               f"search={action_plan.search_type} "
               f"skills={action_plan.relevant_skills} "
-              f"context={action_plan.context_sources}")
+              f"context={action_plan.context_sources} "
+              f"orch={action_plan.activate_orchestrator}")
 
         # 1b. Activate orchestrator if the classifier suggests one
         if action_plan.activate_orchestrator:
@@ -2528,6 +2583,7 @@ class PersonalAssistant:
             if orch:
                 logger.info("Activated orchestrator: %s", orch.name)
                 print(f"Activated orchestrator: {orch.name}")
+                self._publish_orchestrator_mode(orch, conversation)
                 # Re-route this message through the orchestrator
                 try:
                     from src.clock import now_iso as _now_iso
@@ -2560,6 +2616,12 @@ class PersonalAssistant:
                     if is_shutdown_requested():
                         return "CoraCortex is shutting down — this request was not processed."
                     # Fall through to normal pipeline
+
+        # No orchestrator owns this turn — the badge must not keep claiming one
+        # does.  Only cleared here, past both orchestrator paths, so a declined
+        # orchestrator does not blank a badge the skill path is about to set.
+        if self.registry.orchestrator_registry.get_active() is None:
+            self._clear_orchestrator_mode(conversation)
 
         # 2. Collect evidence from context providers
         all_evidence: list[dict] = []

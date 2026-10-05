@@ -170,14 +170,40 @@ class Requirement:
     note: str = ""
 
     def is_satisfied(self) -> bool:
-        """True when this requirement should stop blocking progress."""
+        """True when this requirement should stop blocking progress.
+
+        ⚠️ ``STATED`` belongs here.  It means *the user said it explicitly*
+        ("under $600", "a 650 watt supply") — an answer, just volunteered
+        rather than prompted.  Omitting it made a stated value look
+        unanswered: live on 2026-10-05 ``psu_wattage`` held
+        ``value=650, status=stated`` and was still re-asked every turn.
+
+        ``INFERRED`` is deliberately absent: a deduction the model made is
+        not something the user committed to, so it must not silence the
+        question.
+        """
         return self.status in (
+            RequirementStatus.STATED,
             RequirementStatus.CONFIRMED,
             RequirementStatus.REJECTED,
         )
 
     def blocks(self) -> bool:
-        """True when this requirement still gates phase advancement."""
+        """True when this requirement still gates phase advancement.
+
+        A requirement that has already been put to the user never blocks,
+        even if they chose not to answer it.  Blocking exists to *drive the
+        question*; once asked, it has done its job.  Without this, an
+        unanswered hard requirement pins the session in ``compatibility``
+        forever: ``get_unanswered()`` stops offering it (asked) while
+        ``blocks()`` stays true, so the phase gate and the question queue
+        disagree and the workflow can never advance.
+
+        Candidate *filtering* is unaffected — that path
+        (:meth:`satisfies_candidate`) only honours ``CONFIRMED``.
+        """
+        if self.question_asked:
+            return False
         return self.criticality is Criticality.HARD and not self.is_satisfied()
 
     def to_dict(self) -> dict[str, Any]:

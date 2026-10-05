@@ -18,12 +18,74 @@ from src.llm.usage import TokenUsage, get_usage_store, usage_from_response
 
 logger = logging.getLogger(__name__)
 
+
+def _int_env(name: str, default: int) -> int:
+    """Read *name* as a positive int, falling back to *default*.
+
+    Used for the tunables below so a slow local backend can be accommodated
+    without editing code and re-importing.
+    """
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(float(raw))
+    except ValueError:
+        logger.warning("%s=%r is not a number — using %d", name, raw, default)
+        return default
+    return value if value > 0 else default
+
+
 # Default timeout for LLM API calls (seconds)
-_DEFAULT_TIMEOUT = 60
+#
+# 60 suits a hosted API, where a slow response is a red flag.  A local Ollama
+# model doing long synthesis on CPU is not slow — it is working, and
+# generating a few thousand tokens past 60s is normal.  Against a local
+# backend the old fixed 60 turned every long answer into three consecutive
+# timeouts and a visible error, which reads as "the model is broken" when in
+# fact it would have finished.  Override with CORA_LLM_TIMEOUT.
+_DEFAULT_TIMEOUT = _int_env("CORA_LLM_TIMEOUT", 60)
 # Default retry attempts
-_DEFAULT_MAX_RETRIES = 3
+_DEFAULT_MAX_RETRIES = _int_env("CORA_LLM_MAX_RETRIES", 3)
 # Base delay for exponential backoff (seconds)
 _DEFAULT_RETRY_DELAY = 1.0
+
+
+def _is_retryable(exc: Exception) -> bool:
+    """Whether *exc* is worth another attempt.
+
+    Retryable: timeouts, connection errors, and 5xx / 429 — all transient
+    conditions where the same request can succeed later.
+
+    Not retryable: 4xx that is not a throttle.  ``openai`` raises
+    ``APITimeoutError`` (a timeout) and ``APIStatusError`` (carrying
+    ``status_code``) for the rest, so both shapes are checked without
+    importing the SDK's exception classes here.
+
+    Unknown exception types default to retryable: the pre-existing behaviour
+    retried everything, so this must never turn a previously-recovered
+    failure into a hard error.
+    """
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", None)
+    if isinstance(status, int):
+        # 408 Request Timeout and 429 Too Many Requests are 4xx but transient.
+        if status in (408, 429):
+            return True
+        return status >= 500 or status < 400
+    # No status code: a transport-level failure.  Timeouts and connection
+    # resets live here and are the classic retryable case.  ``httpx`` gives us
+    # the type name; fall back to matching on the class name so this does not
+    # hard-depend on the HTTP stack in use.
+    name = type(exc).__name__.lower()
+    if "timeout" in name:
+        return True
+    if any(token in name for token in
+           ("connection", "connect", "network", "unavailable", "reset")):
+        return True
+    return True
 
 # --- Configuration & Models ---
 
@@ -351,6 +413,22 @@ class ChatAgent:
                     break
                 except Exception as exc:
                     last_exc = exc
+                    # Not every failure is worth a retry.  A timeout means the
+                    # request was fine and the backend was slow — retrying can
+                    # genuinely help.  A 4xx that is not a timeout (bad
+                    # request, unknown model, auth, context length) will fail
+                    # identically every time, so retrying just spends
+                    # max_retries x timeout seconds to reach the same error.
+                    # Observed live 2026-10-05: a long local synthesis exceeded
+                    # the timeout three times, and the log showed three
+                    # identical warnings and no hint that the request itself
+                    # was well-formed.
+                    if not _is_retryable(exc):
+                        logger.error(
+                            "LLM call failed with a non-retryable error "
+                            "(not retrying): %s", exc,
+                        )
+                        raise
                     if attempt < self.max_retries - 1:
                         delay = _DEFAULT_RETRY_DELAY * (2 ** attempt)
                         logger.warning(

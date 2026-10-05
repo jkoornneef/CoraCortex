@@ -87,20 +87,38 @@ class ActionClassifier:
                     f"- {o.name}: {o.description}" for o in orch_list
                 )
                 orch_section = f"""
-Available orchestrators (activate for multi-step workflows):
+Available orchestrators (use for multi-step workflows):
 {orch_descriptions}
 
 If the user's request matches an orchestrator's domain, include it as:
   "activate_orchestrator": "<orchestrator_name>"
+Put an orchestrator's name ONLY in that field, never in relevant_skills or
+context_sources — those are for skills, and a name placed there is discarded.
 
-Rules for orchestrators:
-- "I'm planning a trip/vacation/cruise" → activate_orchestrator="vacation_planner"
-- "Help me plan a vacation" → activate_orchestrator="vacation_planner"
-- "We're going on a cruise" → activate_orchestrator="vacation_planner"
-- "I need to buy a new graphics card" → activate_orchestrator="shopping_coordinator"
-- "Help me find a refrigerator that fits my kitchen" → activate_orchestrator="shopping_coordinator"
-- Do NOT activate for simple questions like "what's the weather" or single actions
-- Only activate when the user wants to START a multi-step planning workflow
+HOW TO DECIDE: read each orchestrator's description above and ask "is the
+user asking for that?" — do NOT match on keywords. Any product, brand, or
+item belongs to the shopping workflow just as much as the ones you can name;
+decide from the DESCRIPTION, not from a list of things you remember.
+Deciding from the description is what generalises to products never seen
+before.
+
+Activate only when the user wants to START or CONTINUE something. Asking
+ABOUT something that already happened or was already recorded is a search,
+not a workflow:
+- "I need to buy a graphics card", "what laptop should I get" -> activate
+  the shopping workflow (the user wants help deciding)
+- "what did I buy at Costco?", "how much was the drill?" -> do NOT activate;
+  that is a document_search about a past purchase
+- "plan a trip to Aruba", "we're going on a cruise" -> activate the trip
+  workflow
+- "when did we visit Aruba?", "what should I pack for Aruba?" -> do NOT
+  activate; these are questions answered from the knowledge base
+
+Do NOT activate for a simple lookup ("what time is the sunset", "what's 2+2").
+
+When an orchestrator applies, set search_type="none" and relevant_skills=[]
+unless the query ALSO asks for something else. The orchestrator runs its own
+research; pre-searching documents only injects unrelated context.
 """
 
         prompt = f"""
@@ -119,10 +137,11 @@ Classify this user query:
 
 Determine:
 1. Is this a question (needs information), an action (wants to create/modify/delete something), a statement (sharing a personal fact/preference), or both?
-2. Which skills, if any, are relevant?
-3. Should the assistant search personal documents, the web, both, or neither?
-4. Which skills can provide context (read-only info) for this query?
-5. Could a web search enhance or extend the answer? (suggest_web_search)
+2. Does the user want to START or CONTINUE a multi-step workflow for one of the orchestrators listed above? Answer this FIRST — if yes, set activate_orchestrator and skip the rest.
+3. Which skills, if any, are relevant?
+4. Should the assistant search personal documents, the web, both, or neither?
+5. Which skills can provide context (read-only info) for this query?
+6. Could a web search enhance or extend the answer? (suggest_web_search)
 
 Respond with JSON only:
 {{
@@ -131,10 +150,17 @@ Respond with JSON only:
     "relevant_skills": ["skill_name", ...],
     "context_sources": ["skill_name", ...],
     "action_params": {{"skill_name": {{"param": "value", ...}}}} or null,
+    "activate_orchestrator": "<orchestrator_name>" or null,
     "suggest_web_search": true | false,
     "reasoning": "brief explanation",
     "keywords_to_search": ["keyword1", ...]
 }}
+
+⚠️ ``activate_orchestrator`` is a real field in this response — include it.
+Set it to the orchestrator name when the query starts or continues one of the
+workflows listed above, and to ``null`` otherwise. Omitting the field is not
+the same as answering ``null``: a missing field means the orchestrator never
+starts.
 
 action_params: For Tier 1 skills (todo_ops), include extracted parameters.
 For Tier 2 skills (calendar_ops), set action_params to null.
@@ -253,12 +279,37 @@ TIER 1 SKILLS — extract structured params directly (code executes them):
 
         # Normalise skill lists — deduplicate, strip unknowns
         known_names = {c.skill_name for c in capabilities}
-        relevant = tuple(
-            s for s in result.get("relevant_skills", []) if s in known_names
-        )
-        context = tuple(
-            s for s in result.get("context_sources", []) if s in known_names
-        )
+        raw_skills = list(result.get("relevant_skills", []))
+        raw_context = list(result.get("context_sources", []))
+
+        # Recover an orchestrator the model named in the wrong field.
+        #
+        # ⚠️ Observed live 2026-10-05: asked for a refrigerator, mistral
+        # answered ``"relevant_skills": ["shopping_coordinator"]`` with
+        # ``"activate_orchestrator": null`` — while its own reasoning said
+        # verbatim "falls under the shopping_coordinator orchestrator".  It had
+        # the answer; it put it in the skills list because orchestrators and
+        # skills are described in adjacent blocks under similar headings.
+        #
+        # Those names are then dropped by the filter below (``known_names``
+        # holds *skills*), so a correct classification vanished with no trace.
+        #
+        # This is a boundary fix, not a routing heuristic: it recovers only
+        # names that are REGISTERED orchestrators, adds no vocabulary, and
+        # generalises to any orchestrator.  A name that is neither a known
+        # skill nor a known orchestrator is still discarded.
+        orch_names: set[str] = set()
+        if self._orchestrator_registry is not None:
+            orch_names = {o.name for o in self._orchestrator_registry.list_all()}
+
+        misplaced_orch: str | None = None
+        if orch_names:
+            for candidate in raw_skills + raw_context:
+                if candidate in orch_names and misplaced_orch is None:
+                    misplaced_orch = candidate
+
+        relevant = tuple(s for s in raw_skills if s in known_names)
+        context = tuple(s for s in raw_context if s in known_names)
         keywords = tuple(result.get("keywords_to_search", ()))
         reasoning = result.get("reasoning", "")
 
@@ -272,6 +323,18 @@ TIER 1 SKILLS — extract structured params directly (code executes them):
                 activate_orch = None
         else:
             activate_orch = None
+
+        # Prefer an orchestrator named in the skills list ONLY when the
+        # dedicated field is empty.  An explicit ``activate_orchestrator``
+        # is the model's considered answer and must not be overridden — this
+        # is a fallback for the field mix-up, not a second opinion.
+        if activate_orch is None and misplaced_orch is not None:
+            activate_orch = misplaced_orch
+            logger.info(
+                "Recovered orchestrator %r from relevant_skills/context_sources "
+                "(classifier put it in the wrong field); reasoning: %s",
+                misplaced_orch, (reasoning or "")[:160],
+            )
 
         plan = ActionPlan(
             intent=intent,

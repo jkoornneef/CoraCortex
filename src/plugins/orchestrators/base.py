@@ -78,6 +78,19 @@ class OrchestratorResponse:
     needs_input: bool = False
     context_for_llm: str = ""
     needs_choice: dict | None = None
+    continue_chain: bool = False
+    """Run the next phase now, without waiting for the user.
+
+    Distinct from ``needs_input``: that flag says *this handler* has nothing
+    to ask, and is True for plain deliverables too — rendering a shortlist or
+    listing offers both set ``needs_input=False`` while being the end of the
+    turn.  Chaining on ``needs_input`` alone therefore appended "That's
+    handled" to a perfectly good offer list (observed live 2026-10-05).
+
+    Only a handler that has *announced* work it is about to do — "Let me
+    research some options now." — sets this.  See ``ShoppingCoordinator
+    .handle_message`` step 5.
+    """
 
 
 class OrchestratorPlugin(ABC):

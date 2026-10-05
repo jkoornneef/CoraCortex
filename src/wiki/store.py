@@ -16,6 +16,26 @@ _PAGE_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 _LINK = re.compile(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]")
 logger = logging.getLogger(__name__)
 
+# Frontmatter keys that state what a page is *about*, as opposed to
+# bookkeeping fields (scope, plan_id, created, updated, sources).
+#
+# Search treats these like the title: a hit here is the page declaring its
+# own subject, which is far stronger evidence than a word appearing somewhere
+# in the prose.  A trip page carries origin/destination separately from its
+# title, so "Where should I stay in Raleigh?" finds nothing without them.
+_TOPIC_KEYS = (
+    "origin",
+    "destination",
+    "title",
+    "type",
+    "topic",
+    "subject",
+    "category",
+    "product",
+    "item",
+    "name",
+)
+
 @dataclass(frozen=True)
 class WikiPage:
     """A Markdown page and its metadata."""
@@ -164,14 +184,54 @@ class WikiStore:
             "why", "not", "no", "nor", "and", "or", "but", "if", "so",
             "than", "too", "very", "just", "also", "now", "then",
             "remember", "tell", "know", "think",
+            # ── Weak qualifiers: grammatical filler, not topics ──
+            # These are adjectives/adverbs that carry no subject matter.
+            # They match almost any English page, so under OR matching they
+            # made every query retrieve something.
+            #
+            # Observed live 2026-10-05: "I need to buy a new graphics card
+            # under $600" retrieved FOUR Baltimore→Raleigh trip pages,
+            # matched solely on "new" (as in "New Haven", "new hotel").
+            # Nothing about those pages relates to a graphics card, and the
+            # model then answered about a road trip.
+            "new", "old", "good", "great", "best", "better", "bad",
+            "first", "last", "next", "one", "two", "three", "some", "any",
+            "all", "each", "every", "other", "another", "such", "own",
+            "same", "few", "more", "most", "much", "many", "get", "got",
+            "make", "made", "need", "want", "use", "used", "using",
         })
+        # ⚠️ Strip punctuation before matching.  ``query.split()`` leaves
+        # question marks and commas glued to the word ("Raleigh?"), which a
+        # word-boundary pattern can never match — the boundary assertion sees
+        # "?" as a word character.  Substring matching tolerated this;
+        # boundary matching does not, so tokenising must normalise.
+        #
+        # Word-boundary matching itself is the fix for a worse bug: substring
+        # matching made "to" match inside "Balti**to**re", so a query about a
+        # graphics card retrieved the Baltimore→Raleigh trip pages on the
+        # strength of a two-letter word.
+        #
+        # Hyphen/underscore counts as a boundary, so "road-trip" still matches
+        # the term "trip".
+        raw_tokens = re.split(r"[^\w]+", query.casefold(), flags=re.UNICODE)
         terms = [
-            t.casefold()
-            for t in query.split()
-            if t and t.casefold() not in _STOP_WORDS and len(t) > 1
+            t for t in raw_tokens
+            if t and t not in _STOP_WORDS and len(t) > 1
         ]
         if not terms:
             return []
+
+        patterns = {
+            t: re.compile(rf"(?<![0-9a-z]){re.escape(t)}(?![0-9a-z])")
+            for t in terms
+        }
+
+        def _hits(terms_: list[str], fields: str) -> int:
+            """How many query terms appear as whole words in *fields*."""
+            return sum(
+                1 for t in terms_
+                if patterns[t].search(fields)
+            )
 
         active = str(plan_id or "").strip()
 
@@ -188,10 +248,28 @@ class WikiStore:
         for page in self.list_all_pages():
             if not _in_scope(page):
                 continue
-            haystack = f"{page.title} {' '.join(page.metadata.get('tags', []))} {page.content}".casefold()
-            hits = sum(1 for term in terms if term in haystack)
-            if hits > 0:
-                scored.append((hits, page))
+            title = page.title.casefold()
+            meta = page.metadata or {}
+            tags = " ".join(meta.get("tags", [])).casefold()
+            # Topic fields count as title-level evidence.  A trip page's
+            # title is "Baltimore MD to Raleigh NC Road Trip", so "Raleigh"
+            # already lands here — but origin/destination are separate keys
+            # and must be included explicitly or place queries find nothing.
+            topic = " ".join(
+                str(meta.get(k) or "") for k in _TOPIC_KEYS
+            ).casefold()
+            body = page.content.casefold()
+            # Title/tags/topic are the page's own statement of what it is
+            # about; a term buried in prose is weaker evidence.  Weighting
+            # them separately stops an incidental mention inside a long
+            # itinerary from outranking the page actually named after the
+            # subject — while still letting a genuine body-only match in at
+            # a reduced score, so a one-off mention is not discarded outright.
+            hits = _hits(terms, f"{title} {tags} {topic}")
+            body_hits = _hits(terms, body)
+            score = hits * 2 + body_hits
+            if score > 0:
+                scored.append((score, page))
 
         # Rank by most matching terms, then alphabetically
         scored.sort(key=lambda x: (-x[0], x[1].title))

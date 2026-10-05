@@ -113,9 +113,10 @@ class ShoppingExtractor:
         session: ShoppingSession,
         pending: list[Requirement],
         llm_call: Callable[..., str],
+        intro: str = "",
     ) -> str:
         """Generate a natural follow-up reply for the current turn."""
-        prompt = generate_followup(session, pending)
+        prompt = generate_followup(session, pending, intro=intro)
         return llm_call(
             prompt,
             system="Generate a natural, friendly reply.",
@@ -254,8 +255,19 @@ class ShoppingExtractor:
     ) -> None:
         """Mark requirements the user was asked about as answered.
 
-        A requirement the user was asked about but did not answer becomes
-        ``REJECTED`` — otherwise the discovery loop re-asks forever.
+        ⚠️ The docstring used to say an unanswered requirement becomes
+        ``REJECTED`` "otherwise the discovery loop re-asks forever".  That
+        conflated two different things and corrupted the session record.
+        ``REJECTED`` means *the user declined* — a stated preference that
+        satisfies a HARD requirement.  Observed live 2026-10-05: every
+        requirement the user actually answered came back as
+        ``status=rejected, note="asked but not answered"``, while genuine
+        answers sat alongside as ``stated``.  The record then claimed the user
+        had rejected their own CPU.
+
+        ``question_asked`` is what actually stops the re-ask (see
+        ``ShoppingSession.get_unanswered``), so no status change is needed to
+        break the loop.  An unanswered requirement is left exactly as it was.
         """
         answered_keys = {
             str(r.get("key", ""))
@@ -265,15 +277,17 @@ class ShoppingExtractor:
         for req in session.requirements:
             if not req.question_asked:
                 continue
-            if req.key in answered_keys:
-                if not req.is_satisfied():
-                    req.status = RequirementStatus.CONFIRMED
+            if req.key not in answered_keys:
                 continue
-            # Asked, and the user said nothing that matched. If they
-            # volunteered something unrelated, treat it as declined.
-            if not req.is_satisfied():
-                req.status = RequirementStatus.REJECTED
-                req.note = "asked but not answered"
+            # CONFIRMED is a stronger, distinct signal than STATED: it means
+            # the user answered *this question*.  Only ``satisfies_candidate``
+            # honours CONFIRMED, so a requirement that stays STATED would never
+            # filter a candidate — guard on REJECTED alone (a user who declined
+            # stays declined) rather than on ``is_satisfied()``, which is True
+            # for STATED as of 2026-10-05.
+            if req.status is not RequirementStatus.REJECTED:
+                req.status = RequirementStatus.CONFIRMED
+                req.note = ""
         _ = message  # reserved for future per-key extraction refinement
 
 

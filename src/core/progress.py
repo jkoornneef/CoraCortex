@@ -427,6 +427,14 @@ def render_badge(update: ProgressUpdate | None, *, now: float | None = None) -> 
 # where it would be torn down at end of turn.
 _MODE_COLOUR = "#4a7a5a"
 _MODE_BADGE_COLOUR = "#dff0e4"
+# Orchestrators get their own accent.  They are a different kind of thing
+# from a skill plugin: a skill mode is declined by ``owns_message``, whereas an
+# orchestrator takes the message *before* the classifier runs.  Colour-coding
+# them apart means the badge itself tells the user which kind of stickiness
+# they are in, and an orchestrator badge is not mistaken for a skill that
+# might decline their next message.
+_ORCH_MODE_COLOUR = "#7a5a2a"
+_ORCH_MODE_BADGE_COLOUR = "#f5ead9"
 
 
 def render_mode_badge(mode: Any) -> str:
@@ -452,14 +460,31 @@ def render_mode_badge(mode: Any) -> str:
     name = getattr(mode, "name", "") or ""
     if not name:
         return ""
-    reason = getattr(mode, "reason", "") or ""
+    # Phase names are persisted identifiers ("initial_planning"), so they
+    # arrive with machine separators.  Humanise for display only — the
+    # identifier itself is never shown and never round-tripped.
+    reason = (getattr(mode, "reason", "") or "").replace("_", " ")
     kind = getattr(mode, "kind", "") or "skill"
+    is_orch = kind == "orchestrator"
 
     pretty = name.replace("_", " ")
-    label = f"{pretty} mode"
-    hint = 'say <em>never mind</em> to switch'
+    label = f"{pretty} mode" if not is_orch else f"{pretty} workflow"
+    # ⚠️ The hint is kind-specific on purpose.  For a skill mode "never mind"
+    # is accurate — the plugin declines and re-dispatches.  For an
+    # orchestrator it is not: it intercepts ahead of the classifier, and only
+    # the abandon patterns ("never mind", "stop shopping") release it.  Telling
+    # an orchestrator user to type that is fine, but promising a skill-style
+    # decline would be a lie about the routing.
+    hint = (
+        "say <em>never mind</em> to switch"
+        if not is_orch else
+        "in progress — say <em>never mind</em> to end"
+    )
+    icon = "🛒" if is_orch else "🧭"
+    colour = _ORCH_MODE_COLOUR if is_orch else _MODE_COLOUR
+    badge_colour = _ORCH_MODE_BADGE_COLOUR if is_orch else _MODE_BADGE_COLOUR
 
-    parts = [f"<span>🧭</span><span>{html.escape(label)}</span>"]
+    parts = [f"<span>{icon}</span><span>{html.escape(label)}</span>"]
     if reason:
         parts.append(
             f'<span style="opacity:.7;margin-left:.4em">'
@@ -472,8 +497,8 @@ def render_mode_badge(mode: Any) -> str:
     return (
         f'<div style="display:inline-flex;align-items:center;gap:.35em;'
         f'padding:.25em .6em;border-radius:999px;'
-        f'background:{_MODE_BADGE_COLOUR};color:{_MODE_COLOUR};'
-        f'font-size:.85em;font-weight:600;border:1px solid {_MODE_COLOUR}33;'
+        f'background:{badge_colour};color:{colour};'
+        f'font-size:.85em;font-weight:600;border:1px solid {colour}33;'
         f'margin-top:.35em">'
         + "".join(parts)
         + "</div>"

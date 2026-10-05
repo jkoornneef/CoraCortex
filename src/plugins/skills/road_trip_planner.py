@@ -345,6 +345,95 @@ SCOPE_DAY = "scope:day"
 SCOPE_TRIP = "scope:trip"
 SCOPE_ALL = "scope:all"
 
+#: Picker ``kind`` for "Do you want this added to your calendar?", and the
+#: opaque ids its two buttons send back. Kept beside the scope ids for the
+#: same reason: the host sends an id, and re-deriving one from a button's
+#: position would answer a different question than the one on screen.
+CALENDAR_KIND = "calendar_add"
+CAL_YES = "cal:yes"
+CAL_NO = "cal:no"
+
+#: Keys the calendar link lives under in ``TripPlan.model_extra``.
+#:
+#: On the plan rather than on the skill, because a plan is what survives a
+#: restart and what a re-cut replaces — a link held only in memory would
+#: orphan the event the first time the traveller said "make it 3 days".
+_CAL_EVENT_ID = "calendar_event_id"
+_CAL_ASKED = "calendar_asked"
+_CAL_START = "calendar_start"
+_CAL_END = "calendar_end"
+_CAL_TZ = "calendar_tz"
+
+
+def calendar_answer(text: str, pending: dict[str, Any] | None) -> bool | None:
+    """Map an answer to the calendar question to a bool, or ``None``.
+
+    Three shapes arrive here and all three must resolve the same way: the
+    opaque id a picker click sends, the label the button showed, and the
+    traveller's own typed words. Word-boundary matching only — "no" inside
+    *knows* and "yes" inside *yesterday* are exactly the reads that would
+    answer a question nobody asked.
+    """
+    from src.ui.choice_picker import label_to_ref
+
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    ref = label_to_ref(pending or {}, raw)
+    if ref in (CAL_YES, CAL_NO):
+        return ref == CAL_YES
+    if raw in (CAL_YES, CAL_NO):
+        return raw == CAL_YES
+
+    words = set(re.findall(r"[a-z']+", raw.casefold()))
+    if not words:
+        return None
+    # "no" first: "no thanks" and "not now" must not be read as assent
+    # because they also contain a word from the yes list.
+    if words & {"no", "nope", "nah", "not", "never", "don't", "dont",
+                "skip", "negative"}:
+        return False
+    if words & {"yes", "yeah", "yep", "yup", "sure", "ok", "okay",
+                "please", "add", "do"}:
+        return True
+    return None
+
+
+#: A *departure* cue followed by a clock time: "leave at 9:30", "depart at
+#: 07:00", "start at 9:30". The cue is required on purpose — an unconstrained
+#: scan would read "arrive by 17:00" as a departure and move the whole day
+#: the wrong way, which is the deadline-vs-span bug in a new costume.
+_DEPART_CUE = re.compile(
+    r"\b(?:leave|leaving|depart(?:ing|ure)?|start(?:ing)?|off)\s+"
+    r"(?:at\s+|the trip at\s+)?(\d{1,2}[:.]\d{2})\b",
+    re.IGNORECASE,
+)
+
+
+def stated_start_at(query: str) -> str:
+    """The departure time *query* states, normalised to ``""HH:MM""``, or ``""``.
+
+    Read from the traveller's own words rather than left to the extractor.
+    *"leave at 9:30 instead of 8:00"* is an instruction about the clock, and a
+    model that returns nothing would re-cut the plan at the old time — leaving
+    the table, and the calendar event built from it, contradicting what the
+    user just said.
+
+    Returns ``""`` unless a departure cue carries the time, so a deadline or an
+    arrival ("be there by 17:00") can never be mistaken for a time to leave.
+    """
+    match = _DEPART_CUE.search(str(query or ""))
+    if not match:
+        return ""
+    try:
+        from src.llm.day_window import parse_hhmm
+    except Exception:  # noqa: BLE001 — no parser, no claim
+        return ""
+    parsed = parse_hhmm(match.group(1).replace(".", ":"))
+    if parsed is None:
+        return ""
+    return f"{parsed.hour:02d}:{parsed.minute:02d}"
+
 
 class RoadTripPlannerSkill(SkillPlugin):
     """Plan a road trip with route, stops, hotels, and timing.
@@ -551,6 +640,12 @@ class RoadTripPlannerSkill(SkillPlugin):
         """
         if not query or not query.strip():
             return True  # empty is not a request to switch topics
+        # An answer to the calendar question is being given *now*, and "no"
+        # has no trip vocabulary in it at all — declined, it would fall to the
+        # classifier as a tiebreaker and strand a question with two buttons
+        # under it.
+        if self._is_pending_calendar_answer(query):
+            return True
         low = query.strip().lower().rstrip("?.!")
         if low in self._HESITATION:
             return True
@@ -618,6 +713,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         plan_store: Any = None,
         exit_store: Any = None,
         wiki_store: Any = None,
+        calendar_store: Any = None,
     ) -> None:
         self._llm_call = llm_call
         self._config = config or RoadTripPlannerConfig()
@@ -643,6 +739,14 @@ class RoadTripPlannerSkill(SkillPlugin):
         # every trip a page keyed on its ``plan_id``. Optional, like the exit
         # corpus: a missing wiki means no trip page, not a failed trip.
         self._wiki_store = wiki_store
+        # And for the calendar, where the trip itself lands when the traveller
+        # says yes to "Do you want this added to your calendar?".
+        #
+        # ⚠️ **Injected, never built on demand.** With no store there is no
+        # question: offering the event and then failing on "Yes" is worse than
+        # saying nothing, and a test that injects nothing must not find a
+        # picker waiting after an ordinary plan.
+        self._calendar_store = calendar_store
 
         # Both halves of the current plan.  ``_current_plan`` is the dict the
         # LLM reconcile path and the existing actions consume; ``_current_trip_plan``
@@ -853,7 +957,7 @@ class RoadTripPlannerSkill(SkillPlugin):
                                  "get_table", "create_todos", "list_plans",
                                  "load_plan", "active_plan", "archive_plan",
                                  "revisions", "suggest_stay", "choose_stay",
-                                 "choose_scope"],
+                                 "choose_scope", "choose_calendar"],
                         "description": (
                             "plan: create a full road trip plan. "
                             "add_stop: add a stop to an existing plan. "
@@ -876,7 +980,9 @@ class RoadTripPlannerSkill(SkillPlugin):
                             "(or a hotel they name themselves). "
                             "choose_scope: record how long a rejected place "
                             "should be avoided — 'scope:day', 'scope:trip' "
-                            "or 'scope:all'."
+                            "or 'scope:all'. "
+                            "choose_calendar: record the answer to the "
+                            "'add this trip to your calendar?' question."
                         ),
                     },
                     "origin": {
@@ -890,6 +996,15 @@ class RoadTripPlannerSkill(SkillPlugin):
                     "travel_date": {
                         "type": "string",
                         "description": "ISO date of travel start",
+                    },
+                    "start_at": {
+                        "type": "string",
+                        "description": (
+                            "Departure time for the first day, 'HH:MM' local "
+                            "(e.g. '09:30'). Pass it only when the user states "
+                            "one — 'leave at 9:30 instead of 8:00'. Omit to "
+                            "keep the configured earliest departure."
+                        ),
                     },
                     "return_date": {
                         "type": "string",
@@ -974,11 +1089,12 @@ class RoadTripPlannerSkill(SkillPlugin):
                     "choice": {
                         "type": "string",
                         "description": (
-                            "The user's answer, for choose_stay and "
-                            "choose_scope: a hotel ref/name, or one of "
-                            "'scope:day', 'scope:trip', 'scope:all'. Pass "
-                            "what the user said; the option ids and the plain "
-                            "words ('just today', 'all trips') both work."
+                            "The user's answer, for choose_stay, "
+                            "choose_scope and choose_calendar: a hotel "
+                            "ref/name, one of 'scope:day', 'scope:trip', "
+                            "'scope:all', or a plain yes/no. Pass what the "
+                            "user said; the option ids and the plain words "
+                            "('just today', 'all trips', 'yes') both work."
                         ),
                     },
                     "plan_id": {
@@ -1025,6 +1141,7 @@ class RoadTripPlannerSkill(SkillPlugin):
             "suggest_stay": self._suggest_stay,
             "choose_stay": self._choose_stay,
             "choose_scope": self._choose_scope,
+            "choose_calendar": self._choose_calendar,
         }
 
     def execute(self, action: str, **kwargs: Any) -> dict[str, Any]:
@@ -1060,6 +1177,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         destination: str = "",
         travel_date: str = "",
         return_date: str = "",
+        start_at: str = "",
         max_drive_hours_per_day: float | None = None,
         hotel_type: str | None = None,
         food_preferences: str = "",
@@ -1094,7 +1212,8 @@ class RoadTripPlannerSkill(SkillPlugin):
         # and reused, because it is the one genuinely expensive call in this
         # path (a cached route lookup plus two geocodes).
         computed = self._build_computed_plan(
-            origin, destination, travel_date, max_drive_hours_per_day
+            origin, destination, travel_date, max_drive_hours_per_day,
+            start_at=start_at,
         )
 
         # ``require_llm`` is about the QUALITY of the answer, not availability.
@@ -1202,11 +1321,23 @@ class RoadTripPlannerSkill(SkillPlugin):
         # ``TripPlan`` — the same function the table action uses. There is no
         # second place where a time or a stop is written by hand, and no LLM in
         # the path between the route and the sentence describing it.
-        return {
+        reply = self._render_reply(plan, origin, destination)
+
+        # ── The calendar ────────────────────────────────────────────────
+        # Asked here — once, when the plan first has a date *and* a start
+        # time — or answered by keeping an already-approved event in step with
+        # a departure the traveller has since moved. Both are appended to the
+        # reply as well as offered as buttons, because a chat channel cannot
+        # draw a picker and must still be able to answer.
+        question = self._offer_calendar()
+        result: dict[str, Any] = {
             "success": True,
-            "output": self._render_reply(plan, origin, destination),
+            "output": f"{reply}\n\n{question}" if question else reply,
             "data": plan,
         }
+        if question:
+            result["needs_choice"] = self._pending_choice
+        return result
 
     def _record_trip_page(
         self, plan: dict[str, Any], *, origin: str, destination: str
@@ -2889,6 +3020,313 @@ class RoadTripPlannerSkill(SkillPlugin):
             "data": {"removed": names, "scope": "trip"},
         }
 
+    # -- The calendar ------------------------------------------------------
+    #
+    # One question, asked once, at the moment the plan first has a date and a
+    # start time. Afterwards there are only two states and neither of them
+    # asks anything: an event exists, so it is kept in step with the plan
+    # silently; or it does not, and the traveller has already had their say.
+
+    @staticmethod
+    def _calendar_span(trip_plan: Any) -> tuple[str, str]:
+        """The plan's first departure and final arrival, as local ISO strings.
+
+        ``("", "")`` when the plan is undated — a trip with no date has no
+        start time, and an event with no start time is not an event.
+        """
+        days = list(getattr(trip_plan, "days", None) or [])
+        if not days:
+            return "", ""
+        start = str(getattr(days[0], "depart_at", "") or "")
+        if not start:
+            return "", ""
+        end = str(getattr(days[-1], "arrive_at", "") or "")
+        if not end or end < start:
+            # No measured arrival. An hour is what the calendar itself defaults
+            # to; inventing an arrival the plan does not claim would put a
+            # time on the user's calendar that no arithmetic supports.
+            try:
+                from datetime import datetime, timedelta
+
+                end = (
+                    datetime.fromisoformat(start) + timedelta(hours=1)
+                ).isoformat()
+            except (ValueError, TypeError):
+                end = start
+        return start, end
+
+    def _offer_calendar(self) -> str:
+        """Ask once whether this trip belongs on the calendar.
+
+        Returns the question line to append to the reply, or ``""``.
+
+        Three states, and only one of them asks:
+
+        * an event exists → keep it in step with the plan and say nothing. The
+          traveller already answered this question; asking again is asking
+          twice, and a moved departure is not a new decision.
+        * already asked → say nothing. "No" and "ignored" get the same
+          treatment, and a plan is re-cut many times over its life — the flag
+          records the *question*, not the answer, so it is set at offer time.
+        * otherwise — and only with a date **and** a start time, and only when
+          a calendar is actually wired up — ask.
+        """
+        if self._calendar_store is None:
+            return ""
+        trip_plan = self._current_trip_plan
+        if trip_plan is None:
+            return ""
+        start, end = self._calendar_span(trip_plan)
+        if not start:
+            return ""
+
+        plan_id = str(getattr(trip_plan, "plan_id", "") or "")
+        trip_id = str(getattr(trip_plan, "trip_id", "") or "")
+        pending = self._pending_choice
+        if pending and pending.get("kind") == CALENDAR_KIND:
+            # Keyed on the *trip*, never the plan: a re-cut mints a new
+            # ``plan_id`` every time, so comparing ids here would drop a
+            # perfectly live question on the next "make it 3 days". A
+            # different trip, though, is a different question — showing its
+            # buttons when the new plan offers none would answer something
+            # the traveller is no longer looking at.
+            asked_for = str(pending.get("trip_id") or "")
+            if asked_for and asked_for != trip_id:
+                self._pending_choice = None
+
+        extra = trip_plan.model_extra
+        event_id = str(extra.get(_CAL_EVENT_ID) or "")
+        if event_id:
+            self._sync_calendar_event(trip_plan, event_id, start, end)
+            return ""
+        if extra.get(_CAL_ASKED):
+            return ""
+
+        from src.ui.choice_picker import build_picker
+
+        request = build_picker(
+            kind=CALENDAR_KIND,
+            question="Do you want this added to your calendar? [Yes|No]",
+            options=[
+                {"id": CAL_YES, "label": "Yes"},
+                {"id": CAL_NO, "label": "No"},
+            ],
+            # Exactly two answers, and no "Other" row: a Yes/No is not a
+            # question whose answer improves with prose, and a third button
+            # would have nothing behind it.
+            allow_free_text=False,
+            start=start,
+            end=end,
+            plan_id=plan_id,
+            trip_id=trip_id,
+        )
+        self._pending_choice = request
+        extra[_CAL_ASKED] = True
+        self._save_current_plan()
+        return str(request["question"])
+
+    def _sync_calendar_event(
+        self, trip_plan: Any, event_id: str, start: str, end: str
+    ) -> None:
+        """Move an existing event to match the plan. Silent, by design.
+
+        The traveller said yes to *having* the event. A departure they then
+        changed is not a second question — it is bookkeeping, and putting it
+        back in front of them would be asking the same thing twice.
+
+        Nothing is written when the times already match: an update bumps the
+        row and marks it dirty for the provider sync, so a no-op update would
+        push a change to Google every time the plan was re-cut.
+        """
+        extra = trip_plan.model_extra
+        if (
+            str(extra.get(_CAL_START) or "") == start
+            and str(extra.get(_CAL_END) or "") == end
+        ):
+            return
+
+        tz = str(extra.get(_CAL_TZ) or "").strip()
+        if not tz:
+            from src.llm.time_awareness import resolve_local_tz
+
+            tz = resolve_local_tz()
+        try:
+            updated = self._calendar_store.update(
+                event_id, start_time=start, end_time=end, timezone=tz,
+            )
+        except Exception as exc:  # noqa: BLE001 — never break the plan
+            logger.warning("Could not update calendar event %s: %s", event_id, exc)
+            return
+        if updated is None:
+            # Deleted upstream (or by hand). Drop the link rather than keep
+            # updating a row that is not there; ``calendar_asked`` stays, so
+            # the traveller is not re-prompted for a trip they already ruled on.
+            logger.info("Calendar event %s is gone; dropping the link.", event_id)
+            for key in (_CAL_EVENT_ID, _CAL_START, _CAL_END):
+                extra.pop(key, None)
+            self._save_current_plan()
+            return
+
+        extra[_CAL_START] = start
+        extra[_CAL_END] = end
+        self._save_current_plan()
+        logger.info("Calendar event %s moved to %s.", event_id, start)
+
+    def _carry_calendar_link(self, previous: Any, trip_plan: Any) -> None:
+        """Copy the calendar link from the plan this one replaces.
+
+        A re-cut builds a brand-new ``TripPlan`` with a new id and an empty
+        ``model_extra``, so without this the event created for the trip would
+        be orphaned by the first "make it 3 days" — and the next plan would
+        ask the calendar question all over again.
+
+        Only the *same* trip carries it. A plan with different endpoints is a
+        different trip, and inheriting its event would silently move somebody
+        else's entry.
+        """
+        if previous is None or previous is trip_plan:
+            return
+        same_trip = (
+            str(getattr(previous, "route_origin", "") or "")
+            == str(getattr(trip_plan, "route_origin", "") or "")
+            and str(getattr(previous, "route_destination", "") or "")
+            == str(getattr(trip_plan, "route_destination", "") or "")
+        )
+        if not same_trip:
+            return
+        for key in (_CAL_EVENT_ID, _CAL_ASKED, _CAL_START, _CAL_END, _CAL_TZ):
+            if key in previous.model_extra:
+                trip_plan.model_extra[key] = previous.model_extra[key]
+
+    def _is_pending_calendar_answer(self, query: str) -> bool:
+        """Is *query* an answer to the calendar question that is on screen?
+
+        Asked before anything else reads the message, because right now the
+        traveller is looking at two buttons. "no" carries no trip vocabulary at
+        all, so the change detector would answer *"I could not tell what to
+        change"* to a question with Yes and No under it.
+        """
+        pending = self._pending_choice
+        if not pending or pending.get("kind") != CALENDAR_KIND:
+            return False
+        return calendar_answer(query, pending) is not None
+
+    def _choose_calendar(self, choice: str = "", **_: Any) -> dict[str, Any]:
+        """Apply the traveller's Yes/No to the outstanding calendar question.
+
+        Accepts the opaque id a click sends, the label the button showed, or
+        the words they typed — resolved by :func:`calendar_answer`, so the
+        mouse and the keyboard cannot disagree about what was chosen.
+        """
+        pending = self._pending_choice
+        if not pending or pending.get("kind") != CALENDAR_KIND:
+            return {
+                "success": False,
+                "output": "There is no calendar question to answer.",
+                "data": None,
+            }
+
+        answer = calendar_answer(choice, pending)
+        if answer is None:
+            # Keep the question. Clearing it would leave buttons on screen for
+            # something that can no longer be replied to.
+            return {
+                "success": False,
+                "output": "Please choose Yes or No.",
+                "data": None,
+                "needs_choice": pending,
+            }
+
+        if not self._current_plan:
+            self._restore_current_plan()
+        trip_plan = self._current_trip_plan
+        # Answered, whatever comes next.
+        self._pending_choice = None
+
+        if trip_plan is None:
+            return {
+                "success": False,
+                "output": "There is no active plan to add to the calendar.",
+                "data": None,
+            }
+
+        # Recorded either way: the question has now been asked and answered,
+        # and a plan that is re-cut tomorrow must not ask a third time.
+        trip_plan.model_extra[_CAL_ASKED] = True
+        self._save_current_plan()
+
+        if not answer:
+            return {
+                "success": True,
+                "output": "Okay — I won't add this trip to your calendar.",
+                "data": {"calendar": False},
+            }
+
+        if self._calendar_store is None:
+            return {
+                "success": False,
+                "output": "I can't reach a calendar from here — nothing was added.",
+                "data": None,
+            }
+
+        start, end = self._calendar_span(trip_plan)
+        if not start:
+            return {
+                "success": False,
+                "output": (
+                    "This plan has no date or departure time yet, so there is "
+                    "nothing to put on the calendar."
+                ),
+                "data": None,
+            }
+
+        from src.llm.time_awareness import resolve_local_tz
+
+        tz = resolve_local_tz()
+        summary = str(getattr(trip_plan, "name", "") or "Road trip")
+        origin = str(getattr(trip_plan, "route_origin", "") or "")
+        destination = str(getattr(trip_plan, "route_destination", "") or "")
+        try:
+            event = self._calendar_store.create(
+                summary=summary,
+                start_time=start,
+                end_time=end,
+                location=f"{origin} → {destination}"
+                if origin and destination else "",
+                description=(
+                    f"Road trip: {origin} → {destination}"
+                    if origin and destination else ""
+                ),
+                timezone=tz,
+            )
+        except Exception as exc:  # noqa: BLE001 — say so, never swallow it
+            logger.warning("Could not create the calendar event: %s", exc)
+            return {
+                "success": False,
+                "output": f"I couldn't add that to your calendar: {exc}",
+                "data": None,
+            }
+
+        extra = trip_plan.model_extra
+        extra[_CAL_EVENT_ID] = str(getattr(event, "event_id", "") or "")
+        extra[_CAL_START] = start
+        extra[_CAL_END] = end
+        extra[_CAL_TZ] = tz
+        self._save_current_plan()
+        return {
+            "success": True,
+            "output": (
+                f"Added to your calendar: **{summary}** — "
+                f"{start.replace('T', ' ')} → {end.replace('T', ' ')}."
+            ),
+            "data": {
+                "calendar": True,
+                "event_id": extra[_CAL_EVENT_ID],
+                "start_time": start,
+                "end_time": end,
+            },
+        }
+
     def _remember_forever(self, names: list[str]) -> bool:
         """Add *names* to the durable all-trips preferences page.
 
@@ -3065,6 +3503,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         destination: str,
         travel_date: str,
         max_hours: float,
+        start_at: str = "",
     ) -> dict[str, Any] | None:
         """Build a plan whose distances and times are measured, not invented.
 
@@ -3141,6 +3580,7 @@ class RoadTripPlannerSkill(SkillPlugin):
             destination_label=end_place.display_name.split(",")[0] or destination,
             travel_date=travel_date,
             max_hours=max_hours,
+            start_at=start_at,
             # ⚠️ CODE decides this, not the LLM.  "The destination is a hotel"
             # and "the destination is Disneyland" are both answerable from the
             # geocoder's own OSM tag (``Place.is_lodging``), so the question
@@ -3161,6 +3601,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         travel_date: str,
         max_hours: float,
         destination_is_lodging: bool = False,
+        start_at: str = "",
     ) -> dict[str, Any]:
         """Cut a route into days at the driving cap, measuring each one.
 
@@ -3205,6 +3646,18 @@ class RoadTripPlannerSkill(SkillPlugin):
 
         if not days:  # pragma: no cover — total_s <= 0 is filtered upstream
             return {}
+
+        # A departure the traveller *stated* is written onto day 1 before the
+        # clock is derived, so ``derive_days`` honours it instead of the
+        # configured earliest-on-road. Writing it to the day — rather than
+        # only passing it down — is what makes it survive the next re-cut:
+        # ``PlanDay.start_at`` is the one slot a user's correction owns.
+        if start_at and days:
+            from src.llm.day_window import parse_hhmm
+
+            parsed = parse_hhmm(str(start_at).strip())
+            if parsed is not None:
+                days[0].start_at = f"{parsed.hour:02d}:{parsed.minute:02d}"
 
         # ── Attach the computed breaks BEFORE deriving the clock ────────────
         # ⚠️ Order is load-bearing.  ``derive_days`` computes each day's finish
@@ -3253,6 +3706,11 @@ class RoadTripPlannerSkill(SkillPlugin):
         derive_days(
             trip_plan, config=self._config, start_date=travel_date or None,
         )
+        # The calendar link belongs to the *trip*, so it is carried onto this
+        # new document before it replaces the old one. See
+        # ``_carry_calendar_link`` — without this the first re-cut would orphan
+        # the event the traveller already approved.
+        self._carry_calendar_link(self._current_trip_plan, trip_plan)
         self._current_trip_plan = trip_plan
 
         # Persist immediately, so the plan outlives this process.
@@ -3804,6 +4262,13 @@ class RoadTripPlannerSkill(SkillPlugin):
         cap = self._current_daily_cap_hours()
         if cap:
             context["max_drive_hours_per_day"] = cap
+        # And the departure the traveller chose, so a re-cut does not silently
+        # fall back to the configured earliest-on-road and undo "leave at
+        # 9:30". Read from the day that owns it, never from the message.
+        first = list(getattr(self._current_trip_plan, "days", None) or [])[:1]
+        chosen_start = str(getattr(first[0], "start_at", "") or "") if first else ""
+        if chosen_start:
+            context["start_at"] = chosen_start
         return {k: v for k, v in context.items() if v}
 
     def _current_daily_cap_hours(self) -> float | None:
@@ -3850,6 +4315,14 @@ class RoadTripPlannerSkill(SkillPlugin):
            replanning. A confident re-plan of an unchanged trip is the failure
            this whole path exists to prevent.
         """
+        # The calendar question is outstanding, so this message is its answer
+        # and not a new request. Checked first — ahead of the veto, the view
+        # check and the change detector — because all three would misread a
+        # one-word reply: "no" is neither a view nor a change, and it names
+        # nothing the extractor could act on.
+        if self._is_pending_calendar_answer(query):
+            return self._choose_calendar(choice=query)
+
         active = self._active_plan_context()
         if not active:
             return super().execute_from_query(query, context=context)
@@ -3927,6 +4400,13 @@ class RoadTripPlannerSkill(SkillPlugin):
 
         merged = dict(active)
         merged.update(extracted)
+        # A departure stated in the traveller's own words wins over whatever
+        # the extractor made of it. The model is asked for parameters, not for
+        # clock arithmetic, and "9:30 instead of 8:00" arriving as nothing
+        # would silently re-cut the plan at the old time.
+        stated = stated_start_at(query)
+        if stated:
+            merged["start_at"] = stated
         # A follow-up is about changing the trip, so the default action is a
         # replan. A message that clearly names a different action ("add a stop
         # at…", "remove the…") is honoured instead.

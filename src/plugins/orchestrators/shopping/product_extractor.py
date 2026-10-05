@@ -17,6 +17,7 @@ hallucinated shortlist.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import uuid
 from datetime import datetime, timezone
@@ -97,8 +98,7 @@ class ProductExtractor:
             logger.debug("Product extraction LLM call failed: %s", exc)
             return []
 
-        data = self._parse_json(response)
-        raw_products = data.get("products")
+        raw_products = self._product_list(response)
         if not isinstance(raw_products, list):
             return []
 
@@ -123,6 +123,59 @@ class ProductExtractor:
             "Extracted %d candidate(s) from %d page(s)", len(candidates), len(pages)
         )
         return candidates
+
+    @staticmethod
+    def _product_list(response: str) -> list[Any] | None:
+        """Get the product array out of the model's reply, either shape.
+
+        ⚠️ The prompt asks for ``{"products": [ ... ]}`` but models do not
+        reliably honour it: live on 2026-10-05 mistral answered with a bare
+        JSON **array** of two real products (ASUS and MSI RTX 3070, $549.99).
+        The old code read only ``data.get("products")``, so a correct reply
+        yielded ``None`` and every product was dropped — the user then saw
+        "I only found 0 option(s)" against a page that had been read
+        perfectly.  The failure was silent: no error, just an empty list.
+
+        ⚠️ Do NOT route this through ``_parse_json`` first.  That helper
+        collapses any non-dict to ``{}``, which would make the dict branch
+        below win every time and the array branch unreachable.  Parse the raw
+        text and branch on the actual type.
+
+        A bare array is only treated as a product list when every element is
+        an object, so a stray JSON array of strings cannot be mistaken for
+        one.
+        """
+        text = (response or "").strip()
+        if text.startswith("```"):
+            lines = [l for l in text.split("\n")[1:]
+                     if not l.strip().startswith("```")]
+            text = "\n".join(lines)
+        if not text:
+            return None
+
+        try:
+            parsed = json.loads(text)
+        except (json.JSONDecodeError, TypeError):
+            # Not a single clean value — fall back to the object-scavenging
+            # behaviour, which handles prose wrapped around ``{...}``.
+            parsed = ShoppingExtractor._parse_json(response)
+
+        if isinstance(parsed, dict):
+            products = parsed.get("products")
+            return products if isinstance(products, list) else None
+
+        if isinstance(parsed, list) and all(
+            isinstance(item, dict) for item in parsed
+        ):
+            # ``[]`` legitimately means "no products"; a non-empty array of
+            # non-dicts (e.g. ``["a", "b"]``) falls through to None.
+            if parsed:
+                logger.debug(
+                    "Product extraction returned a bare array; treating it as "
+                    "the product list (%d item(s))", len(parsed),
+                )
+            return parsed
+        return None
 
     def _match_page(
         self,

@@ -41,6 +41,11 @@ class RetailerProfile:
     store_locator_template: str = ""
     bot_hostility: BotHostility = BotHostility.MEDIUM
     notes: str = ""
+    #: ISO-3166 alpha-2 market this retailer serves.  Appended last so the
+    #: existing keyword call sites are untouched; ``profiles_for`` filters on
+    #: it so a shopper in Canada is never sent to a US-only store, whose
+    #: prices and stock are meaningless to them.
+    country: str = "US"
 
     def search_url(self, query: str) -> str:
         """Render the retailer's own search URL for *query*."""
@@ -142,6 +147,48 @@ RETAILER_PROFILES: list[RetailerProfile] = [
             "price; do not invent one."
         ),
     ),
+    # ── Canada ────────────────────────────────────────────────────────────
+    # Every template below was fetched against the live site before being
+    # written: each returns a search page (200, or a bot challenge that
+    # *proves* the path is right) and none returns 404.  A template that 404s
+    # silently yields zero candidates, which reads as "this retailer doesn't
+    # stock it" — so an unverified URL must not be added here.
+    #
+    # Best Buy and Memory Express also have Canadian operations, but only
+    # these four were verified.  Canada Computers was dropped deliberately:
+    # three plausible paths all returned a real 404 from their own app.
+    RetailerProfile(
+        name="Newegg Canada",
+        domain="newegg.ca",
+        search_url_template="https://{domain}/p/pl?d={query}",
+        bot_hostility=BotHostility.HIGH,
+        notes="Same shape as newegg.com. Serves a CAPTCHA to non-browsers.",
+        country="CA",
+    ),
+    RetailerProfile(
+        name="Best Buy Canada",
+        domain="bestbuy.ca",
+        search_url_template="https://{domain}/en-ca/search?search={query}",
+        bot_hostility=BotHostility.HIGH,
+        notes="Returns 403 to non-browser clients; usable in a real browser.",
+        country="CA",
+    ),
+    RetailerProfile(
+        name="Amazon.ca",
+        domain="amazon.ca",
+        search_url_template="https://{domain}/s?k={query}",
+        bot_hostility=BotHostility.MEDIUM,
+        notes="Search page renders server-side and is usually fetchable.",
+        country="CA",
+    ),
+    RetailerProfile(
+        name="Walmart Canada",
+        domain="walmart.ca",
+        search_url_template="https://{domain}/en/search?q={query}",
+        bot_hostility=BotHostility.MEDIUM,
+        notes="Search page fetches; prices are CAD but stock is store-specific.",
+        country="CA",
+    ),
 ]
 
 PROFILES_BY_DOMAIN: dict[str, RetailerProfile] = {
@@ -159,17 +206,60 @@ _CATEGORY_HINTS: dict[str, tuple[str, ...]] = {
     "mattress": ("target.com", "walmart.com", "amazon.com"),
 }
 
+#: Same idea for Canada, but only for categories we have verified profiles
+#: for.  Anything else falls back to the market defaults below rather than
+#: borrowing a US list — a US price and US stock are actively misleading to a
+#: shopper in Canada.
+_CATEGORY_HINTS_CA: dict[str, tuple[str, ...]] = {
+    "graphics_card": ("newegg.ca", "bestbuy.ca", "amazon.ca", "walmart.ca"),
+    "monitor": ("bestbuy.ca", "newegg.ca", "amazon.ca", "walmart.ca"),
+    "laptop": ("bestbuy.ca", "newegg.ca", "amazon.ca", "walmart.ca"),
+    "vacuum": ("walmart.ca", "amazon.ca", "bestbuy.ca"),
+    "mattress": ("walmart.ca", "amazon.ca"),
+}
 
-def profiles_for(category: str | None) -> list[RetailerProfile]:
-    """Retailer profiles worth trying for *category*, best-behaved first."""
+#: Last resort per market, used for an unknown category or unknown market.
+_MARKET_DEFAULTS: dict[str, tuple[str, ...]] = {
+    "US": ("newegg.com", "bhphotovideo.com", "microcenter.com", "bestbuy.com"),
+    "CA": ("amazon.ca", "walmart.ca", "bestbuy.ca", "newegg.ca"),
+}
+
+DEFAULT_COUNTRY = "US"
+
+
+def profiles_for(
+    category: str | None,
+    country: str = DEFAULT_COUNTRY,
+) -> list[RetailerProfile]:
+    """Retailer profiles worth trying for *category* in *country*.
+
+    ``country`` is an ISO-3166 alpha-2 market (``"CA"``, ``"US"``), normally
+    ``config.locale.country``.  The default keeps existing call sites on the
+    US list.
+
+    ⚠️ The country filter is applied *after* the hint table, not instead of
+    it.  Category hints alone would happily send a Canadian shopper to
+    ``target.com``, and the market defaults alone would lose the
+    category-specific ordering (electronics before big-box).  A profile from
+    the wrong market is never returned even if the hint table names it, so a
+    future table typo cannot reintroduce cross-border results.
+    """
     key = (category or "").strip().lower()
-    domains = _CATEGORY_HINTS.get(key)
-    if not domains:
-        # Unknown category: use the low-hostility sites, which are the most
-        # likely to return anything at all.
-        domains = ("newegg.com", "bhphotovideo.com", "microcenter.com",
-                   "bestbuy.com")
+    market = (country or "").strip().upper() or DEFAULT_COUNTRY
+
+    hints = _CATEGORY_HINTS_CA if market == "CA" else _CATEGORY_HINTS
+    domains = hints.get(key) or _MARKET_DEFAULTS.get(
+        market, _MARKET_DEFAULTS[DEFAULT_COUNTRY]
+    )
+
     profiles = [PROFILES_BY_DOMAIN[d] for d in domains if d in PROFILES_BY_DOMAIN]
+    # Hard guard: never return another market's retailer, whatever the table
+    # said.  A US price shown to a Canadian is worse than no price at all.
+    profiles = [p for p in profiles if p.country.upper() == market]
+    if not profiles:
+        profiles = [
+            p for p in RETAILER_PROFILES if p.country.upper() == market
+        ]
     return sort_by_hostility(profiles)
 
 

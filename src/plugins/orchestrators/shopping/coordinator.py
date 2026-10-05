@@ -74,6 +74,19 @@ _SHOPPING_ABANDON_PATTERNS = (
 # Retained under the old name so existing imports and tests keep working.
 _ABANDON_PATTERNS = _SHOPPING_ABANDON_PATTERNS
 
+# How many phases one user turn may walk through before stopping.
+#
+# A handler returns ``needs_input=False`` to say "I need nothing from the
+# user; the next phase can run", and ``handle_message`` follows that chain
+# (see step 5).  The bound exists because a phase whose own action does not
+# move ``_determine_phase`` would otherwise re-dispatch forever: the guard is
+# that every hop must both finish without asking AND change the phase.
+#
+# The real chain is short — preferences -> candidate discovery -> shortlist,
+# with a failure branch that sets ``ask_more`` and returns to preferences.
+# 4 covers it with room to spare while making an accidental cycle cheap.
+_MAX_PHASE_CHAIN = 4
+
 # "1 and 3", "the first one", "both", "1, 3 and 4"
 _ORDINAL_WORDS = {
     "first": 1,
@@ -121,10 +134,16 @@ class ShoppingCoordinator(OrchestratorPlugin):
         browser_enabled: bool = False,
         fetch_timeout: float = 20.0,
         browser_idle_timeout: float = 120.0,
+        country: str = "",
     ) -> None:
         self._store = store
         self._extractor = ShoppingExtractor()
         self._session: ShoppingSession | None = None
+        # ISO market, normally config.locale.country.  Drives which retailers
+        # are searched: without it a shopper in Canada was routed to US stores
+        # whose prices and stock are meaningless to them (observed 2026-10-05).
+        # Empty falls back to the US list in profiles_for.
+        self._country = (country or "").strip().upper()
         # Network settings, normally supplied from
         # config/orchestrator_plugins.json.  ``browser_enabled`` defaults to
         # False: launching a real browser is a visible, side-effecting action.
@@ -154,9 +173,12 @@ class ShoppingCoordinator(OrchestratorPlugin):
         return (
             "Long-running product research and purchase advice. Gathers what "
             "the user needs, researches real products, reviews, and where to "
-            "buy, then recommends a shortlist. Activate when the user wants to "
-            "buy, shop for, compare, recommend, or find a product or where to "
-            "get it."
+            "buy, then recommends a shortlist. Activate when the user wants "
+            "to buy, shop for, compare, recommend, choose, or find a product "
+            "or where to get it — including when they ask for help deciding "
+            "between options (\"help me choose a bicycle\", \"what laptop "
+            "should I get\", \"looking for a good headset\") and even when "
+            "they do not use the word buy."
         )
 
     @property
@@ -253,22 +275,62 @@ class ShoppingCoordinator(OrchestratorPlugin):
             ShoppingPhase.SOURCING: self._handle_sourcing,
             ShoppingPhase.COMPLETED: self._handle_completed,
         }
-        handler = handlers.get(phase, self._handle_completed)
 
-        try:
-            response = handler(
-                message, llm_call, rag_search, skill_registry, now_iso
+        # ⚠️ Chain only when a handler *announces* it will continue.
+        #
+        # A handler may declare work it is about to do ("Let me research some
+        # options now.") and return ``continue_chain=True``.  Nothing else in
+        # the system picks that up: ``main.py`` reads ``needs_input`` only to
+        # decide whether to park the badge on ASKING, so the promise was
+        # delivered and the turn ended with the orchestrator still active —
+        # waiting for a message the user had no reason to send.  Observed
+        # live 2026-10-05: every requirement was answered, the reply said
+        # research would start, and the conversation just stopped.
+        #
+        # The chain is opt-in rather than keyed on ``needs_input``, because
+        # ``needs_input=False`` is also what a *deliverable* returns.  Chaining
+        # on it alone appended "That's handled…" to a perfectly good list of
+        # offers — the answer got overwritten by the next phase's greeting.
+        #
+        # Bounded so a phase that oscillates cannot spin: each hop must both
+        # announce continuation AND move the phase.
+        response: OrchestratorResponse | None = None
+        for _ in range(_MAX_PHASE_CHAIN):
+            handler = handlers.get(phase, self._handle_completed)
+            try:
+                response = handler(
+                    message, llm_call, rag_search, skill_registry, now_iso
+                )
+            except Exception as exc:
+                # A phase handler must never take the session down with it.
+                logger.exception("Shopping phase handler failed: %s", exc)
+                response = OrchestratorResponse(
+                    message=(
+                        "Something went wrong on my side handling that. I've kept "
+                        "everything you'd told me — could you try that again?"
+                    ),
+                    needs_input=True,
+                )
+                break
+
+            if not response.continue_chain:
+                break
+
+            following = self._determine_phase()
+            if following == phase:
+                # Nothing advanced — running the same handler again would only
+                # repeat its message, and would loop if it re-announces.
+                logger.debug(
+                    "Shopping chain wanted to continue but %s is unchanged",
+                    phase.value,
+                )
+                response.continue_chain = False
+                break
+            logger.info(
+                "Shopping phase chained: %s -> %s",
+                phase.value, following.value,
             )
-        except Exception as exc:
-            # A phase handler must never take the session down with it.
-            logger.exception("Shopping phase handler failed: %s", exc)
-            response = OrchestratorResponse(
-                message=(
-                    "Something went wrong on my side handling that. I've kept "
-                    "everything you'd told me — could you try that again?"
-                ),
-                needs_input=True,
-            )
+            phase = following
 
         # 6. Persist before returning — every handler must be durable. The
         #    phase is recomputed because the handler mutated state.
@@ -276,7 +338,11 @@ class ShoppingCoordinator(OrchestratorPlugin):
             self._session.phase = self._determine_phase().value
             self._session.updated_at = now_iso
             self._store.save_session(self._session)
-        return response
+        # The loop body always runs at least once, so ``response`` is set; the
+        # fallback keeps the return type honest for static checkers.
+        return response or OrchestratorResponse(
+            message="What would you like to look at?", needs_input=True
+        )
 
     def check_in(
         self,
@@ -422,13 +488,11 @@ class ShoppingCoordinator(OrchestratorPlugin):
             self._session.model_extra["template_seeded"] = True
 
         if self._session.item_name and self._session.category:
-            # Ask about the freshly seeded template requirements, and remember
-            # that we asked — otherwise nothing ever satisfies the COMPATIBILITY
-            # gate and the session cannot leave that phase.
+            # Ask about the freshly seeded template requirements.
+            # _safe_followup marks what it asks about — do not mark here, or
+            # the two lists disagree and the same questions repeat forever.
             pending = self._session.get_unanswered(limit=MAX_QUESTIONS_PER_TURN)
-            for req in pending:
-                req.question_asked = True
-            followup = self._safe_followup(self._session, llm_call)
+            followup = self._safe_followup(self._session, llm_call, pending)
             return OrchestratorResponse(
                 message=followup,
                 actions_taken=actions,
@@ -480,11 +544,12 @@ class ShoppingCoordinator(OrchestratorPlugin):
         if blocking:
             labels = ", ".join(r.label for r in blocking[:MAX_QUESTIONS_PER_TURN])
             actions.append(f"Still needed for compatibility: {labels}")
-            # Mark everything we are about to ask as asked, so a later turn
-            # moves on to the next outstanding item rather than repeating.
-            for req in blocking[:MAX_QUESTIONS_PER_TURN]:
-                req.question_asked = True
 
+        # Reporting only.  The questions are derived AND marked inside
+        # _safe_followup — marking ``blocking[:N]`` here used to mark a
+        # different list than the one actually asked about (blocking is
+        # HARD-only; get_unanswered also returns SOFT), which is how the same
+        # pair of questions kept coming back.
         followup = self._safe_followup(session, llm_call)
         return OrchestratorResponse(
             message=followup,
@@ -589,6 +654,10 @@ class ShoppingCoordinator(OrchestratorPlugin):
                 ),
                 actions_taken=actions,
                 needs_input=False,
+                # The message promises research; honour it in this same turn
+                # rather than waiting for a message the user has no reason to
+                # send.  Without this the conversation stalled right here.
+                continue_chain=True,
             )
 
         # 4. Otherwise ask about at most MAX_QUESTIONS_PER_TURN new attributes.
@@ -599,6 +668,8 @@ class ShoppingCoordinator(OrchestratorPlugin):
                 message="I think I have what I need — researching now.",
                 actions_taken=actions,
                 needs_input=False,
+                # Same promise, same turn.
+                continue_chain=True,
             )
 
         question = self._safe_next_question(session, pending, llm_call)
@@ -644,7 +715,7 @@ class ShoppingCoordinator(OrchestratorPlugin):
         try:
             urls = self._get_discovery().find_urls(
                 queries=queries,
-                profiles=profiles_for(session.category),
+                profiles=profiles_for(session.category, self._country),
                 max_results=MAX_FETCH_PER_TURN * 2,
             )
             actions.append(f"Found {len(urls)} product pages to check")
@@ -702,18 +773,31 @@ class ShoppingCoordinator(OrchestratorPlugin):
             # discover more attributes rather than showing a thin shortlist.
             session.discovery_rounds += 1
             session.ask_more = True
-            message_out = (
-                f"I only found {len(surviving)} option(s) matching everything "
-                f"so far. Let me ask a couple more questions to widen the "
-                f"search."
-            )
+
             if not candidates and not urls:
+                # Nothing reachable at all: fall back to the research-failure
+                # copy, which carries its own question.
                 message_out = self._safe_llm_or(
                     handle_research_failure(session),
                     "I couldn't reach any retailer pages that time. Want to try "
                     "again, or would you rather tell me a bit more about what "
                     "you need so I can aim the search better?",
                     llm_call,
+                )
+            else:
+                # We reached pages but too few survived filtering.  ⚠️ The old
+                # copy said "Let me ask a couple more questions to widen the
+                # search." and then asked nothing — ``needs_input=True`` with
+                # a message that ended in a promise.  The user replied to a
+                # question that was never posed (observed live 2026-10-05).
+                # State the shortfall and then ACTUALLY ask.
+                n = len(surviving)
+                message_out = self._safe_followup(
+                    session, llm_call,
+                    intro=(
+                        f"I only found {n} option(s) matching everything so "
+                        f"far — let's narrow it down so I can find more."
+                    ),
                 )
             return OrchestratorResponse(
                 message=message_out,
@@ -1053,33 +1137,90 @@ class ShoppingCoordinator(OrchestratorPlugin):
         """Ask the LLM where to buy *candidate*, then validate the result."""
         from src.plugins.orchestrators.shopping.product_extractor import offer_id_for
 
+        # The country-aware menu.  Without it the offer list was whatever the
+        # model recalled — Best Buy is in the table and was never named.
+        # ``getattr`` because tests build this object with ``__new__`` and so
+        # skip ``__init__``; an absent country falls back to the US list.
+        menu = profiles_for(session.category, getattr(self, "_country", ""))
         response = llm_call(
-            find_retailers(session, candidate),
+            find_retailers(session, candidate, profiles=menu),
             system=(
                 "Find purchase options for this product. Respond with JSON only."
             ),
         )
         data = ShoppingExtractor._parse_json(response)
+        # The recommendation was requested in the prompt and then thrown away
+        # (grep showed no reader).  It is the one thing an LLM can add that
+        # the table cannot derive from rows: which option is worth picking and
+        # why.  Stash it on the session so it survives — offers are often read
+        # back from the store on a later turn, where _research_retailers does
+        # not run at all.
+        note = str(data.get("recommendation") or "").strip()
+        if note:
+            session.model_extra["sourcing_note"] = note[:400]
         raw_offers = data.get("offers")
         if not isinstance(raw_offers, list):
             return []
 
         offers: list[PriceOffer] = []
+        # ⚠️ Prices come ONLY from pages we actually fetched.
+        #
+        # Sourcing never fetches offer pages — it asks the LLM and stores the
+        # answer — so a per-retailer price in the reply has no source at all.
+        # Live on 2026-10-05 the model returned 549.99 for Newegg, B&H and
+        # Micro Center, identical, matching no page we had ever read.
+        #
+        # The earlier gate (keep the price if *the candidate* was verified)
+        # was still a leak: it let 549.99 through for a product we knew was
+        # 399.99, and priced a retailer whose page we never opened.  Matching
+        # the offer's own URL against a candidate whose price was verified
+        # during discovery is the only defensible source — and it fails closed,
+        # because a URL the model altered simply won't match.
+        verified_by_url = {
+            c.url.strip(): c.price
+            for c in session.candidates
+            if c.url and c.price_verified and c.price is not None
+        }
+        # ⚠️ Links are admitted only from pages we actually retrieved.
+        #
+        # Same rule as the price gate, and the same evidence: the candidate
+        # URLs fetched during discovery.  The prompt asks the model to use
+        # only those, but a prompt rule is not a guarantee — without this a
+        # URL the model invented would render as a live link to a wrong
+        # product or a moved page.
+        #
+        # The failure mode matters more than the inconvenience: a link is an
+        # assertion that *this* page is *this* product at *this* store.  A
+        # reader who clicks and finds otherwise has no reason to trust the
+        # price either, which is the whole point of showing one.  No link is
+        # a strictly better failure than a false one.
+        retrieved_urls = {
+            c.url.strip() for c in session.candidates if c.url and c.url.strip()
+        }
         for raw in raw_offers:
             if not isinstance(raw, dict):
                 continue
-            url = str(raw.get("url", "") or "").strip()
             retailer = str(raw.get("retailer", "") or "").strip()
-            if not url or not retailer:
+            if not retailer:
                 continue
+            # A null URL is a legitimate answer: the model is told to name a
+            # retailer it could not reach rather than invent a link.  Only the
+            # retailer name is required.  See ``find_retailers``.
+            url = str(raw.get("url", "") or "").strip()
+            if url and url not in retrieved_urls:
+                logger.debug(
+                    "Dropping unverified offer link for %s: %s", retailer, url
+                )
+                url = ""
             in_stock = raw.get("in_stock")
+            price = verified_by_url.get(url)
             offers.append(
                 PriceOffer(
                     offer_id=offer_id_for(candidate.candidate_id, retailer, url),
                     candidate_id=candidate.candidate_id,
                     retailer=retailer,
                     url=url,
-                    price=_as_float(raw.get("price")),
+                    price=price,
                     currency=str(raw.get("currency", "") or session.currency),
                     in_stock=None if in_stock is None else bool(in_stock),
                     is_store_only=bool(raw.get("is_store_only", False)),
@@ -1114,13 +1255,44 @@ class ShoppingCoordinator(OrchestratorPlugin):
     # -- LLM wrappers (never raise) ---------------------------------------
 
     def _safe_followup(
-        self, session: ShoppingSession, llm_call: Callable[..., str]
+        self,
+        session: ShoppingSession,
+        llm_call: Callable[..., str],
+        pending: list[Requirement] | None = None,
+        intro: str = "",
     ) -> str:
+        """Generate the next conversational follow-up.
+
+        ⚠️ **This is the only place that marks a requirement as asked.**  It
+        marks exactly what it asks about — the same list, derived once.
+
+        Why that matters: callers used to mark one list and then call this,
+        which recomputed its *own* list from ``get_unanswered()``.  Because
+        marking had already happened, the recomputed list was different, so
+        the two disagreed.  Live on 2026-10-05 the understanding phase marked
+        ``price`` and ``product_type`` as asked while the message actually
+        asked about ``psu_wattage`` and ``form_factor`` — which is why the DB
+        showed ``question_asked: true`` on requirements never mentioned and
+        ``false`` on the two that were, and the coordinator re-asked the same
+        pair every single turn.
+
+        Accepting ``pending`` lets a caller that already computed the list
+        reuse it instead of deriving a second one.  ``intro`` prepends a line
+        of context (e.g. how few candidates were found) ahead of the question.
+        """
         from src.plugins.orchestrators.shopping.prompts import generate_followup
 
-        pending = session.get_unanswered(limit=MAX_QUESTIONS_PER_TURN)
+        if pending is None:
+            pending = session.get_unanswered(limit=MAX_QUESTIONS_PER_TURN)
+
+        # Mark BEFORE generating: what we are about to say is what we ask.
+        for req in pending:
+            req.question_asked = True
+
         try:
-            text = self._extractor.generate_followup(session, pending, llm_call)
+            text = self._extractor.generate_followup(
+                session, pending, llm_call, intro=intro
+            )
         except Exception as exc:
             logger.debug("Follow-up generation failed: %s", exc)
             text = ""
@@ -1388,33 +1560,91 @@ def _render_offers(
     candidate: ProductCandidate,
     offers: list[PriceOffer],
 ) -> str:
-    """Deterministic retailer list, cheapest first, in-store flagged."""
-    _ = session
+    """Code-generated retailer table, cheapest first, in-store flagged.
+
+    ⚠️ The table is a pure function of the stored offers — deliberately.
+    This mirrors ``plan_render``, whose docstring says it plainly: "A table
+    that is built by asking an LLM to describe the plan is how the numbers
+    stop matching the route."  Every figure and link below is read off the
+    row, so the table cannot drift from the data.
+
+    The LLM contributes exactly one thing, and only one: a short read of what
+    the table *means* (``session.model_extra['sourcing_note']``).  That note
+    is requested in the prompt and rendered above the table — previously it
+    was requested and discarded.
+
+    Rows split into two sections: **Retrieved** (we opened the page — full
+    detail and a link) and **Also stocks this** (we know the category but
+    never opened their page — name only).  Nothing is invented: an
+    unverified price reads "price not verified", and a page we never read
+    contributes neither a price nor a stock claim.
+    """
     ordered = sorted(
         offers,
         key=lambda o: (o.price is None, o.price if o.price is not None else 0.0),
     )
-    parts = [f"Best options for the {candidate.title}:"]
-    for offer in ordered:
-        if offer.price is not None:
-            price_str = f"${offer.price:,.0f}"
-        else:
-            price_str = "price not verified"
-        where = offer.store_name or ("in store" if offer.is_store_only else "online")
-        stock = ""
-        if offer.in_stock is True:
-            stock = " in stock"
-        elif offer.in_stock is False:
-            stock = " out of stock"
+    parts: list[str] = []
+    note = str((session.model_extra or {}).get("sourcing_note") or "").strip()
+    if note:
+        # Single-sentence guard: this is a caption, not a second answer.
+        parts.append(note.split("\n")[0].strip())
+        parts.append("")
+    parts.append(f"Best options for the {candidate.title}:")
+    # Two sections, split on whether we hold a page for the retailer.
+    #
+    # A link is an assertion that *this* page is *this* product at *this*
+    # store, so it appears only for pages discovery actually opened.  The
+    # rest keep their name — knowing who carries the category is useful even
+    # when I could not open their site — but claim neither price nor stock,
+    # because we never read either off them.
+    linked = [o for o in ordered if o.url]
+    unlinked = [o for o in ordered if not o.url]
+
+    parts.append("")
+    parts.append("Retrieved:")
+    for offer in linked:
+        price_str = f"${offer.price:,.0f}" if offer.price is not None \
+            else "price not verified"
         parts.append(
-            f"\n• 📍 **{offer.retailer}** — {price_str} ({where}{stock}) "
-            f"— [link]({offer.url})"
+            f"\n• 📍 **{offer.retailer}** — {price_str}"
+            f" ({_stock_words(offer)}) — [link]({offer.url})"
         )
-    parts.append(
-        "\nPrices are point-in-time from the pages I could reach — worth "
-        "confirming at checkout."
-    )
+    if not linked:
+        parts.append("\n- none — I couldn't open a page listing this product")
+
+    if unlinked:
+        parts.append("")
+        parts.append("Also stocks this:")
+        for offer in unlinked:
+            parts.append(f"\n• {offer.retailer}")
+
+    if linked:
+        parts.append(
+            "\nPrices are point-in-time from the pages I could reach — worth "
+            "confirming at checkout."
+        )
+    if unlinked:
+        parts.append(
+            "\nSeveral retailers block my automated visits as a non-human, "
+            "so I could not open their pages myself — worth checking in "
+            "your browser."
+        )
     return "\n".join(parts)
+
+
+def _stock_words(offer: PriceOffer) -> str:
+    """``in store``/``online`` plus a stock verb, as it renders in a row.
+
+    Split out so the linked section can reuse it without duplicating the
+    ternaries; the unlinked section deliberately does *not* call it, because
+    we never read stock off a page we did not open.
+    """
+    where = offer.store_name or ("in store" if offer.is_store_only else "online")
+    if offer.in_stock is True:
+        return f"{where} in stock"
+    if offer.in_stock is False:
+        return f"{where} out of stock"
+    return where
 
 
 __all__ = ["ShoppingCoordinator", "ShoppingCheckIn", "Criticality"]

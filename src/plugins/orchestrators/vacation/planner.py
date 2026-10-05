@@ -442,6 +442,52 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             return ""
         return " ".join(content)
 
+    def _maybe_answer_calendar(
+        self, message: str, skill_registry: Any,
+    ) -> OrchestratorResponse | None:
+        """Answer the road-trip skill's calendar question, or ``None``.
+
+        Returns ``None`` for anything that is not a yes/no, so a question the
+        traveller has stopped thinking about cannot swallow their next request.
+        The skill owns the question and the event; this only carries the reply
+        across, exactly as the stay and scope questions do.
+        """
+        from src.plugins.skills.road_trip_planner import (
+            CALENDAR_KIND,
+            calendar_answer,
+        )
+
+        road_trip_skill = (
+            skill_registry.get("road_trip_planner") if skill_registry else None
+        )
+        if road_trip_skill is None:
+            return None
+        pending = getattr(road_trip_skill, "_pending_choice", None)
+        if not pending or pending.get("kind") != CALENDAR_KIND:
+            return None
+
+        text = str(message or "").strip()
+        if not text or calendar_answer(text, pending) is None:
+            return None
+
+        result = road_trip_skill.execute(action="choose_calendar", choice=text)
+        self._pending_choice = None
+        added = bool((result.get("data") or {}).get("calendar"))
+        # Only reported when the skill actually did something: a refusal ("no
+        # active plan") must not be logged in the actions list as a skipped
+        # calendar, which would read as a decision the traveller never made.
+        actions: list[str] = []
+        if result.get("success"):
+            actions.append(
+                "Added trip to calendar" if added else "Skipped the calendar"
+            )
+        return OrchestratorResponse(
+            message=str(result.get("output") or ""),
+            actions_taken=actions,
+            needs_input=bool(result.get("needs_choice")),
+            needs_choice=result.get("needs_choice"),
+        )
+
     def _maybe_answer_scope(
         self, message: str, road_trip_skill: Any,
     ) -> OrchestratorResponse | None:
@@ -604,6 +650,14 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         # Load active trip if not in memory
         if self._trip is None:
             self._trip = self._store.get_active_trip()
+
+        # An outstanding calendar question is answered before the phase
+        # dispatch, for the same reason the scope and stay questions are:
+        # "no" contains none of the phase keywords, so it would fall to the
+        # default handler and strand a question that is on screen right now.
+        calendar_reply = self._maybe_answer_calendar(message, skill_registry)
+        if calendar_reply is not None:
+            return calendar_reply
 
         # Determine current phase
         phase = self._determine_phase()
@@ -1720,11 +1774,20 @@ Respond with JSON only: {{"intent": "..."}}
             # "drive"/"road trip"/"driving"/"route" — and "where should I
             # stay?" contains none of those. Do not re-add it here; a second
             # call would offer the same night twice.
+            #
+            # A departure stated in the message ("leave at 9:30") is read here
+            # rather than left to the extractor, which is asked for trip
+            # fields and not for clock arithmetic. Empty when the message says
+            # nothing about the clock, so the configured earliest-on-road
+            # still applies.
+            from src.plugins.skills.road_trip_planner import stated_start_at
+
             result = road_trip_skill.execute(
                 action="plan",
                 origin=origin,
                 destination=trip.destination or "TBD",
                 travel_date=trip.start_date or "TBD",
+                start_at=stated_start_at(message),
                 food_preferences="family-friendly" if trip.travel_party == TravelParty.FAMILY else "",
             )
 
@@ -1747,10 +1810,19 @@ Respond with JSON only: {{"intent": "..."}}
                             except Exception:
                                 pass
 
+                # The skill may have a question out for the traveller (the
+                # calendar Yes/No). It is held here as well as on the skill so
+                # the host's picker finds it whichever of the two it asks, and
+                # it is cleared by both when answered.
+                request = result.get("needs_choice")
+                if request:
+                    self._pending_choice = dict(request)
+
                 return OrchestratorResponse(
                     message=result.get("output", "Road trip planned."),
                     actions_taken=actions_taken,
                     needs_input=True,
+                    needs_choice=dict(request) if request else None,
                 )
 
         # 2. Fallback: use LLM directly
