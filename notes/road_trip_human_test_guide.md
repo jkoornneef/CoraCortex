@@ -1,14 +1,12 @@
 # Road Trip Planner — human test guide
 
-Written 2026-10-03; updated **2026-10-04** (rejection flow + generic picker).
+Written 2026-10-03, updated 2026-10-03 (step 7), against **3499 passing tests**.
+Everything below was run live against OSRM + Nominatim before being written
+down, so the numbers are what you should actually see — not aspirational.
 
-**Six stages, about fifteen minutes total.** Stages 1–3 check the arithmetic,
-Stage 4 checks that plans survive a restart, Stage 5 is the hotel picker,
-Stage 6 is the exits (optional).
-
-> ⚠️ **New since 2026-10-03 — please test Stage 7 especially.** Rejecting a
-> place ("not Cici's") now asks *how long* to remember it, and a rejection can
-> be permanent. That whole flow is new and untested in the real app.
+**Five stages, about twelve minutes total.** Stages 1–3 check the arithmetic,
+Stage 4 checks that plans survive a restart, Stage 5 is optional and explains
+what the exit data can and cannot yet do.
 
 ---
 
@@ -27,11 +25,6 @@ browser.
 > public services with no key. Roughly one second per lookup. This is normal and
 > unavoidable — a road trip that invents its own distance is the thing this work
 > set out to stop.
-
-> ⚠️ **A turn can take 15–25 seconds.** Ranking hotels/attractions/restaurants
-> is three separate model calls, and each one shows its own progress label.
-> That is the app working, not hanging. If a turn sits on one label for more
-> than ~60 seconds, that is a real problem — write down which label.
 
 ---
 
@@ -93,13 +86,6 @@ appears the moment you send a message and changes as the app works:
 
 > 🧭 Understanding your message → ⚙️ Working on it → 🛣️ Planning the route →
 > 📡 Fetching details → ✍️ Writing a response → ✅ Done (then it disappears)
-
-⚠️ **During ranking the badge deliberately changes label three times** —
-"**Ranking hotels**", "**Ranking attractions**", "**Ranking restaurants**".
-That is one real model call per category, not three stages of one call. If it
-stays on one of those labels, it is still working. This is the "don't let the
-llm go wild" change: one combined "rank hotels and restaurants and
-attractions" call times out and returns a blended, partly-invented answer.
 
 ✅ **Check:** the stages should *change* while the answer is being built, and the
 badge should go **empty** once the answer arrives. A badge stuck on one stage
@@ -226,127 +212,7 @@ came back on the next plan, because the rejection was never recorded.
 
 ---
 
-## Stage 5 — where you'll sleep (3 min) ✅ NEW
-
-The planner now *proposes* overnights from the exit corpus, and you pick.
-
-> **"Plan me a drive from Washington DC to Miami FL on 2027-02-10"**
-> Then: **"where should I stay the first night?"**
-
-You should get a list of real hotels near where day 1 ends, each showing how
-far from the exit it is and roughly how current the listing is.
-
-✅ **Check:**
-- **The list is real.** Names, distances, and links must match what the link
-  says when you open it. A hotel that doesn't exist is worse than no list.
-- **Say a number.** Reply **"2"** (or just click the second button). The hotel
-  is added to day 1 as an overnight.
-- ⚠️ **The arrival times must not move.** Adding a hotel names where the day
-  *ends*; it does not spend time. If every row shifts, say so — that was a real
-  bug where a 12-hour stay pushed the finish to 04:00 the next morning.
-- **Name your own hotel.** Reply with something not on the list, e.g.
-  *"The SpringHill Suites, 123 Main St"*. It should be added **exactly as you
-  typed it**, not snapped to the nearest match. Being "helpful" by substituting
-  a different property is the failure we're guarding against.
-- **The offer changes nothing on its own.** After asking, look at the table —
-  it must be byte-identical until you actually choose.
-
-⚠️ **This stage exists because of a real bug found on 2026-10-03.** Two, in
-fact. The reply was being resolved against a *recomputed* day 1 instead of the
-day you were actually shown — so answering "2" added a hotel literally named
-`2`. And the free-text guard was inverted, so naming your own hotel was always
-refused while a strict list silently invented one.
-
-**Note:** you can only be offered an overnight for a day that **isn't the
-last** — the last day ends at your destination. On a short trip there is
-correctly nothing to suggest, and it will say so rather than inventing a stop.
-
----
-
-## Stage 7 — rejecting a place, and how long (3 min) ✅ NEW 2026-10-04
-
-Turning a place down now works on the places the planner **suggests**, not just
-on stops you added yourself. And it asks how long to remember the rejection —
-but only when your own words don't already say.
-
-> **"Plan me a drive from Washington DC to Miami FL on 2027-02-10"**
-> Wait for it to finish (three ranking calls: hotels, attractions, restaurants).
-> Then: **"not Cici's"**
-
-✅ **Check the first case — you said why, so it must NOT ask:**
-
-> **"not cici's, it's closed"**
-
-Expected: removed, and a reply saying it won't suggest it **on any trip**. **No
-buttons should appear.** Your sentence already said it's permanent.
-
-⚠️ If buttons appear after you said "it's closed", that's a bug — it's asking a
-question your own sentence answered.
-
-✅ **Check the second case — no reason given, so it asks:**
-
-> **"not cici's"**
-
-Expected:
-
-```
-Removed 1 stop(s): Cici's Pizza. I won't suggest it again on this trip —
-tell me if that should last longer.
-
-How long should I remember that Cici's Pizza is out?
-[Just today]  [This trip]  [All trips]
-```
-
-Then try **each** of the three:
-
-| Click | Should happen |
-|---|---|
-| **Just today** | Removed, asked nothing since. It should appear **again** if you re-plan the same route. |
-| **This trip** | Recorded for this trip only. Gone on a *new* trip. |
-| **All trips** | Written to `travel/trip-preferences.md`. Gone **permanently**. |
-
-✅ **Check the rejection actually takes effect.** After rejecting a restaurant,
-plan **another** route through the same exit. It should not be offered again.
-
-⚠️ This is the single most important check in this stage. The rejection was
-recorded correctly but **never read back** for months — storage that looks like
-a feature. If Cici's comes back, that's a regression.
-
-✅ **Check "Just today" really means today.** Pick *Just today*, then re-plan
-the same trip. The place should come back. If it stays gone, "just today" has
-quietly become "forever" — a worse bug than not recording it at all, because
-nothing on screen says so.
-
-⚠️ **This stage exists because of two real bugs found on 2026-10-04.**
-
-1. Rejecting a *suggested* place did nothing. `remove_stop` only looked at
-   `stops`, and the places ranking produces are `suggested_places` — so the
-   whole feature was unreachable in the case it exists for. Every test passed,
-   because every test added the place with `add_stop`.
-2. Rejections were stored and never consulted. Ranking built its candidate list
-   without ever reading `dislikes`, so a rejected place was re-offered.
-
-**Note:** this only works when the app is in the **preparation** phase (the trip
-has a confirmed itinerary and bookings marked done). On a brand-new trip the
-planner may route your message through the model instead — which reaches
-`remove_stop` but **cannot ask the follow-up question**. If "not Cici's" draws
-no buttons, check which phase you're in before calling it a bug.
-
-> ⚠️ **How a rejection is recognised is deliberately simple.** Cora matches on
-> keywords ("not", "skip", "avoid") plus a place-shaped word, rather than asking
-> a model what you meant. That is a deliberate trade: it's free, but it means an
-> **unusual phrasing is silently dropped** — you'd just get the default menu,
-> with no message saying "I didn't catch that".
->
-> So this stage doubles as a **phrasing test**. Try some ways you'd *actually*
-> say it, and especially some awkward ones. If several reasonable phrasings get
-> lost, tell me — the fix is a proper intent classifier, not a longer keyword
-> list (a keyword list grows forever and still misses). That would add a model
-> call to every turn, which is why it isn't the default.
-
----
-
-## Stage 6 — the exits (optional, uses the internet)
+## Stage 5 — the exits (optional, uses the internet)
 
 **The exits are already imported** (2026-10-03): **883 exits / 41,213 places**
 for I-95 — about 47 venues per exit. Check:
@@ -374,10 +240,16 @@ So a venue confirmed this year never creates a second row, and a place that has
 since closed disappears rather than lingering.
 
 **What's still honest about this:** the exit data is real and imported, and the
-matching pipeline is tested. The planner **does** now offer venues — ranked by
-one narrow model call per category (hotels, attractions, restaurants), shown as
-*suggestions* rather than stops. What it still cannot do is attach a venue to a
-specific exit the traveller asked about ("what's at exit 27?").
+matching pipeline is tested, but the planner **does not yet offer venues** to
+stops. That's the remaining part of step 7 — see the note below.
+
+⚠️ **Why it's not done, in one paragraph.** OSRM returns very few exit steps
+per route: a 618-mile drive yields 4, and only 1 carries both an exit number
+and a usable highway ref. That's an upstream data limit, not something a config
+change fixes — verified with a raw routing call. So the exits we *do* know about
+have to be found another way, by walking the corridor between two known exits
+(the data is ideal for that: exit order matches milepost order in all 15 I-95
+states, with no duplicates). That part isn't built yet.
 
 ---
 
@@ -387,16 +259,12 @@ So you don't go looking for it:
 
 | Missing | Why it matters |
 |---|---|
-| **"What's at exit 27?"** | Venues are now ranked and suggested near where a day ends, but there is no way to ask about a *specific* exit by number. Blocked on sparse OSRM exit data, not on the store. |
+| **"What's at exit 27?"** | The exits are imported (883) and matching is tested, but the planner doesn't yet offer venues to stops. Blocked on sparse OSRM exit data, not on the store. |
 | **Detour cost** | `geocoding.detour()` exists and is tested but nothing calls it, so we know *what* is near an exit but not *how far off* the highway. |
 | **Stop ordering** | Days are cut at a fixed hour cap. It won't reorder your stops to save driving. |
 | **Mid-trip updates** | "We lost 3 hours to traffic" — the machinery exists and is tested, but no UI reaches it. |
 | **Maps** | No polyline on a map, just the table. |
 | **Flights** | Genuinely doesn't exist. Don't ask. |
-| **A general "I like / I dislike" editor** | Preferences are learned from rejections, but there's no screen to review or edit `travel/trip-preferences.md`. Edit the file directly for now. |
-| **Category-wide dislikes** | "I don't like fish restaurants" can't be recorded — a rejection needs a *name*. Prose preferences are passed to the model as guidance, but nothing filters on them. |
-| **Unusual rejection phrasings** | Rejection detection is keyword-based, not a model call. Free, but an unconventional phrasing is **silently dropped** to the default menu. Stage 7 is the phrasing test — report any that get lost. |
-| **Cross-turn context** | A rejection made in one conversation can leak into the next via the durable preferences page. Being scoped by design, but not yet verified end-to-end. |
 
 ---
 
@@ -406,12 +274,6 @@ Fastest check — does the arithmetic hold on every row?
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests\test_plan_render.py tests\test_vacation_planner.py -q
-```
-
-For the rejection flow (Stage 7) specifically:
-
-```powershell
-.\.venv\Scripts\python.exe -m pytest tests\test_rejection_scope.py tests\test_rejection_is_enforced.py tests\test_rejection_scope_question.py tests\test_vacation_rejection_routing.py -q
 ```
 
 Then the whole suite (~2 min):

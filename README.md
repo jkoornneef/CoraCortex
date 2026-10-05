@@ -140,6 +140,9 @@ copy samples\*.md kb\
 
 ### Demo flow
 
+![First trip plan test](notes/TripPlanTest1.png)
+
+
 #### See
 
 1. Start Ollama and confirm the configured models respond.
