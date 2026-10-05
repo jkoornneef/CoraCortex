@@ -499,6 +499,108 @@ class TestCalendarAndTodoAreUnaffected:
         assert _Plain().owns_message("literally anything") is True
 
 
+class TestTheEndpointsSurviveAFreshPlan:
+    """The bug that made every follow-up silently fall back to the classifier.
+
+    Observed live 2026-10-04.  After a *fresh* plan the skill's
+    ``_current_plan`` is the planner's own dict, and that dict carries **no**
+    endpoint keys — not ``origin``/``destination``, not
+    ``route_origin``/``route_destination``.  Only the ``TripPlan`` built
+    alongside it knows them.
+
+    So ``_active_plan_context()`` returned dates and a driving cap but no
+    endpoints, the replan was dispatched without them, and ``_plan_trip``
+    returned *"Both origin and destination are required."* with
+    ``success: False``.  Upstream that surfaced as nothing more than "no
+    verbatim reply", so the follow-up fell through to the generic classifier —
+    the precise symptom plugin mode exists to prevent.
+    """
+
+    @staticmethod
+    def _fresh_plan_skill():
+        class _TripPlan:
+            plan_id = "abc123"
+            route_origin = "Baltimore"
+            route_destination = "Raleigh"
+
+        skill = RoadTripPlannerSkill(llm_call=None)
+        # Exactly the shape the planner leaves behind: measured totals and
+        # days, and nothing that names the endpoints.
+        skill._current_plan = {
+            "name": "Baltimore to Raleigh",
+            "days": [
+                {"date": "2026-10-15", "driving_hours": 6.0},
+                {"date": "2026-10-16", "driving_hours": 0.21},
+            ],
+            "total_distance_miles": 300.2,
+            "total_driving_hours": 6.21,
+        }
+        skill._current_trip_plan = _TripPlan()
+        return skill
+
+    def test_the_endpoints_come_from_the_trip_plan(self):
+        ctx = self._fresh_plan_skill()._active_plan_context()
+        assert ctx["origin"] == "Baltimore"
+        assert ctx["destination"] == "Raleigh"
+
+    def test_the_dates_and_cap_survive_too(self):
+        ctx = self._fresh_plan_skill()._active_plan_context()
+        assert ctx["travel_date"] == "2026-10-15"
+        assert ctx["return_date"] == "2026-10-16"
+        assert ctx["max_drive_hours_per_day"] == pytest.approx(6.0)
+
+    def test_a_restored_plan_still_works(self):
+        """The restore path and the fresh-plan path disagree about key names.
+
+        Both are covered here because they are independent code paths, and the
+        fix reads *both* sources rather than choosing one.
+        """
+        skill = RoadTripPlannerSkill(llm_call=None)
+        skill._current_plan = {
+            "origin": "Baltimore",
+            "destination": "Raleigh",
+            "days": [{"date": "2026-10-15", "driving_hours": 6.0}],
+        }
+        skill._current_trip_plan = object()
+        ctx = skill._active_plan_context()
+        assert ctx["origin"] == "Baltimore"
+        assert ctx["destination"] == "Raleigh"
+
+    def test_partial_context_is_never_returned(self):
+        """Endpoints missing on both sides means NO context, not half of one.
+
+        A context with dates but no origin would dispatch a replan that cannot
+        name its endpoints — a confident answer about an unknown trip.
+        """
+        skill = RoadTripPlannerSkill(llm_call=None)
+        skill._current_plan = {"days": [{"date": "2026-10-15"}]}
+        skill._current_trip_plan = object()
+        assert skill._active_plan_context() == {}
+
+    def test_the_replan_actually_receives_the_endpoints(self):
+        """End to end through ``execute_from_query``.
+
+        The failure was invisible upstream, so the assertion that matters is
+        the one on what ``execute`` is handed — not on the context dict.
+        """
+        skill = self._fresh_plan_skill()
+        skill._extract_from_query = lambda q: {
+            "action": "plan", "max_drive_hours_per_day": "6.5",
+        }
+        captured: dict = {}
+
+        def _capture(**kwargs):
+            captured.update(kwargs)
+            return {"success": True, "output": "REPLAN", "data": {}}
+
+        skill.execute = _capture
+        skill.execute_from_query("can we change that to max 6.5 hours driving per day")
+
+        assert captured["origin"] == "Baltimore"
+        assert captured["destination"] == "Raleigh"
+        assert captured["max_drive_hours_per_day"] == "6.5"
+
+
 # ---------------------------------------------------------------------------
 # The badge
 # ---------------------------------------------------------------------------

@@ -920,7 +920,16 @@ class RoadTripPlannerSkill(SkillPlugin):
         try:
             return handler(**kwargs)
         except Exception as exc:
-            logger.error("Road trip planner action %r failed: %s", action, exc)
+            # ⚠️ Logged at ERROR with the traceback.  This catch returns
+            # ``success: False`` rather than raising, so an exception here is
+            # invisible upstream — it arrives as "no verbatim reply" with no
+            # indication that anything went wrong at all.  Observed live
+            # 2026-10-04; ``logger.exception`` is what makes the traceback
+            # reachable instead of inferred.
+            logger.exception(
+                "Road trip planner action %r failed. kwargs=%s", action,
+                {k: v for k, v in kwargs.items() if not callable(v)},
+            )
             return {"success": False, "output": str(exc), "data": None}
 
     # -- Actions -----------------------------------------------------------
@@ -3334,12 +3343,43 @@ class RoadTripPlannerSkill(SkillPlugin):
         if not plan:
             return {}
         days = plan.get("days") or []
-        context: dict[str, Any] = {
-            "origin": str(plan.get("origin") or plan.get("route_origin") or ""),
-            "destination": str(
-                plan.get("destination") or plan.get("route_destination") or ""
-            ),
-        }
+        origin = str(plan.get("origin") or plan.get("route_origin") or "")
+        destination = str(
+            plan.get("destination") or plan.get("route_destination") or ""
+        )
+        # ⚠️ Fall back to the ``TripPlan`` for the endpoints.  Observed live
+        # 2026-10-04: after a *fresh* plan, ``_current_plan`` is the planner's
+        # own dict and carries no ``origin``/``destination`` (nor
+        # ``route_origin``/``route_destination``) keys at all — only the
+        # ``TripPlan`` built alongside it knows the endpoints.  The context then
+        # came back with dates and a cap but no origin/destination, the replan
+        # was called without them, and ``_plan_trip`` returned "Both origin and
+        # destination are required." with ``success: False``.  Upstream that
+        # surfaced only as "no verbatim reply", so the follow-up silently fell
+        # back to the generic classifier path — the exact symptom this whole
+        # mechanism was built to remove.
+        #
+        # Read *both* sources rather than picking one: a restored plan and a
+        # freshly-built one disagree about where the endpoints live, and the
+        # two code paths (restore vs. plan) are independent.
+        if not (origin and destination):
+            trip_plan = self._current_trip_plan
+            origin = origin or str(getattr(trip_plan, "route_origin", "") or "")
+            destination = destination or str(
+                getattr(trip_plan, "route_destination", "") or ""
+            )
+        context: dict[str, Any] = {"origin": origin, "destination": destination}
+        # Endpoints are the one thing a replan cannot do without.  Returning a
+        # partial context would produce a confident plan for the wrong trip, so
+        # an incomplete one is treated as no context at all and the caller
+        # falls back to the base extractor.
+        if not (context["origin"] and context["destination"]):
+            logger.info(
+                "%s: active plan has no endpoints (origin=%r destination=%r); "
+                "treating follow-up context as unavailable",
+                self.name, context["origin"], context["destination"],
+            )
+            return {}
         if days:
             first = str(days[0].get("date") or "")
             if first:
@@ -3463,6 +3503,19 @@ class RoadTripPlannerSkill(SkillPlugin):
         # at…", "remove the…") is honoured instead.
         action = str(extracted.get("action") or "").strip()
         merged["action"] = action if action in _FOLLOWUP_ACTIONS else "plan"
+        # ── Diagnostic ────────────────────────────────────────────────────
+        # ⚠️ Added 2026-10-04.  A live failure produced only "no verbatim reply"
+        # upstream, with no way to tell a bad merge from a failed execute.  Note
+        # the cap arrives as a *string* from the extractor (the model emits
+        # ``"6.5"``, not ``6.5``), which is logged with its type so that is
+        # visible rather than inferred.
+        logger.info(
+            "%s: follow-up merge — active=%s extracted=%s merged_cap=%r (%s) action=%s",
+            self.name, active, extracted,
+            merged.get("max_drive_hours_per_day"),
+            type(merged.get("max_drive_hours_per_day")).__name__,
+            merged.get("action"),
+        )
         return self.execute(**merged)
 
     @staticmethod

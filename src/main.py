@@ -2127,6 +2127,32 @@ class PersonalAssistant:
 
         reply = _verbatim_reply(result, mode.name)
         if reply is None:
+            # ── Diagnostic ──────────────────────────────────────────────
+            # ⚠️ Added 2026-10-04 after a live failure that read only
+            # "no verbatim reply" with nothing to say *why*.  Three different
+            # faults land here — the skill failed, the skill returned no
+            # output, or the skill is not registered as verbatim — and they
+            # need completely different fixes, so the reason is spelled out
+            # rather than summarised.
+            if not isinstance(result, dict):
+                why = f"result is {type(result).__name__}, not a dict"
+            elif not result.get("success"):
+                why = (
+                    f"skill reported failure; output="
+                    f"{str(result.get('output'))[:200]!r}"
+                )
+            else:
+                out = result.get("output")
+                why = (
+                    f"success but output is {type(out).__name__}"
+                    f"{' (empty/whitespace)' if isinstance(out, str) and not out.strip() else ''}"
+                    f": {str(out)[:200]!r}"
+                )
+            logger.warning(
+                "Plugin mode: %s produced no usable reply for %r — %s",
+                mode.name, query[:60], why,
+            )
+            print(f"[plugin-mode] no verbatim reply: {why}")
             self._clear_plugin_mode(
                 conversation, f"no verbatim reply ({mode.cleared_reason()})")
             return None
