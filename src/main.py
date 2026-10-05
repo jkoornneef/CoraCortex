@@ -881,7 +881,10 @@ class PersonalAssistant:
     #: A kind with no entry here is answered by ``_default_choice_action``,
     #: which refuses rather than guessing — an unrouted answer is a programming
     #: gap, and booking something arbitrary is worse than saying so.
-    _CHOICE_ACTIONS: dict[str, str] = {"overnight": "choose_stay"}
+    _CHOICE_ACTIONS: dict[str, str] = {
+        "overnight": "choose_stay",
+        "rejection_scope": "choose_scope",
+    }
 
     @classmethod
     def _default_choice_action(cls, kind: str) -> str | None:

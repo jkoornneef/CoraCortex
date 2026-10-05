@@ -125,6 +125,115 @@ _PREFERENCES_EMPTY = (
 )
 
 
+#: Words that introduce the thing being objected to in a preference line.
+#: "Avoids Cici's Pizza" → the candidate name is "Cici's Pizza"; "I don't like
+#: fish restaurants" → there is no name to extract, and that is the correct
+#: outcome (see :func:`exclusions_from_preferences`).
+_NEGATION_HINTS = (
+    "avoid", "no ", "not ", "never", "don't", "dont", "do not", "skip",
+    "hate", "dislike", "refuse", "exclude", "ban", "closed", "shut down",
+    "bankrupt", "under", "without",
+)
+
+
+#: Words that mean "this venue is permanently gone" — a business that has shut
+#: down does not reopen next trip, so the rejection is durable and there is
+#: nothing to ask.
+#:
+#: ⚠️ **Word-boundary matching, not substring.** "enclosed" contains "closed",
+#: and a substring rule would quietly turn "the store is enclosed" into an
+#: all-trips rejection of a place that is still trading. Same trap as the
+#: hotel keyword router — see ``memories/repo/gradio-6-traps-and-choice-routing.md``.
+_CLOSED_HINTS = (
+    "closed", "shut down", "shut", "bankrupt", "bankruptcy", "out of business",
+    "permanently closed", "no longer", "gone", "demolished", "burnt down",
+    "not there", "disappeared", "defunct",
+)
+
+#: Rejection phrased for the durable preferences page. Carries the negation
+#: cue :func:`exclusions_from_preferences` needs in order to treat the line as
+#: a filter rather than as guidance.
+_AVOIDS_TEMPLATE = "Avoids {name} — the traveller rejected it."
+
+
+def infer_scope(reason: str | None) -> str | None:
+    """How long does this rejection last, given *why* the traveller gave?
+
+    Returns ``"all"`` when the reason already says the place is permanently
+    gone, and ``None`` when the duration is genuinely ambiguous — which is the
+    traveller's to decide, via the scope question.
+
+    ⚠️ **Deliberately narrow.** Only a closure is inferred. A personal
+    dislike ("I don't like Cici's") is a taste, not a fact, and it may well be
+    a this-trip or a today decision — inferring "all trips" from it would
+    blacklist somewhere the traveller intends to return to. Erring toward
+    ``None`` costs one question; erring the other way silently removes a place
+    from every future trip.
+    """
+    text = " ".join(str(reason or "").split()).casefold().strip()
+    if not text:
+        return None
+    # Word boundaries, so "enclosed" is not "closed". \b on a multi-word hint
+    # only bounds its ends, which is what we want for "shut down".
+    for hint in _CLOSED_HINTS:
+        if hint in text:
+            pattern = r"\b" + r"\s+".join(
+                re.escape(word) for word in hint.split()
+            ) + r"\b"
+            if re.search(pattern, text):
+                return "all"
+    return None
+
+
+def exclusions_from_preferences(
+    lines: list[str],
+    corpus_names: list[str],
+) -> set[str]:
+    """Turn preference prose into the subset of *corpus_names* it rules out.
+
+    ⚠️ **Only a line that names a venue the corpus actually contains becomes
+    an exclusion.** Everything else returns nothing.
+
+    This is deliberately strict because the failure is silent and expensive in
+    both directions. "Dislikes fish restaurants" must NOT delete every seafood
+    place from every exit — that is prose, and acting on it as a filter would
+    remove real restaurants the traveller might want. Only a line that names a
+    specific venue ("no Knights Inn") can be honoured as a filter, and only
+    when that venue is genuinely present here.
+
+    Non-matching lines are still useful — they go into the ranking prompt as
+    *guidance*, where a model can weigh them, rather than being silently
+    dropped or silently obeyed.
+    """
+    from src.llm.place_ranking import normalise_name
+
+    lowered = [normalise_name(n) for n in corpus_names]
+    lowered = [n for n in lowered if n]
+    if not lowered:
+        return set()
+
+    out: set[str] = set()
+    for line in lines or []:
+        text = " ".join(str(line or "").split()).strip()
+        if not text:
+            continue
+        key = normalise_name(text)
+        if not key:
+            continue
+        # The line is only about rejection if it says so. "Likes Cici's Pizza"
+        # must never become an exclusion.
+        if not any(hint in key for hint in _NEGATION_HINTS):
+            continue
+        for candidate in lowered:
+            # The corpus name must appear inside the sentence — that is what
+            # ties the prose to a real venue rather than to a coincidence of
+            # words. A negation hint is also required above, so a bare mention
+            # cannot exclude.
+            if candidate and candidate in key:
+                out.add(candidate)
+    return out
+
+
 def write_preferences(wiki_store: Any, lines: list[str], *, title: str = "Travel preferences") -> bool:
     """Replace the durable preferences page. Returns ``True`` if written.
 

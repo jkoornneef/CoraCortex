@@ -333,6 +333,20 @@ def _add_days(iso_date: str, days: int = 1) -> str:
     return (parsed + timedelta(days=days)).isoformat()
 
 
+#: Option ids for the rejection-scope question ("how long should I remember
+#: that?"). Opaque and stable — the host sends one back and it must not be
+#: re-derived from a button position, or a reordered list would apply the
+#: answer to the wrong place.
+#:
+#: Module-level, not class-body. A bare name inside a method does **not**
+#: resolve to a class attribute: ``SCOPE_DAY`` raised ``NameError`` (not
+#: ``AttributeError``) from inside the very method that used it, which sent the
+#: fix looking in the wrong place. Keep these beside the other constants.
+SCOPE_DAY = "scope:day"
+SCOPE_TRIP = "scope:trip"
+SCOPE_ALL = "scope:all"
+
+
 class RoadTripPlannerSkill(SkillPlugin):
     """Plan a road trip with route, stops, hotels, and timing.
 
@@ -597,21 +611,32 @@ class RoadTripPlannerSkill(SkillPlugin):
                         "type": "string",
                         "enum": ["plan", "add_stop", "remove_stop", "get_plan",
                                  "get_table", "create_todos", "list_plans",
-                                 "load_plan", "archive_plan", "revisions"],
+                                 "load_plan", "active_plan", "archive_plan",
+                                 "revisions", "suggest_stay", "choose_stay",
+                                 "choose_scope"],
                         "description": (
                             "plan: create a full road trip plan. "
                             "add_stop: add a stop to an existing plan. "
-                            "remove_stop: drop a stop the user no longer wants "
-                            "(e.g. a place that has closed) and remember not "
-                            "to suggest it again. "
+                            "remove_stop: drop a place the user no longer "
+                            "wants (e.g. a place that has closed) and "
+                            "remember not to suggest it again. "
                             "get_plan: retrieve the current plan. "
                             "get_table: render the plan as a day-by-day table "
                             "with dates, times, and per-day mileage. "
                             "list_plans: list saved plans, newest first. "
                             "load_plan: make a saved plan the current one. "
+                            "active_plan: report which plan is current and "
+                            "when it was last used. "
                             "archive_plan: snapshot a plan as a revision. "
                             "revisions: list a plan's archived revisions. "
-                            "create_todos: create booking todos for the plan."
+                            "create_todos: create booking todos for the plan. "
+                            "suggest_stay: offer real hotels near where a "
+                            "day ends and ask the user to choose one. "
+                            "choose_stay: record the hotel the user picked "
+                            "(or a hotel they name themselves). "
+                            "choose_scope: record how long a rejected place "
+                            "should be avoided — 'scope:day', 'scope:trip' "
+                            "or 'scope:all'."
                         ),
                     },
                     "origin": {
@@ -679,6 +704,43 @@ class RoadTripPlannerSkill(SkillPlugin):
                         "type": "string",
                         "description": "Stop name, for add_stop / remove_stop",
                     },
+                    "reason": {
+                        "type": "string",
+                        "description": (
+                            "Why the user rejected a place, in their own "
+                            "words, for remove_stop. Pass their sentence "
+                            "verbatim — 'it's closed' makes the rejection "
+                            "permanent without asking how long to remember "
+                            "it. Omit it and the user will be asked."
+                        ),
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["day", "trip", "all"],
+                        "description": (
+                            "For remove_stop: how long to avoid the place. "
+                            "'day' = just today, 'trip' = this trip only, "
+                            "'all' = never suggest it again. Omit to let the "
+                            "user be asked."
+                        ),
+                    },
+                    "remember": {
+                        "type": "boolean",
+                        "description": (
+                            "For remove_stop: false means 'not this time' — "
+                            "remove it and record nothing. Default true."
+                        ),
+                    },
+                    "choice": {
+                        "type": "string",
+                        "description": (
+                            "The user's answer, for choose_stay and "
+                            "choose_scope: a hotel ref/name, or one of "
+                            "'scope:day', 'scope:trip', 'scope:all'. Pass "
+                            "what the user said; the option ids and the plain "
+                            "words ('just today', 'all trips') both work."
+                        ),
+                    },
                     "plan_id": {
                         "type": "string",
                         "description": "Plan identifier, for load/archive/revisions",
@@ -695,9 +757,20 @@ class RoadTripPlannerSkill(SkillPlugin):
             },
         )
 
-    def execute(self, action: str, **kwargs: Any) -> dict[str, Any]:
-        """Execute a road trip planning action."""
-        dispatch = {
+    def _action_handlers(self) -> dict[str, Any]:
+        """Every action name this skill dispatches, mapped to its handler.
+
+        ⚠️ Extracted from a local in ``execute`` so it can be **compared
+        against the tool schema in a test**. It was a dict literal buried in
+        the method body, which is why the schema drifted: ``suggest_stay``,
+        ``choose_stay``, ``choose_scope`` and ``active_plan`` all worked when
+        routed by keyword and were invisible to the model, because the enum the
+        model reads was never checked against this list.
+
+        Keep the two in step — ``tests/test_road_trip_tool_schema.py`` fails if
+        either side gains an action the other lacks.
+        """
+        return {
             "plan": self._plan_trip,
             "add_stop": self._add_stop,
             "remove_stop": self._remove_stop,
@@ -711,7 +784,12 @@ class RoadTripPlannerSkill(SkillPlugin):
             "revisions": self._revisions,
             "suggest_stay": self._suggest_stay,
             "choose_stay": self._choose_stay,
+            "choose_scope": self._choose_scope,
         }
+
+    def execute(self, action: str, **kwargs: Any) -> dict[str, Any]:
+        """Execute a road trip planning action."""
+        dispatch = self._action_handlers()
         handler = dispatch.get(action)
         if handler is None:
             return {
@@ -1607,6 +1685,57 @@ class RoadTripPlannerSkill(SkillPlugin):
                 return found[0]
         return None
 
+    def _rejected_names(self) -> set[str]:
+        """Every name the traveller has rejected on the current plan.
+
+        Read from the positioned :class:`~src.llm.trip_plan.TripPlan` because
+        that is where ``remove_stop`` records a rejection — the rendered day
+        dicts are a serialisation and are not the durable record.
+        """
+        plan = self._current_trip_plan
+        if plan is None:
+            return set()
+        return {
+            str(name).strip()
+            for name in (getattr(plan, "dislikes", None) or [])
+            if str(name or "").strip()
+        }
+
+    def _preference_lines(self) -> list[str]:
+        """The durable, cross-trip preference lines, or ``[]``.
+
+        From ``travel/trip-preferences.md`` — the wiki page, NOT
+        ``memory.json``. A preference outlives the trip that taught it, and the
+        wiki is the only store the rest of the system reads deliberately.
+        """
+        from src.plugins.skills.trip_memory import read_preferences
+
+        return read_preferences(self._wiki())
+
+    def _preference_guidance(self) -> list[str]:
+        """Preference lines worth putting in front of the ranking model.
+
+        ⚠️ These are **guidance, not filters**. A line like "dislikes fish
+        restaurants" has no name to match, so it cannot remove anything
+        deterministically; it is offered to the model, which can weigh a
+        general preference. Lines that *do* name a corpus venue are turned into
+        real exclusions by :meth:`_exclusions_from_lines` instead.
+        """
+        return [line for line in (self._preference_lines() or []) if line]
+
+    def _exclusions_from_lines(
+        self, lines: list[str], corpus_names: list[str],
+    ) -> set[str]:
+        """The subset of *corpus_names* the preference lines actually rule out.
+
+        Delegates to :func:`exclusions_from_preferences`, which requires both a
+        negation ("avoids") *and* a corpus name inside the sentence. Prose
+        without a name is left to the model rather than acted on as a filter.
+        """
+        from src.plugins.skills.trip_memory import exclusions_from_preferences
+
+        return exclusions_from_preferences(lines, corpus_names)
+
     def _rank_places_near_day(
         self, days: list[dict[str, Any]], max_per_category: int = 3,
     ) -> None:
@@ -1648,9 +1777,33 @@ class RoadTripPlannerSkill(SkillPlugin):
         if not targets:
             return
 
+        # ⚠️ Read the traveller's recorded rejections ONCE, before the
+        # category loop, and turn them into a hard exclusion. This is the read
+        # side that was missing: ``remove_stop`` wrote ``dislikes`` faithfully
+        # and nothing consulted them, so a rejected place came straight back on
+        # the next pass. Storage without behaviour reads exactly like a feature
+        # that works.
+        #
+        # Two sources, both enforced identically — a rejection is a rejection,
+        # the only question is how long it lasts, and neither tier is a hint.
+        excluded = self._rejected_names()
+        guidance = self._preference_guidance()
+
         for category in ("attraction", "food", "lodging"):
             day_index, exit_ = targets[-1]  # the last overnight is the one being chosen
-            places = candidates_for(exit_, category)
+            # The corpus names are needed to tell a preference that names a
+            # real venue (filterable) from prose like "no fish" (guidance only).
+            # Read before the filter so a durable line can exclude too.
+            corpus_names = [
+                str(getattr(p, "name", "") or "")
+                for p in (exit_.places_in(category) or [])
+            ]
+            places = candidates_for(
+                exit_, category,
+                exclude=excluded | self._exclusions_from_lines(
+                    guidance, corpus_names
+                ),
+            )
             if not places:
                 continue
             current_set(
@@ -1661,6 +1814,7 @@ class RoadTripPlannerSkill(SkillPlugin):
                 response = self._llm_call(
                     build_ranking_prompt(
                         exit_, category, places,
+                        preferences=guidance,
                         context=(
                             f"The traveller ends day {day_index + 1} here, "
                             f"having driven from "
@@ -1923,14 +2077,44 @@ class RoadTripPlannerSkill(SkillPlugin):
         day: int | None = None,
         name: str = "",
         remember: bool = True,
+        scope: str = "",
+        reason: str = "",
         **_: Any,
     ) -> dict[str, Any]:
-        """Drop a stop the user no longer wants, e.g. a place that has closed.
+        """Drop a place the user no longer wants, e.g. a place that has closed.
 
-        ``remember`` appends the name to the plan's ``dislikes`` so a later
-        re-plan does not offer it again.  That is the difference between "not
-        this time" and "never again": a place that has shut down is durable
-        information, and re-suggesting it next week is the failure mode.
+        Three orthogonal dials, and keeping them separate is the point:
+
+        ``remember``
+            ``False`` means "not this time" — remove it and say nothing more.
+            ``True`` means "don't offer it again", and *where* that is
+            remembered is decided by ``scope``.
+
+        ``scope``
+            Which tier records the rejection.  ``"trip"`` (the default) records
+            it on this plan's ``dislikes``, so it dies with the trip.  ``"all"``
+            ALSO writes a durable line to ``travel/trip-preferences.md``, which
+            is where a genuinely permanent fact belongs — a place that has
+            closed, a brand that is never to be suggested again — and which
+            ranking reads on every subsequent trip.
+
+            ⚠️ The wiki page was, until now, **write-only**: a reader and a
+            writer existed and nothing called either. A rejection recorded as
+            "all trips" would have looked recorded and changed nothing.
+
+            It is never a wiki-only write: an "all trips" rejection is recorded
+            in *both* places, because the current plan still needs to stop
+            offering it even if the durable page is unavailable.
+
+        ``reason``
+            Why the traveller rejected it, in their words.  A reason that says
+            the place is permanently gone ("it's closed") makes the duration
+            unambiguous, so it is inferred and **nothing is asked**. Anything
+            else, and including no reason at all, leaves the duration genuinely
+            undecided — so the rejection is recorded as this-trip immediately
+            and the scope question is offered. The question can then only widen
+            it (all trips) or narrow it (today); it can never leave the
+            traveller's rejection unrecorded because a prompt went unanswered.
         """
         if not self._current_plan:
             self._restore_current_plan()
@@ -2009,7 +2193,30 @@ class RoadTripPlannerSkill(SkillPlugin):
         # simply not found by the mirror.
         self._remove_stop_from_trip_plan(removed)
 
+        # ⚠️ Resolve the duration BEFORE recording anything, because the two
+        # tiers it can land in are written below.
+        #
+        # Precedence: an explicit ``scope`` wins (the host or the picker
+        # already decided); otherwise a reason that says the place is
+        # permanently gone settles it with no question; otherwise it is
+        # genuinely undecided and the traveller is asked.
+        from src.plugins.skills.trip_memory import infer_scope
+
+        chosen_scope = str(scope or "").strip().lower()
+        if not chosen_scope:
+            chosen_scope = infer_scope(reason) or "trip"
+        ask = (
+            remember
+            and chosen_scope == "trip"
+            and not infer_scope(reason)
+        )
+
+        persisted_all = False
         if remember:
+            # Always record on the plan. Even an all-trips rejection needs the
+            # current plan to stop offering the place, and the durable page is
+            # best-effort — a wiki that cannot be written must not silently
+            # downgrade the rejection to "just this once".
             trip_plan = self._current_trip_plan
             if trip_plan is not None:
                 dislikes = list(getattr(trip_plan, "dislikes", None) or [])
@@ -2019,27 +2226,267 @@ class RoadTripPlannerSkill(SkillPlugin):
                 trip_plan.dislikes = dislikes
                 self._save_current_plan(bump_revision=True)
 
-        # Say what was removed, and of what kind. "1 stop" when a suggestion
-        # was dropped reads as though nothing happened.
+            if chosen_scope == "all":
+                persisted_all = self._remember_forever(removed)
+
+        # Say what was removed, of what kind, and for how long. "1 stop" after
+        # dropping a suggestion reads as though nothing happened.
         parts = []
         if removed_stops:
             parts.append(f"{removed_stops} stop(s)")
         if removed_suggestions:
             parts.append(f"{removed_suggestions} suggestion(s)")
 
+        if ask:
+            # The place is gone and the rejection is recorded for this trip;
+            # the only open question is how long. Offered as one question —
+            # never stacked behind another.
+            request = self._offer_scope_question(removed, day=day)
+            return {
+                "success": True,
+                "output": (
+                    f"Removed {', '.join(parts)}: {', '.join(removed)}. "
+                    "I won't suggest it again on this trip — tell me if that "
+                    "should last longer.\n\n"
+                    f"{request['question']}"
+                ),
+                "data": {
+                    "removed": removed,
+                    "remembered": True,
+                    "scope": "trip",
+                    "persisted_all": False,
+                    "removed_stops": removed_stops,
+                    "removed_suggestions": removed_suggestions,
+                },
+                "needs_choice": request,
+            }
+
+        duration = ""
+        if remember:
+            duration = (
+                " Won't suggest it again on any trip."
+                if persisted_all else
+                " Won't suggest it again on this trip."
+            )
+
         return {
             "success": True,
             "output": (
                 f"Removed {', '.join(parts)}: {', '.join(removed)}."
-                + (" Won't suggest them again." if remember else "")
+                + duration
             ),
             "data": {
                 "removed": removed,
                 "remembered": bool(remember),
+                "scope": chosen_scope,
+                "persisted_all": persisted_all,
                 "removed_stops": removed_stops,
                 "removed_suggestions": removed_suggestions,
             },
         }
+
+    def _offer_scope_question(
+        self, removed: list[str], *, day: int | None = None,
+    ) -> dict[str, Any]:
+        """Ask how long a rejection lasts, and remember the question.
+
+        ⚠️ One question, offered once. The rejection itself has *already* been
+        applied and recorded as this-trip by the time this is called, so the
+        answer can only widen it (all trips) or narrow it (today). A traveller
+        who ignores the prompt still never sees the place again on this trip —
+        the prompt is not load-bearing for the rejection, only for its
+        duration.
+
+        The ids travel with the request so :meth:`choose_scope` can apply the
+        answer to exactly these names, even if the plan changes in between.
+        """
+        from src.ui.choice_picker import build_picker
+
+        names = list(removed)
+        subject = names[0] if len(names) == 1 else f"{len(names)} places"
+        request = build_picker(
+            kind="rejection_scope",
+            question=f"How long should I remember that {subject} is out?",
+            options=[
+                {"id": SCOPE_DAY, "label": "Just today"},
+                {"id": SCOPE_TRIP, "label": "This trip"},
+                {"id": SCOPE_ALL, "label": "All trips"},
+            ],
+            # ⚠️ Exactly three answers. An "Other" row would be a fourth
+            # option the traveller could click and nothing could resolve.
+            allow_free_text=False,
+            removed=names,
+            day=day,
+        )
+        self._pending_choice = request
+        return request
+
+    @staticmethod
+    def _scope_from_text(text: str, pending: dict[str, Any]) -> str:
+        """Map a *typed* answer to a scope id, or ``""`` when it is not one.
+
+        ⚠️ **Word boundaries, not substrings** — the same trap that made the
+        hotel picker read "Miami" as an overnight question ("inn" inside
+        "Miam**i**"... and "night" inside "mid**night**"). Here the hazard is
+        "all" inside "small" and "trip" inside "tropical", so a substring rule
+        would answer a question the traveller never asked.
+
+        The button labels are tried first (exact), so "All trips" and
+        "Just today" both resolve; then plain words for the typed case.
+        """
+        from src.ui.choice_picker import label_to_ref
+
+        lowered = " ".join(str(text or "").split()).casefold().strip()
+        if not lowered:
+            return ""
+
+        exact = label_to_ref(pending, str(text).strip())
+        if exact in (SCOPE_DAY, SCOPE_TRIP, SCOPE_ALL):
+            return exact
+
+        words = set(re.findall(r"[a-z']+", lowered))
+        if words & {"forever", "always", "never", "any", "all"}:
+            return SCOPE_ALL
+        if "today" in words or "tonight" in words:
+            return SCOPE_DAY
+        if "trip" in words or "route" in words or "journey" in words:
+            return SCOPE_TRIP
+        return ""
+
+    def _choose_scope(self, choice: str = "", **_: Any) -> dict[str, Any]:
+        """Apply the traveller's answer to the outstanding scope question.
+
+        ``today`` **undoes** the provisional plan record rather than merely
+        leaving it alone: "just today" means do not remember it, and a name
+        left on ``dislikes`` would shadow the place for the rest of the trip —
+        silently, and with nothing on screen to say why.
+
+        ⚠️ Accepts either the opaque id (``scope:all``) or the **label the
+        button showed** ("All trips"). The Gradio path resolves the label to
+        an id first, but a typed or chat-channel answer arrives as the words
+        themselves, and rejecting "all trips" as "not a valid answer" would
+        look like the system ignoring the traveller.
+        """
+        answer = str(choice or "").strip()
+        pending = self._pending_choice
+
+        if pending is None or pending.get("kind") != "rejection_scope":
+            return {
+                "success": False,
+                "output": "There is no rejection-scope question to answer.",
+                "data": None,
+            }
+
+        if answer not in (SCOPE_DAY, SCOPE_TRIP, SCOPE_ALL):
+            answer = self._scope_from_text(answer, pending)
+        if answer not in (SCOPE_DAY, SCOPE_TRIP, SCOPE_ALL):
+            # ⚠️ Keep the question. Dropping it on a bad answer would leave the
+            # traveller with a question they can no longer reply to.
+            return {
+                "success": False,
+                "output": (
+                    "I didn't catch that — today, this trip, or all trips?"
+                ),
+                "data": None,
+                "needs_choice": pending,
+            }
+
+        names = [str(n) for n in (pending.get("removed") or []) if str(n or "").strip()]
+        if not names:
+            self._pending_choice = None
+            return {
+                "success": False,
+                "output": "I lost track of which place that was about.",
+                "data": None,
+            }
+
+        # Answered, whatever happens next.
+        self._pending_choice = None
+
+        trip_plan = self._current_trip_plan
+        if answer == SCOPE_DAY and trip_plan is not None:
+            dislikes = [
+                n for n in (getattr(trip_plan, "dislikes", None) or [])
+                if n not in names
+            ]
+            trip_plan.dislikes = dislikes
+            self._save_current_plan(bump_revision=True)
+            return {
+                "success": True,
+                "output": (
+                    f"Understood — just today. I won't treat "
+                    f"{', '.join(names)} as off-limits for the rest of the trip."
+                ),
+                "data": {"removed": names, "scope": "day"},
+            }
+
+        if answer == SCOPE_ALL:
+            wrote = self._remember_forever(names)
+            return {
+                "success": True,
+                "output": (
+                    f"Understood — not on any trip. I won't suggest "
+                    f"{', '.join(names)} again."
+                    if wrote else
+                    f"Removed for this trip, but I could not save that as a "
+                    f"lasting note about {', '.join(names)} — it will still "
+                    "be avoided on this trip."
+                ),
+                "data": {
+                    "removed": names, "scope": "all", "persisted_all": wrote,
+                },
+            }
+
+        return {
+            "success": True,
+            "output": (
+                f"Understood — just this trip. I won't suggest "
+                f"{', '.join(names)} again while we're on this route."
+            ),
+            "data": {"removed": names, "scope": "trip"},
+        }
+
+    def _remember_forever(self, names: list[str]) -> bool:
+        """Add *names* to the durable all-trips preferences page.
+
+        Appends rather than replaces, and de-duplicates, so recording a second
+        rejection never discards the first. Returns whether it was written —
+        the caller says "any trip" only when this is true, because promising a
+        durable record we failed to save is the same lie as not having one.
+
+        The line is phrased as a *negation* on purpose: it has to carry a
+        rejection cue for
+        :func:`~src.plugins.skills.trip_memory.exclusions_from_preferences` to
+        treat it as a filter rather than as guidance. "Cici's Pizza" alone
+        would be ambiguous with a preference *for* it.
+        """
+        from src.plugins.skills.trip_memory import (
+            read_preferences,
+            write_preferences,
+        )
+
+        wiki = self._wiki()
+        if wiki is None:
+            return False
+        existing = read_preferences(wiki)
+        # ⚠️ Match on the *name being present in the line*, not on a rendered
+        # prefix. The stored line is a sentence ("Avoids X — the traveller
+        # rejected it."), so comparing "avoids x" against it never matched and
+        # re-rejecting the same place appended a duplicate every time. The
+        # check is "does any existing line already mention this name", which
+        # is stable however the sentence is phrased.
+        lowered = [line.casefold() for line in existing]
+        additions = [
+            f"Avoids {name} — the traveller rejected it."
+            for name in names
+            if name.strip()
+            and not any(name.strip().casefold() in line for line in lowered)
+        ]
+        if not additions:
+            # Already recorded. Still a success: the fact the user asked us to
+            # store is stored.
+            return True
+        return write_preferences(wiki, list(existing) + additions)
 
     def _remove_stop_from_trip_plan(self, labels: list[str]) -> None:
         """Remove matching stops from the positioned plan and re-derive.

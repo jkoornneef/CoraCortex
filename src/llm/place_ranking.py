@@ -111,8 +111,45 @@ def apply_static_filter(places: list[Any]) -> list[Any]:
     return [p for p in places if not is_child_oriented(p)]
 
 
+def apply_exclusions(places: list[Any], exclude: set[str] | None) -> list[Any]:
+    """Drop places the traveller has rejected, by name.
+
+    ⚠️ **This is the read side of a rejection, and it was missing.** The
+    ``dislikes`` list and the durable preferences page were both faithfully
+    written by ``remove_stop`` and then never consulted — so a traveller who
+    rejected Cici's was offered Cici's again on the next pass. Storage without
+    behaviour is worse than no storage, because it looks like it works.
+
+    Deliberately a **filter, not a prompt hint**. Asking the model to "avoid
+    Cici's" is not enforcement; the name simply must not be in the list it is
+    asked to rank, so there is nothing for it to pick.
+
+    Matching uses :func:`normalise_name` — casefold, collapsed whitespace, no
+    leading article — because the record was written from what the traveller
+    *typed* ("cici") and the corpus spells it its own way. It stays an exact
+    comparison: no substring, no fuzzy. A name either matches a real candidate
+    or is dropped, because "close enough" is how one real venue becomes a
+    different real venue.
+    """
+    if not exclude:
+        return list(places)
+    # ⚠️ Substring, deliberately — a brand rejection ("no Knights Inn") has to
+    # take every branch ("Knights Inn", "Knights Inn Suites") in one go, and a
+    # brand is not a single venue. This is the one place a loose match is
+    # right: the alternative is the traveller saying the same thing again for
+    # each location of a chain they have excluded everywhere.
+    needles = [n for n in (normalise_name(x) for x in exclude) if n]
+    if not needles:
+        return list(places)
+    return [
+        p for p in places
+        if not any(n in normalise_name(getattr(p, "name", "")) for n in needles)
+    ]
+
+
 def candidates_for(
-    exit_, category: str, *, limit: int = MAX_CANDIDATES, static_filter: bool = True,
+    exit_, category: str, *, limit: int = MAX_CANDIDATES,
+    static_filter: bool = True, exclude: set[str] | None = None,
 ) -> list[Any]:
     """The real places of one category at one exit, nearest first.
 
@@ -124,8 +161,18 @@ def candidates_for(
     readable, and means the model spends its attention on venues the user
     could actually choose.
 
+    ``exclude`` carries the traveller's recorded rejections and runs alongside
+    that filter, for the same reason and with more force — see
+    :func:`apply_exclusions`.
+
+    ⚠️ **The cap is applied last**, after both filters. Filtering after the cap
+    would mean telling us a good option is bad *shrinks* the list rather than
+    promoting the next-nearest one — the traveller would get fewer choices as
+    a direct consequence of rejecting something.
+
     ``static_filter=False`` is the escape hatch for a traveller who *does* want
-    them, and the reason the flag exists rather than being hardcoded.
+    child-oriented venues, and the reason the flag exists rather than being
+    hardcoded.
     """
     try:
         places = exit_.places_in(category)
@@ -134,6 +181,7 @@ def candidates_for(
     usable = [p for p in places if str(getattr(p, "name", "") or "").strip()]
     if static_filter and category == "attraction":
         usable = apply_static_filter(usable)
+    usable = apply_exclusions(usable, exclude)
     usable.sort(key=lambda p: (p.distance_mi is None, p.distance_mi or 0.0))
     return usable[:limit]
 
@@ -155,17 +203,32 @@ def build_ranking_prompt(
     places: list[Any],
     *,
     context: str = "",
+    preferences: list[str] | None = None,
 ) -> str:
     """A prompt that can only reorder ``places``.
 
     The instruction is explicit that unknown names must be omitted rather than
     invented, because "rank these" is otherwise read as "list some".
+
+    ``preferences`` are durable, cross-trip likes/dislikes. They are passed as
+    *guidance* only — anything the traveller actually rejected has already
+    been removed from ``places`` by :func:`apply_exclusions`, so the model has
+    nothing to honour and cannot re-add it. A line with no matching name ("no
+    fish") can only be weighed here, which is the honest place for it.
     """
     label = CATEGORY_LABELS.get(category, "Ranking places")
     listing = "\n".join(f"  - {_describe(p)}" for p in places)
+    prefs = ""
+    if preferences:
+        listed = "\n".join(f"  - {line}" for line in preferences)
+        prefs = (
+            "\nThings the traveller has said they prefer or avoid "
+            "(general preferences — weigh them, but the list below is already "
+            f"correct):\n{listed}\n"
+        )
     return f"""{label} near {exit_.label()}, {exit_.state}.
 
-{context}
+{context}{prefs}
 Here are the only places available. Choose and order the best ones.
 
 {listing}

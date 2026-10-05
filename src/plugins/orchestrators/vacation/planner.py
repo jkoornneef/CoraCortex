@@ -289,6 +289,268 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             return False
         return True
 
+    # -- Rejecting a place, and answering the scope question ---------------
+
+    #: Words that introduce a rejection of something currently on the plan.
+    #: Word-set based, never substring — see :meth:`_asks_about_stay` for why
+    #: that matters here ("no" inside "know", "not" inside "nothing").
+    _REJECT_WORDS = frozenset({
+        "not", "no", "skip", "avoid", "never", "dont", "don't", "rather",
+        "instead", "exclude", "hate", "dislike", "without", "drop",
+    })
+
+    @classmethod
+    def _looks_like_rejection(cls, text: str) -> bool:
+        """True when the traveller is turning something down.
+
+        ⚠️ Requires a rejection cue **and** something that could be a venue.
+        A bare "no" or "not" is far too common to treat as a venue rejection —
+        it is also the answer to "shall I book the Fairfield?", where removing
+        a stop is not what was meant.
+
+        Three signals, in order of confidence:
+
+        1. a **capitalised** token — the traveller named a specific thing;
+        2. a **venue-shaped word** ("pizza", "hotel") — even lowercase;
+        3. a **short** message that is little more than the cue plus a name.
+
+        (3) exists because people type venue names in lowercase casually —
+        "not cici's" is a rejection, and without it the traveller's words are
+        dropped by a heuristic meant to catch exactly that. It is bounded to
+        short messages so that "no, not the second night, the first is fine"
+        does not get read as a rejection of some arbitrary word.
+        """
+        import re
+
+        raw = str(text or "").strip()
+        words = set(re.findall(r"[a-z']+", raw.lower()))
+        if not words & cls._REJECT_WORDS:
+            return False
+        if words & cls._VENUE_SHAPES:
+            return True
+        if re.search(r"(?<![.!?]\s)\b[A-Z][A-Za-z']+", raw[1:]):
+            return True
+        # Count only words that survive the cue and the filler, so "no cici's
+        # for me" is two content words and "i don't want cici's" is two, while
+        # "no, not the second night, the first is fine" is six and is plainly
+        # a sentence rather than a named place.
+        content = [
+            w for w in words
+            if w not in cls._REJECT_WORDS and w not in cls._REJECT_FILLER
+        ]
+        return 1 <= len(content) <= 3
+
+    #: Words that make a token look like a place rather than prose. Used only
+    #: to *support* a rejection that already has a rejection cue.
+    _VENUE_SHAPES = frozenset({
+        "pizza", "pizzas", "restaurant", "restaurants", "cafe", "coffee",
+        "hotel", "hotels", "motel", "inn", "grill", "diner", "diner",
+        "steakhouse", "buffet", "bar", "brewery", "subs", "taco", "tacos",
+        "burger", "burgers", "chain", "place", "spot", "park", "museum",
+        "attraction", "beach", "trail",
+    })
+
+    #: Words that carry no identifying information in "not cici's for me".
+    #: ⚠️ Stripped before the name is taken, so the venue is never "i", "the"
+    #: or "thanks". A regex that grabs the first non-cue word produces exactly
+    #: those — "i don't want cici's" yielded "i", and removing a stop called
+    #: "i" is worse than doing nothing.
+    _REJECT_FILLER = frozenset({
+        "i", "we", "us", "me", "you", "it", "that", "this", "the", "a", "an",
+        "for", "to", "of", "in", "on", "at", "and", "or", "but", "please",
+        "want", "wanna", "would", "like", "think", "really", "much", "very",
+        "too", "so", "just", "thanks", "thank", "suggest", "suggests",
+        "suggested", "recommend", "recommends", "any", "some", "more",
+        "instead", "rather", "maybe", "possibly", "id", "lets", "let",
+        "ok", "okay", "yes", "no", "sure", "yep", "nope", "cool", "fine",
+        "great", "alright", "right", "done", "understood", "s", "t",
+        # Trailing reason clauses. ⚠️ "not cici's, it's closed" otherwise
+        # yields the venue as "cici's it's closed" — harmless for the skill's
+        # substring match, but it means the name handed to ``remove_stop`` is
+        # not the name of anything. Cut the reason off at the first of these
+        # so the venue is the part before it.
+        "closed", "shut", "bankrupt", "gone", "shutting", "permanently",
+        "here", "there", "again", "anymore", "instead",
+    })
+
+    @classmethod
+    def _rejected_venue(cls, text: str) -> str:
+        """The name the traveller rejected, or ``""``.
+
+        ⚠️ Strips the rejection cue *and* filler words, then takes what is
+        left. The skill matches by substring, so returning "cici's" finds
+        "Cici's Pizza" — an approximate name is fine here in a way it is not
+        for an id.
+
+        Multi-word names are kept whole ("taco bell", not "taco"): a brand is
+        frequently two words, and a truncated name matches nothing.
+
+        Returns ``""`` rather than guessing when nothing identifiable is left,
+        so the caller leaves the turn alone instead of removing something
+        arbitrary.
+        """
+        import re
+
+        raw = " ".join(str(text or "").split())
+        if not raw:
+            return ""
+
+        # A capitalised run is a proper name by construction — take it whole,
+        # and only when it is not the first word (that is usually "Not").
+        stripped = raw
+        for cue in ("don't", "dont", "not", "no", "never", "skip",
+                    "avoid", "rather", "instead", "exclude", "drop"):
+            stripped = re.sub(rf"\b{cue}\b", " ", stripped, flags=re.IGNORECASE)
+        for match in re.finditer(
+            r"\b([A-Z][A-Za-z&'.]*(?:\s+[A-Z][A-Za-z&'.]*)*)",
+            stripped,
+        ):
+            candidate = match.group(1).strip(" .,'!")
+            if candidate:
+                return candidate
+
+        # Otherwise: whatever survives the cue and the filler.
+        tokens = re.findall(r"[A-Za-z][A-Za-z&']*", stripped)
+        content = [
+            word
+            for word in tokens
+            if word.lower() not in cls._REJECT_FILLER
+            and word.lower() not in cls._REJECT_WORDS
+        ]
+        # ⚠️ Split a **contraction**, never a possessive. "cici's" is the name
+        # and must stay whole; "it's" is filler and must go. The only safe
+        # discriminator is the stem being a known contraction stem — blindly
+        # splitting every "'s" turned every name ending in s into "cici s",
+        # which then matched nothing in the corpus.
+        stems = {"it", "that", "there", "here", "he", "she", "we", "they",
+                 "what", "who", "let", "i"}
+        split: list[str] = []
+        for word in content:
+            head, sep, tail = word.partition("'")
+            if sep and head.lower() in stems:
+                # A contraction: keep the stem ("it's" → "it", already filler),
+                # drop the "s", and keep any real tail ("don't" → "don").
+                if tail and tail.lower() not in {"s", ""}:
+                    split.append(tail)
+            else:
+                # A possessive or a name ("cici's", "chili's") — leave it.
+                split.append(word)
+        content = split
+        # More than this is a sentence, not a name — the traveller is talking,
+        # not rejecting a venue, and guessing here removes the wrong thing.
+        if not content or len(content) > 3:
+            return ""
+        return " ".join(content)
+
+    def _maybe_answer_scope(
+        self, message: str, road_trip_skill: Any,
+    ) -> OrchestratorResponse | None:
+        """Answer an outstanding rejection-scope question, or ``None``.
+
+        ⚠️ Runs **before** the keyword dispatch in
+        :meth:`_handle_preparation`, and that ordering is load-bearing for the
+        same reason the overnight check is: "all trips" contains none of
+        "drive"/"packing"/"checklist", so it would fall to the default menu,
+        the question would never be answered, and the traveller would be left
+        looking at buttons for a question that can no longer be replied to.
+
+        Unlike the overnight path this does **not** try to distinguish a fresh
+        question from a reply. A scope question has exactly three answers and
+        they are all short — there is nothing here that could plausibly be a
+        new request, and a mis-routed "what about night 3?" is better served
+        by falling through to the normal dispatch than by being force-fed to
+        ``choose_scope``.
+        """
+        pending = getattr(road_trip_skill, "_pending_choice", None) or self._pending_choice
+        if not pending or pending.get("kind") != "rejection_scope":
+            return None
+
+        text = str(message or "").strip()
+        if not text:
+            return None
+        # Only a reply that plausibly *is* a scope answer. Anything else falls
+        # through so a new question is not swallowed by a stale prompt.
+        if not self._scope_answer_words(text):
+            return None
+
+        result = road_trip_skill.execute(action="choose_scope", choice=text)
+        self._pending_choice = None
+        request = result.get("needs_choice")
+        if result.get("success"):
+            return OrchestratorResponse(
+                message=str(result.get("output") or ""),
+                actions_taken=[f"Rejection scope set: {result.get('data', {}).get('scope')}"],
+                needs_input=False,
+            )
+        return OrchestratorResponse(
+            message=str(result.get("output") or "I didn't catch that."),
+            needs_input=True,
+            needs_choice=request or dict(pending),
+        )
+
+    @classmethod
+    def _scope_answer_words(cls, text: str) -> bool:
+        """True when *text* reads as an answer to the scope question.
+
+        Word-set matched. Substring would read "trip" inside "tropical" and
+        "all" inside "small" as answers, which is the same class of bug as
+        ``_asks_about_stay`` reading "Miami" as a hotel question.
+        """
+        import re
+
+        words = set(re.findall(r"[a-z']+", str(text or "").lower()))
+        return bool(words & {
+            "today", "tonight", "trip", "all", "forever", "always",
+            "never", "any", "route", "journey",
+        })
+
+    def _maybe_handle_rejection(
+        self, message: str, road_trip_skill: Any,
+    ) -> OrchestratorResponse | None:
+        """Route "not Cici's" to ``remove_stop``, or ``None`` if it is not one.
+
+        ⚠️ The reason is forwarded **verbatim**. It is what lets the skill infer
+        that a stated closure is permanent and skip the scope question
+        entirely — asking a traveller to confirm the duration of something
+        their own sentence just settled is friction for nothing.
+        """
+        text = str(message or "").strip()
+        if not text:
+            return None
+        pending = getattr(road_trip_skill, "_pending_choice", None)
+        if pending and pending.get("kind") == "rejection_scope":
+            # A question is outstanding. This message is either its answer
+            # (handled earlier) or a fresh question — do not treat it as a new
+            # rejection, or "no, all trips" would re-enter the removal path.
+            return None
+        if not self._looks_like_rejection(text):
+            return None
+
+        venue = self._rejected_venue(text)
+        if not venue:
+            # A rejection cue with no venue in it ("no, not that night") is
+            # not something we can remove. Say nothing and let normal
+            # dispatch have the turn.
+            return None
+
+        result = road_trip_skill.execute(
+            action="remove_stop", name=venue, reason=text,
+        )
+        if not result.get("success"):
+            # Refused (e.g. nothing matched). Fall through rather than
+            # reporting a failure for something we mis-read.
+            return None
+
+        request = result.get("needs_choice")
+        if request:
+            self._pending_choice = dict(request)
+        return OrchestratorResponse(
+            message=str(result.get("output") or ""),
+            actions_taken=[f"Removed {venue}"],
+            needs_input=bool(request),
+            needs_choice=dict(request) if request else None,
+        )
+
     # -- OrchestratorPlugin interface ---------------------------------------
 
     @property
@@ -1318,9 +1580,26 @@ Respond with JSON only: {{"intent": "..."}}
             skill_registry.get("road_trip_planner") if skill_registry else None
         )
         if road_trip_skill is not None:
+            # A rejection-scope question is answered FIRST, before anything
+            # else. Its three answers ("today", "this trip", "all trips")
+            # contain none of the preparation keywords below, so without this
+            # the reply lands on the default menu and the outstanding question
+            # is stranded — the traveller is left clicking buttons for a
+            # question that can no longer be answered.
+            scope_reply = self._maybe_answer_scope(message, road_trip_skill)
+            if scope_reply is not None:
+                return scope_reply
+
             stay_reply = self._maybe_handle_stay(message, road_trip_skill, trip)
             if stay_reply is not None:
                 return stay_reply
+
+            # Turning a place down. After the stay check, so "no, we won't stay
+            # at the Fairfield" is a hotel question rather than a rejection of
+            # some venue named in passing.
+            reject_reply = self._maybe_handle_rejection(message, road_trip_skill)
+            if reject_reply is not None:
+                return reject_reply
 
         # Detect intent within preparation phase
         if any(kw in msg_lower for kw in ["pack", "packing list", "what to bring"]):
