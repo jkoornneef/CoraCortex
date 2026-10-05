@@ -42,6 +42,58 @@ from src.skills.session import SkillSession
 
 
 @dataclass
+class PluginMode:
+    """A plugin that owns the next turn.
+
+    Observed live 2026-10-04.  With a Baltimore->Raleigh plan on screen the
+    user typed::
+
+        can we change that to max 6.5 hours driving per day
+
+    and the log showed::
+
+        ActionPlan: intent=question search=document_search skills=() ctx=()
+
+    ``skills=()`` -- ``road_trip_planner`` was never selected, so the whole
+    plugin path was bypassed and the message fell through to classifier ->
+    RAG -> synthesis.  :class:`~src.query.action_classifier.ActionClassifier`
+    sees **one message**: *"change that to 6.5 hours"* names no destination, no
+    city and no trip keyword, so there is nothing for a stateless classifier to
+    match.  This is the same defect as parameter extraction, one layer up: **a
+    single message never contains its referent.**
+
+    So a plugin that has just handled a turn records itself here, and the next
+    message goes straight to it.
+
+    **What makes this safe is the veto, not the stickiness.**  A sticky mode on
+    its own converts every mis-route into a sustained one.  A plugin decides
+    whether a message is its own (:meth:`~src.plugins.skills.base.SkillPlugin.owns_message`
+    before the work, and a ``not_mine`` result after it); when it declines, the
+    mode is cleared and the message is re-dispatched through the normal
+    pipeline.  Uncertainty always resolves toward reclassification, so this can
+    never route worse than having no mode at all.
+
+    **There is deliberately no expiry.**  The plugin asks *"Would you like the
+    Marriott for the night?"* and records a pending choice; the user goes away
+    45 minutes, books the room online, returns and says **"Yes."**  With a
+    timeout that short, *"Yes"* would reach a classifier that has no idea what it
+    means.  Rejection is the escape hatch, and a plugin's own pending choice is
+    what answers a late reply.  A timer would break the very case it is meant to
+    protect.
+    """
+
+    kind: str = "skill"           # "skill" | "orchestrator"
+    name: str = ""                # the plugin's registry name
+    reason: str = ""              # why it was set — logs and the UI badge
+    entered_turn: int = 0         # for logs; not used for freshness
+
+    def cleared_reason(self) -> str:
+        """One-line description for the 'mode dropped' log line."""
+        return f"{self.kind}:{self.name} ({self.reason})" if self.reason \
+            else f"{self.kind}:{self.name}"
+
+
+@dataclass
 class Conversation:
     """Durable per-conversation state.
 
@@ -60,6 +112,11 @@ class Conversation:
     time_state:
         When this conversation last spoke, so the ``[now: ...]`` header can
         report an honest elapsed value instead of fabricating one.
+    plugin_mode:
+        The plugin that handled the previous turn, if any.  The next message
+        is offered to it before the action classifier runs, because the
+        classifier cannot resolve a referent the message does not contain.
+        See :class:`PluginMode`.
     """
 
     conversation_id: str
@@ -69,6 +126,7 @@ class Conversation:
     started_at: str | None = None
     skill_session: SkillSession = field(default_factory=SkillSession)
     time_state: TimeState = field(default_factory=TimeState)
+    plugin_mode: PluginMode | None = None
 
     @property
     def label(self) -> str:
@@ -156,3 +214,45 @@ class ConversationRegistry:
     def __len__(self) -> int:
         with self._lock:
             return len(self._conversations)
+
+
+# ---------------------------------------------------------------------------
+# Most-recent plugin mode — for the UI badge only
+# ---------------------------------------------------------------------------
+
+# The badge is repainted by a ``gr.Timer`` that has no handle on the
+# ``Conversation``, so it cannot read ``Conversation.plugin_mode``.  This
+# mirror holds the most recently set mode and is resolved by a monotonic
+# counter.
+#
+# ⚠️ It is a *mirror for display*, not routing state.  Routing always reads
+# the per-conversation field; this exists only so a single-user local UI can
+# show what mode is active.  It copies ``ProgressTracker``'s pattern,
+# including ``seq`` — on Windows ``time.monotonic()`` has ~15 ms granularity,
+# so two writes can share a timestamp and "which is newest" becomes a coin
+# flip without a counter.
+
+_MODE_MIRROR_LOCK = threading.Lock()
+_mode_mirror: tuple[int, PluginMode | None] = (0, None)
+
+
+def publish_mode(conversation_id: str, mode: PluginMode | None) -> None:
+    """Publish (or clear) the mode for the UI badge.
+
+    ``conversation_id`` is kept for symmetry with the routing field and for
+    future multi-conversation use; the badge resolves by ``seq`` alone today.
+    """
+    global _mode_mirror
+    with _MODE_MIRROR_LOCK:
+        _mode_mirror = (_mode_mirror[0] + 1, mode)
+    del conversation_id  # unused today; see the note above
+
+
+def current_mode() -> PluginMode | None:
+    """The most recently published mode, or ``None``.
+
+    Only for display.  Never route on this: it is process-wide and cannot
+    distinguish two conversations.
+    """
+    with _MODE_MIRROR_LOCK:
+        return _mode_mirror[1]

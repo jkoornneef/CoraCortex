@@ -119,3 +119,65 @@ def _isolate_trip_plan_store(tmp_path_factory):
         except Exception:  # noqa: BLE001 — teardown must not mask a failure
             pass
         trip_plan.set_store(original)
+
+
+# ---------------------------------------------------------------------------
+# Wiki fixture — the suite must never write to wiki/
+# ---------------------------------------------------------------------------
+# Added 2026-10-04, after the plan-store fixture above turned out to have a
+# sibling nobody had noticed.
+#
+# ``RoadTripPlannerSkill._wiki()`` builds a **real** ``WikiStore`` on the
+# configured ``AppConfig.wiki_root`` whenever no store is injected, and
+# ``_record_trip_page`` runs on every planned trip. The skill has a
+# ``wiki_store`` injection seam and the wiring helper now uses it — but the
+# seam is opt-in, and ~30 call sites across six test files construct
+# ``RoadTripPlannerSkill(...)`` directly. One session left **190 fake trip
+# pages** in ``wiki/travel/``, containing fixtures such as
+# ``origin: "Baltimore"`` / ``destination: "Savannah"``.
+#
+# The damage is not a dirty directory. The shared wiki is searched as
+# synthesis context, so those synthetic trips were being offered to the model
+# as journeys the user had actually taken — manufactured history, written by
+# the test suite, indistinguishable from a real trip. That is the exact
+# contamination the per-plan trip page exists to prevent, arriving through the
+# other door.
+#
+# So ``wiki_root`` is redirected for the whole session, on the same reasoning
+# as the plan store: a safety net behind the injection seams, not a
+# replacement for them. A test that genuinely wants to assert on wiki
+# behaviour should inject ``wiki_store=`` with its own ``tmp_path``.
+
+
+@pytest.fixture(autouse=True)
+def _isolate_wiki_root(tmp_path_factory):
+    """Point every implicitly-constructed ``WikiStore`` at a temp directory.
+
+    Session-scoped, so it covers all ~30 direct ``RoadTripPlannerSkill(...)``
+    constructions as well as anything built through the app. A test that
+    injects its own ``wiki_store=`` is unaffected, and the user's real
+    ``wiki/`` is never opened by product code during a test run.
+
+    ``wiki_root`` is a plain dataclass field, so overwriting the class
+    attribute would be ignored — ``__init__`` copies the field default onto
+    every instance. Wrapping ``__init__`` is the one seam that actually
+    reaches a freshly built ``AppConfig``, which is how ``_wiki()`` reads it.
+    """
+    from src.config import AppConfig
+    from src.wiki.store import WikiStore
+
+    wiki_root = tmp_path_factory.mktemp("wiki") / "root"
+    store = WikiStore(wiki_root)
+    store.initialize()
+
+    original_init = AppConfig.__init__
+
+    def _patched_init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        self.wiki_root = wiki_root
+
+    AppConfig.__init__ = _patched_init
+    try:
+        yield
+    finally:
+        AppConfig.__init__ = original_init

@@ -420,3 +420,61 @@ def render_badge(update: ProgressUpdate | None, *, now: float | None = None) -> 
         f"<style>@keyframes cora-pulse{{0%,100%{{opacity:1}}"
         f"50%{{opacity:.55}}}}</style>"
     )
+
+# Accent for the plugin-mode pill.  Deliberately not a ``ProgressStage``: this
+# is not a stage of the current turn — it is a fact about the conversation that
+# outlives the turn, and giving it a stage would put it inside ``ProgressScope``
+# where it would be torn down at end of turn.
+_MODE_COLOUR = "#4a7a5a"
+_MODE_BADGE_COLOUR = "#dff0e4"
+
+
+def render_mode_badge(mode: Any) -> str:
+    """Render the active plugin mode as a small HTML pill.
+
+    A **pure** function of *mode*, like :func:`render_badge`.  Returns ``""``
+    when there is no mode, so the caller can render it unconditionally.
+
+    ⚠️ **Must not embed anything that changes over time.**  The caller
+    repaints on a timer and skips the DOM write only when the rendered string
+    is byte-identical to last time (see ``_tick_progress`` in ``main.py``).  A
+    badge containing a live elapsed counter would therefore repaint every tick
+    forever.  ``render_badge`` omits elapsed time for the same reason.
+
+    ⚠️ **Must not pulse.**  The progress badge pulses because work is
+    happening; a mode is a state, and a pulsing "road trip mode" would imply
+    the app is still computing when it is actually waiting on the user.
+
+    Reads the process-level mirror (:func:`~src.conversation.state.current_mode`)
+    rather than a ``Conversation``, because the repainting timer has no handle
+    on the conversation.  Display only — routing never reads this.
+    """
+    name = getattr(mode, "name", "") or ""
+    if not name:
+        return ""
+    reason = getattr(mode, "reason", "") or ""
+    kind = getattr(mode, "kind", "") or "skill"
+
+    pretty = name.replace("_", " ")
+    label = f"{pretty} mode"
+    hint = 'say <em>never mind</em> to switch'
+
+    parts = [f"<span>🧭</span><span>{html.escape(label)}</span>"]
+    if reason:
+        parts.append(
+            f'<span style="opacity:.7;margin-left:.4em">'
+            f"— {html.escape(reason)}</span>"
+        )
+    parts.append(
+        f'<span style="opacity:.6;margin-left:.5em;font-weight:400">'
+        f"({hint})</span>"
+    )
+    return (
+        f'<div style="display:inline-flex;align-items:center;gap:.35em;'
+        f'padding:.25em .6em;border-radius:999px;'
+        f'background:{_MODE_BADGE_COLOUR};color:{_MODE_COLOUR};'
+        f'font-size:.85em;font-weight:600;border:1px solid {_MODE_COLOUR}33;'
+        f'margin-top:.35em">'
+        + "".join(parts)
+        + "</div>"
+    )

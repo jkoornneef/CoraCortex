@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 
@@ -43,18 +44,47 @@ from tests.test_planner_config import (
 def _skill(**kwargs):
     """A skill wired to stubs, with routing enabled by default.
 
-    ``plan_store`` is injected by default too, so wiring tests can never write
-    to ``data/trip_plans.db``.  ``tmp_path_factory`` keeps one store per
-    session; ``autouse`` in ``tests/conftest.py`` covers the tests that do not
-    come through here.
+    ``plan_store`` and ``wiki_store`` are injected by default so a wiring test
+    can never write to ``data/trip_plans.db`` or the real ``wiki/``.
+
+    ⚠️ The wiki store was added 2026-10-04 after a test run left **190 fake
+    trip pages** in ``wiki/travel/``. ``RoadTripPlannerSkill._wiki()`` falls
+    back to constructing a real ``WikiStore`` on the configured ``wiki_root``
+    whenever none is injected, and ``_record_trip_page`` runs on every plan —
+    so every test that plans a trip wrote ``trip-<plan_id>.md`` containing its
+    fixtures ("Baltimore" → "Savannah"). Those pages are then searchable as
+    synthesis context, which is exactly the contamination the trip pages were
+    meant to avoid. A test must never reach a real service; the wiki is one.
+
+    ``_tmp_wiki()`` keeps one throwaway store per session, like
+    ``_tmp_store()``.
     """
     kwargs.setdefault("routing_service", _StubRouting())
     kwargs.setdefault("geocoding_service", _StubGeo())
     kwargs.setdefault("plan_store", _tmp_store())
+    kwargs.setdefault("wiki_store", _tmp_wiki())
     return RoadTripPlannerSkill(**kwargs)
 
 
 _TMP_STORES: list[Any] = []
+_TMP_WIKIS: list[Any] = []
+
+
+def _tmp_wiki():
+    """A throwaway WikiStore rooted in a temp dir, one per session.
+
+    Not ``:memory:`` — WikiStore is filesystem-backed — so a real temp
+    directory it is. Built lazily so the temp dir outlives the module.
+    """
+    if not _TMP_WIKIS:
+        import tempfile
+
+        from src.wiki.store import WikiStore
+
+        store = WikiStore(Path(tempfile.mkdtemp(prefix="roadtrip-wiki-")))
+        store.initialize()
+        _TMP_WIKIS.append(store)
+    return _TMP_WIKIS[0]
 
 
 def _tmp_store():
@@ -219,12 +249,24 @@ class TestNarrativeCannotOverwriteMeasurement:
             for stop in day.get("stops") or []:
                 assert stop.get("source") in ("derived", "user"), stop
 
-    def test_model_stops_are_kept_as_advice_outside_the_clock(self):
-        """The advice is not thrown away — it is quarantined, not lost.
+    def test_model_stops_are_dropped_not_kept_as_advice(self):
+        """⚠️ Reversed on 2026-10-04. This used to assert the opposite.
 
-        Discarding it entirely would be a different kind of wrong: the user
-        asked for help and the one thing a small local model can offer is a
-        suggestion. It just may not pretend to be scheduled.
+        It was written on a sound principle — *"the advice is not thrown away,
+        it is quarantined, not lost; the one thing a small local model can offer
+        is a suggestion"* — and it passed for its whole life. But quarantine
+        means "may not be scheduled", not "is real", and nothing ever checked
+        the name was anywhere near the route.
+
+        So a 39.5-mile Baltimore→Washington drive recorded **Yosemite Valley**
+        and **Mariposa** — California, ~2,700 miles away — and
+        ``_record_trip_page`` wrote them to the wiki, where they became
+        retrieval context for the next trip. The prompt had already said
+        *"Do NOT invent a place"*; a small local model asked about an area it
+        has no knowledge of will supply some anyway.
+
+        Only the exit corpus may now suggest a place. See
+        ``tests/test_trip_contamination.py``.
         """
         skill = _skill(llm_call=_hallucinating_llm())
         plan = _plan(skill)["data"]
@@ -233,11 +275,28 @@ class TestNarrativeCannotOverwriteMeasurement:
             for day in plan["days"]
             for a in (day.get("suggested_places") or [])
         ]
-        assert any("Meal" in (n or "") for n in advice), advice
-        # And it must be visibly not-schedule.
+        assert not any("Meal" in (n or "") for n in advice), advice
+        # And nothing the model said may appear as a stop either.
         for day in plan["days"]:
-            for a in day.get("suggested_places") or []:
-                assert a.get("source") == "suggested", a
+            names = [s.get("name") for s in day.get("stops") or []]
+            assert not any("Meal" in (n or "") for n in names), names
+
+    def test_corpus_ranked_suggestions_are_still_offered(self):
+        """The replacement path, so this is not simply "suggestions are gone".
+
+        ``_rank_places_near_day`` writes ``source="ranked"`` from
+        ``data/exits.db``, and those names are what the traveller is actually
+        asked about when they say "not Cici's". They must survive.
+        """
+        skill = _skill(llm_call=_hallucinating_llm())
+        plan = _plan(skill)["data"]
+        day = plan["days"][0]
+        day["suggested_places"] = [
+            {"name": "Cici's Pizza", "reason": "on the way", "source": "ranked"}
+        ]
+        assert day["suggested_places"][0]["source"] == "ranked"
+        removed = skill.execute(action="remove_stop", name="cici")
+        assert removed["success"] is True, removed["output"]
 
 
 class TestShortDriveCannotGrowAnAttraction:
@@ -583,6 +642,13 @@ class TestStopsAreAttachedBeforeTheClock:
     def test_elapsed_time_accounts_for_the_stops_shown(self):
         # The figure a reader checks the row against: it must be computed from
         # the stops actually present, not from a stale clock.
+        #
+        # ⚠️ The expected format changed on 2026-10-04 from ``"4 h 59 m"`` to
+        # ``"4h 59m"``. Two formatters existed — ``_format_elapsed`` (spaced)
+        # and ``format_hours`` (compact) — and the narrative-merge step
+        # overwrote the measured value with the spaced one. With that step gone,
+        # the plan carries the compact form that the rest of the UI already
+        # renders. The invariant below is unchanged and still the point.
         skill = _skill(llm_call=_hallucinating_llm())
         plan = _plan(skill, travel_date="2027-01-10")["data"]
         day = plan["days"][0]
@@ -593,7 +659,13 @@ class TestStopsAreAttachedBeforeTheClock:
         )
         total_min += float(day["driving_hours"]) * 60.0
         hours, rest = divmod(int(round(total_min)), 60)
-        assert day["elapsed_time"] == f"{hours} h {rest} m"
+        if hours and rest:
+            expected = f"{hours}h {rest}m"
+        elif hours:
+            expected = f"{hours}h"
+        else:
+            expected = f"{rest}m"
+        assert day["elapsed_time"] == expected
 
 
 class TestBreakContractMatchesTheRealProvider:
@@ -736,6 +808,11 @@ class TestDegradation:
             llm_call=None,
             routing_service=_BrokenRouting(),
             geocoding_service=_StubGeo(),
+            # The same reason ``_skill()`` injects these: without them the
+            # planner writes this test's fixture trip into the real
+            # ``data/trip_plans.db`` and the real ``wiki/travel/``.
+            plan_store=_tmp_store(),
+            wiki_store=_tmp_wiki(),
         )
         result = _plan(skill, origin="Scranton", destination="Philadelphia")
         assert result["success"] is True

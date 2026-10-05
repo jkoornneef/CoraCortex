@@ -117,12 +117,37 @@ class WikiStore:
             except Exception as e:
                 logger.error(f"Error reading {path}: {e}")
 
-    def search(self, query: str, limit: int = 10) -> list[WikiPage]:
+    def search(self, query: str, limit: int = 10,
+               plan_id: str | None = None) -> list[WikiPage]:
         """Search across metadata and content.
 
         Uses OR matching: a page matches if ANY non-stopword term appears
         in its title, tags, or content.  Results are ranked by the number
         of matching terms (more matches = higher rank).
+
+        ⚠️ *plan_id* withholds **other trips'** pages from the result.
+
+        Observed live on 2026-10-04: planning Baltimore→Raleigh cited
+        ``wiki:travel:trip-fa690268d498`` — the Baltimore→Richmond page from
+        the previous turn — as its evidence. Nothing was broken in the numbers
+        (``plan_render`` owns those), but the citation is the provenance the
+        next synthesis turn reads, and that page is searched as context.
+
+        This was invisible until two trips existed minutes apart, because the
+        pages are genuinely near-identical: same origin, same date, same
+        structure. Nothing in the *content* distinguishes one journey's record
+        from another's, so relevance alone cannot do it. ``write_trip_page``
+        stamps ``scope: trip`` and the owning ``plan_id`` precisely so it can.
+
+        Deliberately narrow:
+
+        - only ``scope == "trip"`` pages are withheld, so durable knowledge
+          (preferences, references, past trips the user is *asking* about)
+          stays retrievable;
+        - a page whose ``plan_id`` matches is always kept, so the active
+          plan can still see its own record;
+        - ``plan_id`` empty/``None`` returns everything, unchanged. Any
+          question with no active plan keeps today's behaviour.
         """
         # Common English stop words — too short or generic to be useful
         # for matching personal facts.
@@ -148,8 +173,21 @@ class WikiStore:
         if not terms:
             return []
 
+        active = str(plan_id or "").strip()
+
+        def _in_scope(page: WikiPage) -> bool:
+            """A trip record is visible only to the trip it records."""
+            if not active:
+                return True
+            meta = page.metadata or {}
+            if str(meta.get("scope") or "") != "trip":
+                return True
+            return str(meta.get("plan_id") or "") == active
+
         scored: list[tuple[int, WikiPage]] = []
         for page in self.list_all_pages():
+            if not _in_scope(page):
+                continue
             haystack = f"{page.title} {' '.join(page.metadata.get('tags', []))} {page.content}".casefold()
             hits = sum(1 for term in terms if term in haystack)
             if hits > 0:

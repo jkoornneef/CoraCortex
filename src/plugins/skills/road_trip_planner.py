@@ -252,22 +252,12 @@ def _parse_duration_min(text: Any) -> float:
     return value * 60.0 if unit.startswith("h") else value
 
 
-def _format_elapsed(driving_hours: Any, stops: list[dict[str, Any]]) -> str:
-    """``"1 h 31 m"`` for ``driving_hours`` plus every stop's dwell.
-
-    Recomputed from the stops actually present, so the figure cannot drift out
-    of step with the stop list printed beside it.
-    """
-    try:
-        minutes = float(driving_hours or 0.0) * 60.0
-    except (TypeError, ValueError):
-        minutes = 0.0
-    for stop in stops or []:
-        if isinstance(stop, dict):
-            minutes += _parse_duration_min(stop.get("duration_min")) or \
-                _parse_duration_min(stop.get("duration"))
-    hours, rest = divmod(int(round(minutes)), 60)
-    return f"{hours} h {rest} m" if hours else f"{rest} min"
+# ⚠️ ``_format_elapsed`` used to live here and produced ``"4 h 59 m"``. It was
+# removed on 2026-10-04: its only caller was the narrative-merge step, and its
+# spaced format disagreed with ``routing.format_hours``'s ``"4h 59m"`` — so a
+# plan's elapsed time changed presentation depending on whether the LLM had
+# contributed. Elapsed now comes from ``format_hours(day.drive_s() + day.stop_s())``,
+# one formatter, computed from the stops actually present.
 
 
 def _haversine_km(a: tuple[float, float], b: tuple[float, float]) -> float:
@@ -312,6 +302,15 @@ def _trip_id_for(origin: str, destination: str) -> str:
 
     key = f"{norm(origin)}|{norm(destination)}"
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+
+
+#: Actions a follow-up message may legitimately request. A follow-up is about
+#: *changing* the active trip, so ``plan`` (a re-cut) is the default; the rest
+#: are the edits a traveller makes mid-conversation.
+_FOLLOWUP_ACTIONS = frozenset({
+    "plan", "add_stop", "remove_stop", "set_hotel", "choose_stay",
+    "choose_scope", "remove_suggestion",
+})
 
 
 def _add_days(iso_date: str, days: int = 1) -> str:
@@ -368,6 +367,127 @@ class RoadTripPlannerSkill(SkillPlugin):
         "Plan a road trip with route, rest stops, gas stations, meal stops, "
         "and overnight stays. Use when the user wants to plan a drive."
     )
+
+    # Opt into plugin mode.  A trip is exactly the kind of multi-turn thing a
+    # stateless classifier cannot route: once the plan exists, the follow-ups
+    # are "6.5 hours a day", "add a stop at the pass", "the Marriott instead" —
+    # none of which name a skill the classifier can match on.
+    WANTS_PLUGIN_MODE = True
+
+    #: Words that mean the message is about *this trip*.  A contentless
+    #: message ("yes", "ok", "hmm") also counts: it can only sensibly be an
+    #: answer to something the trip asked, so keeping it here is what lets the
+    #: pending-choice and ask-the-question paths answer it.
+    #:
+    #: ⚠️ This is an **optimisation, not the contract**.  An unrecognised
+    #: phrasing falls through to the action classifier as a tiebreaker, so a
+    #: missing cue costs a few seconds and cannot misroute.
+    _OWNED_CUES: frozenset[str] = frozenset({
+        "trip", "drive", "driving", "drive hours", "route", "road", "highway",
+        "interstate", "stop", "stops", "break", "rest", "hotel", "motel",
+        "inn", "stay", "staying", "overnight", "night", "arrive", "arrival",
+        "depart", "departure", "leave", "leaving", "miles", "hours", "hour",
+        "morning", "afternoon", "evening", "itinerary", "plan", "leg",
+        "detour", "scenic", "gas", "fuel", "lunch", "dinner", "breakfast",
+        "meal", "eat", "food", "restaurant", "pass", "traffic", "toll",
+        "schedule", "pace", "slower", "faster", "split",
+        # "day"/"days" on their own: "make it 3 days instead" is a re-cut of
+        # the existing itinerary, and a trip is measured in days.
+        "day", "days", "day trip", "drive time",
+    })
+
+    #: Replies to a question the trip itself asked.  These must stay with the
+    #: plugin: the classifier has no idea what "yes" refers to.
+    _AFFIRMATIVE: frozenset[str] = frozenset({
+        "yes", "yeah", "yep", "yup", "sure", "ok", "okay", "k", "affirmative",
+        "correct", "right", "exactly", "perfect", "good", "fine", "sounds good",
+        "go ahead", "do it", "please", "thanks",
+    })
+
+    #: Contentless hesitation.  Not an instruction, so it must NOT trigger a
+    #: replan — it falls through to `_mentions_a_change`, which asks what to
+    #: change.  (An earlier draft had "hmm" in the *change* list and it
+    #: replanned trips nobody asked to change.)
+    _HESITATION: frozenset[str] = frozenset({
+        "hmm", "hm", "uh", "um", "wait", "actually", "hold on", "let me think",
+    })
+
+    #: Bare references to something already on screen: "the Marriott", "the
+    #: one at exit 51", "number 2", "that one".  Kept separate from
+    #: ``_OWNED_CUES`` because these have no trip vocabulary in them at all —
+    #: they work only by being short *and* free of any other domain's words.
+    _BARE_REFERENCES: frozenset[str] = frozenset({
+        "the marriott", "marriott", "hotel", "the hotel", "that one", "this one",
+        "the first one", "the second one", "the third one", "number one",
+        "number two", "number 1", "number 2", "option one", "option two",
+        "the first", "the second", "the third", "either", "both", "neither",
+    })
+
+    def owns_message(self, query: str) -> bool:
+        """Is this message about the trip we are planning?
+
+        Cheap and local — no LLM, no network — because it runs before the
+        decision to spend a classifier call.
+
+        Returns ``True`` for trip vocabulary, for contentless replies (which
+        can only be answers to something this skill asked), and for bare
+        references to something already on screen.  Everything else
+        (``"do I have a recipe for smoked chicken"``, ``"who is my dentist"``)
+        returns ``False`` and is re-dispatched.
+
+        ⚠️ A bare-reference whitelist, **not** a length heuristic.  An earlier
+        draft accepted any message of four words or fewer, which swallowed
+        *"who is my dentist"* and *"forward that to Darlene"* — short, and
+        unambiguously about something else.  Breadth here is not free: it
+        delays a correct answer by a classifier call and shows the user the
+        wrong plugin's error first.
+        """
+        if not query or not query.strip():
+            return True  # empty is not a request to switch topics
+        low = query.strip().lower().rstrip("?.!")
+        if low in self._HESITATION:
+            return True
+        if low in self._AFFIRMATIVE:
+            return True
+        if low in self._BARE_REFERENCES:
+            return True
+        words = set(re.findall(r"[a-z']+", low))
+        return bool(words & self._OWNED_CUES)
+
+    #: Concrete subjects that belong to another part of the assistant.  Naming
+    #: one is what makes a message *clearly* off-topic rather than merely
+    #: unrecognised — the distinction decides whether the user gets a re-dispatch
+    #: (somewhere useful) or an in-plugin prompt to clarify.
+    #:
+    #: Kept deliberately short, and that is a judgement not an oversight.  An
+    #: earlier draft listed **weather** here, and *"what is the weather like"*
+    #: -- asked mid-trip, as an aside rather than a topic change -- was refused
+    #: instead of answered.  A word only belongs in this list if hearing it
+    #: makes "the user has moved on" near-certain.  Weather, news, stocks and
+    #: music are all things a person might ask *while* planning a drive.
+    _OFF_TOPIC_SUBJECTS: frozenset[str] = frozenset({
+        "recipe", "recipes", "email", "emails", "inbox", "calendar",
+        "dentist", "groceries", "grocery", "password", "appointment",
+        "prescription", "refill",
+    })
+
+    def _is_clearly_off_topic(self, query: str) -> bool:
+        """Does this message name a concrete subject that is not the trip?
+
+        Narrower than :meth:`owns_message`, on purpose.  ``owns_message``
+        answers "should this go to the trip plugin at all?"; this answers "is
+        the user plainly asking about something else?" — and only the second
+        justifies refusing the message outright.
+
+        Anything not clearly off-topic falls through to the ask, which names the
+        active trip and offers examples.  That is the better failure: a user who
+        asked something unrelated is told what the trip is and can redirect,
+        rather than being told they are off-topic when they may not be.
+        """
+        if not query or not query.strip():
+            return False
+        words = set(re.findall(r"[a-z']+", query.strip().lower()))
+        return bool(words & self._OFF_TOPIC_SUBJECTS)
 
     def __init__(
         self,
@@ -1072,10 +1192,77 @@ class RoadTripPlannerSkill(SkillPlugin):
         # The legs at a glance, then the offer of detail. Both views are the
         # same renderer with two columns removed, so the detail can never
         # disagree with the summary the user just read.
-        return (
-            f"{header}\n\n{table}\n\n"
+        parts = [
+            f"{header}\n\n{table}",
+        ]
+
+        # ── Somewhere to stay ──────────────────────────────────────────────
+        # ⚠️ Added 2026-10-04. A Baltimore→Raleigh plan *found* three real
+        # hotels beside I-95 exit 51 where day 1 ends, and the user saw none of
+        # them: the corpus ranking writes ``suggested_places``, and this
+        # renderer printed only the header and the table.
+        #
+        # The fix is to read the **same** source the picker reads
+        # (``_propose_overnight``), not to re-derive a list here. Two code
+        # paths computing "where should I sleep" is precisely how the summary
+        # and the picker end up recommending different hotels — and the user
+        # would have no way to tell which one the choice applies to.
+        #
+        # Advice, not schedule: these are real properties near the overnight
+        # point, offered rather than chosen. Picking one is ``choose_stay``.
+        stay_line = self._stay_summary_line()
+        if stay_line:
+            parts.append(stay_line)
+
+        parts.append(
             "Ask for the **details** to see every stop, with exact times, "
             "exits and distances."
+        )
+        return "\n\n".join(parts)
+
+    def _stay_summary_line(self) -> str:
+        """One line naming the overnight options, or ``""`` when there are none.
+
+        Reads ``_propose_overnight`` — the same call behind ``suggest_stay`` —
+        so the hotels named in the plan reply and the hotels in the picker are
+        the identical ordered list. Naming the *first* one only is deliberate:
+        this is a summary, the picker is where the choice happens, and
+        reproducing a five-item list here would make the reply a wall.
+        """
+        if not self._current_plan:
+            return ""
+        days = self._current_plan.get("days") or []
+        if len(days) < 2:
+            return ""  # one-day trip: no overnight to fill
+        try:
+            index = 0
+            for position in range(len(days) - 1):
+                if self._propose_overnight(position) is not None:
+                    index = position
+                    break
+            request = self._propose_overnight(index)
+        except Exception as exc:  # noqa: BLE001 — advice is never load-bearing
+            logger.info("Stay summary unavailable: %s", exc)
+            return ""
+        if not request:
+            return ""
+        options = request.get("options") or []
+        if not options:
+            return ""
+        names = [
+            str(opt.get("label") or opt.get("name") or "").strip()
+            for opt in options[:3]
+        ]
+        names = [n for n in names if n]
+        if not names:
+            return ""
+        # ``propose_overnight`` carries the provenance fields, not a place
+        # name: the exit the options came from, and its state.
+        exit_ref = str(request.get("exit_ref") or "").strip()
+        where = f" near {exit_ref}" if exit_ref else ""
+        return (
+            f"**Where to stay the first night{where}:**\n"
+            + "\n".join(f"- {n}" for n in names)
         )
 
     def _localise_costs(
@@ -2993,13 +3180,19 @@ class RoadTripPlannerSkill(SkillPlugin):
         Without this the wiring would be decorative — the numbers would still
         be the model's, just formatted more confidently.
 
-        ⚠️ A narrative stop is **descriptive, never load-bearing**.  The day's
-        arrival was derived from ``depart + wheel + the computed stops``, so a
-        stop added here cannot be counted into it without invalidating the
-        clock.  Rather than let the row contradict itself, every merged stop is
-        re-labelled ``suggested`` and the elapsed total is recomputed from the
-        stops actually shown.  The alternative — quietly pretending a 30-minute
-        stop fits in a timeline built without it — is the bug this guards.
+        ⚠️ A narrative stop is **discarded, not merged**. The day *and* the
+        list of suggested places are code-owned: a place the model names never
+        enters ``stops``, never enters ``suggested_places``, and never shifts a
+        time. Only ``_rank_places_near_day`` — whose every candidate comes from
+        ``data/exits.db`` — may add a suggestion.
+
+        This reverses a deliberate decision. The earlier version quarantined the
+        model's stops into ``suggested_places`` on the reasoning that "the
+        advice is not thrown away, it is quarantined, not lost — the one thing
+        a small local model can offer is a suggestion". That was correct about
+        the *schedule* and said nothing about the *truth*, and it cost a
+        fabricated Yosemite itinerary on a Baltimore→Washington drive. See the
+        comment below for the full account.
         """
         merged = dict(narrative or {})
         # Ground truth wins on anything measurable.
@@ -3049,21 +3242,37 @@ class RoadTripPlannerSkill(SkillPlugin):
         # "arrive 09:00" beside "National Mall, 3 hours" — and no amount of
         # relabelling fixed it, because the number was already wrong.
         #
-        # The schedule is therefore **code-owned, end to end**. A place the
-        # model names is *advice*, kept under ``suggested_places`` so it is
-        # visible and can be promoted with ``add_stop``, but it never appears in
-        # ``stops``, never shifts a time, and is never rendered as part of the
-        # itinerary. The user picks what they actually do; our job is to tell
-        # them where they will be and when.
+        # The schedule is therefore **code-owned, end to end**, and so is the
+        # list of places.
         #
-        # The advisory prompt no longer asks the model to re-emit the schedule
-        # (it timed out three times at 60s doing exactly that), so it returns
-        # only ``day`` plus advice. Both advice shapes are accepted:
-        # ``suggested_places`` (what the prompt asks for) and ``stops`` (what an
-        # older prompt — or any other caller — still sends). Either way the
-        # content lands in ``suggested_places`` and never in ``stops``.
+        # ⚠️ This used to *quarantine* the model's stops into
+        # ``suggested_places`` — kept as "advice", never scheduled. That was
+        # right about the clock and completely silent about the truth:
+        # quarantine means "this may not be scheduled", not "this is real".
+        #
+        # Live testing on 2026-10-04 showed the cost. A Baltimore→Washington
+        # drive (39.5 mi, 1h 1m, no stops) recorded *Yosemite Valley* and
+        # *Mariposa* — California, ~2,700 miles away — as suggestions, and
+        # ``_record_trip_page`` wrote them to the wiki, where they become
+        # retrieval context for the next trip. The advisory prompt had already
+        # said *"Do NOT invent a place… an empty list is a better answer than
+        # a wrong name"*, and the model ignored it: it is a small local model
+        # with no knowledge of the area and it was told to have an answer
+        # anyway.
+        #
+        # Nothing here ever checked the name was *near the route*, and the one
+        # component that would have — ``_rank_places_near_day``, whose every
+        # candidate comes from ``data/exits.db`` — returns early when
+        # ``len(days) < 2``. So on every single-day drive the ungrounded
+        # narrative was the only source of suggestions.
+        #
+        # So narrative places are dropped, not quarantined. **Only the exit
+        # corpus may suggest a place.** A validated name the corpus can
+        # corroborate is worth far more than a confident invention, and the
+        # ranking step is what makes the traveller's "not Cici's" reachable.
         computed_days = computed.get("days") or []
         narrative_days = (narrative or {}).get("days") or []
+        dropped_places = 0
         dropped_stops = 0
         if computed_days and isinstance(narrative_days, list):
             for index, day in enumerate(computed_days):
@@ -3072,45 +3281,253 @@ class RoadTripPlannerSkill(SkillPlugin):
                 extra = narrative_days[index]
                 if not isinstance(extra, dict):
                     continue
-                narrative_stops = extra.get("stops")
                 narrative_places = extra.get("suggested_places")
-                if not isinstance(narrative_stops, list):
-                    narrative_stops = []
-                if not isinstance(narrative_places, list):
-                    narrative_places = []
-                if not narrative_stops and not narrative_places:
-                    continue
-                # Keep the advice, quarantine it out of the timeline.
-                advice: list[dict[str, Any]] = list(day.get("suggested_places") or [])
-                for place in narrative_places:
-                    if isinstance(place, dict):
-                        tagged = dict(place)
-                        tagged["source"] = "suggested"
-                        advice.append(tagged)
-                for stop in narrative_stops:
-                    if not isinstance(stop, dict):
-                        continue
-                    dropped_stops += 1
-                    tagged = dict(stop)
-                    tagged["source"] = "suggested"
-                    minutes = tagged.get("duration_min")
-                    if not isinstance(minutes, (int, float)):
-                        minutes = _parse_duration_min(tagged.get("duration"))
-                    tagged["duration_min"] = minutes
-                    advice.append(tagged)
-                day["suggested_places"] = advice
-                # The clock was built from ``stops`` alone. Recompute elapsed
-                # from exactly those, so it can never drift from the row.
-                day["elapsed_time"] = _format_elapsed(
-                    day.get("driving_hours"), day.get("stops") or []
-                )
-        if dropped_stops:
+                narrative_stops = extra.get("stops")
+                if isinstance(narrative_places, list):
+                    dropped_places += len(narrative_places)
+                if isinstance(narrative_stops, list):
+                    dropped_stops += len(narrative_stops)
+                # Belt and braces: never *add* narrative advice, and never let
+                # it stand where ``_rank_places_near_day`` will write later.
+                if narrative_places or narrative_stops:
+                    existing = day.get("suggested_places")
+                    if isinstance(existing, list):
+                        # Anything already present came from the corpus.
+                        day["suggested_places"] = [
+                            p for p in existing
+                            if isinstance(p, dict) and p.get("source") == "ranked"
+                        ]
+        if dropped_places or dropped_stops:
             logger.info(
-                "Quarantined %d LLM-invented stop(s) into suggested_places; "
-                "the schedule is derived from measured legs only",
-                dropped_stops,
+                "Dropped %d LLM-invented place(s) and %d stop(s): only the "
+                "exit corpus may suggest a place",
+                dropped_places, dropped_stops,
             )
         return merged
+
+    def _active_plan_context(self) -> dict[str, Any]:
+        """The active plan's own facts, for resolving a follow-up.
+
+        ``execute_from_query`` sends **one message** to the extractor. A
+        follow-up like *"can we change that to max 6.5 hours per day"* names
+        neither endpoint nor date, so the extractor had nothing to carry
+        forward and filled the blanks from the schema defaults.
+
+        Observed live 2026-10-04::
+
+            extracted params: {'action': 'plan', 'origin': 'Baltimore MD',
+                               'destination': 'Raleigh NC',
+                               'travel_date': '2026-10-15',
+                               'max_drive_hours_per_day': 6}      <- the default
+
+        The 6.5 never became a parameter, the planner dutifully re-cut the
+        route at **6**, and the user got a confident answer to the question
+        they did not ask. Worse than useless: the wrong number looked right.
+
+        So the fix is to hand the extractor the plan it is talking *about*.
+        Everything here comes from the stored plan, never from the message.
+        """
+        plan = self._current_plan
+        if not plan:
+            self._restore_current_plan()
+            plan = self._current_plan
+        if not plan:
+            return {}
+        days = plan.get("days") or []
+        context: dict[str, Any] = {
+            "origin": str(plan.get("origin") or plan.get("route_origin") or ""),
+            "destination": str(
+                plan.get("destination") or plan.get("route_destination") or ""
+            ),
+        }
+        if days:
+            first = str(days[0].get("date") or "")
+            if first:
+                context["travel_date"] = first
+            last = str(days[-1].get("date") or "")
+            if last and last != first:
+                context["return_date"] = last
+        # The cap that actually produced this plan, so a follow-up that does
+        # not mention one keeps the existing limit instead of the default.
+        cap = self._current_daily_cap_hours()
+        if cap:
+            context["max_drive_hours_per_day"] = cap
+        return {k: v for k, v in context.items() if v}
+
+    def _current_daily_cap_hours(self) -> float | None:
+        """The driving cap the active plan was built with, if recoverable.
+
+        Recovered from the plan rather than remembered separately: the longest
+        day is the cap unless there is only one day, in which case the total is
+        all we know and reporting it would overstate the limit. ``None`` means
+        "unknown" — the caller must then leave the value alone rather than
+        substitute a default and quietly change the trip.
+        """
+        plan = self._current_plan or {}
+        days = plan.get("days") or []
+        if not days:
+            return None
+        values = []
+        for day in days:
+            try:
+                hours = float(day.get("driving_hours"))
+            except (TypeError, ValueError):
+                continue
+            if hours > 0:
+                values.append(hours)
+        if not values:
+            return None
+        if len(days) == 1:
+            return None  # a single day fits under any cap; not evidence of one
+        return max(values)
+
+    def execute_from_query(
+        self, query: str, context: list[dict] | None = None
+    ) -> dict[str, Any]:
+        """Execute, resolving a follow-up against the active plan.
+
+        Overrides the base implementation, which sees only the current message
+        and therefore cannot expand "that". Three changes:
+
+        1. The active plan's facts are shown to the extractor, so a message
+           that names neither endpoint can still be understood as *about* it.
+        2. A parameter the message does not mention is filled from that plan,
+           never from the schema default — so an unmentioned cap keeps the cap
+           the trip was built with.
+        3. If nothing in the message maps to a change, **ask** rather than
+           replanning. A confident re-plan of an unchanged trip is the failure
+           this whole path exists to prevent.
+        """
+        active = self._active_plan_context()
+        if not active:
+            return super().execute_from_query(query, context=context)
+
+        # ── The veto ─────────────────────────────────────────────────────
+        # ⚠️ ``owns_message`` is the cheap pre-check; this is the authoritative
+        # one.  It runs *after* the plugin has actually seen the message, so a
+        # classifier that still sees a trip in the history cannot force a
+        # recipe question through here.
+        #
+        # ⚠️ But it must **only** fire for a message that is plainly about
+        # something else.  An earlier draft vetoed every message
+        # ``owns_message`` declined, which meant *"what is the weather like"*
+        # — a user whose trip is open, asking something unrelated but not
+        # clearly so — got "That does not look like a road-trip question"
+        # instead of the far more useful "I could not tell what to change".
+        # Declining is not the same as being clearly elsewhere, so the two are
+        # separated: a clear off-domain message is vetoed, and anything else
+        # falls through to the ask below.
+        if self._is_clearly_off_topic(query):
+            logger.info(
+                "road_trip_planner vetoed %r — plainly another domain", query[:60])
+            return {
+                "success": False,
+                "not_mine": True,
+                "output": "That does not look like a road-trip question.",
+                "data": None,
+            }
+
+        if not self._mentions_a_change(query):
+            return {
+                "success": False,
+                "output": (
+                    "I can change the current trip, but I could not tell what "
+                    "to change.\n\n"
+                    f"The active plan is **{active.get('origin')} → "
+                    f"{active.get('destination')}** on "
+                    f"{active.get('travel_date')}"
+                    + (f", capped at {active['max_drive_hours_per_day']:g} hours "
+                       "of driving per day." if active.get("max_drive_hours_per_day")
+                       else ".")
+                    + "\n\nFor example: *\"make it 6.5 hours a day\"*, "
+                    "\"add a stop at the top of the pass\", or "
+                    "\"make it 3 days\"."
+                ),
+                "data": None,
+            }
+
+        extracted: dict[str, Any]
+        try:
+            extracted = self._extract_from_query(query)
+        except Exception as exc:  # noqa: BLE001 — the plan still stands
+            # ⚠️ An extractor that *raises* must not take the trip down with it.
+            # Falling back here is what keeps a dead model from turning a
+            # follow-up into a replan with invented endpoints.
+            logger.warning("%s: follow-up extraction failed: %s", self.name, exc)
+            extracted = {}
+
+        merged = dict(active)
+        merged.update(extracted)
+        # A follow-up is about changing the trip, so the default action is a
+        # replan. A message that clearly names a different action ("add a stop
+        # at…", "remove the…") is honoured instead.
+        action = str(extracted.get("action") or "").strip()
+        merged["action"] = action if action in _FOLLOWUP_ACTIONS else "plan"
+        return self.execute(**merged)
+
+    @staticmethod
+    def _mentions_a_change(query: str) -> bool:
+        """Does the message ask to alter the trip, rather than start one?
+
+        Deliberately broad. The cost of a false positive is a replan with the
+        right values; the cost of a false negative is a plan rebuilt from
+        defaults while the user's actual instruction is discarded.
+        """
+        text = (query or "").casefold()
+        cues = (
+            "change", "instead", "rather than", "make it", "can we", "could we",
+            "let's", "lets", "adjust", "update", "switch", "reduce", "increase",
+            "shorter", "longer", "fewer", "more ", "limit", "cap",
+            "max", "maximum", "per day", "split", "merge", "add ",
+            "remove", "drop", "skip", "start over", "replan", "re-plan",
+            "leave at", "depart at", "stay in", "overnight in", "one day",
+            "two day", "three day", "1 day", "2 day", "3 day",
+        )
+        # NOTE: "hmm", "actually" and "wait" are NOT cues. They are the sound of
+        # a user thinking and carry no instruction -- matching them replans a
+        # trip nobody asked to change, which is the exact failure this path
+        # exists to prevent. Listed because it was tried and removed.
+        return any(cue in text for cue in cues)
+
+    def _extract_from_query(self, query: str) -> dict[str, Any]:
+        """Extract parameters from the message alone, tolerating failure.
+
+        Returns ``{}`` rather than raising: the caller merges it over the
+        active plan, so an empty result means "keep everything as it is and
+        apply whatever the caller supplied". The base implementation falls
+        back to ``action="list"`` on a parse failure, which would replace a
+        trip request with a listing — technically not an error, and completely
+        the wrong answer.
+        """
+        try:
+            from src.llm.llmrequest import ChatAgent
+            import json
+
+            schema = self.get_tool_schema()
+            params = schema.parameters
+            prompt = (
+                f"Extract structured parameters from this user message for the "
+                f"\"{self.name}\" skill.\n\n"
+                f"User message: \"{query}\"\n\n"
+                f"Available parameters:\n"
+                + "\n".join(
+                    f"  - {k}: {v.get('description', '')}"
+                    for k, v in params.get("properties", {}).items()
+                )
+                + "\n\n"
+                "Respond with JSON only. Include 'action' and any parameter "
+                "this message states. Omit any parameter it does not mention "
+                "rather than guessing a value for it.\n"
+            )
+            agent = ChatAgent(provider="ollama", model="mistral")
+            response, _ = agent.run(prompt, temperature=0.1)
+            parsed = json.loads(response)
+            if isinstance(parsed, dict):
+                logger.info("%s: follow-up params: %s", self.name, parsed)
+                return parsed
+        except Exception as exc:  # noqa: BLE001 — fall back to the active plan
+            logger.info("%s: follow-up extraction failed: %s", self.name, exc)
+        return {}
 
     # -- Plan Generation ---------------------------------------------------
 
@@ -3205,24 +3622,21 @@ echo dates, towns, distances or durations back: a previous version asked for
 that and the model spent three 60-second timeouts copying a table it had
 already been given.
 
-All you are adding is ADVICE, per day: places the traveller might enjoy near
-where that day ends, and a hotel if the destination is not already somewhere
-to stay.
+Do NOT suggest attractions, restaurants or stops. Only the exit corpus is
+allowed to name a place, and anything you invent for it is discarded: a
+Baltimore-to-Washington drive was recorded as recommending Yosemite Valley,
+because a small local model asked for places it has no knowledge of will
+confidently supply some. An empty list here is the correct answer.
+
+All you are adding is a hotel, and only if the destination is not already
+somewhere to stay.
 
 Return a JSON object with this structure and nothing else:
 {{
-    "days": [
-        {{"day": 1, "suggested_places": [
-            {{"name": "name", "location": "address or city", "reason": "why"}}
-        ]}}
-    ],
     "hotel_suggestions": [
         {{"name": "...", "location": "...", "type": "...", "night": 1}}
     ]
 }}
-
-"day" is just the day number. Omit "date", "start", "end", "driving_hours"
-and "stops" entirely — they are not yours to fill in.
 
 Do NOT invent a place. If you are not confident a place exists, name no place
 at all — an empty list is a better answer than a wrong name. Return JSON only,
@@ -3237,13 +3651,18 @@ and keep it short.
             if not isinstance(parsed, dict):
                 return {}
             if measured:
-                # The model is an *advisor* now, not an author. Its schedule
-                # numbers are discarded rather than trusted, so a stray
-                # "driving_hours" cannot overwrite a measured one — and
+                # The model is an *advisor* now, not an author — and the only
+                # thing left it may advise on is lodging. Its schedule numbers
+                # are discarded rather than trusted, so a stray
+                # "driving_hours" cannot overwrite a measured one, and
                 # ``total_*`` is dropped outright because the caller would
                 # otherwise read a made-up distance as the trip's.
+                #
+                # ``days`` is deliberately NOT forwarded. The prompt no longer
+                # asks for per-day places and ``_reconcile_with_narrative``
+                # drops them anyway; returning them here would only suggest
+                # the next caller might want them.
                 return {
-                    "days": parsed.get("days") or [],
                     "hotel_suggestions": parsed.get("hotel_suggestions") or [],
                 }
             # No measured schedule exists, so there is nothing to be advisor

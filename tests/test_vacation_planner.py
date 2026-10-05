@@ -1075,9 +1075,11 @@ class TestRoadTripPlanner:
         assert data["total_distance_miles"] > 0
         assert data["total_driving_hours"] > 0
 
-        # The LLM contributes no stops. Its narrative is advice only: a stop
+        # The LLM contributes nothing — neither stops nor places. A stop
         # grafted onto a clock that never counted it is how a 1h drive came
-        # back claiming a 3-hour museum stop.
+        # back claiming a 3-hour museum stop, and an unverified place name is
+        # how that drive came to recommend Yosemite Valley (see
+        # tests/test_trip_contamination.py). Only the exit corpus may suggest.
         stop_names = [s.get("name") for s in data["days"][0]["stops"]]
         assert not any("Lunch" in (n or "") for n in stop_names), stop_names
         for stop in data["days"][0]["stops"]:
@@ -1087,7 +1089,7 @@ class TestRoadTripPlanner:
             for day in data["days"]
             for a in (day.get("suggested_places") or [])
         ]
-        assert any("Lunch" in (n or "") for n in advice), advice
+        assert not any("Lunch" in (n or "") for n in advice), advice
 
     def test_add_stop(self):
         from src.plugins.skills.road_trip_planner import RoadTripPlannerSkill

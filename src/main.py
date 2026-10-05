@@ -17,6 +17,7 @@ from src.core.progress import (
     current_set,
     progress_tracker,
     render_badge,
+    render_mode_badge,
 )
 from src.ingestion.generic_processor import GenericDocumentProcessor
 from src.rag.search import RAGSearch
@@ -32,6 +33,8 @@ from src.mail.operations import EmailOperations
 from src.conversation import ConversationService, ConversationStore
 from src.conversation.state import ConversationRegistry
 from src.conversation.subagent import Relation, SubagentRunner
+from src.conversation.state import PluginMode, current_mode, publish_mode
+from src.plugins.skills.base import message_ends_plugin_mode
 from src.scheduler import TaskScheduler
 from src.ui.choice_picker import (
     CHOICE_PICKER_CSS,
@@ -66,6 +69,54 @@ from src.plugins.registry import PluginRegistry
 import chromadb
 
 logger = logging.getLogger(__name__)
+
+
+# Skills whose reply **is** the answer.
+#
+# A road-trip plan is rendered by code — a measured table plus prose computed
+# from the route, the day splits and the ranked corpus.  Handing that to the
+# synthesis LLM invites it to rewrite the itinerary it was given: observed live
+# on 2026-10-04 it invented a one-day replan that was never computed, listed two
+# breaks and then published an arrival time that omitted them.
+#
+# So for these skills the reply is returned as-is.  The cost of getting this
+# wrong is asymmetric: passing a code-rendered answer through an LLM risks
+# corrupting it, whereas showing the user a plain table risks only sounding
+# plain.
+_VERBATIM_REPLY_SKILLS: frozenset[str] = frozenset({"road_trip_planner"})
+
+
+def _verbatim_reply(result: "Any", skill_name: str) -> "str | None":
+    """Return *result*'s reply when that reply is the final answer.
+
+    Returns ``None`` — meaning "carry on with the normal pipeline" — in every
+    case where the skill did not produce a usable reply:
+
+    * the skill is not in :data:`_VERBATIM_REPLY_SKILLS`;
+    * it reported failure (so its "output" is an apology, not an answer);
+    * it returned no output.
+
+    The failure case matters.  A skill that declined a message may well return
+    a human-readable reason, and treating that as the final answer would show
+    the user an error in place of a reply.  ``None`` sends it back through
+    synthesis instead, which is the right place for prose about a failure.
+    """
+    if skill_name not in _VERBATIM_REPLY_SKILLS:
+        return None
+    if not isinstance(result, dict):
+        return None
+    if not result.get("success"):
+        return None
+    output = result.get("output")
+    if not isinstance(output, str) or not output.strip():
+        return None
+    # Trim the ends only.  A reply may be a markdown table, and normalising the
+    # inside — collapsing runs of whitespace, reflowing lines — would turn it
+    # into a paragraph, which is the same class of damage as letting the model
+    # rewrite the sentence around it.  Leading and trailing blank lines are
+    # noise; the structure between them is the answer.
+    return output.strip()
+
 
 # System framing + "what should be saved" question sent to the LLM during
 # the periodic/shutdown memory review (ported from the memtest.py POC).
@@ -317,6 +368,21 @@ def _detect_local_tz() -> str:
         return "UTC"
 
 
+# Page types that are **owned by a system with its own storage**, and so are
+# never worth remembering a second time in the wiki.
+#
+# A trip plan already lives in ``TripPlanStore`` with its own identity, its own
+# revision history and its own scoping (``wiki/store.py`` withholds one trip's
+# pages from another trip's retrieval).  Promoting it to the wiki as well is
+# how a plan from a Baltimore→Raleigh drive ends up cited as evidence for a
+# Baltimore→Savannah one: the pages are genuinely near-identical, so nothing in
+# retrieval can tell them apart.
+#
+# ⚠️ An explicit ``page_types`` allow-list still wins — an operator who
+# configures travel as promotable has said so, and this must not overrule it.
+_NON_PROMOTABLE_PAGE_TYPES: frozenset[str] = frozenset({"travel"})
+
+
 def should_auto_promote(config, proposal) -> bool:
     """Decide whether a wiki proposal should be auto-promoted.
 
@@ -327,6 +393,13 @@ def should_auto_promote(config, proposal) -> bool:
 
     The legacy ``auto_wiki_write`` flag (backward compat) skips these
     filters and promotes unconditionally (any confidence).
+
+    ⚠️ **Confidence is not the same as worth remembering.**  Observed live
+    2026-10-04: a one-hour drive to Washington scored 0.95, because the model
+    was *certain* the summary was accurate — and a page describing where you
+    already live is not something worth keeping.  Certainty measures the
+    summariser's self-assurance, not the memory's value, so page-type ownership
+    is checked separately below.
     """
     # Legacy flag: unconditional promotion (backward compat)
     if config.auto_wiki_write and not config.wiki_auto_promote.enabled:
@@ -341,7 +414,12 @@ def should_auto_promote(config, proposal) -> bool:
         return False
 
     # Page-type filter (empty list = allow all)
-    if cfg.page_types and proposal.page_type not in cfg.page_types:
+    if cfg.page_types:
+        # An explicit allow-list is an operator decision and overrides the
+        # ownership rule below.
+        if proposal.page_type not in cfg.page_types:
+            return False
+    elif proposal.page_type in _NON_PROMOTABLE_PAGE_TYPES:
         return False
 
     # Tag filter (empty list = allow all)
@@ -349,6 +427,50 @@ def should_auto_promote(config, proposal) -> bool:
         return False
 
     return True
+
+
+# Cheap, local markers that a reply is an *event record* — a schedule, an
+# itinerary, a table of times — rather than a durable fact about the user.
+#
+# These exist to avoid paying for a summariser whose verdict is already known.
+# Measured live 2026-10-04: the badge said **Done** at 21:19:47 and the reply
+# was on screen, then 60 seconds of GPU produced a wiki proposal that the very
+# next line discarded (``travel`` pages are refused by
+# :func:`should_auto_promote`).  Sixty seconds for a guaranteed no.
+#
+# ⚠️ **Local and free by design.**  An earlier draft asked the model whether
+# the proposal was worthwhile, which reintroduced exactly the cost it was meant
+# to remove.
+_EVENT_ONLY_MARKERS: tuple[str, ...] = (
+    "road network",
+    "driving time",
+    "estimated arrival",
+    "depart at",
+    "arrive at",
+    "| date",           # the itinerary table's header row
+)
+
+
+def proposal_is_pointless(query: str, response: str) -> bool:
+    """Is this reply an event record that should never become a wiki page?
+
+    ``response`` empty returns ``False``: unknown is not the same as
+    worthless, and an empty reply might be an error worth surfacing rather than
+    a schedule worth skipping.  Non-string arguments are treated the same way —
+    this runs on whatever a plugin produced, and a ``None`` must not raise in
+    the middle of a reply.
+    """
+    del query  # deliberately unused; the reply alone decides
+    if not isinstance(response, str):
+        return False
+    text = response.strip()
+    if not text:
+        return False
+    low = text.lower()
+    if any(marker in low for marker in _EVENT_ONLY_MARKERS):
+        return True
+    # A short factual answer ("It is 3:40 PM.") is not worth a page either.
+    return len(text) < 120
 
 
 class PersonalAssistant:
@@ -835,6 +957,10 @@ class PersonalAssistant:
         self._init_local_sync()
 
         self.last_grounded_interaction = None
+        # Set for the duration of a turn whose reply came from a plugin-mode
+        # skill; read by the post-reply wiki gate.  Declared here so the
+        # attribute always exists (the gate must not need getattr).
+        self._plugin_mode_answered = False
     
     @property
     def pending_choice(self) -> dict | None:
@@ -1875,6 +2001,10 @@ class PersonalAssistant:
         # responders (older plugins/tests), so fall back to a sentinel id
         # rather than dropping progress reporting entirely.
         conv_id = getattr(conversation, "conversation_id", None) or "unscoped"
+        # Reset per turn: this records "the reply for *this* turn came from a
+        # plugin", and a stale True would silently disable wiki promotion for
+        # every later turn in the session.
+        self._plugin_mode_answered = False
         with progress_tracker.begin(conv_id):
             answer = self._answer_impl(query, history, conversation, exchange=exchange)
             if exchange.history_out:
@@ -1882,6 +2012,162 @@ class PersonalAssistant:
                     exchange.history_out, exchange.model or None,
                 )
             return answer
+
+    def _plugin_mode_turn(self, query: str, conversation=None) -> str | None:
+        """Offer *query* to the plugin that handled the last turn.
+
+        Returns the final reply when the plugin owns the message, or ``None``
+        when the normal pipeline should handle it.  ``None`` is the *safe*
+        answer: it means "I could not tell this was mine", and the classifier
+        downstream is exactly the right place to find out.
+
+        ⚠️ **Verbatim skills only, in this phase.**  A plugin in
+        :data:`_VERBATIM_REPLY_SKILLS` produces the final answer by itself, so
+        it can be executed here with no classifier, no RAG and no synthesis.  A
+        skill *without* that guarantee must NOT be executed here — step 5 would
+        execute it a second time, and for a side-effecting skill that fires the
+        action twice.  Those skills clear their hold and take the ordinary path,
+        which is unchanged from today.
+
+        Returns ``None`` for a conversation with no mode, so this is a no-op
+        until a plugin actually opts in.
+        """
+        mode = getattr(conversation, "plugin_mode", None)
+        if mode is None or not mode.name:
+            return None
+
+        # ── Escape 1: an explicit "never mind" ──────────────────────────
+        # Checked first, and before the plugin runs, because "start over" is an
+        # instruction to stop — not something to hand to the plugin and let it
+        # interpret.  The message still goes to the classifier afterwards;
+        # clearing the mode makes it classifiable again, it does not answer it.
+        if message_ends_plugin_mode(query):
+            self._clear_plugin_mode(
+                conversation, f"user asked to stop ({mode.cleared_reason()})")
+            return None
+
+        skill = self.registry.skill_registry.get(mode.name)
+        if skill is None or not getattr(skill, "WANTS_PLUGIN_MODE", False):
+            # The plugin was unregistered, or never opted in.  Either way the
+            # mode is stale and keeping it would silently swallow messages.
+            self._clear_plugin_mode(
+                conversation, f"target unavailable ({mode.cleared_reason()})")
+            return None
+
+        # ── Pre-check: skip the work when the message is plainly not ours ──
+        try:
+            owns = bool(skill.owns_message(query))
+        except Exception as exc:  # noqa: BLE001 — a bad check must not 500
+            logger.warning("%s: owns_message failed: %s", mode.name, exc)
+            owns = True
+        if owns:
+            reply = self._run_verbatim_skill(skill, query, mode, conversation)
+            if reply is not None:
+                return reply
+            return None
+
+        # ── Tiebreaker ───────────────────────────────────────────────────
+        # The pre-check said no.  Rather than trust a hand-maintained cue list,
+        # ask the classifier — which is about to run anyway, so this costs
+        # nothing extra.  If it nominates the plugin after all, the pre-check
+        # was simply too strict and we route there anyway.
+        logger.info(
+            "Plugin mode: %s declined %r; asking the classifier to break the tie",
+            mode.name, query[:60],
+        )
+        capabilities = self.registry.skill_registry.all_capabilities()
+        action_plan = self.action_classifier.classify(query, capabilities)
+        if mode.name in (action_plan.relevant_skills or ()):
+            reply = self._run_verbatim_skill(skill, query, mode, conversation)
+            if reply is not None:
+                return reply
+            return None
+
+        self._clear_plugin_mode(
+            conversation,
+            f"message belongs elsewhere ({mode.cleared_reason()})",
+        )
+        return None
+
+    def _run_verbatim_skill(self, skill, query: str, mode, conversation=None) -> str | None:
+        """Execute a mode-holding plugin and return its reply, if it has one.
+
+        Returns ``None`` in three distinct cases, all of which must fall
+        through to the normal pipeline:
+
+        * the skill is not a verbatim skill (see the note in
+          :meth:`_plugin_mode_turn`);
+        * it returned ``not_mine`` — the veto that survives a wrong pre-check;
+        * it failed, so its output is an apology rather than an answer.
+        """
+        if getattr(skill, "name", "") not in _VERBATIM_REPLY_SKILLS:
+            # Not safe to run here; step 5 owns the single execution.
+            self._clear_plugin_mode(
+                conversation, f"not a verbatim skill ({mode.cleared_reason()})")
+            return None
+
+        try:
+            current_set(ProgressStage.WORKING, detail=mode.name)
+            result = skill.execute_from_query(query, context=None)
+        except Exception as exc:  # noqa: BLE001 — fall back, do not 500
+            logger.error("Plugin-mode skill %s failed: %s", mode.name, exc)
+            self._clear_plugin_mode(
+                conversation, f"skill raised ({mode.cleared_reason()})")
+            return None
+
+        if isinstance(result, dict) and result.get("not_mine"):
+            # The plugin saw the message and disowned it.  This is the check
+            # that matters most: it is the only one that cannot be fooled by a
+            # classifier that still sees a trip in the history.
+            logger.info(
+                "Plugin mode: %s vetoed %r; re-dispatching", mode.name, query[:60])
+            self._clear_plugin_mode(
+                conversation, f"plugin vetoed ({mode.cleared_reason()})")
+            return None
+
+        reply = _verbatim_reply(result, mode.name)
+        if reply is None:
+            self._clear_plugin_mode(
+                conversation, f"no verbatim reply ({mode.cleared_reason()})")
+            return None
+
+        current_set(ProgressStage.DONE)
+        logger.info(
+            "Plugin mode: %s handled %r without reclassification", mode.name,
+            query[:60],
+        )
+        print(f"✓ plugin mode: {mode.name} replied verbatim (classifier skipped)")
+        # The hold is renewed, not re-created: the same plugin is still the one
+        # mid-conversation with the user.
+        self._set_plugin_mode(
+            conversation, mode, reason="handled a follow-up")
+        # Recorded so the post-reply wiki proposer is skipped: a code-rendered
+        # itinerary is not a memory worth summarising, and asking would put a
+        # minute of GPU *after* the user already has the answer on screen.
+        self._plugin_mode_answered = True
+        return reply
+
+    def _clear_plugin_mode(self, conversation=None, why: str = "") -> None:
+        """Drop the mode and say so in the log.
+
+        ⚠️ Logging the *reason* is not decoration.  Without it a mode that is
+        being cleared constantly is indistinguishable from one that is never
+        set, and the feature is invisible in the field.
+        """
+        mode = getattr(conversation, "plugin_mode", None)
+        if mode is None:
+            return
+        conversation.plugin_mode = None
+        logger.info("Plugin mode cleared: %s — %s", mode.cleared_reason(), why or "unspecified")
+        publish_mode(getattr(conversation, "conversation_id", ""), None)
+
+    def _set_plugin_mode(self, conversation=None, mode=None, *, reason: str = "") -> None:
+        """Record *mode* as the conversation's active plugin."""
+        if conversation is None or mode is None:
+            return
+        conversation.plugin_mode = mode
+        logger.info("Plugin mode set: %s — %s", mode.cleared_reason(), reason or "unspecified")
+        publish_mode(getattr(conversation, "conversation_id", ""), mode)
 
     def _answer_impl(self, query: str, history: list[dict[str, str]] | None = None,
                      conversation=None, exchange=None) -> str:
@@ -1957,6 +2243,29 @@ class PersonalAssistant:
                 if is_shutdown_requested():
                     return "CoraCortex is shutting down — this request was not processed."
                 # Fall through to normal pipeline on orchestrator failure
+
+        # 0b. Plugin mode — a plugin that handled the previous turn owns this
+        # one, unless it declines.
+        #
+        # ⚠️ This exists because ``ActionClassifier.classify`` sees ONE message.
+        # Observed live 2026-10-04: with a Baltimore→Raleigh plan on screen,
+        # "can we change that to max 6.5 hours driving per day" produced
+        # ``skills=()`` — the classifier had no destination and no keyword to
+        # match, so the plugin that was mid-conversation never saw the message.
+        # A single message never contains its referent.
+        #
+        # Ordering is deliberate and is what makes this safe:
+        #   * ``owns_message()`` is a *pre*-check — a "no" skips the work and,
+        #     critically, costs nothing, because the classifier has to run on
+        #     this path anyway.
+        #   * a "not mine" *result* is the veto that survives a wrong pre-check.
+        #     Both the pre-check and the classifier can be wrong; only the
+        #     plugin knows its own domain.
+        # Uncertainty always resolves toward reclassification, so this can
+        # never route worse than having no mode at all.
+        mode_response = self._plugin_mode_turn(query, conversation)
+        if mode_response is not None:
+            return mode_response
 
         # 1. Classify intent (question / action / both)
         current_set(ProgressStage.UNDERSTANDING)
@@ -2043,6 +2352,12 @@ class PersonalAssistant:
                 query=query, top_k=10, wiki_store=self.wiki_store,
                 source_dir=scope_dir,
                 file_type=content_type,
+                # Scope wiki retrieval to the trip under discussion.  Two trips
+                # produce genuinely near-identical pages, so nothing in ranking
+                # can tell a Baltimore→Raleigh page from a Baltimore→Savannah
+                # one; only an explicit id can.  Observed live 2026-10-04: a
+                # plan cited another trip's page as its own evidence.
+                plan_id=self._active_trip_plan_id(),
             )
             search_results += evidence.rag + evidence.wiki
             rag_count = len(evidence.rag)
@@ -2144,6 +2459,11 @@ class PersonalAssistant:
                 keywords_to_search=action_plan.keywords_to_search,
             )
             skill_results: list[dict] = []
+            # A skill in _VERBATIM_REPLY_SKILLS has already produced the final
+            # answer; see that constant for why handing it to synthesis is a
+            # corruption risk rather than a nicety.
+            verbatim: str | None = None
+            verbatim_from: str = ""
             # Tier 1 skills: classifier extracts params (one LLM call)
             # Tier 2 skills: skill extracts params internally (two LLM calls)
             _TIER_1_SKILLS = {"todo_ops"}
@@ -2164,6 +2484,10 @@ class PersonalAssistant:
                             query, context=search_results
                         )
                         print(f"✓ {skill_name}: executed from query (Tier 2)")
+                    direct = _verbatim_reply(result, skill_name)
+                    if direct:
+                        verbatim = direct
+                        verbatim_from = skill_name
                     skill_results.append({
                         "evidence_id": f"skill:{skill_name}",
                         "content": json.dumps(result) if isinstance(result, dict) else str(result),
@@ -2173,22 +2497,46 @@ class PersonalAssistant:
                 except Exception as exc:
                     logger.error("Skill %s failed: %s", skill_name, exc)
                     print(f"✗ {skill_name}: {exc}")
-            # Merge skill results into search results for synthesis
-            search_results = skill_results + search_results
-            # Standard synthesis — LLM formats the response using evidence
-            current_set(ProgressStage.WRITING)
-            response = self.response_generator.generate(
-                query=query,
-                search_results=search_results,
-                search_type=action_plan.search_type,
-                history=history or [],
-                execution_plan=exec_plan,
-                conversation=conversation,
-                web_results=web_results,
-                suggest_web_search=action_plan.suggest_web_search,
-                memory_context=self.memory_store.context_block(),
-                exchange=exchange,
-            )
+            if verbatim is not None:
+                # The skill's reply IS the answer. No synthesis, no rewrite.
+                # This also means no post-answer wiki proposal, which is what
+                # used to add a ~60s stall *after* the user already had the
+                # itinerary on screen.
+                current_set(ProgressStage.DONE)
+                response = verbatim
+                print(
+                    f"✓ {verbatim_from}: reply returned verbatim "
+                    f"(synthesis skipped — the reply is already code-rendered)"
+                )
+                logger.info(
+                    "Returned %s's reply verbatim, bypassing synthesis", verbatim_from
+                )
+                # This plugin is now mid-conversation with the user, so hold the
+                # mode open for the next message.
+                if conversation is not None:
+                    self._set_plugin_mode(
+                        conversation,
+                        PluginMode(kind="skill", name=verbatim_from,
+                                   reason="produced a plan"),
+                        reason=f"{verbatim_from} produced a reply",
+                    )
+            else:
+                # Merge skill results into search results for synthesis
+                search_results = skill_results + search_results
+                # Standard synthesis — LLM formats the response using evidence
+                current_set(ProgressStage.WRITING)
+                response = self.response_generator.generate(
+                    query=query,
+                    search_results=search_results,
+                    search_type=action_plan.search_type,
+                    history=history or [],
+                    execution_plan=exec_plan,
+                    conversation=conversation,
+                    web_results=web_results,
+                    suggest_web_search=action_plan.suggest_web_search,
+                    memory_context=self.memory_store.context_block(),
+                    exchange=exchange,
+                )
         else:
             # Standard synthesis (no tool calls)
             from src.llm.modality import ExecutionPlan, InteractionMode, InputModality, ProcessingTier
@@ -2221,11 +2569,29 @@ class PersonalAssistant:
         }
 
         # --- Automatic wiki promotion ---
+        #
+        # ⚠️ This block sits AFTER the reply is built.  Measured live
+        # 2026-10-04: the badge said **Done**, the itinerary was on screen, and
+        # then 60 seconds of GPU produced a proposal that the very next line
+        # threw away (``travel`` pages are refused by
+        # :func:`should_auto_promote`).  So the answer already existed and the
+        # user still paid a minute for a guaranteed no.
+        #
+        # Two gates now run before the summariser is called, not after:
+        #   * ``proposal_is_pointless`` — a free local check.  If the reply is an
+        #     event record, the verdict is already known, so asking the model
+        #     would be paying 60s to be told no.
+        #   * the mode-holding skill may already have returned a verbatim reply,
+        #     in which case there is nothing here worth summarising at all.
+        worth_calling = (
+            not self._proposal_is_pointless(query, response)
+            and not self._plugin_mode_turn_just_answered()
+        )
         should_auto_promote = (
             self.config.auto_wiki_write
             or self.config.wiki_auto_promote.enabled
         )
-        if should_auto_promote and search_results:
+        if should_auto_promote and search_results and worth_calling:
             try:
                 proposal = self.response_generator.propose_wiki_write(
                     query, response, search_results
@@ -2247,6 +2613,43 @@ class PersonalAssistant:
                 logger.info("Automatic wiki write skipped: %s", exc)
 
         return response
+
+    def _proposal_is_pointless(self, query: str, response: str) -> bool:
+        """Wrapper around :func:`proposal_is_pointless` that never raises.
+
+        This runs after the answer is already built, so an exception here would
+        discard a finished reply and surface an error instead — the worst
+        possible trade.  Failure means "carry on and ask the model".
+        """
+        try:
+            return proposal_is_pointless(query, response)
+        except Exception as exc:  # noqa: BLE001 — the reply matters more
+            logger.warning("proposal_is_pointless failed: %s", exc)
+            return False
+
+    def _plugin_mode_turn_just_answered(self) -> bool:
+        """Did a plugin-mode skill produce this turn's reply verbatim?
+
+        True when step 0b short-circuited the turn.  Those replies are
+        code-rendered (a table, a stay list, timings) and there is no evidence
+        worth summarising, so the proposer is skipped entirely.
+        """
+        return bool(getattr(self, "_plugin_mode_answered", False))
+
+    def _active_trip_plan_id(self) -> str:
+        """The active trip plan's id, or ``""`` when there is none.
+
+        Scopes wiki retrieval to the plan being discussed so one trip's pages
+        are never cited as evidence for another's.  Never raises: a missing
+        store or a plan-less session must simply mean "no scoping".
+        """
+        try:
+            skill = self.registry.get_skill("road_trip_planner")
+            plan = getattr(skill, "_current_trip_plan", None)
+            return str(getattr(plan, "plan_id", "") or "")
+        except Exception as exc:  # noqa: BLE001 — scoping is best-effort
+            logger.debug("Could not read the active trip plan id: %s", exc)
+            return ""
 
     def _orchestrator_llm_call(
         self, prompt: str, system: str = "", *, allow_shutdown: bool = False,
@@ -3249,16 +3652,33 @@ with gr.Blocks() as demo:
             # stage (understand → remember → search → work → write) instead
             # of an unexplained pause.  Renders empty when idle.
             progress_badge = gr.HTML("", elem_id="cora_progress_badge")
-            _last_badge_html = {"value": ""}
+
+            # Plugin-mode badge.  Separate from the progress badge because it
+            # answers a different question: the progress pill says "what is the
+            # app doing right now", this one says "which plugin is mid-
+            # conversation with you".  Without it the mode is invisible, and an
+            # invisible mode cannot be reasoned about — a user does not know
+            # whether a follow-up will be understood or silently dropped.
+            mode_badge = gr.HTML("", elem_id="cora_mode_badge")
+            _last_badge_html = {"progress": "", "mode": ""}
 
             def _tick_progress():
-                """Repaint the progress badge from the tracker, or skip."""
+                """Repaint both badges, or skip when neither changed.
+
+                Both renders are compared against the last written string so an
+                unchanged tick does not touch the DOM.  ⚠️ That is also why
+                ``render_mode_badge`` must not embed elapsed time — a live value
+                would make every tick "changed" and repaint forever.
+                """
                 update = progress_tracker.current()
                 html_out = render_badge(update)
-                if html_out == _last_badge_html["value"]:
-                    return gr.skip()  # nothing changed; don't churn the DOM
-                _last_badge_html["value"] = html_out
-                return gr.HTML(value=html_out)
+                mode_out = render_mode_badge(current_mode())
+                if (html_out == _last_badge_html["progress"]
+                        and mode_out == _last_badge_html["mode"]):
+                    return gr.skip(), gr.skip()
+                _last_badge_html["progress"] = html_out
+                _last_badge_html["mode"] = mode_out
+                return gr.HTML(value=html_out), gr.HTML(value=mode_out)
 
             progress_timer = gr.Timer(0.5, active=True)
 
@@ -3383,7 +3803,11 @@ with gr.Blocks() as demo:
                 outputs=[choice_question, choice_options, choice_other, choice_status],
                 show_progress="hidden",
             )
-            progress_timer.tick(_tick_progress, outputs=progress_badge, show_progress="hidden")
+            progress_timer.tick(
+                _tick_progress,
+                outputs=[progress_badge, mode_badge],
+                show_progress="hidden",
+            )
             save_wiki_btn = gr.Button("Save Last Answer to Wiki")
             wiki_status = gr.Textbox(label="Wiki status", interactive=False)
             save_wiki_btn.click(

@@ -26,13 +26,19 @@ class RAGSearch:
         self._min_score = min_score  # max distance threshold from config
 
     def search_with_wiki(self, query: str, top_k: int = 10, wiki_store=None,
-                         source_dir: str = "", file_type: str = "") -> EvidenceBundle:
+                         source_dir: str = "", file_type: str = "",
+                         plan_id: str = "") -> EvidenceBundle:
         """Search RAG and wiki independently without collapsing provenance.
 
         When *source_dir* is provided, only documents originating from that
         registered folder are returned — preventing cross-folder bleed.
         When *file_type* is provided, only documents of that content
         category are returned (e.g. "image", "music", "pdf").
+
+        ⚠️ *plan_id* scopes the wiki half so one trip's record page cannot be
+        cited as evidence for another trip. Live on 2026-10-04: a Baltimore→
+        Raleigh plan cited the Baltimore→Richmond page from the previous turn.
+        See ``WikiStore.search``. Empty (the default) changes nothing.
         """
         filters = {}
         if source_dir:
@@ -42,6 +48,17 @@ class RAGSearch:
         rag_results = self.search(query, top_k=top_k, filters=filters or None)
         wiki_results = []
         if wiki_store is not None:
+            # ⚠️ Pass ``plan_id`` only when there is one. ``wiki_store`` is a
+            # duck-typed seam — a plugin or a test can supply any object with a
+            # ``search`` method, and an unconditional keyword broke those with
+            # a TypeError. No active plan means nothing to scope anyway, so the
+            # old one-argument call is both correct and backward-compatible.
+            scope = str(plan_id or "").strip()
+            pages = (
+                wiki_store.search(query, limit=top_k, plan_id=scope)
+                if scope
+                else wiki_store.search(query, limit=top_k)
+            )
             wiki_results = [
                 {
                     "content": page.content,
@@ -54,7 +71,7 @@ class RAGSearch:
                         f"{getattr(page, 'slug', page.relative_path.rsplit('/', 1)[-1].rsplit('.', 1)[0])}"
                     ),
                 }
-                for page in wiki_store.search(query, limit=top_k)
+                for page in pages
             ]
         return EvidenceBundle(rag=rag_results, wiki=wiki_results)
     

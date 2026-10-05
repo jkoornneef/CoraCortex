@@ -54,22 +54,25 @@ from src.plugins.orchestrators.shopping.prompts import (
 )
 from src.plugins.orchestrators.shopping.retailers import profiles_for
 from src.plugins.orchestrators.shopping.store import ShoppingStore
+from src.plugins.skills.base import message_ends_plugin_mode
 
 logger = logging.getLogger(__name__)
 
 
 # Phrases that mean the user wants to stop.  Abandonment is an *intent check*,
 # not a phase.
-_ABANDON_PATTERNS = (
-    r"\bnever\s*mind\b",
-    r"\bforget\s+it\b",
-    r"\bnot\s+(?:interested|looking)\s+anymore\b",
+#
+# ⚠️ The general list now lives in ``src.plugins.skills.base`` because plugin
+# mode needs the same vocabulary: a user who says "never mind" to a trip planner
+# means exactly what they mean when they say it to a shopping session.  These
+# two extra patterns are shopping-specific and stay here.
+_SHOPPING_ABANDON_PATTERNS = (
     r"\bstop\s+shopping\b",
-    r"\bcancel\s+(?:this|that|it)\b",
-    r"\bstart\s+over\b",
     r"\bi\s+(?:give|am\s+giving)\s+up\b",
-    r"\benough\s+already\b",
 )
+
+# Retained under the old name so existing imports and tests keep working.
+_ABANDON_PATTERNS = _SHOPPING_ABANDON_PATTERNS
 
 # "1 and 3", "the first one", "both", "1, 3 and 4"
 _ORDINAL_WORDS = {
@@ -87,11 +90,19 @@ _ORDINAL_WORDS = {
 
 
 def _looks_like_abandonment(message: str) -> bool:
-    """Does *message* mean the user wants to abandon this session?"""
+    """Does *message* mean the user wants to abandon this session?
+
+    Delegates to the shared helper (:func:`message_ends_plugin_mode`) so the
+    vocabulary matches what plugin mode treats as "stop", then adds the two
+    shopping-specific phrasings.  Both halves are needed: the shared list knows
+    *"never mind"* and *"start over"*, this one knows *"stop shopping"*.
+    """
     if not message:
         return False
     low = message.strip().lower()
-    return any(re.search(pattern, low) for pattern in _ABANDON_PATTERNS)
+    if message_ends_plugin_mode(message):
+        return True
+    return any(re.search(pattern, low) for pattern in _SHOPPING_ABANDON_PATTERNS)
 
 
 class ShoppingCoordinator(OrchestratorPlugin):

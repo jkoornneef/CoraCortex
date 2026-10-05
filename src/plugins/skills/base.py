@@ -37,11 +37,57 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import logging
+import re
 from typing import Any
 
 from src.core.contracts import Evidence, SkillCapability, SkillSchema
 
 logger = logging.getLogger(__name__)
+
+
+# Phrases that end a plugin's hold on the conversation, regardless of which
+# plugin is holding it.
+#
+# ⚠️ These are NOT a router.  A phrase like "start over" means "stop doing what
+# you were doing" — it does not say what to do instead, so the message still
+# goes to the classifier afterwards.  That is deliberate: clearing the mode
+# makes the next message *classifiable* again, it does not answer it.
+#
+# Reused from the shopping coordinator, which had this list inline
+# (``_ABANDON_PATTERNS``) with a per-coordinator regex flavour.  Two lists
+# would drift, and a user who says "never mind" to a trip planner means exactly
+# what they mean when they say it to a shopping session.
+_CLEAR_PHRASES: tuple[str, ...] = (
+    r"\bnever\s*mind\b",
+    r"\bnevermind\b",
+    r"\bforget\s+(it|that|this)\b",
+    r"\bforget\s+about\s+it\b",
+    r"\bstart\s+over\b",
+    r"\bstart\s+again\b",
+    r"\bscratch\s+that\b",
+    r"\bcancel\s+(this|that|it|the\s+\w+)\b",
+    r"\bnot\s+interested\b",
+    r"\bnot\s+looking\s+(anymore|any\s+more)\b",
+    r"\bdrop\s+it\b",
+    r"\bforget\s+the\s+trip\b",
+    r"\benough\s+already\b",
+)
+
+
+def message_ends_plugin_mode(message: str) -> bool:
+    """Does *message* ask to abandon whatever the plugin was doing?
+
+    Cheap and local: a regex over ~13 patterns, no LLM.  Used by
+    ``main.py`` before offering a message to the mode-holding plugin, and by
+    the shopping coordinator's own abandonment check.
+
+    Returns ``False`` for empty input — an empty message is not an
+    instruction to stop.
+    """
+    if not message or not message.strip():
+        return False
+    low = message.strip().lower()
+    return any(re.search(pattern, low) for pattern in _CLEAR_PHRASES)
 
 
 class SkillPlugin(ABC):
@@ -52,7 +98,54 @@ class SkillPlugin(ABC):
     :meth:`get_context` to provide read-only evidence and
     :meth:`get_capabilities` to declare metadata used by the action
     classifier.
+
+    Opt into sticky routing by setting :attr:`WANTS_PLUGIN_MODE` and
+    implementing :meth:`owns_message`.  See that attribute for the contract.
     """
+
+    #: Opt in to *plugin mode* — after this skill handles a turn, the next
+    #: message is offered to it before the action classifier runs.
+    #:
+    #: Why it is needed: ``ActionClassifier.classify`` receives **one
+    #: message**.  A follow-up like *"can we change that to 6.5 hours"* names
+    #: no destination and no skill keyword, so the classifier correctly
+    #: concludes "this is a question, no skills apply" — and the plugin that
+    #: was mid-conversation with the user never sees the message at all.
+    #: Observed live 2026-10-04; see :class:`~src.conversation.state.PluginMode`.
+    #:
+    #: ⚠️ **Default ``False`` on purpose.**  A skill that opts in becomes
+    #: responsible for recognising its own follow-ups *and* for declining the
+    #: ones that are not.  Opt-in per skill, not a blanket default, so adding a
+    #: skill cannot silently change routing for everyone else.  Calendar and
+    #: todo are deliberately excluded: the user maintains both from dedicated
+    #: tabs, so there is nothing for a chat follow-up to add.
+    #:
+    #: ⚠️ This is only half the contract.  ``owns_message`` is a *pre*-check
+    #: that avoids wasted work; a skill whose check is too permissive must also
+    #: be able to decline *after* attempting the work, by returning a result
+    #: with ``not_mine: True``.  Both layers are needed: the classifier and the
+    #: pre-check can each be wrong, and only the skill knows its own domain.
+    WANTS_PLUGIN_MODE: bool = False
+
+    def owns_message(self, query: str) -> bool:
+        """Is this message about what this plugin was doing?
+
+        Called *before* the work, so a ``False`` here skips the plugin
+        entirely and re-dispatches the message through the normal pipeline.
+        Must be cheap and local — no LLM, no network.
+
+        Default ``True``: a skill that opts into plugin mode but does not
+        implement this accepts everything, which is correct for a skill whose
+        follow-ups it can recognise by other means.
+
+        ⚠️ A cue list here is an **optimisation, not the contract**.  The
+        contract is the veto: ``main.py`` also runs the action classifier as a
+        tiebreaker when this returns ``False``, and honours a ``not_mine``
+        result when it returns ``True``.  An unrecognised phrasing therefore
+        degrades to normal classification — it cannot misroute.
+        """
+        del query
+        return True
 
     # -- required -----------------------------------------------------------
 
