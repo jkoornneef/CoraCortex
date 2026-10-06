@@ -403,8 +403,13 @@ class ShoppingCoordinator(OrchestratorPlugin):
         if s.budget_max is None:
             return ShoppingPhase.BUDGET
 
-        # 4. Open-ended preference discovery, bounded.
-        if s.discovery_rounds < MAX_DISCOVERY_ROUNDS and s.ask_more:
+        # 4. Open-ended preference discovery, bounded.  The cap is raised
+        #    when the user answers "narrow more?" with a preference rather
+        #    than a yes/no, so the promise of "4 more" is kept.
+        allowed_rounds = int(
+            s.model_extra.get("discovery_rounds_allowed", MAX_DISCOVERY_ROUNDS)
+        )
+        if s.discovery_rounds < allowed_rounds and s.ask_more:
             return ShoppingPhase.PREFERENCES
 
         # 4b. The user has already committed to a product. Do not drag them back
@@ -416,10 +421,21 @@ class ShoppingCoordinator(OrchestratorPlugin):
         # 5. Do we have real, valid candidates?
         surviving = s.surviving_candidates()
         if len(surviving) < MIN_CANDIDATES:
-            return ShoppingPhase.CANDIDATE_DISCOVERY
+            # "Just get on with it": a thin pool is still an answer.  Present
+            # it rather than re-running discovery or interrupting the user a
+            # second time — they have said they will verify fit themselves.
+            # Only when there is something to present; an empty pool really
+            # does need another attempt.
+            if not (s.model_extra.get("stop_asking") and surviving):
+                return ShoppingPhase.CANDIDATE_DISCOVERY
 
         # 6. Do the survivors still have unresolved hard attributes?
-        if _unresolved_attributes(s, surviving):
+        #    Skipped once the user has asked us to stop asking — these are
+        #    exactly the specs they intend to check against their own
+        #    hardware rather than tell us about.
+        if not s.model_extra.get("stop_asking") and _unresolved_attributes(
+            s, surviving
+        ):
             return ShoppingPhase.ATTRIBUTE_RESOLUTION
 
         # 7. Has the user picked from the shortlist?
@@ -506,6 +522,113 @@ class ShoppingCoordinator(OrchestratorPlugin):
             needs_input=True,
         )
 
+    def _maybe_skip_questions(
+        self,
+        session: ShoppingSession | None,
+        message: str,
+        actions: list[str],
+    ) -> OrchestratorResponse | None:
+        """Turn "just get on with it" into an advancing response, or None.
+
+        Every phase that asks the user something calls this, so the request
+        works wherever it happens to land.  It returned nothing but a reworded
+        prompt before: ``_looks_like_enough`` lived in one handler only, and
+        set ``ask_more = False`` — which does not release ``blocks()``, so the
+        gate stayed shut and the next turn asked another question anyway.
+
+        Setting ``model_extra['stop_asking']`` is what actually releases it
+        (see ``ShoppingSession.get_blocking_requirements``), and
+        ``continue_chain`` turns "get on with it" into the discovery run the
+        user was asking for rather than a promise about it.
+        """
+        if session is None:
+            return None
+
+        offered = bool(session.model_extra.pop("offer_pending", False))
+
+        # Replying to the "narrow more, or see what matches?" offer with
+        # anything but a refusal means *narrow more*.  That includes a
+        # preference volunteered in place of an answer ("I like cruiser
+        # motorcycle styling") — extract_details has already recorded it by
+        # the time we get here, so all that is left is to lift the cap and
+        # let the caller ask about it.
+        if offered and not _looks_like_enough(message):
+            session.model_extra["questions_allowed"] = (
+                _questions_asked(session) + EXTRA_BUDGET_PER_ROUND
+            )
+            session.model_extra["discovery_rounds_allowed"] = int(
+                session.model_extra.get(
+                    "discovery_rounds_allowed", MAX_DISCOVERY_ROUNDS
+                )
+            ) + EXTRA_DISCOVERY_ROUNDS
+            actions.append(
+                f"User chose to narrow further — {EXTRA_BUDGET_PER_ROUND} "
+                "more questions allowed"
+            )
+            return None
+
+        if not _looks_like_enough(message):
+            return None
+
+        session.model_extra["stop_asking"] = True
+        session.ask_more = False
+        actions.append("Skipped further questions at the user's request")
+
+        # Give discovery a budget only if we have a *researched* band to take
+        # the top of.  A real number from the market, not one we made up.
+        if session.budget_max is None and session.price_band_high is not None:
+            session.budget_max = session.price_band_high
+            actions.append(
+                f"Using the researched market ceiling "
+                f"({session.price_band_high:g}) as the budget"
+            )
+
+        return OrchestratorResponse(
+            message=(
+                "Got it — no more questions. I'll work with what you've "
+                "given me."
+            ),
+            actions_taken=actions,
+            needs_input=False,
+            continue_chain=True,
+        )
+
+    def _question_budget_offer(
+        self,
+        session: ShoppingSession | None,
+        actions: list[str],
+    ) -> OrchestratorResponse | None:
+        """After ``QUESTION_BUDGET`` questions, offer the choice.
+
+        Stops short of an unconditional skip: instead of deciding *for* the
+        user that they have had enough, we ask whether they want to narrow
+        further (a bounded few more) or see what matches so far.  The reply
+        is handled in :meth:`_maybe_skip_questions`, which grants the extra
+        budget for anything that is not a refusal — so a preference
+        volunteered in place of an answer counts as narrowing too.
+        """
+        if session is None or session.model_extra.get("stop_asking"):
+            return None
+        if session.model_extra.get("offer_pending"):
+            return None  # already offered; the reply clears it
+        if not session.get_unanswered():
+            return None  # nothing left to ask — the normal flow handles it
+
+        asked = _questions_asked(session)
+        allowed = int(
+            session.model_extra.get("questions_allowed", QUESTION_BUDGET)
+        )
+        if asked < allowed:
+            return None
+
+        session.model_extra["offer_pending"] = True
+        actions.append(f"Offered to stop questioning after {asked} questions")
+        return OrchestratorResponse(
+            message=_render_question_offer(asked),
+            actions_taken=actions,
+            needs_input=True,
+        )
+
     def _handle_compatibility(
         self,
         message: str,
@@ -539,6 +662,17 @@ class ShoppingCoordinator(OrchestratorPlugin):
         # last blocking requirement can advance us past BUDGET this very turn
         # and _handle_budget would never run.
         actions.extend(self._maybe_research_price_band(session, llm_call))
+
+        # "Just get on with it" — checked here too, not only in preferences:
+        # this is the phase that was looping live on 2026-10-05.
+        skipped = self._maybe_skip_questions(session, message, actions)
+        if skipped is not None:
+            return skipped
+
+        # Or, having asked a few, put the choice to them.
+        offer = self._question_budget_offer(session, actions)
+        if offer is not None:
+            return offer
 
         blocking = session.get_blocking_requirements()
         if blocking:
@@ -585,11 +719,22 @@ class ShoppingCoordinator(OrchestratorPlugin):
         # line. This is the first real research step of the conversation.
         actions.extend(self._maybe_research_price_band(session, llm_call))
 
+        # Honour "just get on with it" before demanding a number.  If we
+        # have a researched band we borrow its ceiling as the budget; if not,
+        # discovery simply runs without one rather than inventing a figure.
+        skipped = self._maybe_skip_questions(session, message, actions)
+        if skipped is not None:
+            return skipped
+
         if session.budget_max is None:
             return OrchestratorResponse(
                 message="What price range are you targeting?",
                 needs_input=True,
             )
+
+        offer = self._question_budget_offer(session, actions)
+        if offer is not None:
+            return offer
 
         followup = self._safe_followup(session, llm_call)
         return OrchestratorResponse(
@@ -642,9 +787,11 @@ class ShoppingCoordinator(OrchestratorPlugin):
         except Exception as exc:
             logger.debug("Attribute discovery failed: %s", exc)
 
-        # 3. "Enough" short-circuits the loop.
-        if _looks_like_enough(message):
-            session.ask_more = False
+        # 3. "Enough" short-circuits the loop — and now advances it too,
+        # instead of merely flipping ask_more and asking again next turn.
+        skipped = self._maybe_skip_questions(session, message, actions)
+        if skipped is not None:
+            return skipped
 
         if not session.ask_more:
             return OrchestratorResponse(
@@ -672,6 +819,10 @@ class ShoppingCoordinator(OrchestratorPlugin):
                 continue_chain=True,
             )
 
+        offer = self._question_budget_offer(session, actions)
+        if offer is not None:
+            return offer
+
         question = self._safe_next_question(session, pending, llm_call)
         for req in pending:
             req.question_asked = True  # never ask the same thing twice
@@ -682,23 +833,23 @@ class ShoppingCoordinator(OrchestratorPlugin):
             needs_input=True,
         )
 
-    def _handle_candidate_discovery(
+    def _discover_and_merge(
         self,
-        message: str,
+        session: ShoppingSession,
         llm_call: Callable[..., str],
-        rag_search: Callable[..., Any],
-        skill_registry: Any,
-        now_iso: str,
-    ) -> OrchestratorResponse:
-        """Find real products and fill the candidate set."""
-        _ = (rag_search, skill_registry)
-        actions: list[str] = []
-        session = self._require_session()
-        if session is None:
-            return self._handle_understanding(
-                message, llm_call, rag_search, skill_registry, now_iso
-            )
+        actions: list[str],
+    ) -> tuple[list[ProductCandidate], list[Any]]:
+        """Author queries, fetch, extract, merge — discovery steps 1-4.
 
+        Factored out of :meth:`_handle_candidate_discovery` so a preference
+        volunteered *after* the list was shown can widen the pool without
+        inheriting that handler's conclusions: it bumps ``discovery_rounds``
+        and re-opens the questionnaire when the result is thin, which is
+        exactly what a narrowing request must never do.
+
+        Returns ``(fresh candidates, pages fetched)``.  Merging is by URL and
+        keeps the candidates we already had.
+        """
         # 1. Let the LLM author search queries from what we now know.
         queries: list[str] = []
         try:
@@ -724,7 +875,7 @@ class ShoppingCoordinator(OrchestratorPlugin):
 
         # 3. Fetch and extract.
         candidates: list[ProductCandidate] = []
-        pages = []
+        pages: list[Any] = []
         if urls:
             try:
                 fetcher = self._get_fetcher()
@@ -751,7 +902,7 @@ class ShoppingCoordinator(OrchestratorPlugin):
             except Exception as exc:
                 logger.debug("Product extraction failed: %s", exc)
 
-        # 4. Persist, replacing rather than appending (dedupe by URL).
+        # 4. Persist, appending rather than replacing (dedupe by URL).
         if candidates:
             merged: dict[str, ProductCandidate] = {}
             for existing_candidate in session.candidates:
@@ -766,12 +917,61 @@ class ShoppingCoordinator(OrchestratorPlugin):
             except Exception as exc:
                 logger.debug("Persisting candidates failed: %s", exc)
 
+        return candidates, pages
+
+    def _handle_candidate_discovery(
+        self,
+        message: str,
+        llm_call: Callable[..., str],
+        rag_search: Callable[..., Any],
+        skill_registry: Any,
+        now_iso: str,
+    ) -> OrchestratorResponse:
+        """Find real products and fill the candidate set."""
+        _ = (rag_search, skill_registry)
+        actions: list[str] = []
+        session = self._require_session()
+        if session is None:
+            return self._handle_understanding(
+                message, llm_call, rag_search, skill_registry, now_iso
+            )
+
+        # 1-4: find them, read them, extract them, merge them (dedupe by URL).
+        candidates, pages = self._discover_and_merge(session, llm_call, actions)
+
         surviving = session.surviving_candidates()
 
         if len(surviving) < MIN_CANDIDATES:
             # Too few — we do not yet understand what matters.  Go back and
             # discover more attributes rather than showing a thin shortlist.
             session.discovery_rounds += 1
+
+            # ⚠️ Never re-open the questionnaire after "just get on with it".
+            #
+            # Setting ``ask_more = True`` here silently undid the skip the
+            # user had just requested: the session fell back to PREFERENCES
+            # and asked more questions, which is the loop observed live on
+            # 2026-10-05.  A thin result is not a reason to interrupt them
+            # again — they will verify fit themselves anyway.
+            if session.model_extra.get("stop_asking"):
+                if surviving:
+                    return OrchestratorResponse(
+                        message=_render_thin_result(len(surviving)),
+                        actions_taken=actions,
+                        needs_input=False,
+                        continue_chain=True,
+                    )
+                return OrchestratorResponse(
+                    message=(
+                        "I couldn't find anything matching what you've told "
+                        "me. Want to try again with looser criteria, or "
+                        "should I just show you the closest matches I did "
+                        "find?"
+                    ),
+                    actions_taken=actions,
+                    needs_input=True,
+                )
+
             session.ask_more = True
 
             if not candidates and not urls:
@@ -844,10 +1044,36 @@ class ShoppingCoordinator(OrchestratorPlugin):
             logger.debug("Extraction failed during attribute resolution: %s", exc)
         self._extractor.record_answer(session, message, extraction)
 
+        skipped = self._maybe_skip_questions(session, message, actions)
+        if skipped is not None:
+            return skipped
+
         surviving = session.surviving_candidates()
         if len(surviving) < MIN_CANDIDATES:
             # Filtering removed too many; back off and widen the search.
             session.discovery_rounds += 1
+
+            # Same rule as discovery: honouring "get on with it" then
+            # flipping ask_more back to True would re-open the questionnaire
+            # the user had just closed.
+            if session.model_extra.get("stop_asking"):
+                if surviving:
+                    return OrchestratorResponse(
+                        message=_render_thin_result(len(surviving)),
+                        actions_taken=actions,
+                        needs_input=False,
+                        continue_chain=True,
+                    )
+                return OrchestratorResponse(
+                    message=(
+                        f"Only {len(surviving)} survived those constraints. "
+                        "I'll show what I have rather than ask you more — "
+                        "tell me if you'd like to relax something."
+                    ),
+                    actions_taken=actions,
+                    needs_input=True,
+                )
+
             session.ask_more = True
             return OrchestratorResponse(
                 message=(
@@ -870,6 +1096,58 @@ class ShoppingCoordinator(OrchestratorPlugin):
             needs_input=True,
         )
 
+    def _absorb_narrowing_field(
+        self,
+        session: ShoppingSession,
+        message: str,
+        llm_call: Callable[..., str],
+        actions: list[str],
+    ) -> bool:
+        """Record a preference volunteered *after* the list was on screen.
+
+        The flow requested 2026-10-05: *"Here's 20 cars" → "tell me about car
+        5" → "it has blind spot detection" → "oh, I like blind spot
+detection"*, and the answer should be **7 from the original list plus 3
+        cars never seen**, because a new field is a reason to search as well
+        as to cut.
+
+        Post-shortlist handlers extracted nothing at all, so such a message
+        was dropped: ``_parse_picks`` found no pick and the very same table
+        was drawn again.  Recording is only half of it though:
+        :meth:`ShoppingExtractor.merge_into_session` drops the now-stale
+        shortlist, ``candidate_passes`` re-cuts against the new field, and
+        the top-up below is what finds the other 3.
+
+        Returns whether a genuinely new field landed.
+        """
+        before = {r.key for r in session.requirements}
+        try:
+            extraction = self._extractor.extract_details(message, session, llm_call)
+            session = ShoppingExtractor.merge_into_session(session, extraction)
+            self._session = session
+        except Exception as exc:
+            logger.debug("Late preference extraction failed: %s", exc)
+            return False
+        self._extractor.record_answer(session, message, extraction)
+
+        added = [r.key for r in session.requirements if r.key not in before]
+        if not added:
+            return False
+        actions.append("New narrowing field(s): " + ", ".join(added))
+
+        # Only worth re-searching once we have a pool to widen.  Deliberately
+        # NOT ``_handle_candidate_discovery``: that handler re-opens the
+        # questionnaire when the result is thin, and narrowing is a request
+        # for fewer things, never for more questions.
+        if session.candidates:
+            fresh, _pages = self._discover_and_merge(session, llm_call, actions)
+            if fresh:
+                actions.append(
+                    f"Top-up added {len(fresh)} candidate(s) matching the "
+                    "new filter"
+                )
+        return True
+
     def _handle_shortlist(
         self,
         message: str,
@@ -877,14 +1155,23 @@ class ShoppingCoordinator(OrchestratorPlugin):
         rag_search: Callable[..., Any],
         skill_registry: Any,
         now_iso: str,
+        *,
+        absorbed: bool = False,
     ) -> OrchestratorResponse:
         """Present the numbered shortlist, or take a pick if one was given."""
         _ = (rag_search, skill_registry, now_iso)
+        actions: list[str] = []
         session = self._require_session()
         if session is None:
             return self._handle_understanding(
                 message, llm_call, rag_search, skill_registry, now_iso
             )
+
+        # The list is on screen; the user may be reading it and volunteering
+        # a filter.  Absorb, re-cut and top up BEFORE drawing, so the reply is
+        # the filtered list rather than the same one again.
+        if not absorbed:
+            self._absorb_narrowing_field(session, message, llm_call, actions)
 
         surviving = session.surviving_candidates()
         if not session.shortlist and surviving:
@@ -918,12 +1205,21 @@ class ShoppingCoordinator(OrchestratorPlugin):
                 message, llm_call, rag_search, skill_registry, now_iso
             )
 
+        # NB: positional ``(prompt, fallback, llm_call)`` — this site passed
+        # ``prompt=`` as a keyword on top of a positional ``prompt`` and so
+        # raised TypeError every time a shortlist was finally rendered.  It
+        # stayed latent only because the question loop never got this far.
         text = self._safe_llm_or(
-            "", "", llm_call, prompt=build_shortlist(session, shortlist)
+            build_shortlist(session, shortlist), "", llm_call
         )
         if not text.strip():
             text = _render_shortlist_fallback(session, shortlist)
-        return OrchestratorResponse(message=text, needs_input=True)
+        # Appended in code: the model words the table, never the caveat.
+        return OrchestratorResponse(
+            message=f"{text.strip()}\n\n{_render_handoff(len(shortlist))}",
+            actions_taken=actions,
+            needs_input=True,
+        )
 
     def _handle_recommendation(
         self,
@@ -943,6 +1239,19 @@ class ShoppingCoordinator(OrchestratorPlugin):
             )
 
         picks = _parse_picks(message, session)
+
+        # Not a pick.  Now that the list is on screen the user may be reading
+        # it and volunteering a filter — "oh, I like blind spot detection".
+        # Absorb it and draw the re-cut list; without this the branch below
+        # compares every entry, as if they had asked which was best.
+        if not picks and self._absorb_narrowing_field(
+            session, message, llm_call, actions
+        ):
+            return self._handle_shortlist(
+                message, llm_call, rag_search, skill_registry, now_iso,
+                absorbed=True,
+            )
+
         chosen = [c for c in picks if c is not None] if picks else [
             session.find_candidate(cid) for cid in session.shortlist
         ]
@@ -1448,15 +1757,104 @@ def _unresolved_attributes(
     return False
 
 
+# Phrases meaning "stop asking and just go do it".
+#
+# ⚠️ Deliberately broader than the original "that's enough" list.  The whole
+# point of a shopping orchestrator is that the user does *not* know or care
+# whether it's NVIDIA or AMD, or what their CUDA core count should be — if
+# they knew the exact model they would not be asking.  Requiring them to find
+# the right incantation to end the questionnaire turns the feature into a
+# trap: live on 2026-10-05 the user wrote "can you just list what's
+# available from what you have" and got another question, because only
+# ``enough|that's all|no more|stop asking`` was recognised.
+#
+# A false positive costs one skipped question; a false negative costs the
+# whole session.  Bias toward firing.
+_ENOUGH_PATTERNS = (
+    # The original set.
+    r"\b(enough|that'?s all|thats all|no more|that will do|"
+    r"that'?s everything|stop asking)\b",
+    # "Just get on with it" — results, not questions.
+    r"\bjust\s+(list|show|find|give|get|do|pick|run|go)\b",
+    r"\b(?:can|could|will|would|please)\s+you\s+just\b",
+    # Delegating the judgement, which is the common way to say it.
+    r"\buse\s+your\s+(?:best\s+)?(?:judg?ement|judgment|call|discretion)\b",
+    r"\b(?:you|you'll|you will|u)\s+(?:pick|choose|decide|select)\b",
+    r"\byou\s+know\s+best\b",
+    r"\bsurprise\s+me\b",
+    # "Whatever you have / whatever works".
+    r"\bwhatever\s+(?:you|u)?\s*(?:have|suggest|can|think|would|works)\b",
+    r"\banything\s+(?:will do|is fine|works|will work)\b",
+    r"\bno\s+(?:real\s+)?preferences?\b",
+    # Declining to be particular.
+    r"\bi\s+(?:do not|don'?t|dont)\s+care\b",
+    r"\bi'?m\s+not\s+(?:sure|fussy|picky|bothered|particular|fussed)\b",
+    r"\bnot\s+(?:fussy|picky|particular)\b",
+    # Asking for results rather than more questions.
+    r"\bjust\s+(?:show|list|give|find)\s+(?:me\s+)?(?:what|the|some)\b",
+    r"\b(?:what|whatever)\s+you\s+(?:have|suggest|recommend|can)\b",
+    # Answering the "narrow a bit more, or see what matches so far?" offer.
+    r"\b(?:see|show|give|check)\s+(?:me\s+)?what\s+matches\b",
+    r"\b(?:what|whatever)\s+matches\s*(?:so\s+far)?\b",
+    r"\b(?:show|give)\s+me\s+(?:the\s+list|what\s+you(?:'?ve|\s+have)\s+got)\b",
+)
+
+
 def _looks_like_enough(message: str) -> bool:
-    """Did the user say 'that's enough'?"""
+    """Did the user ask us to stop asking and get on with it?
+
+    See :data:`_ENOUGH_PATTERNS` for why this is deliberately permissive.
+    """
     low = (message or "").strip().lower()
-    return bool(
-        re.search(
-            r"\b(enough|that'?s all|thats all|no more|that will do|"
-            r"that'?s everything|stop asking)\b",
-            low,
-        )
+    if not low:
+        return False
+    return any(re.search(pattern, low) for pattern in _ENOUGH_PATTERNS)
+
+
+QUESTION_BUDGET = 4
+"""Questions asked before we offer the choice rather than ask a fifth.
+
+A questionnaire with no end was the 2026-10-05 failure: thirteen turns in,
+the user was still being asked what their DisplayPort version was.  They do
+not know or care (see :data:`_ENOUGH_PATTERNS`), so after a few the
+decision is put to them instead of being made for them by a loop.
+"""
+
+EXTRA_BUDGET_PER_ROUND = 4
+"""Further questions granted when the user chooses to narrow down."""
+
+EXTRA_DISCOVERY_ROUNDS = 2
+"""Preference-discovery rounds backing those questions (2 questions/round)."""
+
+
+def _questions_asked(session: ShoppingSession) -> int:
+    """How many questions we have actually put to the user.
+
+    Counted from the marking in ``_safe_followup`` — the only place a
+    requirement is marked asked — so it cannot drift from what was said.
+    """
+    return sum(1 for r in session.requirements if r.question_asked)
+
+
+def _render_question_offer(asked: int) -> str:
+    """The choice we offer once the budget runs out.
+
+    Rendered in code because the *offer* is a contract: it names the exact
+    number of further questions and both ways out.  Left to the model it is
+    optional, and an optional offer is how the user ends up with neither.
+
+    The third line is deliberate — replying with a preference instead of a
+    yes/no ("I like cruiser motorcycle styling") counts as *narrow more* and
+    is recorded as a fresh narrowing field.  ``_maybe_skip_questions``
+    grants the budget for anything that is not a refusal.
+    """
+    return (
+        f"I've asked {asked} questions and I don't want to turn this into a "
+        f"quiz. Would you like to narrow it down a bit more — I'll ask no "
+        f"more than {EXTRA_BUDGET_PER_ROUND} more — or shall I show you what "
+        "matches so far?\n\n"
+        "Say \"a bit more\" or \"show me what matches\", or just tell me a "
+        "preference and I'll treat that as narrowing."
     )
 
 
@@ -1507,6 +1905,24 @@ def _parse_picks(
     return [session.get_candidate_by_position(p) for p in ordered]
 
 
+def _render_handoff(count: int) -> str:
+    """The closing line of a shortlist — code-owned, not LLM-owned.
+
+    The user's framing: *"here's a list of 10 or 15 that may work. You'll
+    have to verify the specs, you can ask me for more details on any of
+    them."*  Every clause of that is true no matter what the model found,
+    so it belongs to code.  Left to the model it is optional — the same
+    pass that built the table is free to promise verification it never
+    performed, which is precisely the failure we are closing off.
+    """
+    plural = "option" if count == 1 else "options"
+    return (
+        f"That's {count} {plural} that may work. You'll want to verify the "
+        "specs against your own setup — clearance, power, connections — "
+        "before buying. Ask me about any of them and I'll dig in."
+    )
+
+
 def _render_shortlist_fallback(
     session: ShoppingSession,
     candidates: list[ProductCandidate],
@@ -1553,6 +1969,21 @@ def _render_default_question(
             f"A couple of quick questions first: {labels}?"
         )
     return f"A couple of quick questions first: {labels}?"
+
+
+def _render_thin_result(count: int) -> str:
+    """Acknowledge a small pool without re-opening the questionnaire.
+
+    Deliberately does *not* promise a list the phase gate may not yet let us
+    render — see ``ShoppingSession.get_blocking_requirements`` and the
+    ``stop_asking`` bypass in ``_determine_phase``, which is what carries the
+    shortlist through.  Standing alone it is still a true statement.
+    """
+    plural = "option" if count == 1 else "options"
+    return (
+        f"I found {count} {plural} that fit what you've told me so far — "
+        "I'll show those rather than ask you for more details."
+    )
 
 
 def _render_offers(

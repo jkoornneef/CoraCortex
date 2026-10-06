@@ -284,17 +284,23 @@ product is a good choice?
 
 Consider:
 - Compatibility and fit constraints for this specific category
-- Attributes that commonly disqualify a purchase outright
-- Attributes where the user's answer would meaningfully narrow the field
+- Attributes the user can answer from their OWN situation — space, budget,
+  intended use, what they already own — without looking anything up
 - Distinctions that matter *within* this category, not generic ones
 
 Do NOT propose:
+- Engineering specifications: clock speed, memory type, core counts, thermal
+  or power design, connector revisions, model numbers.  The user cannot
+  answer these from memory, would have to go and check, and has said they
+  are not interested — they will verify such figures against their own
+  hardware themselves.
 - Anything already listed above
 - Anything the user has already rejected
 - Marketing fluff with no bearing on fit or suitability
 
 Example for a refrigerator: if ice is wanted, whether it is internal tap or
-external, and whether cubed or crushed, both materially change what to buy.
+external, and whether cubed or crushed, both materially change what to buy —
+and the user has those answers.  A condenser rating is not such a question.
 
 Respond with JSON:
 {{
@@ -304,8 +310,15 @@ Respond with JSON:
   "ask_more": boolean
 }}
 
+Reserve "hard" for genuine fit or compatibility constraints the user can
+state from their own situation.  Use "soft" for preferences.  A hard
+requirement blocks the shortlist, so a hard requirement the user cannot
+answer without research blocks it forever.
+
 Set ask_more to false once further questions would not meaningfully narrow the
-field of candidates.
+field of candidates, or would only yield specifications the user would have
+to look up.  Bias toward false: skipping one question is cheap, and the user
+has told us they would rather see the list.
 
 Return JSON only.
 """

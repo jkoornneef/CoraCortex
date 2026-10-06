@@ -202,6 +202,13 @@ class ShoppingExtractor:
                             discovered_by="user",
                         )
                     )
+                    # A preference volunteered after the shortlist was drawn
+                    # ("I like cruiser motorcycle styling") makes that list
+                    # stale — re-derive it so the new field narrows what is
+                    # shown.  An already-chosen product outranks a preference
+                    # discovered late.
+                    if session.shortlist and session.selected_id is None:
+                        session.shortlist = []
                 elif (
                     existing.status is RequirementStatus.UNKNOWN
                     and status is RequirementStatus.STATED

@@ -34,8 +34,13 @@ MAX_FETCH_PER_TURN = 8
 MAX_QUESTIONS_PER_TURN = 2
 """Questions asked in a single turn."""
 
-DEFAULT_SHORTLIST_SIZE = 5
-"""Items shown to the user in the shortlist."""
+DEFAULT_SHORTLIST_SIZE = 12
+"""Items shown to the user in the shortlist.
+
+Deliberately wide: the point of the orchestrator is to lay out what is out
+there, not to pick one.  Fit verification (PSU, bay clearance, counter depth)
+belongs to the user, who will reject several themselves.
+"""
 
 
 # ---------------------------------------------------------------------------
@@ -510,6 +515,23 @@ class ShoppingSession:
         return [r for r in self.requirements if r.criticality is Criticality.HARD]
 
     def get_blocking_requirements(self) -> list[Requirement]:
+        """Hard requirements still gating the phase.
+
+        ⚠️ Honours ``model_extra['stop_asking']`` — the user saying "just get
+        on with it".  Without it that request could only ever set
+        ``ask_more = False``, which does *not* release ``blocks()``: the
+        session would keep demanding requirements the user had explicitly
+        declined to give, and the phase gate would never open.  Observed live
+        2026-10-05, where "can you just list what's available from what you
+        have" was answered with another question.
+
+        This is a durable intent, not a one-shot: once set, later
+        requirements are discovered but never gate on it.  The user is still
+        free to volunteer a value, and a satisfied requirement is satisfied
+        regardless of this flag.
+        """
+        if self.model_extra.get("stop_asking"):
+            return []
         return [r for r in self.requirements if r.blocks()]
 
     def get_unanswered(
@@ -553,15 +575,25 @@ class ShoppingSession:
     # -- filtering ---------------------------------------------------------
 
     def candidate_passes(self, candidate: ProductCandidate) -> bool:
-        """Does *candidate* satisfy every CONFIRMED HARD requirement?
+        """Does *candidate* satisfy every HARD requirement the user stated?
 
-        A HARD requirement the user REJECTED is skipped.  A HARD requirement
-        still UNKNOWN does not block here — it blocks phase advancement
-        instead, which is what ATTRIBUTE_RESOLUTION exists to resolve.  An
-        attribute absent from the candidate never eliminates it.
+        STATED counts as well as CONFIRMED.  A preference volunteered
+        unprompted ("I like cruiser motorcycle styling") never passes through
+        ``record_answer``, which is the only thing that promotes to
+        CONFIRMED — so restricting this to CONFIRMED recorded it and then
+        quietly narrowed nothing by it.  They did not have to say it, so
+        saying it counts.
+
+        A HARD requirement the user REJECTED is skipped, as is one still
+        UNKNOWN — the latter blocks phase advancement instead, which is what
+        ATTRIBUTE_RESOLUTION exists to resolve.  An attribute absent from the
+        candidate never eliminates it: absence is not a mismatch.
         """
         for req in self.get_hard_requirements():
-            if req.status is not RequirementStatus.CONFIRMED:
+            if req.status not in (
+                RequirementStatus.STATED,
+                RequirementStatus.CONFIRMED,
+            ):
                 continue
             actual = candidate.attributes.get(req.key)
             if actual is None:

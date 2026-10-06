@@ -23,13 +23,22 @@ from __future__ import annotations
 
 import json
 
-from src.plugins.orchestrators.shopping.coordinator import ShoppingCoordinator
+import pytest
+
+from src.plugins.orchestrators.shopping.coordinator import (
+    EXTRA_BUDGET_PER_ROUND,
+    EXTRA_DISCOVERY_ROUNDS,
+    QUESTION_BUDGET,
+    ShoppingCoordinator,
+)
 from src.plugins.orchestrators.shopping.extractor import ShoppingExtractor
 from src.plugins.orchestrators.shopping.models import (
+    MAX_DISCOVERY_ROUNDS,
     Criticality,
     ProductCandidate,
     Requirement,
     RequirementStatus,
+    ShoppingPhase,
     ShoppingSession,
     seed_category_template,
 )
@@ -861,6 +870,582 @@ class _NullStore:
 
     def upsert_offer(self, *a, **k):
         return None
+
+
+class TestGetOnWithIt:
+    """The escape hatch: stop interrogating and go research.
+
+    Live 2026-10-05 the user wrote *"can you just list what's available from
+    what you have"* and was answered with yet another question.  Three
+    separate reasons, all fixed here:
+
+    1. the pattern list only knew ``enough|that's all|no more|stop asking``;
+    2. the check lived in exactly one handler (``_handle_preferences``), so
+       the compatibility phase never saw it;
+    3. it only set ``ask_more = False``, which does **not** release
+       ``blocks()`` — so the gate stayed shut regardless.
+
+    The premise: the whole point of the orchestrator is that the user does
+    not know or care whether it is NVIDIA or AMD.  If they knew the exact
+    model they would not be asking.
+    """
+
+    @pytest.mark.parametrize("msg", [
+        "can you just list what's available from what you have",
+        "just show me what you've got",
+        "whatever you have",
+        "you pick",
+        "use your best judgement",
+        "I don't care",
+        "I'm not fussy",
+        "whatever works",
+        "enough",
+        "that's all",
+        "no more",
+        "stop asking",
+        "surprise me",
+        "I'm not sure",
+    ])
+    def test_recognises_how_people_actually_say_it(self, msg):
+        from src.plugins.orchestrators.shopping.coordinator import (
+            _looks_like_enough,
+        )
+        assert _looks_like_enough(msg), msg
+
+    @pytest.mark.parametrize("msg", [
+        "I need a graphics card",
+        "the cpu is i7-11700K",
+        "micro-ATX",
+        "what's the weather in Toronto",
+        "I want to shop for a new graphics card for under $600",
+        "",
+    ])
+    def test_does_not_fire_on_ordinary_answers(self, msg):
+        from src.plugins.orchestrators.shopping.coordinator import (
+            _looks_like_enough,
+        )
+        assert not _looks_like_enough(msg), msg
+
+    def _session(self, **kw):
+        s = ShoppingSession(session_id="s1", item_name="graphics card",
+                            category="graphics_card", budget_max=600.0, **kw)
+        s.requirements.append(Requirement(
+            key="psu_wattage", label="Power supply wattage",
+            criticality=Criticality.HARD))
+        return s
+
+    def _coord(self):
+        from src.plugins.orchestrators.shopping.coordinator import (
+            ShoppingCoordinator,
+        )
+        return ShoppingCoordinator.__new__(ShoppingCoordinator)
+
+    def test_ask_more_alone_never_released_the_gate(self):
+        """The defect: flipping ask_more left blocks() true forever."""
+        s = self._session()
+        s.ask_more = False
+        assert s.get_blocking_requirements(), "ask_more must NOT release it"
+
+    def test_stop_asking_releases_the_gate(self):
+        s = self._session()
+        s.ask_more = False
+        s.model_extra["stop_asking"] = True
+        assert s.get_blocking_requirements() == []
+
+    def test_skip_response_advances(self):
+        coord = self._coord()
+        s = self._session()
+        actions: list[str] = []
+        resp = coord._maybe_skip_questions(
+            s, "can you just list what's available from what you have",
+            actions)
+        assert resp is not None
+        assert resp.continue_chain is True, "must run discovery, not promise it"
+        assert resp.needs_input is False
+        assert s.model_extra.get("stop_asking") is True
+        assert s.ask_more is False
+        assert actions
+
+    def test_ordinary_answer_does_not_skip(self):
+        coord = self._coord()
+        s = self._session()
+        assert coord._maybe_skip_questions(s, "micro-ATX", []) is None
+        assert not s.model_extra.get("stop_asking")
+
+    def test_budget_is_only_borrowed_when_researched(self):
+        """Never invent a figure — take the market ceiling or take nothing."""
+        coord = self._coord()
+        s = self._session()
+        s.budget_max = None
+        coord._maybe_skip_questions(s, "enough", [])
+        assert s.budget_max is None
+
+        s2 = self._session()
+        s2.budget_max = None
+        s2.price_band_high = 550.0
+        coord._maybe_skip_questions(s2, "enough", [])
+        assert s2.budget_max == 550.0
+
+    def test_thin_pool_presented_instead_of_re_questioning(self):
+        """A thin result must not silently re-open the questionnaire.
+
+        Discovery's "too few" branch sets ``ask_more = True``, which would
+        undo the skip on the very next turn — the loop we were in.
+        """
+        coord = self._coord()
+        s = ShoppingSession(session_id="s1", item_name="graphics card",
+                            category="graphics_card", budget_max=600.0)
+        s.model_extra["stop_asking"] = True
+        s.ask_more = False
+        s.candidates = [ProductCandidate(
+            candidate_id="c1", title="Card A", url="https://x/p/1")]
+        coord._session = s
+
+        # One candidate, well under MIN_CANDIDATES — still presents it.
+        assert coord._determine_phase() is ShoppingPhase.SHORTLIST
+
+        # Without the flag the same state demands another discovery run.
+        s.model_extra.pop("stop_asking")
+        assert coord._determine_phase() is ShoppingPhase.CANDIDATE_DISCOVERY
+
+    def test_unresolved_attributes_skipped_when_skipped(self):
+        """These are exactly the specs the user said they would verify."""
+        coord = self._coord()
+        s = ShoppingSession(session_id="s1", item_name="graphics card",
+                            category="graphics_card", budget_max=600.0)
+        s.model_extra["stop_asking"] = True
+        s.ask_more = False
+        s.candidates = [
+            ProductCandidate(candidate_id=f"c{i}", title=f"Card {i}",
+                             url=f"https://x/p/{i}")
+            for i in range(1, 4)
+        ]
+        for c in s.candidates:
+            c.attributes = {"psu_wattage": "250"}
+        s.requirements.append(Requirement(
+            key="psu_wattage", label="Power supply wattage",
+            criticality=Criticality.HARD,
+            status=RequirementStatus.UNKNOWN))
+        coord._session = s
+        assert coord._determine_phase() is ShoppingPhase.SHORTLIST
+
+
+class TestWideShortlistAndHandoff:
+    """The deliverable is a menu plus an honest caveat — not a verdict.
+
+    The user's position, verbatim: *"No need to narrow it down to one."*
+    They will check fit themselves — PSU, bay clearance, counter depth — so
+    the list should be wide and the caveat must be impossible to lose.  An
+    LLM that also wrote the table is free to promise verification it never
+    performed, so the caveat is rendered in code.
+    """
+
+    def _coord(self):
+        from src.plugins.orchestrators.shopping.coordinator import (
+            ShoppingCoordinator,
+        )
+        return ShoppingCoordinator.__new__(ShoppingCoordinator)
+
+    def test_the_list_is_wide(self):
+        from src.plugins.orchestrators.shopping.models import (
+            DEFAULT_SHORTLIST_SIZE,
+            MIN_CANDIDATES,
+        )
+        assert DEFAULT_SHORTLIST_SIZE >= 10, "5 was too narrow to browse"
+        assert DEFAULT_SHORTLIST_SIZE > MIN_CANDIDATES
+
+    def test_handoff_carries_the_caveat(self):
+        from src.plugins.orchestrators.shopping.coordinator import (
+            _render_handoff,
+        )
+        out = _render_handoff(12)
+        assert "12 options" in out
+        assert "verify the specs" in out
+        assert "Ask me about any of them" in out
+        assert "1 option" in _render_handoff(1)
+
+    def test_reply_keeps_the_handoff_when_the_model_says_nothing(self):
+        """The model words the table; it never gets to drop the caveat."""
+        coord = self._coord()
+        s = ShoppingSession(session_id="s1", item_name="graphics card",
+                            category="graphics_card")
+        s.candidates = [
+            ProductCandidate(candidate_id=f"c{i}", title=f"Card {i}",
+                             url=f"https://x/p/{i}")
+            for i in range(1, 4)
+        ]
+        s.shortlist = ["c1", "c2", "c3"]
+        coord._session = s
+
+        resp = coord._handle_shortlist(
+            "", lambda **kw: "", lambda **kw: "", None,
+            "2026-01-01T00:00:00Z")
+        assert resp.needs_input is True
+        assert "verify the specs" in resp.message
+        assert "3 options" in resp.message
+
+
+class TestQuestionBudgetOffer:
+    """Ask a few, then offer the choice — don't decide for the user.
+
+    Requested2026-10-05: *"limit the loop to3-4 questions, then say would
+    you like to narrow a bit more (ask no more than4 more), or see what
+    matches so far"* — followed by *"we should also catch 'ok, I like a
+    fridge with pantry style doors' … and that becomes another narrowing
+    field."*
+
+    The second half is the interesting one: the reply to the offer is often
+    not yes/no at all, but a preference.  Anything that is not a refusal
+    therefore grants the budget, and the preference is already recorded by
+    the time we get here (handlers extract before consulting the offer).
+    """
+
+    def _coord(self):
+        from src.plugins.orchestrators.shopping.coordinator import (
+            ShoppingCoordinator,
+        )
+        return ShoppingCoordinator.__new__(ShoppingCoordinator)
+
+    def _session(self, asked=0):
+        s = ShoppingSession(session_id="s1", item_name="fridge",
+                            category="refrigerator", budget_max=2000.0)
+        for i in range(asked):
+            s.requirements.append(Requirement(
+                key=f"q{i}", label=f"Question {i}",
+                criticality=Criticality.SOFT, question_asked=True))
+        # Something still outstanding, otherwise there is nothing to offer.
+        s.requirements.append(Requirement(
+            key="still_pending", label="Still pending",
+            criticality=Criticality.SOFT))
+        return s
+
+    # -- the offer -------------------------------------------------------
+
+    def test_offer_appears_once_the_budget_is_spent(self):
+        coord = self._coord()
+        s = self._session(asked=QUESTION_BUDGET)
+        actions: list[str] = []
+
+        offer = coord._question_budget_offer(s, actions)
+        assert offer is not None
+        assert offer.needs_input is True
+        # Names the exact remaining allowance and both ways out.
+        assert f"no more than {EXTRA_BUDGET_PER_ROUND} more" in offer.message
+        assert "matches so far" in offer.message
+        assert s.model_extra["offer_pending"] is True
+        assert actions
+
+        # Offered once, not re-offered while awaiting the reply.
+        assert coord._question_budget_offer(s, []) is None
+
+    def test_no_offer_below_the_budget(self):
+        s = self._session(asked=QUESTION_BUDGET - 1)
+        assert self._coord()._question_budget_offer(s, []) is None
+
+    def test_no_offer_when_nothing_is_left_to_ask(self):
+        s = self._session(asked=QUESTION_BUDGET)
+        s.requirements = [r for r in s.requirements if r.question_asked]
+        assert self._coord()._question_budget_offer(s, []) is None
+
+    def test_no_offer_once_the_user_has_refused(self):
+        s = self._session(asked=QUESTION_BUDGET)
+        s.model_extra["stop_asking"] = True
+        assert self._coord()._question_budget_offer(s, []) is None
+
+    # -- replying to it --------------------------------------------------
+
+    def test_a_bit_more_grants_four_further_questions(self):
+        coord = self._coord()
+        s = self._session(asked=QUESTION_BUDGET)
+        s.model_extra["offer_pending"] = True
+        actions: list[str] = []
+
+        resp = coord._maybe_skip_questions(s, "a bit more, then", actions)
+        assert resp is None, "must fall through so the caller asks"
+        assert s.model_extra["questions_allowed"] == (
+            QUESTION_BUDGET + EXTRA_BUDGET_PER_ROUND
+        )
+        assert "offer_pending" not in s.model_extra
+        assert not s.model_extra.get("stop_asking")
+        assert actions, "the grant should be visible in the trace"
+
+    def test_refusal_stops_and_chains_to_research(self):
+        coord = self._coord()
+        s = self._session(asked=QUESTION_BUDGET)
+        s.model_extra["offer_pending"] = True
+
+        resp = coord._maybe_skip_questions(s, "show me what matches so far", [])
+        assert resp is not None
+        assert resp.continue_chain is True
+        assert s.model_extra.get("stop_asking") is True
+
+    @pytest.mark.parametrize("msg", [
+        "see what matches",
+        "what matches so far",
+        "give me the list",
+        "show me what you've got",
+    ])
+    def test_the_offer_handoff_is_recognised(self, msg):
+        from src.plugins.orchestrators.shopping.coordinator import (
+            _looks_like_enough,
+        )
+        assert _looks_like_enough(msg), msg
+
+    # -- the reply is a preference, not a verdict -------------------------
+
+    def test_a_volunteered_preference_narrows_instead_of_concluding(self):
+        """The literal case: *"I like a fridge with pantry style doors."*"""
+        from src.plugins.orchestrators.shopping.extractor import \
+            ShoppingExtractor
+
+        coord = self._coord()
+        s = self._session(asked=QUESTION_BUDGET)
+        s.model_extra["offer_pending"] = True
+
+        # Handlers extract before consulting the offer.
+        ShoppingExtractor.merge_into_session(s, {"requirements": [
+            {"key": "door_style", "label": "Door style",
+             "value": "pantry style", "criticality": "hard",
+             "status": "stated"}]})
+
+        actions: list[str] = []
+        resp = coord._maybe_skip_questions(
+            s, "ok, I like a fridge with pantry style doors", actions)
+
+        assert resp is None, "they narrowed — that is not a refusal"
+        assert not s.model_extra.get("stop_asking")
+        assert s.model_extra["questions_allowed"] >= (
+            QUESTION_BUDGET + EXTRA_BUDGET_PER_ROUND
+        )
+        assert s.find_requirement("door_style") is not None
+
+    def test_a_stated_preference_actually_filters_candidates(self):
+        """Recorded-but-ignored was the bug: only CONFIRMED filtered."""
+        s = self._session()
+        s.requirements.append(Requirement(
+            key="door_style", label="Door style", value="pantry style",
+            status=RequirementStatus.STATED, criticality=Criticality.HARD))
+        s.candidates = [
+            ProductCandidate(candidate_id="c1", title="Pantry fridge",
+                             url="https://x/1",
+                             attributes={"door_style": "pantry style"}),
+            ProductCandidate(candidate_id="c2", title="French fridge",
+                             url="https://x/2",
+                             attributes={"door_style": "french door"}),
+        ]
+        assert s.candidate_passes(s.candidates[0])
+        assert not s.candidate_passes(s.candidates[1])
+        assert [c.candidate_id for c in s.surviving_candidates()] == ["c1"]
+
+    def test_absent_attribute_never_eliminates(self):
+        """Absence is not a mismatch — most pages carry no door_style."""
+        s = self._session()
+        s.requirements.append(Requirement(
+            key="door_style", label="Door style", value="pantry style",
+            status=RequirementStatus.STATED, criticality=Criticality.HARD))
+        bare = ProductCandidate(candidate_id="c1", title="Fridge",
+                                url="https://x/1")
+        assert s.candidate_passes(bare)
+
+    def test_a_late_preference_re_draws_a_stale_shortlist(self):
+        from src.plugins.orchestrators.shopping.extractor import \
+            ShoppingExtractor
+
+        s = self._session()
+        s.candidates = [ProductCandidate(candidate_id="c1", title="A",
+                                         url="https://x/1")]
+        s.shortlist = ["c1"]
+
+        ShoppingExtractor.merge_into_session(s, {"requirements": [
+            {"key": "door_style", "label": "Door style", "value": "pantry",
+             "criticality": "hard", "status": "stated"}]})
+        assert s.shortlist == [], "drawn before the preference arrived"
+        assert s.find_requirement("door_style") is not None
+
+    def test_an_already_chosen_product_is_not_overridden(self):
+        from src.plugins.orchestrators.shopping.extractor import \
+            ShoppingExtractor
+
+        s = self._session()
+        s.candidates = [ProductCandidate(candidate_id="c1", title="A",
+                                         url="https://x/1")]
+        s.shortlist = ["c1"]
+        s.selected_id = "c1"
+
+        ShoppingExtractor.merge_into_session(s, {"requirements": [
+            {"key": "door_style", "label": "Door style", "value": "pantry",
+             "criticality": "hard", "status": "stated"}]})
+        assert s.shortlist == ["c1"], "their choice outranks a late preference"
+
+    def test_the_promised_extra_rounds_are_actually_allowed(self):
+        """"4 more questions" is false if the discovery cap still bites."""
+        coord = self._coord()
+        s = self._session(asked=QUESTION_BUDGET)
+        s.discovery_rounds = MAX_DISCOVERY_ROUNDS
+        s.ask_more = True
+        coord._session = s
+
+        assert coord._determine_phase() is not ShoppingPhase.PREFERENCES
+
+        s.model_extra["offer_pending"] = True
+        coord._maybe_skip_questions(s, "narrow it a bit more", [])
+        assert s.model_extra["discovery_rounds_allowed"] == (
+            MAX_DISCOVERY_ROUNDS + EXTRA_DISCOVERY_ROUNDS
+        )
+        assert coord._determine_phase() is ShoppingPhase.PREFERENCES
+
+
+class TestLateNarrowingAfterTheList:
+    """The list is on screen; the user reads it and adds a filter.
+
+    Requested 2026-10-05: *"Here's 20 cars"* → *"tell me about car 5"* →
+    *"it has blind spot detection"* → *"oh, I like blind spot detection"*,
+    and the answer should be **7 from the original list plus 3 cars never
+    seen**, because a new field is a reason to search as well as to cut.
+
+    The question-budget offer is only one place a narrowing field arrives;
+    the common one is while the table is being read.  Post-shortlist handlers
+    extracted nothing, so such a message used to be dropped and the same
+    table redrawn.
+    """
+
+    def _coord(self):
+        from src.plugins.orchestrators.shopping.coordinator import (
+            ShoppingCoordinator,
+        )
+        return ShoppingCoordinator.__new__(ShoppingCoordinator)
+
+    def _session(self, n=20):
+        s = ShoppingSession(session_id="s1", item_name="car", category="car",
+                            budget_max=40000.0)
+        # A session that has already reached the list: preferences concluded
+        # (the phase gate only admits SHORTLIST once ask_more is spent), so
+        # ask_more must be False here or the fixture lies about its own state.
+        s.ask_more = False
+        s.candidates = [
+            ProductCandidate(
+                candidate_id=f"c{i}", title=f"Car {i}", url=f"https://x/{i}",
+                attributes={"blind_spot": "yes" if i <= 7 else "no"},
+            )
+            for i in range(1, n + 1)
+        ]
+        s.shortlist = [c.candidate_id for c in s.candidates]
+        return s
+
+    def _wire(self, coord):
+        """Stand in for the extractor and for the discovery top-up."""
+        class _Ext:
+            def extract_details(self, message, session, llm_call):
+                return {"requirements": [{
+                    "key": "blind_spot", "label": "Blind spot detection",
+                    "value": "yes", "criticality": "hard",
+                    "status": "stated"}]}
+
+            def record_answer(self, session, message, extraction):
+                return None
+
+        def _top_up(session, llm_call, actions):
+            fresh = [
+                ProductCandidate(
+                    candidate_id=f"n{i}", title=f"New car {i}",
+                    url=f"https://x/new/{i}",
+                    attributes={"blind_spot": "yes"},
+                )
+                for i in (1, 2, 3)
+            ]
+            session.candidates.extend(fresh)
+            actions.append("Top-up searched on the new filter")
+            return fresh, []
+
+        coord._extractor = _Ext()
+        coord._discover_and_merge = _top_up
+
+    def test_it_recuts_and_widens_at_the_same_time(self):
+        coord = self._coord()
+        s = self._session()
+        coord._session = s
+        self._wire(coord)
+
+        actions: list[str] = []
+        assert coord._absorb_narrowing_field(
+            s, "oh, I like blind spot detection", lambda *a, **k: "", actions)
+
+        assert s.shortlist == [], "the old 20-item list is stale"
+        assert len(s.candidates) == 23, "7 kept + 13 no longer + 3 new"
+        surviving = s.surviving_candidates()
+        assert len(surviving) == 10, \
+            "7 from the original list plus 3 we had never seen"
+        assert sum(1 for c in surviving if c.candidate_id.startswith("n")) == 3
+        assert actions, "the narrowing must show up in the trace"
+
+    def test_a_repeat_message_is_not_a_new_field(self):
+        """The filter now exists, so saying it again must not re-search."""
+        coord = self._coord()
+        s = self._session()
+        coord._session = s
+        self._wire(coord)
+
+        assert coord._absorb_narrowing_field(
+            s, "blind spot detection", lambda *a, **k: "", [])
+        assert len(s.candidates) == 23
+
+        actions: list[str] = []
+        assert not coord._absorb_narrowing_field(
+            s, "yes, blind spot detection again", lambda *a, **k: "", actions)
+        assert len(s.candidates) == 23, "no second top-up"
+        assert actions == []
+
+    def test_narrowing_never_reopens_the_questionnaire(self):
+        """Asking for less must not turn into asking for more.
+
+        ``ask_more`` defaults to True, so a session sitting on a shortlist
+        has it spent — and narrowing must leave it that way.  Flipping it
+        back would send the very next turn to PREFERENCES and the questionnaire
+        would start again in the middle of the user's browsing.
+        """
+        coord = self._coord()
+        s = self._session()
+        coord._session = s
+        self._wire(coord)
+        assert s.ask_more is False, "fixture precondition: post-list"
+
+        coord._absorb_narrowing_field(
+            s, "filter to blind spot detection", lambda *a, **k: "", [])
+        assert s.ask_more is False, "narrowing must not restart the questions"
+        assert s.discovery_rounds == 0, "top-up is not a discovery round"
+        assert s.model_extra.get("stop_asking") is None, "nothing to skip"
+
+    def test_a_preference_while_reading_the_list_replaces_the_comparison(
+        self,
+    ):
+        """"I like X" must redraw the list, not compare all 20."""
+        coord = self._coord()
+        s = self._session()
+        coord._session = s
+        self._wire(coord)
+
+        resp = coord._handle_recommendation(
+            "oh, I like blind spot detection",
+            lambda *a, **k: "Here are the matches.",
+            lambda *a, **k: [], None, "2026-01-01T00:00:00Z")
+
+        assert "Comparing" not in resp.message
+        assert "10 options" in resp.message, "7 original + 3 new, then handoff"
+        assert "verify the specs" in resp.message
+        assert len(s.shortlist) == 10
+
+    def test_a_real_pick_still_selects(self):
+        """Absorption must not swallow \"2 and 4\"."""
+        coord = self._coord()
+        s = self._session()
+        coord._session = s
+        self._wire(coord)
+
+        coord._handle_recommendation(
+            "2 and 4", lambda *a, **k: "Compared.", lambda *a, **k: [], None,
+            "2026-01-01T00:00:00Z")
+        assert s.selected_id is None, "two picks is a comparison, not a choice"
+        assert s.shortlist == ["c2", "c4"]
 
 
 class TestRecordAnswerPromotesToConfirmed:
