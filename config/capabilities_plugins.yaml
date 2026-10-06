@@ -75,11 +75,11 @@ capabilities_plugins:
 
       tavily:
         enabled: false
-        api_key: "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"               # tvly-dev-...  (1000 free searches/month)
+        api_key: ""               # tvly-dev-...  (1000 free searches/month) https://app.tavily.com/home
 
       exa:
         enabled: false
-        api_key: "fd7ebf5c-9324-469b-adc6-545c846f738e"               # exa API key  (1000 free searches/month)
+        api_key: ""               # exa API key  (1000 free searches/month) https://dashboard.exa.ai/api-keys
 
       brave:
         enabled: false
