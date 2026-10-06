@@ -515,8 +515,8 @@ smtp_imap:
 
     accounts:
       primary:
-        channel_enabled: true       # true = use as communication channel
-        ingestion_enabled: true     # true = use as RAG ingestion source
+        channel_enabled: false       # true = use as communication channel
+        ingestion_enabled: false     # true = use as RAG ingestion source
         cache_path: "./data/email_cache"
         mailbox: "INBOX"
         source_type: "email"

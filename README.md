@@ -140,7 +140,7 @@ copy samples\*.md kb\
 
 ### Demo flow
 
-![First trip plan test](notes/TripPlanTest1.png)
+![First knowledge-base test](notes/FirstTest.png)
 
 
 #### See
@@ -166,7 +166,8 @@ demonstrates automated document ingestion and querying agent-generated notes.
    *FirstTest.png: adding only `notes/potential agentic tool call.md` to `/kb`,
 importing it into the knowledge base, and asking that prompt.*
 
-![First knowledge-base test](notes/FirstTest.png)
+![First trip plan test](notes/TripPlanTest1.png)
+![First shopping test](notes/ShoppingTest1.png)
 
 The current demo proves ingestion, RAG retrieval, mode-aware analysis, cited
 synthesis, durable conversation state, scheduled rescans, and email

@@ -1060,7 +1060,11 @@ class TestWideShortlistAndHandoff:
         )
         out = _render_handoff(12)
         assert "12 options" in out
-        assert "verify the specs" in out
+        assert "verify" in out and "against your own needs" in out
+        # The caveat is generic guidance — no branch of the marketplace
+        # (hardware specs, clearance, connections) may leak into it.
+        assert "clearance" not in out
+        assert "power" not in out
         assert "Ask me about any of them" in out
         assert "1 option" in _render_handoff(1)
 
@@ -1081,7 +1085,7 @@ class TestWideShortlistAndHandoff:
             "", lambda **kw: "", lambda **kw: "", None,
             "2026-01-01T00:00:00Z")
         assert resp.needs_input is True
-        assert "verify the specs" in resp.message
+        assert "against your own needs" in resp.message
         assert "3 options" in resp.message
 
 
@@ -1179,9 +1183,34 @@ class TestQuestionBudgetOffer:
         assert resp.continue_chain is True
         assert s.model_extra.get("stop_asking") is True
 
+    def test_candidate_discovery_respects_show_me_what_matches(self):
+        coord = self._coord()
+        s = ShoppingSession(session_id="s1", item_name="graphics card",
+                            category="graphics_card", budget_max=600.0)
+        s.candidates = [
+            ProductCandidate(candidate_id="c1", title="Card A",
+                             url="https://x/p/1"),
+            ProductCandidate(candidate_id="c2", title="Card B",
+                             url="https://x/p/2"),
+        ]
+        coord._session = s
+
+        resp = coord._handle_candidate_discovery(
+            "show me what matches",
+            lambda **kw: "",
+            lambda **kw: "",
+            None,
+            "2026-01-01T00:00:00Z",
+        )
+
+        assert resp is not None
+        assert s.model_extra.get("stop_asking") is True
+        assert resp.continue_chain is True
+
     @pytest.mark.parametrize("msg", [
         "see what matches",
         "what matches so far",
+        "show me watch matches",
         "give me the list",
         "show me what you've got",
     ])
@@ -1431,7 +1460,7 @@ class TestLateNarrowingAfterTheList:
 
         assert "Comparing" not in resp.message
         assert "10 options" in resp.message, "7 original + 3 new, then handoff"
-        assert "verify the specs" in resp.message
+        assert "against your own needs" in resp.message
         assert len(s.shortlist) == 10
 
     def test_a_real_pick_still_selects(self):

@@ -170,5 +170,10 @@ def setup_logging(
     logging.getLogger("urllib3").setLevel(logging.WARNING)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("chromadb").setLevel(logging.WARNING)
+    # APScheduler's INFO is pure job-tick spam — "Running job … executed
+    # successfully" every 10s — and it drowned the app's own INFO traces on
+    # the console while debugging the shopping loop (observed 2026-10-06).
+    # Warnings and errors still surface; app loggers keep their level.
+    logging.getLogger("apscheduler").setLevel(logging.WARNING)
 
     logging.info("Logging configured — level=%s, json=%s, file=%s", level, json_format, log_file or "(none)")

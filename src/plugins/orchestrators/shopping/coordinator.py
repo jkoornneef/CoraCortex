@@ -261,6 +261,20 @@ class ShoppingCoordinator(OrchestratorPlugin):
 
         # 4. Determine phase from data completeness.
         phase = self._determine_phase()
+        logger.info(
+            "Shopping coordinator turn: phase=%s, item=%r, category=%r, "
+            "budget=%s, ask_more=%s, stop_asking=%s, message=%r",
+            phase.value,
+            self._session.item_name if self._session else None,
+            self._session.category if self._session else None,
+            (
+                [self._session.budget_min, self._session.budget_max]
+                if self._session is not None else None
+            ),
+            self._session.ask_more if self._session else None,
+            self._session.model_extra.get("stop_asking") if self._session else None,
+            message,
+        )
 
         # 5. Dispatch.
         handlers = {
@@ -313,6 +327,15 @@ class ShoppingCoordinator(OrchestratorPlugin):
                 )
                 break
 
+            logger.info(
+                "Shopping handler %s decided: needs_input=%s, continue_chain=%s, "
+                "actions=%s",
+                phase.value,
+                response.needs_input,
+                response.continue_chain,
+                response.actions_taken,
+            )
+
             if not response.continue_chain:
                 break
 
@@ -320,8 +343,9 @@ class ShoppingCoordinator(OrchestratorPlugin):
             if following == phase:
                 # Nothing advanced — running the same handler again would only
                 # repeat its message, and would loop if it re-announces.
-                logger.debug(
-                    "Shopping chain wanted to continue but %s is unchanged",
+                logger.warning(
+                    "Shopping chain wanted to continue but %s is unchanged; "
+                    "breaking to avoid a loop",
                     phase.value,
                 )
                 response.continue_chain = False
@@ -383,12 +407,23 @@ class ShoppingCoordinator(OrchestratorPlugin):
 
         # Gating flags first, mirroring trip.model_extra flags.
         if s.model_extra.get("abandoned"):
+            logger.info("Shopping phase decision: COMPLETED because abandoned flag set")
             return ShoppingPhase.COMPLETED
         if s.selected_id and s.offers:
+            logger.info(
+                "Shopping phase decision: COMPLETED because selected_id=%s and offers=%d",
+                s.selected_id,
+                len(s.offers),
+            )
             return ShoppingPhase.COMPLETED
 
         # 1. Do we know what the item is?
         if not s.item_name or not s.category:
+            logger.info(
+                "Shopping phase decision: UNDERSTANDING because item_name=%r, category=%r",
+                s.item_name,
+                s.category,
+            )
             return ShoppingPhase.UNDERSTANDING
 
         # 2. Compatibility — driven purely by the category template, so an
@@ -397,10 +432,15 @@ class ShoppingCoordinator(OrchestratorPlugin):
         #    phase, which is stale by definition at this point and would drag
         #    the session backwards.)
         if s.get_blocking_requirements():
+            logger.info(
+                "Shopping phase decision: COMPATIBILITY because blocking requirements remain: %s",
+                [r.key for r in s.get_blocking_requirements()],
+            )
             return ShoppingPhase.COMPATIBILITY
 
         # 3. Budget.
         if s.budget_max is None:
+            logger.info("Shopping phase decision: BUDGET because budget_max is unset")
             return ShoppingPhase.BUDGET
 
         # 4. Open-ended preference discovery, bounded.  The cap is raised
@@ -410,12 +450,21 @@ class ShoppingCoordinator(OrchestratorPlugin):
             s.model_extra.get("discovery_rounds_allowed", MAX_DISCOVERY_ROUNDS)
         )
         if s.discovery_rounds < allowed_rounds and s.ask_more:
+            logger.info(
+                "Shopping phase decision: PREFERENCES because discovery_rounds=%d/%d and ask_more=True",
+                s.discovery_rounds,
+                allowed_rounds,
+            )
             return ShoppingPhase.PREFERENCES
 
         # 4b. The user has already committed to a product. Do not drag them back
         #     into discovery just because the candidate pool no longer meets
         #     MIN_CANDIDATES — their choice outranks our thresholds.
         if s.selected_id:
+            logger.info(
+                "Shopping phase decision: SOURCING because selected_id=%s is already set",
+                s.selected_id,
+            )
             return ShoppingPhase.SOURCING
 
         # 5. Do we have real, valid candidates?
@@ -427,7 +476,15 @@ class ShoppingCoordinator(OrchestratorPlugin):
             # Only when there is something to present; an empty pool really
             # does need another attempt.
             if not (s.model_extra.get("stop_asking") and surviving):
+                logger.info(
+                    "Shopping phase decision: CANDIDATE_DISCOVERY because only %d candidates survive; need more search",
+                    len(surviving),
+                )
                 return ShoppingPhase.CANDIDATE_DISCOVERY
+            logger.info(
+                "Shopping phase decision: CANDIDATE_DISCOVERY (thin pool but stop_asking set) because %d surviving candidates still too few",
+                len(surviving),
+            )
 
         # 6. Do the survivors still have unresolved hard attributes?
         #    Skipped once the user has asked us to stop asking — these are
@@ -436,17 +493,31 @@ class ShoppingCoordinator(OrchestratorPlugin):
         if not s.model_extra.get("stop_asking") and _unresolved_attributes(
             s, surviving
         ):
+            logger.info(
+                "Shopping phase decision: ATTRIBUTE_RESOLUTION because unresolved hard attributes remain on surviving candidates",
+            )
             return ShoppingPhase.ATTRIBUTE_RESOLUTION
 
         # 7. Has the user picked from the shortlist?
         if not s.shortlist:
+            logger.info(
+                "Shopping phase decision: SHORTLIST because shortlist is empty (survivors=%d)",
+                len(surviving),
+            )
             return ShoppingPhase.SHORTLIST
 
         # 8. Have they narrowed to one?
         if not s.selected_id:
+            logger.info(
+                "Shopping phase decision: RECOMMENDATION because shortlist exists but no selection yet",
+            )
             return ShoppingPhase.RECOMMENDATION
 
         # 9. Do we know where to buy it?
+        logger.info(
+            "Shopping phase decision: SOURCING because selected_id=%s and purchase path is next",
+            s.selected_id,
+        )
         return ShoppingPhase.SOURCING
 
     # -- phase handlers ----------------------------------------------------
@@ -545,6 +616,13 @@ class ShoppingCoordinator(OrchestratorPlugin):
             return None
 
         offered = bool(session.model_extra.pop("offer_pending", False))
+        logger.info(
+            "_maybe_skip_questions: message=%r, offered=%s, stop_asking=%s, ask_more=%s",
+            message,
+            offered,
+            session.model_extra.get("stop_asking"),
+            session.ask_more,
+        )
 
         # Replying to the "narrow more, or see what matches?" offer with
         # anything but a refusal means *narrow more*.  That includes a
@@ -565,14 +643,23 @@ class ShoppingCoordinator(OrchestratorPlugin):
                 f"User chose to narrow further — {EXTRA_BUDGET_PER_ROUND} "
                 "more questions allowed"
             )
+            logger.info(
+                "_maybe_skip_questions: treated '%s' as 'narrow more' and extended budget",
+                message,
+            )
             return None
 
         if not _looks_like_enough(message):
+            logger.info("_maybe_skip_questions: message does not match enough-pattern; no skip")
             return None
 
         session.model_extra["stop_asking"] = True
         session.ask_more = False
         actions.append("Skipped further questions at the user's request")
+        logger.info(
+            "_maybe_skip_questions: recognized enough-pattern '%s'; set stop_asking=True, ask_more=False",
+            message,
+        )
 
         # Give discovery a budget only if we have a *researched* band to take
         # the top of.  A real number from the market, not one we made up.
@@ -936,6 +1023,15 @@ class ShoppingCoordinator(OrchestratorPlugin):
                 message, llm_call, rag_search, skill_registry, now_iso
             )
 
+        # The user may explicitly tell us to stop asking and show what matches,
+        # even when discovery is the active phase.  Make the stop-asking flag
+        # live, but do not abort the discovery turn itself: the phase should
+        # still run to research and render the pool instead of looping back to
+        # a fresh question.
+        skipped = self._maybe_skip_questions(session, message, actions)
+        if skipped is not None and not session.model_extra.get("stop_asking"):
+            return skipped
+
         # 1-4: find them, read them, extract them, merge them (dedupe by URL).
         candidates, pages = self._discover_and_merge(session, llm_call, actions)
 
@@ -945,6 +1041,13 @@ class ShoppingCoordinator(OrchestratorPlugin):
             # Too few — we do not yet understand what matters.  Go back and
             # discover more attributes rather than showing a thin shortlist.
             session.discovery_rounds += 1
+            logger.info(
+                "Candidate discovery thin-pool decision: surviving=%d, stop_asking=%s, candidates=%d, pages=%d",
+                len(surviving),
+                session.model_extra.get("stop_asking"),
+                len(candidates),
+                len(pages),
+            )
 
             # ⚠️ Never re-open the questionnaire after "just get on with it".
             #
@@ -955,12 +1058,19 @@ class ShoppingCoordinator(OrchestratorPlugin):
             # again — they will verify fit themselves anyway.
             if session.model_extra.get("stop_asking"):
                 if surviving:
+                    logger.info(
+                        "Thin-pool path honored stop_asking and returning %d surviving candidates",
+                        len(surviving),
+                    )
                     return OrchestratorResponse(
                         message=_render_thin_result(len(surviving)),
                         actions_taken=actions,
                         needs_input=False,
                         continue_chain=True,
                     )
+                logger.info(
+                    "Thin-pool path honored stop_asking but no surviving candidates were found; asking whether to loosen criteria"
+                )
                 return OrchestratorResponse(
                     message=(
                         "I couldn't find anything matching what you've told "
@@ -973,8 +1083,12 @@ class ShoppingCoordinator(OrchestratorPlugin):
                 )
 
             session.ask_more = True
+            logger.info(
+                "Candidate discovery failure path re-opened preferences: ask_more=True, discovery_rounds=%d",
+                session.discovery_rounds,
+            )
 
-            if not candidates and not urls:
+            if not candidates and not pages:
                 # Nothing reachable at all: fall back to the research-failure
                 # copy, which carries its own question.
                 message_out = self._safe_llm_or(
@@ -1794,8 +1908,10 @@ _ENOUGH_PATTERNS = (
     r"\bjust\s+(?:show|list|give|find)\s+(?:me\s+)?(?:what|the|some)\b",
     r"\b(?:what|whatever)\s+you\s+(?:have|suggest|recommend|can)\b",
     # Answering the "narrow a bit more, or see what matches so far?" offer.
-    r"\b(?:see|show|give|check)\s+(?:me\s+)?what\s+matches\b",
-    r"\b(?:what|whatever)\s+matches\s*(?:so\s+far)?\b",
+    # Accept common transcription/typo variants such as "show me watch matches"
+    # without treating them as another narrowing question.
+    r"\b(?:see|show|give|check)\s+(?:me\s+)?(?:what|watch)\s+matches\b",
+    r"\b(?:what|watch|whatever)\s+matches\s*(?:so\s+far)?\b",
     r"\b(?:show|give)\s+me\s+(?:the\s+list|what\s+you(?:'?ve|\s+have)\s+got)\b",
 )
 
@@ -1914,11 +2030,16 @@ def _render_handoff(count: int) -> str:
     so it belongs to code.  Left to the model it is optional — the same
     pass that built the table is free to promise verification it never
     performed, which is precisely the failure we are closing off.
+
+    The rendered copy is category-neutral on purpose: this plugin advises on
+    shoes and sofas as readily as on graphics cards, so no branch of the
+    marketplace may leak into the caveat.  "Verify against your own needs"
+    is what stays true for every category.
     """
     plural = "option" if count == 1 else "options"
     return (
-        f"That's {count} {plural} that may work. You'll want to verify the "
-        "specs against your own setup — clearance, power, connections — "
+        f"That's {count} {plural} that may work. You'll want to verify them "
+        "against your own needs — fit, budget, and how you'll use them — "
         "before buying. Ask me about any of them and I'll dig in."
     )
 

@@ -128,3 +128,36 @@ class TestSetupLogging:
             for h in root.handlers
         )
         assert has_redactor
+
+    def test_apscheduler_info_is_suppressed(self):
+        """APScheduler's job-tick INFO must not drown the app's own traces.
+
+        "Orchestrator Checkins … executed successfully" every 10s is pure
+        noise on the console; it must not cost us the ability to read the
+        app's INFO-level decision logs.
+        """
+        setup_logging(level="INFO")
+
+        records: list[logging.LogRecord] = []
+
+        class _Capture(logging.Handler):
+            def emit(self, record):
+                records.append(record)
+
+        capture = _Capture()
+        logging.getLogger().addHandler(capture)
+        try:
+            logging.getLogger("apscheduler.executors.default").info(
+                "Running job \"System Event Tick\""
+            )
+            logging.getLogger(
+                "src.plugins.orchestrators.shopping.coordinator"
+            ).info("Shopping coordinator turn: phase=understanding")
+        finally:
+            logging.getLogger().removeHandler(capture)
+
+        names = [r.name for r in records]
+        # The app's own trace arrives untouched…
+        assert "src.plugins.orchestrators.shopping.coordinator" in names
+        # …while APScheduler's job-tick spam does not.
+        assert not any(n.startswith("apscheduler") for n in names)
