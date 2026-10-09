@@ -85,6 +85,8 @@ def create_web_server(
     todo_store: Any = None,
     calendar_store: Any = None,
     web_root: str = "",
+    choice_provider: Optional[Callable[[], Optional[dict]]] = None,
+    choice_handler: Optional[Callable[[str], str]] = None,
 ) -> ThreadingHTTPServer:
     """Create a small JSON HTTP server around the shared web adapter.
 
@@ -98,6 +100,14 @@ def create_web_server(
         ``["*"]`` (default) allows any origin; a list of origins such as
         ``["http://localhost:5173"]`` restricts to those origins only;
         an empty list disables CORS headers entirely.
+    choice_provider:
+        Zero-arg callable returning the pending structured choice request
+        (or ``None``).  When set, ``POST /chat`` responses carry it under
+        ``"choice"`` so non-Gradio clients (SPA, CLI) can render buttons.
+    choice_handler:
+        Callable mapping an opaque option id to the reply string — the
+        API equivalent of a picker click.  Powers ``POST /chat/choice``;
+        when absent that route answers 503.
     """
     use_auth = bool(api_key)
 
@@ -242,6 +252,8 @@ def create_web_server(
 
             if path == "/chat":
                 self._handle_chat(payload)
+            elif path == "/chat/choice":
+                self._handle_chat_choice(payload)
             elif path == "/api/todos":
                 self._handle_todo_create(payload)
             elif path == "/api/calendar":
@@ -543,7 +555,52 @@ def create_web_server(
                 logger.exception("Internal error handling /chat")
                 self._send_json(500, {"error": "internal server error"})
                 return
+            # Attach the pending picker question, if any, so a terminal or
+            # SPA client can render stacked buttons.  A broken provider must
+            # never take the chat answer down with it.
+            if choice_provider is not None and isinstance(result, dict):
+                result = dict(result)
+                try:
+                    pending = choice_provider()
+                except Exception:
+                    logger.exception("choice_provider failed")
+                    pending = None
+                if pending:
+                    result["choice"] = pending
             self._send_json(200, result)
+
+        def _handle_chat_choice(self, payload: dict):
+            """Answer the outstanding picker question by opaque option id.
+
+            This is the API twin of a button click in the Gradio UI: the
+            client sends the opaque id it was shown, never a label or an
+            ordinal, so a stale list cannot make the wrong choice stick.
+            """
+            if choice_handler is None:
+                self._send_json(503, {"error": "choice handling not available"})
+                return
+            ref = str(payload.get("ref") or "").strip()
+            if not ref:
+                self._send_json(400, {"error": "ref is required"})
+                return
+            try:
+                answer = choice_handler(ref)
+            except Exception:
+                logger.exception("Internal error handling /chat/choice")
+                self._send_json(500, {"error": "internal server error"})
+                return
+            # A flow can ask a second question immediately; hand it back so
+            # the client's next render needs no extra round-trip.
+            refreshed = None
+            if choice_provider is not None:
+                try:
+                    refreshed = choice_provider()
+                except Exception:
+                    logger.exception("choice_provider failed")
+            self._send_json(200, {
+                "answer": str(answer or ""),
+                "choice": refreshed,
+            })
 
         # ---- static file serving ----
 

@@ -40,6 +40,7 @@ Base URL: `http://127.0.0.1:8765` (default)
 |--------|------|------|-------------|
 | GET | `/health` | never | Aggregated subsystem health report |
 | POST | `/chat` | if `api_key` set | Send a chat message through the full pipeline |
+| POST | `/chat/choice` | if `api_key` set | Answer the outstanding picker question by opaque option id |
 | GET | `/api/dashboard` | never | Combined today/upcoming events + open/overdue todos |
 | GET | `/api/todos?status=` | never | List todos |
 | POST | `/api/todos` | if `api_key` set | Create todo |
@@ -93,6 +94,28 @@ Response (`200`):
 The answer is produced by the standard pipeline (action classifier →
 context/RAG → response generation), exactly like the Gradio UI.
 
+When a skill or orchestrator has an outstanding structured question (the
+"which hotel?" picker), the response also carries a `choice` object —
+the same request the Gradio host renders as stacked buttons:
+
+```json
+{
+  "answer": "I found two options near where day 2 ends: ...",
+  "choice": {
+    "kind": "overnight",
+    "question": "Which hotel works for the night of day 2?",
+    "options": [
+      {"id": "marriott", "label": "Marriott Downtown"},
+      {"id": "holiday_inn", "label": "Holiday Inn Express"}
+    ],
+    "allow_free_text": true
+  }
+}
+```
+
+Render the options as buttons (or, in a terminal, numbered lines) and
+answer with `POST /chat/choice` carrying the chosen option's `id`.
+
 ### curl
 
 ```bash
@@ -123,6 +146,45 @@ const { answer } = await res.json();
 CORS is handled for you: the server answers `OPTIONS` preflights and
 attaches `Access-Control-Allow-Origin` to every response according to
 `web_server.allowed_origins`.
+
+## `POST /chat/choice`
+
+Answers the picker question carried in a previous response's `choice`
+field. Send the opaque option `id` — never a label or an ordinal — so a
+stale list cannot make the wrong choice stick.
+
+```json
+{
+  "conversation_id": "cli",
+  "ref": "marriott"
+}
+```
+
+Response (`200`):
+
+```json
+{
+  "answer": "Booked the Marriott Downtown for the night of day 2.",
+  "choice": null
+}
+```
+
+`choice` holds a follow-up question when the flow asks a second one
+immediately (e.g. "add this to your calendar?"), otherwise `null`.
+Errors: `400` (missing `ref`), `503` (no choice handler wired).
+
+### Terminal client
+
+The repository ships a full terminal client on top of these two routes —
+stacked numbered buttons, spinner, slash commands:
+
+```bat
+rem no arguments = interactive chat
+ cora.bat
+```
+
+`CORA_API_URL` / `CORA_API_KEY` (or `--url` / `--api-key`) point it at a
+non-default server.
 
 ## `GET /health`
 

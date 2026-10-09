@@ -45,6 +45,33 @@ def _int_env(name: str, default: int) -> int:
 # timeouts and a visible error, which reads as "the model is broken" when in
 # fact it would have finished.  Override with CORA_LLM_TIMEOUT.
 _DEFAULT_TIMEOUT = _int_env("CORA_LLM_TIMEOUT", 60)
+
+# Cold-load headroom for LOCAL providers.  Ollama unloads a model after
+# ~5 minutes idle (server default keep_alive), and the next request pays a
+# full reload — routinely past 60s on modest hardware.  A client timeout
+# does not even cancel that work: Ollama keeps loading/generating the
+# abandoned request while the retry competes with it for the same GPU.
+# Observed live 2026-10-08: "how are we today?" hit the 60s timeout on the
+# cold synthesis model, retried, and took ~2.5 minutes end-to-end.  The
+# startup probes already allow 120s for exactly this reason
+# (``model_profiles._PROBE_TIMEOUT``); the request path needs the same
+# headroom.  Override with CORA_LLM_LOCAL_TIMEOUT.
+_LOCAL_TIMEOUT = _int_env("CORA_LLM_LOCAL_TIMEOUT", 180)
+
+
+def _default_timeout(provider: str) -> int:
+    """Provider-aware default: local models get cold-load headroom.
+
+    An explicit ``CORA_LLM_TIMEOUT`` wins over everything — it is the
+    operator's single dial and must stay predictable.  Both env vars are
+    read at *call* time: the module-level constants are frozen at import,
+    which would make a runtime override silently do nothing.
+    """
+    if os.getenv("CORA_LLM_TIMEOUT"):
+        return _int_env("CORA_LLM_TIMEOUT", _DEFAULT_TIMEOUT)
+    if provider == "ollama":
+        return _int_env("CORA_LLM_LOCAL_TIMEOUT", _LOCAL_TIMEOUT)
+    return _DEFAULT_TIMEOUT
 # Default retry attempts
 _DEFAULT_MAX_RETRIES = _int_env("CORA_LLM_MAX_RETRIES", 3)
 # Base delay for exponential backoff (seconds)
@@ -252,7 +279,7 @@ class ChatAgent:
         self,
         provider: str = "ollama",
         model: str | None = None,
-        timeout: int = _DEFAULT_TIMEOUT,
+        timeout: int | None = None,
         max_retries: int = _DEFAULT_MAX_RETRIES,
         provider_configs: dict[str, Any] | None = None,
     ):
@@ -271,7 +298,9 @@ class ChatAgent:
         self.client = OpenAI(
             base_url=conf.base_url,
             api_key=conf.api_key,
-            timeout=float(timeout),
+            # None means "provider-aware default" — local backends get
+            # cold-load headroom, hosted ones stay at the tight default.
+            timeout=float(_default_timeout(provider) if timeout is None else timeout),
             max_retries=0,  # we handle retries ourselves for finer control
         )
         self.model = model or conf.default_model
@@ -545,7 +574,7 @@ def run_prompt(user_message: str, **kwargs) -> str:
     agent = ChatAgent(
         provider=kwargs.pop("provider", "ollama"),
         model=kwargs.pop("model", None),
-        timeout=kwargs.pop("timeout", _DEFAULT_TIMEOUT),
+        timeout=kwargs.pop("timeout", None),  # None = provider-aware default
         max_retries=kwargs.pop("max_retries", _DEFAULT_MAX_RETRIES),
     )
     answer, _ = agent.run(user_message, **kwargs)
@@ -555,7 +584,7 @@ def run_turn(user_message: str, **kwargs) -> tuple[str, list]:
     agent = ChatAgent(
         provider=kwargs.pop("provider", "ollama"),
         model=kwargs.pop("model", None),
-        timeout=kwargs.pop("timeout", _DEFAULT_TIMEOUT),
+        timeout=kwargs.pop("timeout", None),  # None = provider-aware default
         max_retries=kwargs.pop("max_retries", _DEFAULT_MAX_RETRIES),
     )
     return agent.run(user_message, **kwargs)

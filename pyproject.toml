@@ -33,6 +33,10 @@ dev = [
     "pytest-cov>=5.0",
 ]
 
+[project.scripts]
+# `cora` with no arguments = interactive chat client (see src/cli.py main()).
+cora = "src.cli:main"
+
 [tool.pytest.ini_options]
 # `integration` tests talk to a REAL Ollama at localhost:11434 and can make
 # live web searches.  They are deselected by DEFAULT: a bare `pytest` must be

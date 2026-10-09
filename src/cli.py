@@ -1,10 +1,13 @@
 # src/cli.py
 
+import sys
+
 import click
 from pathlib import Path
 from src.config import AppConfig
 from src.plugins.registry import PluginRegistry
 from src.ingestion.generic_processor import GenericDocumentProcessor
+from src.cli_chat import chat as chat_command
 import chromadb
 
 @click.group()
@@ -152,7 +155,27 @@ def status(config_file, app_config):
     doc_count = db.count_documents()
     click.echo(f"Documents Indexed: {doc_count}")
 
+# Interactive terminal chat client (talks to the running web API; see
+# src/cli_chat.py and docs/WEB-API.md).
+cli.add_command(chat_command)
+
+
+def main(args=None):
+    """Entry point — ``cora`` with no subcommand drops into interactive chat.
+
+    The rewrite happens *before* click parses anything, so options and
+    envvars on the chat command (``CORA_API_URL`` etc.) resolve normally.
+    Doing it inside the group callback (``invoke_without_command``) would
+    skip parameter parsing entirely — observed 2026-10-08: ``CORA_API_URL``
+    was silently ignored and the CLI attached to the default port.
+    """
+    argv = list(sys.argv[1:] if args is None else args)
+    if not argv:
+        argv = ["chat"]
+    cli(args=argv, prog_name="cora")
+
+
 if __name__ == "__main__":
-    cli()
+    main()
 
     

@@ -2696,10 +2696,21 @@ class PersonalAssistant:
             )
             # Route the personal fact through the 3-tier write-out:
             # memory.json (always) → memory.md (always) → wiki (auto_promote)
-            try:
-                self._route_personal_fact(query, response)
-            except Exception as exc:
-                logger.warning("Statement routing failed: %s", exc)
+            #
+            # This runs in the BACKGROUND.  The extractor is a full LLM pass
+            # (~17s against a local model, per the 2026-10-08 trace) whose
+            # only product is a memory/wiki write — it cannot change the
+            # reply the user is waiting for.  Running it inline made every
+            # "hi, how are you" take ~98s to answer.  MemoryStore is
+            # lock-guarded and each statement is isolated, so a background
+            # thread is safe; a crash here is logged and the statement is
+            # simply not persisted (no worse than the inline warning path).
+            threading.Thread(
+                target=self._route_personal_fact,
+                args=(query, response),
+                name="statement-route",
+                daemon=True,
+            ).start()
             return response
 
         # 4. Determine if web search is needed
@@ -3107,6 +3118,12 @@ class PersonalAssistant:
     def _route_personal_fact(self, user_says: str, response: str) -> None:
         """Route a personal statement through the 3-tier write-out.
 
+        Called on a background thread (see the ``statement-route`` thread in
+        the statement branch) so its ~17s LLM extraction never delays the
+        reply.  All exceptions are caught here — on a background thread an
+        escaping error would only reach the thread's default handler, so the
+        inline ``try/except`` that used to wrap this call is gone.
+
         Tier 1 (always on): profile keys → ``memory.json`` — structured so
         code can read them back (e.g. a "Hello {user_name}" banner) without
         an LLM pass.
@@ -3285,6 +3302,11 @@ class PersonalAssistant:
                 todo_store=getattr(self, "todo_store", None),
                 calendar_store=getattr(self, "calendar_store", None),
                 web_root=str(getattr(self.config, "data_root", Path("."))),
+                # The structured picker question, exposed to API/CLI clients
+                # exactly as the Gradio host renders it.  ``pending_choice``
+                # is a property — it must be read per request, not once here.
+                choice_provider=lambda: self.pending_choice,
+                choice_handler=self.choose,
             )
             self._web_api_thread = threading.Thread(
                 target=self.web_api_server.serve_forever,

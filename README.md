@@ -122,6 +122,21 @@ The launcher uses the repository's `.venv`, starts `src.main` from the project
 root, and should open the Gradio interface at the local URL printed by Gradio,
 normally `http://127.0.0.1:7860`.
 
+### Terminal CLI
+
+With the server running, chat from the terminal — Claude/Copilot-style,
+with structured questions rendered as stacked numbered buttons:
+
+```bat
+rem no arguments = interactive chat
+ cora.bat
+```
+
+Slash commands: `/health`, `/todos`, `/today`, `/week`, `/new`, `/quit`.
+Point it elsewhere with `CORA_API_URL` / `CORA_API_KEY` (see
+[Web API](docs/WEB-API.md)). The same commands work via
+`python -m src.cli chat`.
+
 ### Sample Data
 
 The `samples/` directory contains demo files for testing ingestion and retrieval:

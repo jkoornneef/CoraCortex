@@ -22,7 +22,13 @@ import pytest
 
 from src.llm import llm_trace
 from src.llm.llm_trace import _clip
-from src.llm.llmrequest import _is_retryable
+from src.llm.llmrequest import (
+    _default_timeout,
+    _DEFAULT_TIMEOUT,
+    _is_retryable,
+    _LOCAL_TIMEOUT,
+    ChatAgent,
+)
 
 
 # ── _is_retryable ────────────────────────────────────────────────────────
@@ -71,6 +77,43 @@ def test_status_read_from_nested_response():
     exc = RuntimeError("no status")
     exc.response = type("R", (), {"status_code": 400})()
     assert _is_retryable(exc) is False
+
+
+# ── provider-aware timeout defaults ──────────────────────────────────────
+#
+# The live 2026-10-08 case: the first message after >5 min idle paid a cold
+# Ollama model load, blew the old fixed 60s timeout, and retried — ~2.5
+# minutes for "how are we today?".  Local backends need cold-load headroom
+# by default; hosted ones must stay tight.
+
+def test_local_provider_gets_cold_load_headroom(monkeypatch):
+    monkeypatch.delenv("CORA_LLM_TIMEOUT", raising=False)
+    assert _default_timeout("ollama") == _LOCAL_TIMEOUT
+    assert _LOCAL_TIMEOUT > _DEFAULT_TIMEOUT
+
+
+def test_hosted_provider_stays_tight(monkeypatch):
+    monkeypatch.delenv("CORA_LLM_TIMEOUT", raising=False)
+    assert _default_timeout("openai") == _DEFAULT_TIMEOUT
+
+
+def test_env_override_wins_for_every_provider(monkeypatch):
+    """CORA_LLM_TIMEOUT is the operator's single dial — it must stay predictable."""
+    monkeypatch.setenv("CORA_LLM_TIMEOUT", "42")
+    assert _default_timeout("ollama") == 42
+    assert _default_timeout("openai") == 42
+
+
+def test_chat_agent_ollama_uses_local_default(monkeypatch):
+    monkeypatch.delenv("CORA_LLM_TIMEOUT", raising=False)
+    agent = ChatAgent(provider="ollama")
+    assert float(agent.client.timeout) == float(_LOCAL_TIMEOUT)
+
+
+def test_chat_agent_explicit_timeout_still_wins(monkeypatch):
+    monkeypatch.setenv("CORA_LLM_TIMEOUT", "42")
+    agent = ChatAgent(provider="ollama", timeout=7)
+    assert float(agent.client.timeout) == 7.0
 
 
 # ── _clip ────────────────────────────────────────────────────────────────

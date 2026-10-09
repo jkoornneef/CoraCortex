@@ -29,6 +29,7 @@ def print_startup_banner():
     print(f"{GREEN}{DIM} > CORA_CORTEX_SYS_INIT: OK")
     print(f" > NEURAL_PATHWAYS: LOADED{RESET}")
     print(f"{DIM} > Version: {version}{RESET}")
+    print(f"{AMBER}{DIM} Warning: LLMs may lie or hallucinate. Verify all outputs independently.{RESET}")
     print("\n")
 
 
