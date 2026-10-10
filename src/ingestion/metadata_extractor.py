@@ -1,7 +1,7 @@
 # src/ingestion/metadata_extractor.py
 
 from src.llm.model_router import ModelRouter
-from src.config import TaskCategory
+from src.llm.model_routing import INGEST_CALL_DEFAULTS, ingest_profile
 
 class MetadataExtractor:
     """
@@ -28,8 +28,21 @@ class MetadataExtractor:
         3. Structure data
         """
         
-        # Get appropriate model for entity extraction (STANDARD tier)
-        llm = self.model_router.get_model(TaskCategory.ENTITY_EXTRACTION)
+        # Get appropriate model for entity extraction.
+        #
+        # Text ingest is LOCKED to the analysis profile (spec §11 ingest
+        # contract, plan REQ-005/D-003): this used to resolve
+        # TaskCategory.ENTITY_EXTRACTION → the *synthesis* model via a
+        # locally-built router — a background extraction borrowing the
+        # interactive model's VRAM, with no resource lock and no
+        # capability checks.  ``INGEST_CALL_DEFAULTS`` adds force='home'
+        # (never borrow a resident interactive model) and
+        # priority='background' (no prewarm, no turn accounting).
+        llm = self.model_router._model(
+            self.model_router._configured_route(ingest_profile("text")),
+            profile=ingest_profile("text"),
+            **INGEST_CALL_DEFAULTS,
+        )
         
         prompt = f"""
         Analyze this document and extract structured metadata:

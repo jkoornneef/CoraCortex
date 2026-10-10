@@ -18,7 +18,12 @@ import pytest
 from src.llm import capability_resolver as cr
 from src.llm.capability_resolver import CapabilityResolver
 from src.llm.modality import ModelRoute
-from src.llm.model_profiles import (
+# The probe moved to the routing profiler package (plan Phase 2); the old
+# ``src.llm.model_profiles`` module is deleted and guarded statically in
+# tests/test_routing_probe.py.  (Package name is ``model_routing`` —
+# ``src/llm/routing.py`` is the road-trip route module.)
+from src.llm.model_routing.profiler import probe
+from src.llm.model_routing.profiler.probe import (
     ModelProfile,
     ModelProfileStore,
     _parse_text_tool_call,
@@ -168,30 +173,41 @@ class TestStore:
 # ---------------------------------------------------------------------------
 
 class TestDetectProfile:
+    @pytest.fixture(autouse=True)
+    def _hermetic_enrichment(self, monkeypatch):
+        """Neutralise the Phase 2 enrichment (think probe + /api/show facts).
+
+        These tests are about probe *short-circuiting*; the enrichment has
+        its own coverage in test_routing_probe.py and must not make real
+        HTTP calls from here.
+        """
+        monkeypatch.setattr(probe, "_probe_thinking", lambda client, model: False)
+        monkeypatch.setattr(probe, "fetch_show_facts", lambda base, model: {})
+
     def test_native_routing_skips_execution_probe(self):
         """One probe suffices when the model is natively native."""
-        with patch("src.llm.model_profiles._probe_phase", return_value=True) as probe:
+        with patch("src.llm.model_routing.profiler.probe._probe_phase", return_value=True) as phases:
             profile = detect_profile("ollama", "m", "http://x/v1")
         assert profile.text_routing_fallback is False
         assert profile.text_execution_fallback is False
-        assert probe.call_count == 1
+        assert phases.call_count == 1
 
     def test_routing_fallback_probes_execution_independently(self):
         """Fallback routing → a second probe with the execution prompt."""
         # native routing? no. envelope routing? yes. native execution? yes.
         with patch(
-            "src.llm.model_profiles._probe_phase",
+            "src.llm.model_routing.profiler.probe._probe_phase",
             side_effect=[False, True, True],
-        ) as probe:
+        ) as phases:
             profile = detect_profile("ollama", "m", "http://x/v1")
         assert profile.text_routing_fallback is True
         assert profile.text_execution_fallback is False
-        assert probe.call_count == 3
+        assert phases.call_count == 3
 
     def test_routing_and_execution_can_differ(self):
         """The reference never tested this combination."""
         with patch(
-            "src.llm.model_profiles._probe_phase",
+            "src.llm.model_routing.profiler.probe._probe_phase",
             side_effect=[False, True, False],  # execution also falls back
         ):
             profile = detect_profile("ollama", "m", "http://x/v1")
@@ -200,24 +216,24 @@ class TestDetectProfile:
 
     def test_no_tool_call_in_either_form_returns_none(self):
         """A failed probe must never persist a profile."""
-        with patch("src.llm.model_profiles._probe_phase", return_value=False):
+        with patch("src.llm.model_routing.profiler.probe._probe_phase", return_value=False):
             assert detect_profile("ollama", "m", "http://x/v1") is None
 
     def test_exception_returns_none(self):
         with patch(
-            "src.llm.model_profiles._probe_phase", side_effect=RuntimeError("boom")
+            "src.llm.model_routing.profiler.probe._probe_phase", side_effect=RuntimeError("boom")
         ):
             assert detect_profile("ollama", "m", "http://x/v1") is None
 
     def test_skip_env_returns_native_profile(self, monkeypatch):
         monkeypatch.setenv("CORA_SKIP_ROUTING_PROBE", "1")
-        with patch("src.llm.model_profiles._probe_phase") as probe:
+        with patch("src.llm.model_routing.profiler.probe._probe_phase") as phases:
             profile = detect_profile("ollama", "m", "http://x/v1")
-        probe.assert_not_called()
+        phases.assert_not_called()
         assert profile.text_routing_fallback is False
 
     def test_profile_is_stamped(self):
-        with patch("src.llm.model_profiles._probe_phase", return_value=True):
+        with patch("src.llm.model_routing.profiler.probe._probe_phase", return_value=True):
             profile = detect_profile("ollama", "m", "http://x/v1")
         assert profile.probed_at is not None
 
@@ -357,11 +373,11 @@ class TestProbeStaleness:
         assert CapabilityResolver._probe_is_stale(_profile_aged(1), "abc") is False
 
     def test_profile_older_than_max_age_is_stale(self):
-        stale = _profile_aged(cr._PROBE_MAX_AGE_DAYS + 1)
+        stale = _profile_aged(probe.max_age_days() + 1)
         assert CapabilityResolver._probe_is_stale(stale, "") is True
 
     def test_profile_just_under_max_age_is_not_stale(self):
-        fresh = _profile_aged(cr._PROBE_MAX_AGE_DAYS - 1)
+        fresh = _profile_aged(probe.max_age_days() - 1)
         assert CapabilityResolver._probe_is_stale(fresh, "") is False
 
     def test_digest_change_forces_reprobe_regardless_of_age(self):
@@ -525,7 +541,7 @@ class TestProbeFailureIsCached:
         path = tmp_path / "model_profiles.json"
         store = ModelProfileStore(path)
         store.set(replace(
-            _profile_aged(cr._PROBE_MAX_AGE_DAYS + 1, digest="abc"),
+            _profile_aged(probe.max_age_days() + 1, digest="abc"),
             probe_failed=True,
         ))
         store.save()
@@ -614,7 +630,7 @@ class TestFailedProbeBackoff:
 
     def test_backoff_is_much_shorter_than_the_success_bound(self):
         """Otherwise this is not a fix, just a re-spelling of the old gate."""
-        assert cr._FAILED_PROBE_RETRY_HOURS < cr._PROBE_MAX_AGE_DAYS * 24
+        assert cr._FAILED_PROBE_RETRY_HOURS < probe.max_age_days() * 24
 
     def test_a_fresh_failure_is_reprobed(self, tmp_path):
         path = tmp_path / "model_profiles.json"

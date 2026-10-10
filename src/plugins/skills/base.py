@@ -127,6 +127,15 @@ class SkillPlugin(ABC):
     #: pre-check can each be wrong, and only the skill knows its own domain.
     WANTS_PLUGIN_MODE: bool = False
 
+    #: App-level model router, injected by main.py (plan Phase 3, D-003).
+    #: None = no router (skill used outside the app, e.g. a bare test) —
+    #: extraction is skipped rather than falling back to a hardcoded model.
+    _model_router = None
+
+    def set_model_router(self, router) -> None:
+        """Inject the app-level model router for Tier-1 param extraction."""
+        self._model_router = router
+
     def owns_message(self, query: str) -> bool:
         """Is this message about what this plugin was doing?
 
@@ -183,6 +192,47 @@ class SkillPlugin(ABC):
 
     # -- plugin-first execution --------------------------------------------
 
+    def _extract_params_via_analysis(self, prompt: str) -> dict[str, Any] | None:
+        """Tier-1 parameter extraction on the ANALYSIS profile.
+
+        Replaces the three hardcoded ollama/mistral agent-construction
+        sites (plan D-003): a cloud-only deployment has no local mistral,
+        and the profile binding is the only source of truth for which
+        model does this job.  Returns ``None`` when no router is injected
+        or the reply is not JSON — callers fall back to their default
+        action.
+        """
+        if self._model_router is None:
+            logger.warning(
+                "%s: no model router injected — skipping param extraction",
+                self.name,
+            )
+            return None
+        from src.llm.llm_call import llm_call
+        from src.llm.modality import LLMPermissionRequest
+
+        request = LLMPermissionRequest(
+            model_category="analysis",
+            # Extraction is a JSON-only chat with the model; it must never
+            # be handed the agent toolset.
+            requested_tools=[],
+        )
+        try:
+            response, _history = llm_call(
+                request,
+                prompt=prompt,
+                model_router=self._model_router,
+                temperature=0.1,
+                step_kind="decision",
+            )
+            import json
+            params = json.loads(response)
+            if isinstance(params, dict):
+                return params
+        except Exception as exc:  # noqa: BLE001 — extraction is best-effort
+            logger.warning("%s: extraction failed: %s", self.name, exc)
+        return None
+
     def execute_from_query(
         self,
         query: str,
@@ -205,9 +255,6 @@ class SkillPlugin(ABC):
         -------
         A JSON-serialisable dict (same shape as :meth:`execute`).
         """
-        from src.llm.model_router import ModelRouter
-        from src.config import AppConfig
-
         # Build extraction prompt
         tool_schema = self.get_tool_schema()
         params_desc = "\n".join(
@@ -225,18 +272,12 @@ class SkillPlugin(ABC):
             f"Example: {{\"action\": \"create\", \"title\": \"...\"}}"
         )
 
-        # Use analysis model for extraction (lightweight, fast)
-        try:
-            from src.llm.llmrequest import ChatAgent
-            agent = ChatAgent(provider="ollama", model="mistral")
-            response, _ = agent.run(extraction_prompt, temperature=0.1)
-            import json
-            params = json.loads(response)
-            if isinstance(params, dict):
-                logger.info("%s: extracted params: %s", self.name, params)
-                return self.execute(**params)
-        except Exception as exc:
-            logger.warning("%s: extraction failed, defaulting to list: %s", self.name, exc)
+        # Tier-1 extraction on the ANALYSIS profile (plan D-003): the old
+        # hardcoded ChatAgent(ollama/mistral) broke cloud-only deployments.
+        params = self._extract_params_via_analysis(extraction_prompt)
+        if params is not None:
+            logger.info("%s: extracted params: %s", self.name, params)
+            return self.execute(**params)
 
         # Fallback: list action
         return self.execute(action="list")

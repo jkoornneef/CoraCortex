@@ -5,6 +5,7 @@ from typing import Any
 
 from src.channels.base import ChannelAdapter
 from src.conversation.service import ConversationService
+from src.llm.model_routing import begin_turn, end_turn
 
 
 class WebChatAdapter(ChannelAdapter):
@@ -50,10 +51,18 @@ class WebChatAdapter(ChannelAdapter):
 
         # Background tasks pause for the duration of the turn.
         with self._user_priority():
-            return self.conversation_service.handle_message(
-                profile_id=self.profile_id,
-                channel=self.channel,
-                channel_conversation_id=str(payload["conversation_id"]),
-                content=str(payload["message"]),
-                external_message_id=payload.get("message_id"),
-            )
+            # Routing turn context (plan Phase 3): records which models
+            # this turn loaded, for the ``same_turn`` accept-list scope and
+            # the Phase 6 release hook.  Per-request-thread safe: the web
+            # server is thread-per-request and the contextvar is per-context.
+            begin_turn()
+            try:
+                return self.conversation_service.handle_message(
+                    profile_id=self.profile_id,
+                    channel=self.channel,
+                    channel_conversation_id=str(payload["conversation_id"]),
+                    content=str(payload["message"]),
+                    external_message_id=payload.get("message_id"),
+                )
+            finally:
+                end_turn()

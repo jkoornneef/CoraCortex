@@ -658,6 +658,9 @@ def llm_call(
     stop_after_tool_call: bool = False,
     preserve_system: bool = False,
     skill_routing_done: bool = False,
+    step_kind: str | None = None,
+    force: str | None = None,
+    priority: str = "interactive",
 ) -> tuple[str, list]:
     """Single entry point for making an LLM call.
 
@@ -705,6 +708,19 @@ def llm_call(
         it can append ``_SYNTHESIS_GROUNDING`` to the skill's prompt.  Leave
         False everywhere else — routing is on by default and is triggered
         by ``load_skill`` being present in the resolved tool set.
+    step_kind:
+        ``"decision"`` (short structured output) or ``"final"`` (prose
+        answer) — consumed by the plan-aware router's accept-lists when a
+        routing plan exists (plan Phase 3).  ``None`` derives a per-profile
+        default centrally (analysis=decision, synthesis=final).
+    force:
+        Pin the model for ingest/background calls: ``"home"`` skips
+        accept-lists; a model id pins that model if installed.  Ingest
+        call sites get this from ``INGEST_CALL_DEFAULTS``.
+    priority:
+        ``"interactive"`` (default) or ``"background"``.  Background
+        calls never trigger prewarm hooks and are invisible to the
+        turn's model accounting (spec §11 ingest contract).
 
     Returns
     -------
@@ -723,7 +739,13 @@ def llm_call(
     # substitution already solved, and gating tools on the original's
     # allow-list would strip tools the replacement can legitimately run.
     route = model_router._configured_route(route_name)
-    routed_model = model_router._model(route)
+    routed_model = model_router._model(
+        route,
+        profile=route_name,
+        step_kind=step_kind,
+        force=force,
+        priority=priority,
+    )
     capability_notice = ""
 
     # Console trace of this call: the prompt on the way in, the head of the

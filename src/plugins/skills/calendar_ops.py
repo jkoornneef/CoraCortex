@@ -266,17 +266,12 @@ class CalendarOpsSkill(SkillPlugin):
             f"Respond with JSON only:"
         )
 
-        try:
-            from src.llm.llmrequest import ChatAgent
-            agent = ChatAgent(provider="ollama", model="mistral")
-            response, _ = agent.run(extraction_prompt, temperature=0.1)
-            import json
-            params = json.loads(response)
-            if isinstance(params, dict) and params.get("action"):
-                logger.info("CalendarOpsSkill: extracted params: %s", params)
-                return self.execute(**params)
-        except Exception as exc:
-            logger.warning("CalendarOpsSkill: extraction failed: %s", exc)
+        # Tier-1 extraction on the ANALYSIS profile (plan D-003) — shared
+        # helper on SkillPlugin; replaces the hardcoded ChatAgent site.
+        params = self._extract_params_via_analysis(extraction_prompt)
+        if params is not None and params.get("action"):
+            logger.info("CalendarOpsSkill: extracted params: %s", params)
+            return self.execute(**params)
 
         return self.execute(action="list")
 

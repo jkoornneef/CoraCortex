@@ -9,8 +9,9 @@ import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
+import httpx
 from openai import OpenAI
 from openai.types.chat import ChatCompletionMessageParam
 
@@ -272,6 +273,124 @@ def _dispatch_tool(name, arguments, handlers, *, time_awareness=True):
     return json.dumps(result) if not isinstance(result, str) else result
 
 
+# ---------------------------------------------------------------------------
+# Native /api/chat transport (plan Phase 4, TASK-030)
+#
+# Verified live 2026-10-09 (Ollama 0.40.0, RECON §4): the OpenAI-compat
+# endpoint IGNORES ``options.num_ctx`` (a clean load with num_ctx=2048
+# came back at the server default 32768), while the native
+# ``/api/generate``/``/api/chat`` endpoints honor it.  Pinning context is
+# therefore hybrid: a pinned ``num_ctx`` switches the call to the native
+# transport; ``keep_alive`` and ``think`` ride either transport via
+# ``extra_body`` (compat) or top-level fields (native).
+#
+# The accumulated ``messages`` list stays in OpenAI format internally —
+# the native transport converts at the wire boundary only, in both
+# directions, so the tool loop, text-tool parsing and llm_call's message
+# bookkeeping are untouched.
+# ---------------------------------------------------------------------------
+
+class _NativeFunction:
+    def __init__(self, name: str, arguments: str):
+        self.name = name
+        self.arguments = arguments   # JSON STRING — OpenAI shape
+
+
+class _NativeToolCall:
+    def __init__(self, call_id: str, name: str, arguments: str):
+        self.id = call_id
+        self.type = "function"
+        self.function = _NativeFunction(name, arguments)
+
+
+class _NativeMessage:
+    """The OpenAI-shaped message ``_run_impl`` consumes.
+
+    ``model_dump`` returns the dict that gets appended to the shared
+    ``messages`` list — OpenAI format, so the next native request
+    converts it again at the wire boundary.
+    """
+
+    def __init__(self, content: str, tool_calls: list[_NativeToolCall]):
+        self.content = content
+        self.tool_calls = tool_calls
+
+    def model_dump(self, exclude_unset: bool = False) -> dict[str, Any]:
+        del exclude_unset
+        dump: dict[str, Any] = {"role": "assistant", "content": self.content or ""}
+        if self.tool_calls:
+            dump["tool_calls"] = [
+                {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {"name": tc.function.name, "arguments": tc.function.arguments},
+                }
+                for tc in self.tool_calls
+            ]
+        return dump
+
+
+class _NativeResponse:
+    def __init__(self, message: _NativeMessage, usage: dict[str, int]):
+        self.choices = [type("_C", (), {"message": message})()]
+        self.usage = usage
+
+
+def _native_base(base_url: str) -> str:
+    """Strip the ``/v1`` compat suffix to reach the native API."""
+    base = (base_url or "").rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3]
+    return base
+
+
+def _to_native_messages(messages: list) -> list[dict[str, Any]]:
+    """Convert OpenAI-format messages to Ollama-native form.
+
+    Two conversions matter:
+
+    * assistant ``tool_calls`` — ``arguments`` goes from JSON string
+      (OpenAI) to an object (native);
+    * ``tool`` result messages — ``tool_call_id`` is meaningless natively,
+      so the issuing call's name is looked up from the assistant message
+      that made it and sent as ``tool_name``.
+    """
+    call_names: dict[str, str] = {}
+    native: list[dict[str, Any]] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        entry: dict[str, Any] = {
+            "role": role,
+            "content": message.get("content") or "",
+        }
+        if role == "assistant" and message.get("tool_calls"):
+            tool_calls: list[dict[str, Any]] = []
+            for index, tool in enumerate(message["tool_calls"]):
+                function = (tool or {}).get("function") or {}
+                name = str(function.get("name") or "")
+                raw_args = function.get("arguments")
+                if isinstance(raw_args, str):
+                    try:
+                        arguments = json.loads(raw_args) if raw_args.strip() else {}
+                    except json.JSONDecodeError:
+                        arguments = {"_raw": raw_args}
+                else:
+                    arguments = raw_args if isinstance(raw_args, dict) else {}
+                call_id = str((tool or {}).get("id") or f"call_{index}")
+                call_names[call_id] = name
+                tool_calls.append({"function": {"name": name, "arguments": arguments}})
+            entry["tool_calls"] = tool_calls
+        elif role == "tool":
+            call_id = str(message.get("tool_call_id") or "")
+            name = call_names.get(call_id)
+            if name:
+                entry["tool_name"] = name
+        native.append(entry)
+    return native
+
+
 # --- Core Agent Class ---
 
 class ChatAgent:
@@ -282,6 +401,7 @@ class ChatAgent:
         timeout: int | None = None,
         max_retries: int = _DEFAULT_MAX_RETRIES,
         provider_configs: dict[str, Any] | None = None,
+        options: Mapping[str, Any] | None = None,
     ):
         providers = _resolve_providers(provider_configs)
         conf = providers.get(provider)
@@ -309,6 +429,11 @@ class ChatAgent:
         #: ChatAgent could not say which provider it was talking to — and
         #: an unpriced provider reports cost as *unknown* rather than $0.
         self.provider = provider
+        # Plan-pinned per-request options (num_ctx / think / keep_alive),
+        # carried from Resolution.options through RoutedModel (plan Phase 4).
+        # Empty = unpinned = today's behavior, byte for byte (REQ-001).
+        self._pinned = dict(options or {})
+        self._base_url = conf.base_url or ""
         self.max_iterations = int(os.getenv("MAX_TOOL_ITERATIONS", "10"))
         self.max_retries = max_retries
         #: Tokens accumulated by the in-flight ``run()``.  ``calls == 0``
@@ -406,6 +531,112 @@ class ChatAgent:
             # down an otherwise-successful answer.
             logger.warning("Could not record LLM usage", exc_info=True)
 
+    # -- Transports (plan Phase 4, TASK-030) -------------------------------
+
+    def _use_native(self) -> bool:
+        """Native transport only when pinning requires it.
+
+        A pinned ``num_ctx`` is the trigger: the compat endpoint ignores
+        it (RECON §4), so honoring REQ-004 means speaking ``/api/chat``.
+        ``keep_alive``/``think`` alone do NOT switch — the compat
+        endpoint handles those via ``extra_body`` and its message/tool
+        shapes are the ones every consumer already speaks.
+        """
+        return bool(
+            self.provider == "ollama"
+            and self._base_url
+            and self._pinned.get("num_ctx") is not None
+        )
+
+    def _compat_extra(self) -> dict[str, Any]:
+        """Ollama-specific fields for the compat endpoint.
+
+        ``num_ctx`` is deliberately absent — the server ignores it there,
+        and sending it would pretend REQ-004 is satisfied when it is not.
+        """
+        extra: dict[str, Any] = {}
+        if self._pinned.get("keep_alive") is not None:
+            extra["keep_alive"] = self._pinned["keep_alive"]
+        if self._pinned.get("think") is not None:
+            extra["think"] = self._pinned["think"]
+        return extra
+
+    def _native_create(
+        self,
+        messages: list,
+        tools: list | None,
+        temperature: float,
+    ) -> "_NativeResponse":
+        """One native ``/api/chat`` round-trip, OpenAI-shaped response.
+
+        The request body is DETERMINISTIC for a given pinned option set —
+        that is the no-reload invariant (REQ-004 / TASK-032): Ollama
+        reloads a resident model when ``num_ctx`` changes between
+        requests, so the same pins must produce identical options on
+        every call.
+        """
+        body: dict[str, Any] = {
+            "model": self.model,
+            "messages": _to_native_messages(messages),
+            "stream": False,
+            "options": {"temperature": temperature},
+        }
+        if tools:
+            # Native Ollama accepts OpenAI-style tool schemas unchanged.
+            body["tools"] = tools
+        num_ctx = self._pinned.get("num_ctx")
+        if num_ctx is not None:
+            body["options"]["num_ctx"] = int(num_ctx)
+        if self._pinned.get("keep_alive") is not None:
+            body["keep_alive"] = self._pinned["keep_alive"]
+        if self._pinned.get("think") is not None:
+            body["think"] = self._pinned["think"]
+
+        url = f"{_native_base(self._base_url)}/api/chat"
+        timeout = httpx.Timeout(float(self.client.timeout), connect=5.0)
+        with httpx.Client(timeout=timeout) as http:
+            resp = http.post(url, json=body)
+            resp.raise_for_status()
+            payload = resp.json()
+
+        # Per-call provider stats (spec §7): the optimizer reads these
+        # from the logs; the router's staleness watcher consumes them
+        # later.  INFO, because a call is already a logged event (httpx).
+        logger.info(
+            "[ollama.native] %s load=%.1fms prefill=%stok/%.1fms "
+            "decode=%stok/%.1fms ctx=%s",
+            self.model,
+            float(payload.get("load_duration") or 0) / 1e6,
+            payload.get("prompt_eval_count"),
+            float(payload.get("prompt_eval_duration") or 0) / 1e6,
+            payload.get("eval_count"),
+            float(payload.get("eval_duration") or 0) / 1e6,
+            self._pinned.get("num_ctx"),
+        )
+
+        message = payload.get("message") or {}
+        tool_calls: list[_NativeToolCall] = []
+        for index, tool in enumerate(message.get("tool_calls") or []):
+            function = (tool or {}).get("function") or {}
+            arguments = function.get("arguments")
+            if not isinstance(arguments, str):
+                arguments = json.dumps(arguments or {})
+            tool_calls.append(_NativeToolCall(
+                call_id=str((tool or {}).get("id") or f"call_{index}"),
+                name=str(function.get("name") or ""),
+                arguments=arguments,
+            ))
+
+        usage: dict[str, int] = {}
+        if payload.get("prompt_eval_count") is not None:
+            usage["prompt_tokens"] = int(payload["prompt_eval_count"])
+        if payload.get("eval_count") is not None:
+            usage["completion_tokens"] = int(payload["eval_count"])
+        return _NativeResponse(
+            _NativeMessage(str(message.get("content") or ""), tool_calls),
+            usage,
+        )
+
     def _run_impl(
         self,
         prompt: str,
@@ -432,13 +663,18 @@ class ChatAgent:
             last_exc: Exception | None = None
             for attempt in range(self.max_retries):
                 try:
-                    response = self.client.chat.completions.create(
-                        model=self.model,
-                        messages=messages,
-                        tools=tools,
-                        tool_choice="auto" if tools else None,
-                        temperature=temperature
-                    )
+                    if self._use_native():
+                        response = self._native_create(messages, tools, temperature)
+                    else:
+                        extra = self._compat_extra()
+                        response = self.client.chat.completions.create(
+                            model=self.model,
+                            messages=messages,
+                            tools=tools,
+                            tool_choice="auto" if tools else None,
+                            temperature=temperature,
+                            extra_body=extra or None,
+                        )
                     break
                 except Exception as exc:
                     last_exc = exc

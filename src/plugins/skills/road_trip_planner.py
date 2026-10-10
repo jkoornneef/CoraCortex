@@ -4732,9 +4732,6 @@ class RoadTripPlannerSkill(SkillPlugin):
         the wrong answer.
         """
         try:
-            from src.llm.llmrequest import ChatAgent
-            import json
-
             schema = self.get_tool_schema()
             params = schema.parameters
             prompt = (
@@ -4751,10 +4748,11 @@ class RoadTripPlannerSkill(SkillPlugin):
                 "this message states. Omit any parameter it does not mention "
                 "rather than guessing a value for it.\n"
             )
-            agent = ChatAgent(provider="ollama", model="mistral")
-            response, _ = agent.run(prompt, temperature=0.1)
-            parsed = json.loads(response)
-            if isinstance(parsed, dict):
+            # Tier-1 follow-up extraction on the ANALYSIS profile (plan
+            # D-003) — shared helper on SkillPlugin; replaces the hardcoded
+            # ChatAgent site.  Best-effort: a miss falls back to the plan.
+            parsed = self._extract_params_via_analysis(prompt)
+            if parsed:
                 logger.info("%s: follow-up params: %s", self.name, parsed)
                 return parsed
         except Exception as exc:  # noqa: BLE001 — fall back to the active plan

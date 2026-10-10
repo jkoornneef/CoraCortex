@@ -56,11 +56,19 @@ Environment variables
     Optional substring filter -- trace only calls whose ``label`` (the model
     route, e.g. ``synthesis``) contains this.  Useful when you care about one
     stage of a busy app.
+``CORA_TRACE_FILE``
+    Optional JSONL telemetry sink (e.g. ``data/llm_traces.jsonl``).  One
+    JSON line per completed call: timestamp, label, model, char counts,
+    elapsed seconds, tools.  Written for EVERY call regardless of ``ON``
+    or ``CORA_TRACE_LABEL`` -- the file is data for the routing optimizer
+    (context floors, quality gates, ``simulate --log``), not console
+    decoration.  Never raises; a broken path degrades to no data.
 """
 
 from __future__ import annotations
 
 import itertools
+import json
 import os
 import sys
 import threading
@@ -89,6 +97,11 @@ REPLY_CHARS = _int_env("CORA_TRACE_REPLY_CHARS", 1200)
 
 LABEL_FILTER = os.getenv("CORA_TRACE_LABEL", "").strip()
 
+#: Optional JSONL telemetry sink.  Independent of ``ON``: the file can be
+#: written with the console trace off.  Read at import like the other
+#: switches; tests monkeypatch this module attribute directly.
+TRACE_FILE = os.getenv("CORA_TRACE_FILE", "").strip()
+
 _ids = itertools.count(1)
 _lock = threading.Lock()
 
@@ -116,6 +129,22 @@ def _say(line: str = "") -> None:
                 buf.flush()
     except Exception:
         # Last resort.  A broken tracer must never break a real call.
+        pass
+
+
+def _write_record(record: dict) -> None:
+    """Append one JSON line to ``TRACE_FILE``.  Never raises.
+
+    Append-mode writes of single short lines are atomic enough on NTFS and
+    POSIX for a diagnostic log; the sink is best-effort by contract.
+    """
+    if not TRACE_FILE:
+        return
+    try:
+        line = json.dumps(record, ensure_ascii=False, default=str)
+        with open(TRACE_FILE, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except Exception:
         pass
 
 
@@ -169,8 +198,23 @@ def trace_call(label, model, prompt, system=None, tools=None):
         # left showing "... waiting" with no DONE line under it.  That
         # dangling marker is the intended "was the process killed?" signal,
         # so it is deliberately not cleaned up.
+        secs = time.monotonic() - t0
+        # Telemetry record: written for every call when the sink is set,
+        # regardless of the console gate above -- the file is data, the
+        # console is decoration.
+        if TRACE_FILE:
+            reply_text = str(info.get("response") or "")
+            _write_record({
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                "n": n,
+                "label": label or "",
+                "model": model or "",
+                "prompt_chars": len(prompt or ""),
+                "system_chars": len(system or ""),
+                "reply_chars": len(reply_text.strip()),
+                "elapsed_s": round(secs, 3),
+            })
         if wanted:
-            secs = time.monotonic() - t0
             _say(f"=== LLM #{n} DONE {time.strftime('%H:%M:%S')} {secs:.2f}s")
             tool_names = sorted(
                 (x.get("function") or {}).get("name", "?")

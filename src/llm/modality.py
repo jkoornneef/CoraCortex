@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Iterator, Mapping
+
+logger = logging.getLogger(__name__)
 
 
 class InteractionMode(str, Enum):
@@ -30,6 +33,166 @@ class ProcessingTier(str, Enum):
 
 
 @dataclass(frozen=True)
+class ProfileRouting:
+    """Per-profile routing metadata (spec §6; plan Phase 2, TASK-015).
+
+    Advisory data for the routing optimizer and runtime router: it never
+    changes how a profile resolves *today* — with no plan on disk the
+    router behaves exactly as before (REQ-001).  Every field defaults to
+    ``None`` meaning "unspecified"; :func:`routing_meta` fills the gaps
+    from ``ROUTING_DEFAULTS`` so a config that says nothing still gets the
+    intended values and a config that says something gets the last word.
+
+    ``expected_out_tokens`` is ``compare=False`` so two routes that differ
+    only in expected token counts keep comparing equal — it informs the
+    optimizer's cost test, never identity.
+    """
+
+    think: bool | None = None
+    expected_out_tokens: dict[str, int] | None = field(default=None, compare=False)
+    #: ``any`` | ``same_turn_decision`` | ``never`` — whether this profile's
+    #: home model may serve OTHER profiles' steps (lending).
+    lend: str | None = None
+    #: ``after_turn`` — release the model when the turn ends (excursions).
+    release: str | None = None
+    #: Benchmark budget per item (vision_ingest: seconds per image).
+    max_seconds_per_item: float | None = None
+
+
+#: Code defaults per profile (spec §6).  Existing configs load unchanged
+#: and still get these; an explicit ``routing:`` block overrides field by
+#: field.  ``speech``/``video`` deliberately have none (out of scope).
+ROUTING_DEFAULTS: dict[str, ProfileRouting] = {
+    "analysis": ProfileRouting(
+        think=False,
+        expected_out_tokens={"decision": 60},
+        lend="any",
+    ),
+    "synthesis": ProfileRouting(
+        expected_out_tokens={"decision": 150, "final": 500},
+        lend="any",
+    ),
+    "reasoning": ProfileRouting(
+        expected_out_tokens={"decision": 200, "final": 600},
+        lend="any",
+    ),
+    "reasoning_strong": ProfileRouting(
+        expected_out_tokens={"decision": 200, "final": 800},
+        lend="same_turn_decision",
+        release="after_turn",
+    ),
+    "vision": ProfileRouting(lend="never"),
+    "vision_ingest": ProfileRouting(lend="never", max_seconds_per_item=12.0),
+}
+
+_LEND_VALUES = frozenset({"any", "same_turn_decision", "never"})
+_RELEASE_VALUES = frozenset({"after_turn"})
+
+
+def routing_meta(
+    profile_name: str,
+    explicit: Mapping[str, Any] | ProfileRouting | None = None,
+) -> ProfileRouting:
+    """Merged routing metadata for *profile_name*: explicit over defaults.
+
+    A ``None``/absent block returns the code default untouched.  Invalid
+    values are warned about and ignored — that key falls back to the
+    default.  A typo must not crash startup, and must not silently widen a
+    safety-relevant value (e.g. ``lend: always``) either.
+    """
+    base = ROUTING_DEFAULTS.get(profile_name, ProfileRouting())
+    if explicit is None:
+        return base
+    if isinstance(explicit, ProfileRouting):
+        explicit = {
+            key: value
+            for key, value in {
+                "think": explicit.think,
+                "expected_out_tokens": explicit.expected_out_tokens,
+                "lend": explicit.lend,
+                "release": explicit.release,
+                "max_seconds_per_item": explicit.max_seconds_per_item,
+            }.items()
+            if value is not None
+        }
+    if not isinstance(explicit, Mapping):
+        logger.warning(
+            "[routing] profile %r: `routing:` block is not a mapping — ignoring",
+            profile_name,
+        )
+        return base
+
+    merged: dict[str, Any] = {
+        "think": base.think,
+        "expected_out_tokens": dict(base.expected_out_tokens or {}),
+        "lend": base.lend,
+        "release": base.release,
+        "max_seconds_per_item": base.max_seconds_per_item,
+    }
+
+    if "think" in explicit:
+        value = explicit["think"]
+        if isinstance(value, bool):
+            merged["think"] = value
+        else:
+            logger.warning(
+                "[routing] profile %r: think must be true/false — ignoring",
+                profile_name,
+            )
+    if "expected_out_tokens" in explicit:
+        value = explicit["expected_out_tokens"]
+        if isinstance(value, Mapping) and all(
+            isinstance(k, str) and isinstance(v, (int, float))
+            for k, v in value.items()
+        ):
+            merged["expected_out_tokens"] = {str(k): int(v) for k, v in value.items()}
+        else:
+            logger.warning(
+                "[routing] profile %r: expected_out_tokens must be a mapping "
+                "of step-kind to number — ignoring", profile_name,
+            )
+    if "lend" in explicit:
+        value = explicit["lend"]
+        if value is None:
+            merged["lend"] = None
+        elif isinstance(value, str) and value.strip() in _LEND_VALUES:
+            merged["lend"] = value.strip()
+        else:
+            logger.warning(
+                "[routing] profile %r: lend must be one of %s — keeping %r",
+                profile_name, ", ".join(sorted(_LEND_VALUES)), merged["lend"],
+            )
+    if "release" in explicit:
+        value = explicit["release"]
+        if value is None or (isinstance(value, str) and value in _RELEASE_VALUES):
+            merged["release"] = value
+        else:
+            logger.warning(
+                "[routing] profile %r: release must be one of %s — ignoring",
+                profile_name, ", ".join(sorted(_RELEASE_VALUES)),
+            )
+    if "max_seconds_per_item" in explicit:
+        value = explicit["max_seconds_per_item"]
+        if value is None:
+            merged["max_seconds_per_item"] = None
+        elif isinstance(value, (int, float)) and value > 0:
+            merged["max_seconds_per_item"] = float(value)
+        else:
+            logger.warning(
+                "[routing] profile %r: max_seconds_per_item must be a "
+                "positive number — ignoring", profile_name,
+            )
+
+    return ProfileRouting(
+        think=merged["think"],
+        expected_out_tokens=merged["expected_out_tokens"] or None,
+        lend=merged["lend"],
+        release=merged["release"],
+        max_seconds_per_item=merged["max_seconds_per_item"],
+    )
+
+
+@dataclass(frozen=True)
 class ModelRoute:
     provider: str
     model: str
@@ -45,6 +208,10 @@ class ModelRoute:
     tools_disallowed: tuple[str, ...] = field(default_factory=tuple)
     audio: bool | None = None
     tts: bool | None = None
+    # Per-profile routing metadata (spec §6; plan TASK-015).  Defaults are
+    # applied by ``routing_meta()`` at config-load time; the empty default
+    # here keeps direct constructions (tests, fallbacks) valid.
+    routing: ProfileRouting = field(default_factory=ProfileRouting)
 
     def effective_tools(self) -> tuple[str, ...] | None:
         """Resolve the allow-list against the deny-list.

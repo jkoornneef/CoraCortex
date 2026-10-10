@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 import logging
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from src.config import AppConfig, TaskCategory
 from src.llm.modality import ExecutionPlan, InputModality, InteractionMode, ModelRoute, ProcessingTier
@@ -20,6 +20,10 @@ class RoutedModel:
     model: str
     provider_configs: tuple = ()  # serialized dict of provider configs
     resource_lock: object = None  # injected ResourceLock instance
+    # Plan-pinned per-request options (num_ctx / think / keep_alive) from
+    # Resolution.options (plan Phase 4).  Empty = unpinned = today's
+    # behavior (REQ-001).  ChatAgent decides the transport per option.
+    options: Mapping[str, Any] = field(default_factory=dict)
 
     def generate(self, prompt: str, system: str | None = None,
                  *, usage_scope: str = "", usage_label: str = "") -> str:
@@ -37,6 +41,7 @@ class RoutedModel:
                     provider=self.provider,
                     model=self.model,
                     provider_configs=configs,
+                    options=self.options or None,
                 )
                 response, _ = agent.run(prompt, system=system,
                                         usage_scope=usage_scope,
@@ -49,6 +54,7 @@ class RoutedModel:
                 provider=self.provider,
                 model=self.model,
                 provider_configs=configs,
+                options=self.options or None,
             )
             response, _ = agent.run(prompt, system=system,
                                     usage_scope=usage_scope,
@@ -101,6 +107,7 @@ class RoutedModel:
                     provider=self.provider,
                     model=self.model,
                     provider_configs=configs,
+                    options=self.options or None,
                 )
                 return agent.run(
                     prompt,
@@ -122,6 +129,7 @@ class RoutedModel:
                 provider=self.provider,
                 model=self.model,
                 provider_configs=configs,
+                options=self.options or None,
             )
             return agent.run(
                 prompt,
@@ -152,6 +160,10 @@ class ModelRouter:
         # selection cannot be capability-aware; it falls back to the
         # first route on the provider rather than refusing to select.
         self._capability_resolver = None
+        # Plan-aware resolver (src/llm/model_routing; plan Phase 3). Absent
+        # = legacy resolution, byte-identical to today (REQ-001).  Wired by
+        # main.py via set_optimal_router() once a plan may exist.
+        self._optimal_router = None
 
     def set_resource_lock(self, lock) -> None:
         """Inject the LLM resource lock for serialised access."""
@@ -160,6 +172,30 @@ class ModelRouter:
     def set_capability_resolver(self, resolver) -> None:
         """Inject the capability resolver for model capability lookups."""
         self._capability_resolver = resolver
+
+    def set_optimal_router(self, router) -> None:
+        """Inject the plan-aware resolver (src/llm/model_routing).
+
+        Without it — and without a plan on disk — resolution is exactly
+        the legacy binding lookup (plan D-001, REQ-001).
+        """
+        self._optimal_router = router
+
+    def _unique_profile_name(self, route: ModelRoute) -> str | None:
+        """The profile *name* a route maps to, when exactly one matches.
+
+        Resolution is keyed by profile (homes, accept-lists and step
+        kinds are per-profile), but some callers hand us only a route
+        (e.g. ``ResponseGenerator._synthesis_model``).  A reverse lookup
+        is safe only when unambiguous — two profiles sharing one binding
+        would otherwise resolve against the wrong plan entry.  Ambiguous
+        or missing → None → legacy path (conservative, REQ-001).
+        """
+        matches = [
+            name for name, candidate in self.config.model_routes.items()
+            if candidate == route
+        ]
+        return matches[0] if len(matches) == 1 else None
     
     def get_model(self, task: TaskCategory):
         """Get model for task"""
@@ -313,7 +349,39 @@ class ModelRouter:
             f"{fallback.provider}/{fallback.model} instead"
         )
 
-    def _model(self, route: ModelRoute) -> RoutedModel:
+    def _model(self, route: ModelRoute, *, profile: str | None = None,
+               step_kind: str | None = None, force: str | None = None,
+               priority: str = "interactive") -> RoutedModel:
+        # Plan-aware resolution (plan Phase 3, TASK-025).  The router
+        # picks the MODEL; the profile CONTRACT (tools, format, sampling)
+        # still comes from `route` — routing picks a model, never a
+        # contract (REQ-002).  Any failure degrades to legacy resolution.
+        pinned_options: dict[str, Any] = {}
+        if self._optimal_router is not None:
+            name = profile or self._unique_profile_name(route)
+            if name is not None:
+                try:
+                    resolution = self._optimal_router.resolve(
+                        name,
+                        step_kind=step_kind,
+                        force=force,
+                        priority=priority,
+                    )
+                except Exception:  # noqa: BLE001 — REQ-001: never raise
+                    logger.warning(
+                        "[model_router] optimal routing failed for %r — "
+                        "falling back to legacy resolution", name, exc_info=True,
+                    )
+                    resolution = None
+                if resolution is not None:
+                    route = replace(
+                        route,
+                        provider=resolution.provider,
+                        model=resolution.model,
+                    )
+                    pinned_options = dict(resolution.options)
+                else:
+                    pinned_options = {}
         factory = self.model_factory
         fake = self.fake_models.get((route.provider, route.model))
         if factory is None and fake is not None:
@@ -327,6 +395,7 @@ class ModelRouter:
             model=route.model,
             provider_configs=configs,
             resource_lock=self._resource_lock,
+            options=pinned_options,
         )
 
     def get_route(self, interaction_mode: InteractionMode, input_modality: InputModality = InputModality.TEXT,

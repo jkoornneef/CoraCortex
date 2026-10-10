@@ -492,16 +492,33 @@ class PersonalAssistant:
         self.llm_lock = ResourceLock(config.resource_lock)
         self.model_router.set_resource_lock(self.llm_lock)
 
-        # Resolve model capabilities on startup (queries /api/show, caches results)
+        # Resolve model capabilities on startup (queries /api/tags, caches results)
         # Also probes each unique model's tool-calling style (native vs. text
-        # JSON envelope) once, persisting to data/model_profiles.json.
-        from src.llm.model_profiles import ModelProfileStore
+        # JSON envelope) once, persisting to data/model_profiles.json.  The
+        # probe lives in the routing profiler package (plan Phase 2); the old
+        # src.llm.model_profiles module is gone.  (Package name is
+        # model_routing — src/llm/routing.py is the road-trip route module.)
+        from src.llm.model_routing.profiler.probe import ModelProfileStore
         self.capability_resolver = CapabilityResolver(
             config.providers,
             profile_store=ModelProfileStore(Path("./data/model_profiles.json")),
         )
         self.capability_resolver.resolve_all(config.model_routes)
         self.model_router.set_capability_resolver(self.capability_resolver)
+
+        # Plan-aware model routing (plan Phase 3).  With no plan on disk
+        # the resolver is a passthrough (legacy_no_plan) — byte-identical
+        # behavior; the plan itself is produced by the optimizer CLI
+        # (Phase 5).  The state client never talks to the network at
+        # construction, so an absent Ollama is not an error here.
+        from src.llm.model_routing import OllamaState, OptimalModelRouter
+        ollama_cfg = (config.providers or {}).get("ollama")
+        ollama_base = getattr(ollama_cfg, "base_url", "") if ollama_cfg else ""
+        self.optimal_router = OptimalModelRouter(
+            config.model_routes,
+            state=OllamaState(ollama_base) if ollama_base else None,
+        )
+        self.model_router.set_optimal_router(self.optimal_router)
 
         # ── Subagents ─────────────────────────────────────────────────────
         # One runner, injected into orchestrators and plugins that ask for
@@ -847,6 +864,21 @@ class PersonalAssistant:
                 "Skill flight_planner disabled in "
                 "config/capabilities_plugins.yaml"
             )
+
+        # Plan-aware routing (plan Phase 3, D-003): inject the app router
+        # into every skill so Tier-1 param extraction resolves through the
+        # ANALYSIS profile instead of a hardcoded ChatAgent(ollama/mistral)
+        # — a cloud-only deployment must never see that model string.
+        for _skill_name, _skill in (
+            ("web_search", getattr(self, "web_search", None)),
+            ("email_ops", getattr(self, "email_ops_skill", None)),
+            ("calendar_ops", getattr(self, "calendar_ops_skill", None)),
+            ("todo_ops", getattr(self, "todo_ops_skill", None)),
+            ("road_trip_planner", getattr(self, "road_trip_planner", None)),
+            ("flight_planner", getattr(self, "flight_planner", None)),
+        ):
+            if _skill is not None and hasattr(_skill, "set_model_router"):
+                _skill.set_model_router(self.model_router)
 
         # ── Orchestrators (long-running workflows) ───────────────────────
         orch_configs = load_orchestrator_configs()

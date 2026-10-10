@@ -29,7 +29,7 @@ from src.llm.modality import (
     ProcessingTier,
 )
 from src.llm.model_router import ModelRouter
-from src.llm.model_profiles import ModelProfile
+from src.llm.model_routing.profiler.probe import ModelProfile
 
 
 # ---------------------------------------------------------------------------

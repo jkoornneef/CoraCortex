@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from typing import Any, Dict, Literal
 import yaml
-from src.llm.modality import ModelRoute, ProcessingTier
+from src.llm.modality import ModelRoute, ProcessingTier, routing_meta
 
 logger = logging.getLogger(__name__)
 
@@ -1237,14 +1237,14 @@ class AppConfig:
             # stay in sync, or a default AppConfig and a loaded one resolve
             # different models for the same profile name.
             self.model_routes = {
-                "analysis": ModelRoute("ollama", "llama3.1", ProcessingTier.FAST),
-                "synthesis": ModelRoute("ollama", "llama3.1", ProcessingTier.STANDARD),
-                "reasoning": ModelRoute("ollama", "llama3.1", ProcessingTier.STANDARD),
-                "reasoning_strong": ModelRoute("ollama", "llama3.1", ProcessingTier.COMPLEX),
-                "vision": ModelRoute("ollama", "llama3.1", ProcessingTier.COMPLEX),
-                "vision_ingest": ModelRoute("ollama", "llama3.1", ProcessingTier.FAST),
-                "speech": ModelRoute("ollama", "llama3.1", ProcessingTier.COMPLEX),
-                "video": ModelRoute("ollama", "llama3.1", ProcessingTier.COMPLEX),
+                "analysis": ModelRoute("ollama", "llama3.1", ProcessingTier.FAST, routing=routing_meta("analysis")),
+                "synthesis": ModelRoute("ollama", "llama3.1", ProcessingTier.STANDARD, routing=routing_meta("synthesis")),
+                "reasoning": ModelRoute("ollama", "llama3.1", ProcessingTier.STANDARD, routing=routing_meta("reasoning")),
+                "reasoning_strong": ModelRoute("ollama", "llama3.1", ProcessingTier.COMPLEX, routing=routing_meta("reasoning_strong")),
+                "vision": ModelRoute("ollama", "llama3.1", ProcessingTier.COMPLEX, routing=routing_meta("vision")),
+                "vision_ingest": ModelRoute("ollama", "llama3.1", ProcessingTier.FAST, routing=routing_meta("vision_ingest")),
+                "speech": ModelRoute("ollama", "llama3.1", ProcessingTier.COMPLEX, routing=routing_meta("speech")),
+                "video": ModelRoute("ollama", "llama3.1", ProcessingTier.COMPLEX, routing=routing_meta("video")),
             }
         if self.web_search is None:
             self.web_search = WebSearchConfig()
@@ -1463,6 +1463,9 @@ class AppConfig:
             tts_val = values.get("tts")
             if tts_val is not None:
                 tts_val = bool(tts_val)
+            # Optional per-profile `routing:` block (spec §6).  Merged over
+            # the code defaults; invalid values warn and fall back per key.
+            routing_val = routing_meta(name, values.get("routing"))
             return ModelRoute(
                 provider=values.get("provider", "ollama"),
                 model=values.get("model", "llama3.1"),
@@ -1473,6 +1476,7 @@ class AppConfig:
                 tools_disallowed=tools_disallowed,
                 audio=audio_val,
                 tts=tts_val,
+                routing=routing_val,
             )
         
         # The profile vocabulary is CLOSED and defined by the ``model_routes``

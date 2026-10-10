@@ -6,7 +6,11 @@ import hashlib
 import logging
 from datetime import datetime
 from src.config import AppConfig
-from src.llm.model_router import ModelRouter
+# NOTE (plan Phase 3, TASK-017): the ``ModelRouter`` import that used to
+# live here fed a dead ``ModelRouter(config)`` construction — a side door
+# bypassing the app router, the resource lock and the capability resolver.
+# Removed.  Ingest LLM calls belong on ``llm_call`` with
+# ``ingest_profile()`` + INGEST_CALL_DEFAULTS (see src/llm/model_routing/).
 from src.database.schema import DocumentDB
 from src.ingestion.chunking import chunk_text, chunk_email_thread
 from src.ingestion.image_enrich import ImageEnrichOptions, enrich_image_markdown
@@ -144,7 +148,12 @@ class GenericDocumentProcessor:
     
     def __init__(self, config: AppConfig, plugin_registry=None):
         self.config = config
-        self.model_router = ModelRouter(config)
+        # NOTE (plan Phase 3, TASK-017): this class used to build its own
+        # ``ModelRouter(config)`` here — a side door that bypassed the app
+        # router, the resource lock and the capability resolver.  It was
+        # never used (dead construction); document processing itself makes
+        # no LLM calls.  Any future ingest LLM call must go through
+        # ``llm_call`` with ``ingest_profile()`` + INGEST_CALL_DEFAULTS.
         self.doc_db = DocumentDB(config.metadata_db_path)
         self.vector_db = None  # Chroma, initialized separately
         self.plugin_registry = plugin_registry

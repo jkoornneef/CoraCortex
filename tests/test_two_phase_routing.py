@@ -78,7 +78,10 @@ def _router(model_obj) -> ModelRouter:
     }
     router = ModelRouter(config)
     router._configured_route = lambda name: config.model_routes["analysis"]
-    router._model = lambda route: model_obj
+    # Accepts and ignores the plan-routing kwargs (profile/step_kind/
+    # force/priority) that llm_call now passes — the stub's only job is
+    # to hand back the fake model regardless of how it was resolved.
+    router._model = lambda route, **kwargs: model_obj
     return router
 
 

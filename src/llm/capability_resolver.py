@@ -25,10 +25,19 @@ import httpx
 
 from src.config import LLMProviderConfig
 from src.llm.modality import ModelCapabilities, ModelRoute
-from src.llm.model_profiles import (
+# The probe moved to its profiler home (plan Phase 2, TASK-013).  The old
+# ``src.llm.model_profiles`` module is gone; nothing may import it back —
+# tests/test_routing_probe.py guards that statically.
+# NOTE: the package is ``model_routing``, NOT ``routing`` — the latter is
+# the road-trip route module (src/llm/routing.py), which a package of that
+# name would shadow (hit and fixed on 2026-10-09).
+from src.llm.model_routing.profiler.probe import (
     ModelProfile,
     ModelProfileStore,
+    _FAILED_PROBE_RETRY_HOURS,
     detect_profile,
+    max_age_days,
+    probe_is_stale,
 )
 
 logger = logging.getLogger(__name__)
@@ -62,19 +71,11 @@ _SHOW_MAX_ATTEMPTS = 4       # hard cap, so a fast-failing server still ends
 # single-model probe and gets a more generous read budget.
 _TAGS_READ_TIMEOUT = 15.0
 
-# How long a routing-probe result stays trusted when the model bytes have
-# not changed.  This is the bound that eventually notices an **Ollama
-# upgrade** — upgrades add capabilities without altering any digest, so the
-# digest check alone would never fire.  See CapabilityResolver._resolve_profile.
-_PROBE_MAX_AGE_DAYS = 30
-
-
-# How long to wait before retrying a probe that *failed*.  Much shorter
-# than the success bound, because a failure is normally transient (the
-# provider was not up yet) rather than a settled answer about the model.
-# Long enough that a genuinely broken endpoint — a bad API key, a model
-# that rejects tool calls — is not re-probed on every single startup.
-_FAILED_PROBE_RETRY_HOURS = 6
+# The probe age bound and the failed-probe backoff live with the probe they
+# govern (src/llm/model_routing/profiler/probe.py): ``max_age_days()`` is
+# env-driven (CORA_PROFILE_MAX_AGE_DAYS, default 30) and
+# ``_FAILED_PROBE_RETRY_HOURS`` is imported from there.  Nothing is
+# duplicated here.
 
 
 def _query_ollama_tags(base_url: str) -> dict[str, dict[str, Any]] | None:
@@ -371,7 +372,11 @@ class CapabilityResolver:
 
     @staticmethod
     def _probe_is_stale(profile: Any, digest: str) -> bool:
-        """True when *profile*'s routing probe can no longer be trusted.
+        """Resolver-side seam for the profiler's staleness rule.
+
+        The logic, its three triggers and their rationale live in
+        :func:`src.llm.model_routing.profiler.probe.probe_is_stale`.  Kept as a
+        method because its callers and tests already use this name.
 
         Three triggers:
 
@@ -379,7 +384,8 @@ class CapabilityResolver:
           hash; a new value means ``ollama pull`` or a re-tag, so the model
           that was probed is not the model installed now.
         * **The probe has aged out.**  Older than
-          ``_PROBE_MAX_AGE_DAYS``, which is what catches an Ollama upgrade
+          ``max_age_days()`` (env ``CORA_PROFILE_MAX_AGE_DAYS``), which is
+          what catches an Ollama upgrade
           that changed capability reporting without touching any digest.
         * **The last probe failed and enough time has passed.**  A failure
           is usually transient -- Ollama was not running yet, the model was
@@ -402,26 +408,7 @@ class CapabilityResolver:
         timestamp is not evidence that the routing answer is wrong.  The
         digest test still applies, so a genuinely replaced model is caught.
         """
-        # Digest comparison only applies when BOTH sides know a digest;
-        # otherwise there is nothing to compare and age decides.
-        if digest and getattr(profile, "digest", "") \
-                and digest != profile.digest:
-            return True
-
-        stamp = getattr(profile, "probed_at", None)
-        if not stamp:
-            return False
-        try:
-            probed = datetime.fromisoformat(str(stamp))
-        except (TypeError, ValueError):
-            return False
-        if probed.tzinfo is None:
-            probed = probed.replace(tzinfo=timezone.utc)
-
-        age = datetime.now(timezone.utc) - probed
-        if getattr(profile, "probe_failed", False):
-            return age.total_seconds() > _FAILED_PROBE_RETRY_HOURS * 3600
-        return age.total_seconds() / 86400.0 > _PROBE_MAX_AGE_DAYS
+        return probe_is_stale(profile, digest)
 
     def _resolve_profile(
         self,
@@ -462,7 +449,7 @@ class CapabilityResolver:
             elif getattr(profile, "probe_failed", False):
                 reason = f"last probe failed >{_FAILED_PROBE_RETRY_HOURS}h ago"
             else:
-                reason = f"probe older than {_PROBE_MAX_AGE_DAYS}d"
+                reason = f"probe older than {max_age_days()}d"
             logger.info(
                 "[model_profiles] Re-probing %s: %s",
                 profile.key, reason,
@@ -556,17 +543,26 @@ class CapabilityResolver:
             # probe_failed marker is carried too, so refreshing reported
             # capabilities does not turn a cached failure into a fresh
             # (expensive) probe on the next startup.
-            if (profile.reported_capabilities != reported
-                    or profile.digest != digest):
-                self._profiles.set(ModelProfile(
-                    provider=profile.provider,
-                    model=profile.model,
-                    text_routing_fallback=profile.text_routing_fallback,
-                    text_execution_fallback=profile.text_execution_fallback,
-                    reported_capabilities=dict(reported),
-                    probed_at=profile.probed_at,
+            #
+            # Drift compares only the cheap-metadata keys: the profile may
+            # carry probe-added keys (e.g. ``thinking``) and the ``facts``
+            # block, which the tags catalogue cannot refresh and must not
+            # erase (plan Phase 2, additive schema).  ``replace`` copies
+            # them through untouched.
+            drift = profile.digest != digest or any(
+                profile.reported_capabilities.get(k) != v
+                for k, v in reported.items()
+            )
+            if drift:
+                merged = dict(reported)
+                for cap_key, cap_value in (
+                    profile.reported_capabilities or {}
+                ).items():
+                    merged.setdefault(cap_key, cap_value)
+                self._profiles.set(replace(
+                    profile,
+                    reported_capabilities=merged,
                     digest=digest,
-                    probe_failed=profile.probe_failed,
                 ))
                 logger.info(
                     "[model_profiles] Updated reported capabilities for %s",

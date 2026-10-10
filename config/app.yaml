@@ -146,6 +146,24 @@ models:
   #
   # vision: true is correct and stays — classification may receive image input,
   # which is handled by modality, not by the toolset.
+  #
+  # Every profile may carry an OPTIONAL `routing:` sub-block — metadata for
+  # the model-routing optimizer (plan/feature-model-routing-1.md).  Omit it
+  # entirely and the code defaults apply (src/llm/modality.py
+  # ROUTING_DEFAULTS).  Invalid values warn and fall back per key.  This
+  # block changes NOTHING until a routing plan exists (no plan → legacy).
+  #
+  #   routing:
+  #     think: false                 # require think off (excludes models
+  #                                  # without a working toggle)
+  #     expected_out_tokens:         # optimizer cost test, per step kind
+  #       decision: 60
+  #       final: 500
+  #     lend: any                    # any | same_turn_decision | never —
+  #                                  # may this profile's home model serve
+  #                                  # other profiles' steps?
+  #     release: after_turn          # unload at turn end (excursions)
+  #     max_seconds_per_item: 12     # benchmark budget (vision_ingest)
   analysis:
     provider: "ollama"
     model: "mistral"

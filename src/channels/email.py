@@ -97,13 +97,20 @@ class EmailAdapter(ChannelAdapter):
         )
 
         with self._user_priority():
-            result = self.conversation_service.handle_message(
-                profile_id=self.profile_id,
-                channel=self.channel,
-                channel_conversation_id=str(payload["conversation_id"]),
-                content=str(payload["message"]),
-                external_message_id=external_message_id,
-            )
+            # Routing turn context (plan Phase 3) — same contract as the
+            # web adapter: per-turn model accounting for accept-lists.
+            from src.llm.model_routing import begin_turn, end_turn
+            begin_turn()
+            try:
+                result = self.conversation_service.handle_message(
+                    profile_id=self.profile_id,
+                    channel=self.channel,
+                    channel_conversation_id=str(payload["conversation_id"]),
+                    content=str(payload["message"]),
+                    external_message_id=external_message_id,
+                )
+            finally:
+                end_turn()
 
         # Send reply via smtplib if config is available
         if self.config and not result.get("duplicate", False):
