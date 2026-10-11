@@ -106,6 +106,7 @@ def apply_overrides(
         value = raw["resident_set"]
         if value is None:
             resident = ()
+            overridden.add("resident_set")
         elif isinstance(value, (list, tuple)):
             kept = []
             for model in value:
@@ -117,6 +118,7 @@ def apply_overrides(
                     continue
                 kept.append(canonical)
             resident = tuple(kept)
+            overridden.add("resident_set")
         else:
             _warn("resident_set", "not a list")
 
@@ -200,7 +202,9 @@ def apply_overrides(
                 _warn(f"profiles.{name}.accept_resident", "not an object")
 
         profiles[name] = ProfilePlan(
-            home=home, think=think, accept_resident=accept, release=release,
+            home=home, think=think, accept_resident=accept,
+            accept_resident_images=current.accept_resident_images,
+            release=release,
         )
 
     merged = replace(

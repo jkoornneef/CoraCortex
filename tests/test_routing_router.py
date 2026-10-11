@@ -37,7 +37,9 @@ from src.llm.model_routing import (
     normalize_model,
 )
 from src.llm.model_routing.overrides import apply_overrides
-from src.llm.model_routing.plan import RoutingPlan, load_plan as load_plan_direct
+from src.llm.model_routing.plan import (
+    AcceptEntry, ProfilePlan, RoutingPlan, load_plan as load_plan_direct,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -108,6 +110,11 @@ def _write_plan(tmp_path: Path, *, home_a="ollama/light", home_b="ollama/heavy",
 
 
 def _router(tmp_path, plan_path, state, bindings=None, **kwargs):
+    # Hermetic: the REAL config/routing_overrides.json must never leak into
+    # these tests (it once did — its resident_set wiped fixture residency).
+    kwargs.setdefault(
+        "overrides", OverrideFile(tmp_path / "no_overrides.json")
+    )
     router = OptimalModelRouter(
         bindings if bindings is not None else {
             "analysis": _route("ollama/light"),
@@ -233,6 +240,52 @@ class TestDecisionOrder:
         resolution = router.resolve("analysis")
         assert resolution.reason == "home"
         assert warmed == ["analysis"]
+
+    def test_cold_start_uses_eligible_workhorse_and_keeps_it_warm(self, tmp_path):
+        plan = _write_plan(tmp_path, accept_decision=[
+            {"model": "ollama/heavy", "scope": "any", "gate": "pass"},
+        ])
+        raw = json.loads(plan.read_text(encoding="utf-8"))
+        raw["workhorse"] = "ollama/heavy"
+        raw["cold_start"] = {
+            "profile": "analysis", "step_kind": "decision",
+            "model": "ollama/heavy", "ctx": 6144,
+        }
+        raw["profiles"]["analysis"]["accept_resident_images"] = {
+            "decision": [{"model": "ollama/heavy", "scope": "any", "gate": "pass"}],
+        }
+        plan.write_text(json.dumps(raw), encoding="utf-8")
+        state = FakeState(_installed("ollama/light", "ollama/heavy"))
+        router = _router(tmp_path, plan, state)
+
+        resolution = router.resolve("analysis")
+        assert resolution.reason == "cold_start"
+        assert resolution.model == normalize_model("ollama/heavy")
+        assert resolution.options["keep_alive"] == "30m"
+        assert resolution.options["num_ctx"] == 6144
+
+        busy_state = FakeState(
+            _installed("ollama/light", "ollama/heavy", "ollama/unrelated"),
+            resident=["ollama/unrelated"],
+        )
+        busy_router = _router(tmp_path, plan, busy_state)
+        assert busy_router.resolve("analysis").reason == "cold_start"
+
+    def test_image_requests_use_only_image_conditioned_accepts(self, tmp_path):
+        plan = _write_plan(tmp_path, accept_decision=[
+            {"model": "ollama/heavy", "scope": "any", "gate": "pass"},
+        ])
+        raw = json.loads(plan.read_text(encoding="utf-8"))
+        raw["profiles"]["analysis"]["accept_resident_images"] = {"decision": []}
+        plan.write_text(json.dumps(raw), encoding="utf-8")
+        state = FakeState(_installed("ollama/light", "ollama/heavy"),
+                          resident=["ollama/heavy"])
+        router = _router(tmp_path, plan, state)
+
+        assert router.resolve("analysis").reason == "resident_accept"
+        image_resolution = router.resolve("analysis", has_images=True)
+        assert image_resolution.reason == "home"
+        assert image_resolution.model == normalize_model("ollama/light")
 
     def test_background_priority_never_prewarms(self, tmp_path):
         plan = _write_plan(tmp_path)
@@ -387,6 +440,27 @@ class TestOverrides:
         key = normalize_model("ollama/light")
         assert effective.plan.ctx[key] == 8192
         assert f"ctx.{key}" in effective.overridden_keys
+
+    def test_resident_override_is_marked_and_preserves_image_accepts(self):
+        model = normalize_model("ollama/heavy")
+        plan = RoutingPlan(
+            host_id="abc123",
+            resident_set=(normalize_model("ollama/light"),),
+            profiles={
+                "analysis": ProfilePlan(
+                    home=normalize_model("ollama/light"),
+                    accept_resident_images={
+                        "decision": (AcceptEntry(model=model, gate="pass"),),
+                    },
+                ),
+            },
+        )
+        effective = apply_overrides(plan, {
+            "resident_set": ["ollama/heavy"],
+            "profiles": {"analysis": {"think": True}},
+        })
+        assert "resident_set" in effective.overridden_keys
+        assert effective.plan.profiles["analysis"].accept_resident_images["decision"][0].model == model
 
     def test_null_removes(self):
         effective = apply_overrides(_base_plan(), {

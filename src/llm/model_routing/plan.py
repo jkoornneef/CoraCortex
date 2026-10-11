@@ -47,6 +47,7 @@ class ProfilePlan:
     home: str                                   # normalized model id
     think: bool | None = None
     accept_resident: dict[str, tuple[AcceptEntry, ...]] = field(default_factory=dict)
+    accept_resident_images: dict[str, tuple[AcceptEntry, ...]] = field(default_factory=dict)
     release: str | None = None                  # after_turn | None
 
 
@@ -58,6 +59,9 @@ class RoutingPlan:
     host_url: str = ""
     ctx: dict[str, int] = field(default_factory=dict)          # model → num_ctx
     resident_set: tuple[str, ...] = ()
+    verified_resident_set: tuple[str, ...] | None = None
+    workhorse: str | None = None
+    cold_start: dict[str, Any] = field(default_factory=dict)
     profiles: dict[str, ProfilePlan] = field(default_factory=dict)
     prewarm: dict[str, str] = field(default_factory=dict)      # hook → target
     stats: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -163,36 +167,42 @@ def load_plan(
             )
             continue
 
-        accept: dict[str, tuple[AcceptEntry, ...]] = {}
-        for kind, entries in (entry.get("accept_resident") or {}).items():
-            kept: list[AcceptEntry] = []
-            for item in entries or []:
-                if not isinstance(item, dict):
-                    continue
-                model = normalize_model(str(item.get("model") or ""))
-                if not model:
-                    continue
-                if installed is not None and model not in installed:
-                    warnings.append(
-                        f"accept_resident[{name}.{kind}] model {model} not "
-                        "installed — entry dropped"
-                    )
-                    continue
-                if str(item.get("gate") or "none") == "fail":
-                    # A failed gate is never an accept-list entry (spec §8.4).
-                    continue
-                kept.append(AcceptEntry(
-                    model=model,
-                    scope=str(item.get("scope") or "any"),
-                    margin_s=float(item.get("margin_s") or 0.0),
-                    gate=str(item.get("gate") or "none"),
-                ))
-            accept[kind] = tuple(kept)
+        def _parse_accept_lists(raw_accept: Any, key: str) -> dict[str, tuple[AcceptEntry, ...]]:
+            parsed: dict[str, tuple[AcceptEntry, ...]] = {}
+            for kind, entries in (raw_accept or {}).items():
+                kept: list[AcceptEntry] = []
+                for item in entries or []:
+                    if not isinstance(item, dict):
+                        continue
+                    model = normalize_model(str(item.get("model") or ""))
+                    if not model:
+                        continue
+                    if installed is not None and model not in installed:
+                        warnings.append(
+                            f"{key}[{name}.{kind}] model {model} not installed — entry dropped"
+                        )
+                        continue
+                    if str(item.get("gate") or "none") == "fail":
+                        continue
+                    kept.append(AcceptEntry(
+                        model=model,
+                        scope=str(item.get("scope") or "any"),
+                        margin_s=float(item.get("margin_s") or 0.0),
+                        gate=str(item.get("gate") or "none"),
+                    ))
+                parsed[kind] = tuple(kept)
+            return parsed
+
+        accept = _parse_accept_lists(entry.get("accept_resident"), "accept_resident")
+        accept_images = _parse_accept_lists(
+            entry.get("accept_resident_images"), "accept_resident_images"
+        )
 
         profiles[name] = ProfilePlan(
             home=home,
             think=entry.get("think"),
             accept_resident=accept,
+            accept_resident_images=accept_images,
             release=entry.get("release"),
         )
 
@@ -208,6 +218,13 @@ def load_plan(
         host_url=str(host.get("url") or ""),
         ctx=ctx,
         resident_set=resident_set,
+        verified_resident_set=(
+            tuple(normalize_model(str(m)) for m in raw.get("verified_resident_set", []))
+            if isinstance(raw.get("verified_resident_set"), list) else None
+        ),
+        workhorse=normalize_model(str(raw.get("workhorse"))) if raw.get("workhorse") else None,
+        cold_start=(dict(raw.get("cold_start"))
+                    if isinstance(raw.get("cold_start"), dict) else {}),
         profiles=profiles,
         prewarm={str(k): str(v) for k, v in (raw.get("prewarm") or {}).items()},
         stats=stats,

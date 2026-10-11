@@ -351,7 +351,7 @@ class ModelRouter:
 
     def _model(self, route: ModelRoute, *, profile: str | None = None,
                step_kind: str | None = None, force: str | None = None,
-               priority: str = "interactive") -> RoutedModel:
+               priority: str = "interactive", has_images: bool = False) -> RoutedModel:
         # Plan-aware resolution (plan Phase 3, TASK-025).  The router
         # picks the MODEL; the profile CONTRACT (tools, format, sampling)
         # still comes from `route` — routing picks a model, never a
@@ -366,6 +366,7 @@ class ModelRouter:
                         step_kind=step_kind,
                         force=force,
                         priority=priority,
+                        has_images=has_images,
                     )
                 except Exception:  # noqa: BLE001 — REQ-001: never raise
                     logger.warning(

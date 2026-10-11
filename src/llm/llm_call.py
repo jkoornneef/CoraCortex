@@ -80,6 +80,7 @@ policy, so there is no separate wrapper and no second code path.
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any, Callable
 
 from src.llm.agent_tools import list_available_tools, resolve_agent_tools
@@ -485,6 +486,30 @@ def _model_key(route) -> str:
     return f"{provider}/{model}" if provider and model else ""
 
 
+def _attachments_have_images(attachments: list | None) -> bool:
+    """Detect image inputs without treating ordinary document attachments as images."""
+    image_suffixes = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff"}
+    for attachment in attachments or []:
+        if isinstance(attachment, dict):
+            if attachment.get("image") or attachment.get("image_url"):
+                return True
+            media_type = str(
+                attachment.get("mime_type")
+                or attachment.get("content_type")
+                or attachment.get("media_type")
+                or ""
+            ).lower()
+            kind = str(attachment.get("type") or "").lower()
+            if media_type.startswith("image/") or kind in {"image", "image_url"}:
+                return True
+            name = str(attachment.get("filename") or attachment.get("name") or "")
+        else:
+            name = str(attachment)
+        if Path(name).suffix.lower() in image_suffixes:
+            return True
+    return False
+
+
 def _trace_done(trace: dict, response: str, model_key: str,
                 tools: list | None = None) -> None:
     """Hand the reply to an open :func:`trace_call` block.
@@ -745,6 +770,7 @@ def llm_call(
         step_kind=step_kind,
         force=force,
         priority=priority,
+        has_images=_attachments_have_images(attachments),
     )
     capability_notice = ""
 

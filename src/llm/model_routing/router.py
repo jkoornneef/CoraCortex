@@ -251,18 +251,31 @@ class OptimalModelRouter:
 
         resident_set = set(plan.resident_set)
         turn = turn if turn is not None else (current_turn() if priority != "background" else None)
+        # TASK-045 (spec §11): a home that came from the OVERRIDE file
+        # reports reason="override", not "home" — the ``show`` badges and
+        # debug logs then agree about where the choice came from.
+        home_reason = (
+            "override"
+            if self._effective is not None
+            and f"profiles.{profile}.home" in self._effective.overridden_keys
+            else "home"
+        )
 
         def _options(model: str, *, is_excursion: bool = False) -> dict[str, Any]:
             """Plan-sourced options — the single place they are built
             (REQ-004: never option drift)."""
             options: dict[str, Any] = {}
             ctx = plan.model_ctx(model)
+            if (model == plan.workhorse
+                    and normalize_model(str(plan.cold_start.get("model") or "")) == model
+                    and plan.cold_start.get("ctx") is not None):
+                ctx = plan.cold_start["ctx"]
             if ctx is not None:
                 options["num_ctx"] = ctx
             think = profile_plan.think
             if think is not None:
                 options["think"] = think
-            if model in resident_set:
+            if model in resident_set or model == plan.workhorse:
                 options["keep_alive"] = _resident_keep_alive()
             elif is_excursion:
                 options["keep_alive"] = _excursion_keep_alive()
@@ -294,14 +307,18 @@ class OptimalModelRouter:
         # 4. Host state.  Unknown state → home (conservative).
         snapshot = self._state.snapshot() if self._state else None
         if snapshot is None:
-            return _finish(profile_plan.home, "home")
+            return _finish(profile_plan.home, home_reason)
 
         # 5. Home resident → home.
         if profile_plan.home in snapshot:
-            return _finish(profile_plan.home, "home")
+            return _finish(profile_plan.home, home_reason)
 
         # 6. Walk the accept list, best first (plan sorts them).
-        for entry in profile_plan.accept_resident.get(kind, ()):
+        accept_lists = (
+            profile_plan.accept_resident_images if has_images
+            else profile_plan.accept_resident
+        )
+        for entry in accept_lists.get(kind, ()):
             if entry.model not in snapshot:
                 continue
             if entry.scope == "same_turn":
@@ -313,13 +330,25 @@ class OptimalModelRouter:
             # drops gate=="fail" on load as a second line of defence).
             return _finish(entry.model, "resident_accept")
 
+        cold_start = plan.cold_start
+        if (priority != "background"
+            and (turn is None or not turn.loaded)
+                and cold_start.get("profile") == profile
+                and cold_start.get("step_kind") == kind):
+            candidate = normalize_model(str(cold_start.get("model") or ""))
+            eligible = {
+                entry.model for entry in accept_lists.get(kind, ())
+            }
+            if candidate and candidate in eligible:
+                return _finish(candidate, "cold_start")
+
         # 7. Nothing resident serves us: go home and offer a prewarm hook.
         if self._on_prewarm is not None and priority != "background":
             try:
                 self._on_prewarm(profile)
             except Exception:  # noqa: BLE001 — prewarm is fire-and-forget
                 logger.debug("[routing] prewarm hook failed for %r", profile, exc_info=True)
-        return _finish(profile_plan.home, "home")
+        return _finish(profile_plan.home, home_reason)
 
     # -- staleness watcher (spec §11 tail) -----------------------------------
 

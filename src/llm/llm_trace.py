@@ -63,6 +63,16 @@ Environment variables
     or ``CORA_TRACE_LABEL`` -- the file is data for the routing optimizer
     (context floors, quality gates, ``simulate --log``), not console
     decoration.  Never raises; a broken path degrades to no data.
+``CORA_TRACE_PROMPTS``
+    Opt-IN full-body capture on the JSONL sink (default off): adds the
+    actual ``prompt`` and ``system`` text to each record.  The quality
+    gates (plan TASK-042) replay these to compare candidates against the
+    home model; char counts alone cannot.  Off by default because prompts
+    contain personal context -- the file stays small and private unless
+    the operator asks for more.
+``CORA_TRACE_ANALYSIS_PROMPTS``
+    Opt-in capture of analysis prompt/system bodies only. If no
+    ``CORA_TRACE_FILE`` is set, writes to ``data/llm_traces.jsonl``.
 """
 
 from __future__ import annotations
@@ -97,10 +107,23 @@ REPLY_CHARS = _int_env("CORA_TRACE_REPLY_CHARS", 1200)
 
 LABEL_FILTER = os.getenv("CORA_TRACE_LABEL", "").strip()
 
+ANALYSIS_PROMPTS = os.getenv("CORA_TRACE_ANALYSIS_PROMPTS", "").strip().lower() in {
+    "1", "true", "yes", "on",
+}
+
 #: Optional JSONL telemetry sink.  Independent of ``ON``: the file can be
 #: written with the console trace off.  Read at import like the other
 #: switches; tests monkeypatch this module attribute directly.
 TRACE_FILE = os.getenv("CORA_TRACE_FILE", "").strip()
+if ANALYSIS_PROMPTS and not TRACE_FILE:
+    TRACE_FILE = "data/llm_traces.jsonl"
+
+#: Opt-in full-body capture for the JSONL sink (quality gates replay
+#: these).  Read at import like the other switches; default OFF because
+#: prompts carry personal context.
+PROMPTS_IN_TRACE = os.getenv("CORA_TRACE_PROMPTS", "").strip().lower() in {
+    "1", "true", "yes", "on",
+}
 
 _ids = itertools.count(1)
 _lock = threading.Lock()
@@ -204,16 +227,23 @@ def trace_call(label, model, prompt, system=None, tools=None):
         # console is decoration.
         if TRACE_FILE:
             reply_text = str(info.get("response") or "")
-            _write_record({
+            record = {
                 "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                 "n": n,
                 "label": label or "",
                 "model": model or "",
                 "prompt_chars": len(prompt or ""),
                 "system_chars": len(system or ""),
+                "prompt_tokens": (len((system or "") + (prompt or "")) + 3) // 4,
+                "prompt_tokens_source": "chars/4 estimate",
+                "output_label": label or "",
                 "reply_chars": len(reply_text.strip()),
                 "elapsed_s": round(secs, 3),
-            })
+            }
+            if PROMPTS_IN_TRACE or (ANALYSIS_PROMPTS and label == "analysis"):
+                record["prompt"] = prompt or ""
+                record["system"] = system or ""
+            _write_record(record)
         if wanted:
             _say(f"=== LLM #{n} DONE {time.strftime('%H:%M:%S')} {secs:.2f}s")
             tool_names = sorted(

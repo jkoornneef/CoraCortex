@@ -43,6 +43,24 @@ def test_sink_writes_one_json_line_per_call(tmp_path, monkeypatch):
     assert record["elapsed_s"] >= 0
     assert record["ts"]
     assert record["n"] >= 1
+    assert record["output_label"] == "synthesis"
+    assert record["prompt_tokens"] == (len("prompt body") + 3) // 4
+    assert record["prompt_tokens_source"] == "chars/4 estimate"
+
+
+def test_analysis_prompt_capture_is_explicit_opt_in(tmp_path, monkeypatch):
+    target = tmp_path / "analysis.jsonl"
+    monkeypatch.setattr(llm_trace, "TRACE_FILE", str(target))
+    monkeypatch.setattr(llm_trace, "ANALYSIS_PROMPTS", True)
+    monkeypatch.setattr(llm_trace, "PROMPTS_IN_TRACE", False)
+
+    with llm_trace.trace_call("analysis", "ollama/mistral", "question", "rules"):
+        pass
+
+    record = _one_record(target)
+    assert record["prompt"] == "question"
+    assert record["system"] == "rules"
+    assert record["prompt_tokens"] == (len("rulesquestion") + 3) // 4
 
 
 def test_sink_writes_even_when_console_trace_is_off(tmp_path, monkeypatch):

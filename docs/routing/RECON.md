@@ -98,23 +98,31 @@ traffic.
   all-MiniLM-L6-v2, in-process). `chromadb.PersistentClient` is constructed
   with **no** `embedding_function` at `src/main.py:626` (app) and
   `src/cli.py:83,118` (admin CLI).
-- It is **not** an Ollama model and does **not** count against the Ollama
-  VRAM budget in the fit search. Spec §16 flag raised and resolved:
-  nothing to do; recorded here per the spec's instruction.
+- The installed ONNX Runtime reports `AzureExecutionProvider` and
+  `CPUExecutionProvider`; this environment's embedder therefore has no GPU
+  footprint. The optimizer checks installed providers and subtracts an
+  operator-measured amount supplied with `--embedding-vram-mb` when an
+  accelerator-backed provider is present. Provider presence alone does not
+  imply a measurable GPU allocation.
 
 ## 6. Prompt / telemetry logs
 
 - `src/llm/llm_trace.py` prints to **console only** (opt-in
   `CORA_TRACE_LLM=1`); `data/cora.log` is INFO-level and contains no
   prompts.
-- Before this recon there were **no prompt logs** → context floors and
-  quality gates had no data. Mitigated by TASK-002 (this phase):
-  `CORA_TRACE_FILE` JSONL sink in `llm_trace.py`. Note: the sink records
-  char counts and elapsed time, **not token counts** — token stats
-  (`prompt_eval_count`, `eval_count`, `load_duration`) live in
-  `usage_from_response` (`src/llm/llmrequest.py`) and are not currently
-  plumbed to the tracer; the fit search treats chars/4 as the token proxy
-  until then.
+- `CORA_TRACE_FILE` enables the JSONL sink in `llm_trace.py`; records include
+  timestamp, output label, model, elapsed time, character counts and a
+  `prompt_tokens` estimate (combined prompt/system characters divided by
+  four). It is explicitly an estimate, not Ollama's tokenizer count.
+- `CORA_TRACE_ANALYSIS_PROMPTS=1` opts in to retaining analysis prompt and
+  system bodies. Without `CORA_TRACE_FILE`, the sink writes
+  `data/llm_traces.jsonl`. Prompt bodies can contain personal context.
+- Optimizer `--prompt-log` defaults to `CORA_TRACE_FILE`, then to
+  `data/llm_traces.jsonl` when that file exists. Context-floor derivation
+  prefers recorded token estimates and remains compatible with older
+  character-only records. Provider usage values (`prompt_eval_count`,
+  `eval_count`, `load_duration`) remain separate in
+  `usage_from_response` (`src/llm/llmrequest.py`).
 
 ## 7. Turn concurrency model
 

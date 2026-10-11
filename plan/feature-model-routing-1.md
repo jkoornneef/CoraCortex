@@ -21,6 +21,10 @@ Implements the spec in `personal_notes/Model Routing Profiler, Optimizer and Rou
 - **REQ-005**: Ingest firewall: text ingest is locked to `analysis`, image ingest to `vision_ingest`; ingest calls pass `force='home'`, `priority='background'`. Enforced in code with tests, not convention.
 - **REQ-006**: Output schema of `data/model_profiles.json` stays backward compatible; additions additive (`reported_capabilities.thinking`, `facts` block).
 - **REQ-007**: Optimizer never rebinds a profile to a model the user did not configure; it only plans around existing bindings.
+- **REQ-008 (generality contract)**: The optimizer takes ALL hardware and model facts as INPUTS — VRAM budget via `nvidia-smi`/`--vram-mb`/empirical probe, models via the user's `models:` bindings and measured stats. No model name, GPU vendor, or VRAM size may appear in optimizer/router code outside tests and doc examples. The optimizer plans ONLY over models the profile system declares; non-profile machinery (RAG internals, server env vars) is out of scope. If the profile vocabulary ever includes an embedding profile, the budget loop picks it up with no code change.
+- **REQ-009 (degradation ladder)**: Budget detection degrades in order: discrete total (`nvidia-smi`, local only) → `--vram-mb` flag → **empirical probe as a first-class path** (load progressively until eviction, `budget_source: empirical`) — never an error, so AMD/iGPU/CPU-only hosts (laptops, shared memory) work identically.
+- **REQ-010 (offload rule scoped)**: `size_vram < size` (partial offload) disqualifies a model from interactive profiles ONLY when a discrete VRAM budget is in effect. Without one, the measured cost test decides alone — on CPU/iGPU hosts RAM swaps are cheap and the cost test naturally declines slow models instead of blanket-banning them.
+- **Small-card honesty**: when two bound models cannot co-reside at any context (common on 8 GB), the optimizer degrades to analysis-only residency, emits that warning, and the runtime behaves correctly (swaps + prewarm, no accept-lists that pretend otherwise). This is correct behavior, not failure — `show` must explain it.
 - **SEC-001**: No new network surfaces. Ollama calls stay on configured `base_url` (localhost or LAN). Override/plan files are read-only inputs at runtime; code never writes `config/routing_overrides.json`.
 - **CON-001**: Non-goals (per spec §1): ingest scheduling, streaming changes, tool/prompt/sampling changes, "one model for everything" presets.
 - **CON-002**: `speech` and `video` profiles resolve exactly as today (out of scope).
@@ -114,6 +118,7 @@ Phase exit: with no plan on disk, full suite green (behavioral no-op); `FakeOlla
 | TASK-031 | `Resolution.options` flows: `ModelRouter._model` → `RoutedModel.options` → `ChatAgent(options=...)` in all four construction branches. Without a plan: empty options, compat path, nothing sent (legacy, REQ-001). | ✅ | 2026-10-09 |
 | TASK-032 | No-reload invariant tested at three layers: identical pins ⇒ identical native request bodies; compat never receives num_ctx; router options deterministic across resolves (`tests/test_routing_pinning.py`, 23 tests). | ✅ | 2026-10-09 |
 | TASK-033 | Live integration (Ollama 0.40.0, `-m integration`): ChatAgent pinned num_ctx=2048 → `/api/ps` reports context_length 2048; second call on identical pins is warm (no reload); host left clean. 2/2 pass, 22s. | ✅ | 2026-10-09 |
+| TASK-034 | Generality hygiene: the integration test must SKIP (not fail) when its model is not installed on the host — check `/api/tags` first; a contributor's machine must not break on an opt-in test. | | |
 
 Phase exit: unit + integration checks pass; with a minimal hand-written override (ctx for mistral/qwen3.5), a live statement turn completes without a swap.
 
@@ -125,13 +130,16 @@ Phase exit: unit + integration checks pass; with a minimal hand-written override
 
 | Task | Description | Completed | Date |
 |------|-------------|-----------|------|
-| TASK-040 | `profiler/bench.py`: cold load (unload→empty generate→`load_duration`), prefill/decode tok/s (3-run median), `size`/`size_vram` after a real generation (partial-offload ⇒ disqualify from interactive), vision sec/image on fixture images (skip+`null` when none). | | |
-| TASK-041 | `profiler/fit.py`: VRAM budget (`nvidia-smi` local, else `--vram-mb`, else empirical + `budget_source`); context floors (p95 prompt tokens from `CORA_TRACE_FILE` logs, else 4096 + recorded default); linear interpolation between two measurement points; candidate-set order (1) analysis+synthesis (2) +vision_ingest (3) analysis-only (4) none; empirical verification load pass; env-var recommendations printed, never set. One `num_ctx` per model. | | |
-| TASK-042 | `profiler/gates.py`: analysis gate replays up to 30 logged classifier prompts, ≥95% intent agreement vs home; tool golden cases if present; else `gate: none` (same-or-higher-tier, `decision` only); never accept on failed gate; ungated entries listed in report. | | |
-| TASK-043 | `profiler/compile.py`: measurements + overrides → plan (accept-lists sorted best-first, cost test `cost(C) ≤ cost(H) − max(2s, 10%)`, margins stored, warnings array). | | |
-| TASK-044 | `src/llm/routing/cli.py` (click, `python -m src.llm.routing`): `optimize [--vram-mb N] [--host URL] [--yes] [--force] [--dry-run]` (prints plan of action, requires `--yes`, refuses on running ingest/foreign models), `compile --from-measurements`, `show` (planned/overridden badges + transition matrix), `verify`, `simulate --log`. | | |
+| TASK-040 | `profiler/bench.py`: cold load (unload→real generate→`load_duration`), prefill/decode tok/s (3-run median), `size`/`size_vram` after a real generation (partial-offload RECORDED, disqualification left to fit per REQ-010), vision sec/image on fixture images (skip+`null` when none). `OllamaState.generate()` added as the benchmark primitive (real prompt, optional images, returns raw ns timings). | ✅ | 2026-10-10 |
+| TASK-041 | `profiler/fit.py`: VRAM budget ladder — `--vram-mb` flag → `nvidia-smi` (local only; absence is normal, never an error) → **empirical probe as first-class path** (`probe_budget_empirically`: load until eviction, budget = sum of what stayed). Context floors from `CORA_TRACE_FILE` p95 (nearest-rank) + output + margin, else 4096 + `used_default` flag. Two-point linear interpolation (`interpolate_max_ctx`, degenerate-slope guard). **Candidate sets in SPEC §8 order:** (1) pair, (2) pair+vision_ingest, (3) analysis-only, (4) none — pair protected first. Uniform-Δ growth + greedy leftover; native-ceiling caps. Empirical verification pass is the final authority (eviction or partial-offload-on-discrete-budget ⇒ drop to next set; a lied `--vram-mb` degrades all the way to legacy, pinned by test). | ✅ | 2026-10-10 |
+| TASK-042 | `profiler/gates.py`: `agreement_gate` replays logged classifier prompts (≥95% intent agreement; unparseable replies count as disagreement; a crash is a fail, never an exception); `load_replay_prompts` reads the opt-in `CORA_TRACE_PROMPTS=1` body capture added to llm_trace (char counts alone cannot replay — with the default sink the verdict is honestly `none` per §16); golden tool-call cases consulted (none exist → `none`). | ✅ | 2026-10-10 |
+| TASK-043 | `profiler/compile.py`: `ProfileBinding` + the §8.4 eligibility walk (branch firewall incl. vision/vision_ingest never crossing, capabilities incl. think toggle, TEXT_RANK tier ladder with model tier = max home rank, lend scopes, fit-floor check, cost test with `None` = prove-nothing = reject, gate verdicts with `none` ⇒ decision-only); `cost_margin` (prefill/decode + cold-load; unmeasured speeds prove nothing); `compile_plan` emits the spec §9 dict with ALL model ids canonicalized; `derive_prewarm` from ladder order; `apply_compile_overrides` treats ctx/resident_set/home as hard constraints (§10); measurements persist helpers for `compile --from-measurements`. | ✅ | 2026-10-10 |
+| TASK-044 | `src/llm/model_routing/cli.py` + `__main__.py`: `optimize [--vram-mb N] [--headroom-mb N] [--host URL] [--yes] [--force] [--dry-run]` (driver `run_optimize` wires stages 1–6 with injectable state/ask/outputs; refuse-without-`--yes`, refuse-on-resident-models-without-`--force`, cloud-only trivial plan, dry-run touches nothing), `compile --from-measurements`, `show` (badges + profile table + `transition_matrix`), `verify` (digests + residency on the live host), `simulate` (Phase 7 stub). | ✅ | 2026-10-10 |
+| TASK-045 | Router emits `reason="override"` when the home came from an overridden key; tested both directions. | ✅ | 2026-10-10 |
 
 Phase exit: `optimize` against `FakeOllama` produces the expected plan for the spec §14 scenarios incl. "nothing fits"; `show`/`verify` accept a real-host plan (integration).
+
+**Phase 5 status (2026-10-10): CODE COMPLETE — 426 tests green** (full routing/profiler/LLM/channel regression). TASK-040 bench, TASK-041 fit (spec-order revert), TASK-042 gates (+opt-in `CORA_TRACE_PROMPTS` capture), TASK-043 compile (canonical ids, §8.4 walk, cost test), TASK-044 CLI (`python -m src.llm.model_routing …`, driver tested against fakes), TASK-045 override reason. Remaining for the phase-exit criterion: a LIVE `optimize --yes` run on the real host (user-triggered — it unloads/benches every local model for minutes; not run autonomously) followed by `show`/`verify`. Bugs caught by tests along the way: two stale loop vars in fit, a dedupe guard eating the legacy branch, missing httpx-style import in the fake, untagged model ids needing canonicalization in compile, and an accepted-list normalization gap in the matrix.
 
 ### Implementation Phase 6 — Prewarm & release
 
@@ -142,6 +150,7 @@ Phase exit: `optimize` against `FakeOllama` produces the expected plan for the s
 | TASK-050 | `src/llm/routing/prewarm.py`: fire-and-forget empty `/api/generate` with plan ctx/keep_alive; hooks `after:<profile>` + `after:turn`; skip when target resident, when another request is in flight (consult `ResourceLock._held_by`), or when loading would evict a `resident_set` model. | | |
 | TASK-051 | Release: `release: after_turn` → `unload` at turn end unless in resident set; resident set keep_alive default 30m (`CORA_RESIDENT_KEEP_ALIVE`), excursion safety net 60 s. | | |
 | TASK-052 | `priority='background'` triggers no prewarm, no release, does not count toward `turn.loaded`. | | |
+| TASK-053 | Spec-compliance gap 2: two-phase skill routing resolves its MODEL once per `llm_call`, so the routing probe (a DECISION step) is served by the FINAL resolution. Fix in the two-phase branch of `llm_call`: resolve the routing probe with `step_kind="decision"` and phase 2 with `step_kind="final"` so the spec §11 sentence ("agent-loop tool-calling turns are decision, and the last model call that writes the reply is final") holds inside the loop. | | |
 
 Phase exit: FakeOllama scenario "statement turn" asserts synthesis prewarm fires after analysis and the next turn finds synthesis resident.
 
@@ -152,7 +161,7 @@ Phase exit: FakeOllama scenario "statement turn" asserts synthesis prewarm fires
 | Task | Description | Completed | Date |
 |------|-------------|-----------|------|
 | TASK-060 | `src/llm/routing/simulate.py`: `FakeOllama` (VRAM budget, per-model size at ctx, LRU eviction, per-model load time, tps, `/api/ps` shape) shared by tests and `simulate --log`. | | |
-| TASK-061 | Scenario suite (one test module per cluster): cloud-never-touches; legacy fallback; overrides apply/bad entries ignored; zero swaps over 10-turn co-resident chat; trip sequence (strong model serves decisions, not final); ingest firewall both directions; analysis tools-off/think-off regardless of server; partial offload never accepted; pinned ctx never reloads; stale digest drops only affected entries; background no-prewarm; optimizer fit incl. nothing-fits. | | |
+| TASK-061 | Scenario suite (one test module per cluster): cloud-never-touches; legacy fallback; overrides apply/bad entries ignored; zero swaps over 10-turn co-resident chat; trip sequence (strong model serves decisions, not final); ingest firewall both directions; analysis tools-off/think-off regardless of server; partial offload never accepted; pinned ctx never reloads; stale digest drops only affected entries; background no-prewarm; optimizer fit incl. nothing-fits. **Generality scenarios (REQ-008/009/010):** 8 GB card (pair never fits at any ctx → analysis-only resident, synthesis swap warning, plan valid); CPU/iGPU host (no discrete budget → empirical path, offload rule disabled, cost test governs); AMD host (no nvidia-smi → `--vram-mb`/empirical); swapped bindings (different model names, same machinery → expected plan asserted from inputs alone). | | |
 | TASK-062 | `simulate --log PATH` replays a `CORA_TRACE_FILE` JSONL under legacy vs plan policy and prints swap counts + cumulative load time. | | |
 
 Phase exit: all scenarios green; simulated 10-turn chat with plan shows 0 swaps vs ≥4 without.
@@ -163,7 +172,7 @@ Phase exit: all scenarios green; simulated 10-turn chat with plan shows 0 swaps 
 
 | Task | Description | Completed | Date |
 |------|-------------|-----------|------|
-| TASK-070 | `docs/ROUTING.md`: run optimize, read `show`, write overrides, recommended Ollama server settings (`OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE=q8_0`, `OLLAMA_NUM_PARALLEL=1`, `OLLAMA_MAX_LOADED_MODELS`), trace-file env vars. | | |
+| TASK-070 | `docs/ROUTING.md`: run optimize, read `show`, write overrides, recommended Ollama server settings (`OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE=q8_0`, `OLLAMA_NUM_PARALLEL=1`, `OLLAMA_MAX_LOADED_MODELS`), trace-file env vars. **A "Small cards & laptops" section**: what an 8 GB card can expect (analysis-only residency + swap-on-answer + prewarm; when KV-cache q8_0 changes the math), iGPU/CPU hosts (empirical budget, cost-test-governed), and how `--vram-mb`/`--headroom-mb` override detection. | | |
 | TASK-071 | README pointer + `app.yaml` `routing:` block comments; RECON.md phase notes appended. | | |
 
 ## 3. Alternatives
@@ -231,3 +240,5 @@ Phase exit: all scenarios green; simulated 10-turn chat with plan shows 0 swaps 
 - `/memories/repo/cold-model-load-timeout.md` — measured cold-load behavior and the 60 s timeout fix already shipped.
 - `/memories/repo/cora-cli.md` — CLI and `POST /chat` choice plumbing (acceptance path TEST-011 uses it).
 - Ollama API reference: `/api/ps`, `/api/show`, `keep_alive`, `options.num_ctx`.
+
+

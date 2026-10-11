@@ -163,6 +163,17 @@ class OllamaState:
             }
         return catalogue
 
+    def version(self) -> str:
+        """Server version from ``/api/version``, or ``\"unknown\"``."""
+        try:
+            with httpx.Client(timeout=httpx.Timeout(_PS_TIMEOUT)) as client:
+                resp = client.get(f"{self.base_url}/api/version")
+                resp.raise_for_status()
+                payload = resp.json()
+        except Exception:  # noqa: BLE001 — informational only
+            return "unknown"
+        return str(payload.get("version") or "unknown") if isinstance(payload, dict) else "unknown"
+
     def show(self, model: str) -> dict[str, Any] | None:
         """``/api/show`` for one model, or ``None`` on failure."""
         try:
@@ -221,6 +232,51 @@ class OllamaState:
         })
         self.invalidate()
         return ok
+
+    def generate(
+        self,
+        model: str,
+        prompt: str,
+        *,
+        ctx: int | None = None,
+        keep_alive: Any = None,
+        images: list[bytes] | None = None,
+    ) -> dict[str, Any] | None:
+        """One native ``/api/generate`` with a REAL prompt.
+
+        Returns the raw payload (``load_duration``, ``prompt_eval_count/
+        duration``, ``eval_count/duration``, ``total_duration`` — all in
+        nanoseconds) or ``None`` on failure.  Unlike ``load`` this
+        produces tokens, so a subsequent ``/api/ps`` reports the TRUE
+        footprint — compute buffers allocate on first use (spec §8,
+        stage 2).  This is the benchmark/verification primitive.
+
+        ``images`` (raw bytes) are sent base64-encoded for vision models.
+        """
+        body: dict[str, Any] = {
+            "model": normalize_model(model),
+            "prompt": prompt,
+            "stream": False,
+        }
+        if ctx is not None:
+            body["options"] = {"num_ctx": int(ctx)}
+        if keep_alive is not None:
+            body["keep_alive"] = keep_alive
+        if images:
+            import base64
+            body["images"] = [base64.b64encode(image).decode("ascii") for image in images]
+        try:
+            with httpx.Client(timeout=httpx.Timeout(_GENERATE_TIMEOUT)) as client:
+                resp = client.post(f"{self.base_url}/api/generate", json=body)
+                resp.raise_for_status()
+                payload = resp.json()
+        except Exception as exc:  # noqa: BLE001 — bench calls report, never raise
+            logger.debug(
+                "[ollama_state] generate failed for %s: %s", body.get("model"), exc,
+            )
+            return None
+        self.invalidate()
+        return payload if isinstance(payload, dict) else None
 
     def _post_generate(self, body: dict[str, Any]) -> bool:
         try:
