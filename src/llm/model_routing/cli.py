@@ -22,7 +22,7 @@ import json
 import logging
 import os
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -38,7 +38,9 @@ from src.llm.model_routing.plan import (
     load_plan,
 )
 from src.llm.model_routing.profiler import fit as fit_mod
-from src.llm.model_routing.profiler.bench import bench_footprint, bench_model
+from src.llm.model_routing.profiler.bench import (
+    DEFAULT_BENCH_RUNS, bench_footprint, bench_model,
+)
 from src.llm.model_routing.profiler.compile import (
     ProfileBinding,
     apply_compile_overrides,
@@ -55,6 +57,12 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_TRACE = Path("./data/llm_traces.jsonl")
 MEASUREMENTS_NAME = "measurements.json"
+
+
+@dataclass(frozen=True)
+class OptimizeOutcome:
+    plan: dict[str, Any] | None = None
+    refused: bool = False
 
 #: Env recommendations the optimizer prints but never sets (spec §8).
 ENV_RECOMMENDATIONS = (
@@ -227,8 +235,8 @@ def run_optimize(
     force: bool = False,
     assume_yes: bool = False,
     report: Callable[[str], None] = print,
-) -> dict[str, Any] | None:
-    """Stages 1–6.  Returns the plan dict, or ``None`` when refused."""
+) -> OptimizeOutcome:
+    """Stages 1–6.  Return the plan or indicate a refusal explicitly."""
     bindings, all_models = local_bindings(config)
     cloud = {n: pm for n, pm in all_models.items() if pm[0] != "ollama"}
     report(f"Profiles: {len(bindings)} local, {len(cloud)} cloud-bound (skipped)")
@@ -237,7 +245,7 @@ def run_optimize(
     if not bindings:
         report("Every profile is cloud-bound — writing a trivial plan.")
         if dry_run:
-            return None
+            return OptimizeOutcome()
         plan = compile_plan(
             host={"id": host_id(base_url), "url": base_url,
                   "ollama_version": state.version(), "vram_budget_mb": 0,
@@ -248,7 +256,7 @@ def run_optimize(
             warnings=["all profiles cloud-bound — no Ollama planning needed"],
         )
         _write_outputs(base_url, plan, None, report)
-        return plan
+        return OptimizeOutcome(plan=plan)
 
     # Stage 1 guards (spec §8): refuse foreign/busy hosts without --force.
     snapshot = state.snapshot()
@@ -261,7 +269,7 @@ def run_optimize(
         report("  · Evict leftovers immediately with: ollama stop <model>")
         report("  · Pass --force only when you are sure nothing is using "
                "the host.")
-        return None
+        return OptimizeOutcome(refused=True)
     baseline_mb = read_idle_baseline(snapshot, base_url, baseline_reader)
     if baseline_mb is not None:
         report(f"Measured GPU baseline: {baseline_mb} MB (Ollama empty)")
@@ -271,12 +279,12 @@ def run_optimize(
     if not assume_yes and not dry_run:
         report("This will unload/bench every locally bound model (minutes). "
                "Re-run with --yes to proceed.")
-        return None
+        return OptimizeOutcome(refused=True)
     if dry_run:
         report("Dry run: would bench "
                f"{', '.join(sorted(b.model for b in bindings.values()))} "
                f"on {base_url}, then fit+gates+compile.")
-        return None
+        return OptimizeOutcome()
 
     if snapshot and force:
         report("Unloading resident models before measuring idle GPU baseline.")
@@ -307,23 +315,52 @@ def run_optimize(
     native_caps: dict[str, int] = {}
     benches: dict[str, Any] = {}
     points: dict[str, Any] = {}
+    models_to_bench = sorted({b.model for b in bindings.values()})
+    probes_per_model = DEFAULT_BENCH_RUNS + 2  # cold + warm runs + high-ctx footprint
+    planned_probes = len(models_to_bench) * probes_per_model
+    completed_probes = 0
+
+    def report_probe(model: str, phase: str) -> None:
+        nonlocal completed_probes
+        completed_probes += 1
+        percent = completed_probes * 100 // max(1, planned_probes)
+        report(f"  [{percent:3d}%] Ollama benchmark probe "
+               f"{completed_probes}/{planned_probes}: {model} ({phase})")
+
     store = ModelProfileStore(Path("./data/model_profiles.json"))
     store.load()
 
-    for model in sorted({b.model for b in bindings.values()}):
+    report(f"Ollama benchmark progress: 0/{planned_probes} probes "
+           f"across {len(models_to_bench)} unique models.")
+    for model_index, model in enumerate(models_to_bench, start=1):
+        report(f"Benchmarking model {model_index}/{len(models_to_bench)}: {model}")
         floor = floors.get(model, fit_mod.DEFAULT_CTX_FLOOR)
-        bench = bench_model(state, model, ctx=floor)
+        probes_before = completed_probes
+        bench = bench_model(
+            state, model, ctx=floor, runs=DEFAULT_BENCH_RUNS,
+            progress=report_probe,
+        )
         if bench is None:
             report(f"WARNING: {model} could not be benchmarked — excluded")
+            missing = probes_per_model - (completed_probes - probes_before)
+            for _ in range(max(0, missing)):
+                report_probe(model, "skipped (model unavailable)")
             continue
         benches[model] = bench
         points[model] = (
             bench_mod_point(bench),
-            bench_footprint(state, model, min(floor * 4, 131072)) or bench_mod_point(bench),
+            bench_footprint(
+                state, model, min(floor * 4, 131072), progress=report_probe,
+            ) or bench_mod_point(bench),
         )
+        missing = probes_per_model - (completed_probes - probes_before)
+        for _ in range(max(0, missing)):
+            report_probe(model, "skipped (no response)")
         profile = store.get(model)
         if profile is not None:
             caps[model] = dict(profile.reported_capabilities)
+    report(f"Benchmark probes accounted for: {completed_probes}/{planned_probes}.")
+    report("Checking model capabilities and native context limits...")
     refresh_missing_caps(caps, sorted(benches), base_url)
     native_caps = native_context_caps(state, benches, store)
     if native_caps:
@@ -354,6 +391,14 @@ def run_optimize(
            f"{', ' + budget.gpu if budget.gpu else ''})")
 
     vision_model = bindings.get("vision_ingest")
+    fit_progress_count = 0
+
+    def report_fit_progress(message: str) -> None:
+        nonlocal fit_progress_count
+        fit_progress_count += 1
+        report(f"  Fit verification {fit_progress_count}: {message}")
+
+    report("Searching and verifying resident model sets...")
     fit_result = fit_mod.search(
         state,
         analysis=bindings["analysis"].model if "analysis" in bindings else None,
@@ -364,6 +409,7 @@ def run_optimize(
         points={m: p for m, p in points.items() if m in benches},
         native_caps=native_caps,
         spare_ctx=spare_ctx,
+        progress=report_fit_progress,
     )
     if fit_result.candidate_index >= 2:
         report_fit_advisor(fit_result, budget, report=report)
@@ -384,18 +430,26 @@ def run_optimize(
 
     # Stages 4–5–6: gates, accept lists, compile.
     gates: dict[tuple[str, str], GateResult] = {}
-    for name, binding in bindings.items():
-        home = binding.model
-        for candidate in fit_result.resident:
-            if candidate == home:
-                continue
-            gates[(name, candidate)] = gate_for(
-                name, candidate, home,
-                uses_tools=binding.uses_tools,
-                ask=_ask_transport(),
-                trace_path=trace_path,
-                replay_label=name,
-            )
+    gate_jobs = [
+        (name, binding, candidate)
+        for name, binding in bindings.items()
+        for candidate in fit_result.resident
+        if candidate != binding.model
+    ]
+    report(f"Running quality gates: {len(gate_jobs)} profile/model checks.")
+    ask = _ask_transport()
+    for index, (name, binding, candidate) in enumerate(gate_jobs, start=1):
+        report(f"  Quality gate {index}/{len(gate_jobs)}: {name} via {candidate}")
+        result = gate_for(
+            name, candidate, binding.model,
+            uses_tools=binding.uses_tools,
+            ask=ask,
+            trace_path=trace_path,
+            replay_label=name,
+        )
+        gates[(name, candidate)] = result
+        report(f"    Gate result: {result.verdict}")
+    report("Compiling normal/image accept lists and routing plan...")
     accept, rejections = build_accept_lists(
         bindings=bindings,
         homes={n: b.model for n, b in bindings.items()},
@@ -499,7 +553,7 @@ def run_optimize(
     measurements["caps"] = {m: dict(c) for m, c in caps.items()}
     measurements["rejections"] = list(rejections)
     _write_outputs(base_url, plan, measurements, report)
-    return plan
+    return OptimizeOutcome(plan=plan)
 
 
 def resolve_trace_path(option: Path | str | None) -> Path | None:
@@ -725,7 +779,7 @@ def optimize(vram_mb, vram_percent, headroom_mb, embedding_vram_mb, spare_ctx, b
     ollama_cfg = (config.providers or {}).get("ollama")
     url = base_url or getattr(ollama_cfg, "base_url", "") or "http://localhost:11434"
     state = OllamaState(url)
-    plan = run_optimize(
+    outcome = run_optimize(
         state=state, config=config, base_url=url,
         vram_mb=vram_mb, vram_percent=vram_percent, headroom_mb=headroom_mb,
         spare_ctx=spare_ctx,
@@ -734,7 +788,7 @@ def optimize(vram_mb, vram_percent, headroom_mb, embedding_vram_mb, spare_ctx, b
         prompt_log=prompt_log,
         dry_run=dry_run, force=force, assume_yes=yes,
     )
-    if plan is None and not dry_run:
+    if outcome.refused or (outcome.plan is None and not dry_run):
         raise SystemExit(1)
 
 
@@ -925,14 +979,13 @@ def _plan_dict(plan) -> dict[str, Any]:
 
 @cli.command()
 @click.option("--strict", is_flag=True,
-              help="Fail (exit 2) when the plan is valid but pointless (§17.5).")
+              help="Fail (exit 2) when local analysis and synthesis homes are not co-resident.")
 def verify(strict):
     """Check the plan against the live host.
 
-    Verifies existence, digests and residency — and warns LOUDLY (failing
-    under --strict) when analysis+synthesis are both local but not both
-    resident, or when a planned num_ctx exceeds the model's native
-    context: a plan can load cleanly and still be pointless.
+    Verify installation, digests, residency, and context limits. Report when
+    local analysis and synthesis homes are not co-resident; ``--strict``
+    makes that residency trade-off a verification failure.
     """
     config = AppConfig.from_file(Path("./config/app.yaml"))
     ollama_cfg = (config.providers or {}).get("ollama")
@@ -989,7 +1042,26 @@ def verify(strict):
         click.echo(prefix + warning)
     if not passed:
         ok = False
-    # §17.5 pointlessness checks.
+    workhorse = effective.workhorse
+    if workhorse and workhorse not in fits:
+        cold = effective.cold_start or {}
+        wh_ctx = effective.ctx.get(workhorse) or (
+            cold.get("ctx") if cold.get("model") == workhorse else None
+        )
+        if not wh_ctx:
+            click.echo(f"OVERRIDE ERROR [ctx]: workhorse {workhorse} has no planned "
+                       "context; cold start cannot be verified.")
+            ok = False
+        else:
+            wh_fits = {workhorse: fit_mod.ModelFit(model=workhorse, ctx=int(wh_ctx), size_mb=0)}
+            wh_passed, wh_warnings = fit_mod.verify_residency(state, wh_fits, discrete_budget=True)
+            for warning in wh_warnings:
+                click.echo(f"  ! workhorse: {warning}")
+            if not wh_passed:
+                click.echo(f"WORKHORSE: {workhorse} did not stay fully in VRAM at ctx {wh_ctx}.")
+                ok = False
+    # §17.5 residency trade-off check.
+    residency_tradeoff = False
     _, all_models = local_bindings(config)
     local_text = {
         n for n, (provider, _) in all_models.items()
@@ -1002,10 +1074,19 @@ def verify(strict):
             for n in local_text if n in effective.profiles
         }
         if not homes <= resident:
-            click.echo("⚠ POINTLESS: analysis and synthesis are both local "
-                       f"but the resident set lacks: {', '.join(sorted(homes - resident))} "
-                       "— every answer pays a cold load. Re-run optimize.")
-            ok = False
+            missing_homes = ", ".join(sorted(homes - resident))
+            cold_start = effective.cold_start
+            if workhorse and cold_start.get("model") == workhorse:
+                cold_route = (f" The plan starts {cold_start.get('profile')} "
+                              f"{cold_start.get('step_kind')} on workhorse {workhorse}; "
+                              "the first request still has to load that model.")
+            elif workhorse:
+                cold_route = f" The selected workhorse is {workhorse}."
+            else:
+                cold_route = " Requests for a nonresident home may need a model load."
+            click.echo("RESIDENCY TRADE-OFF: analysis and synthesis homes are not "
+                       f"both resident; missing: {missing_homes}.{cold_route}")
+            residency_tradeoff = True
     native_caps = native_context_caps(state, effective.ctx, ModelProfileStore(path.parent.parent.parent / "nonexistent"))
     for model, ctx_value in effective.ctx.items():
         ceiling = native_caps.get(model)
@@ -1013,15 +1094,18 @@ def verify(strict):
             click.echo(f"⚠ num_ctx {ctx_value} for {model} exceeds its native "
                        f"ceiling {ceiling} — re-run optimize.")
             ok = False
-    if ok:
-        click.echo("Plan verified: models installed, digests match, resident "
-                   "set loads fully in VRAM, ctx within native caps.")
+    if ok and not residency_tradeoff:
+        loaded = "resident set and workhorse load" if workhorse else "resident set loads"
+        click.echo(f"Plan verified: models installed, digests match, {loaded} "
+                   "fully in VRAM, ctx within native caps.")
     elif strict:
         click.echo("Verification FAILED (--strict).", err=True)
         raise SystemExit(2)
-    else:
+    elif not ok:
         click.echo("Verification found problems (see above).", err=True)
         raise SystemExit(1)
+    else:
+        click.echo("Plan verified with residency trade-off noted; use --strict to fail on it.")
 
 
 @cli.command()

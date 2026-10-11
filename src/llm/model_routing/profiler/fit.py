@@ -31,9 +31,11 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 
 def _floor_attempts(
@@ -565,6 +567,7 @@ def verify_residency(
     *,
     discrete_budget: bool,
     keep_alive: Any = "10m",
+    progress: Callable[[str], None] | None = None,
 ) -> tuple[bool, list[str]]:
     """The final authority (spec §8): load the set and watch /api/ps.
 
@@ -578,14 +581,19 @@ def verify_residency(
     warnings: list[str] = []
     # Least-important-first loading is the caller's ordering concern; here
     # we simply load in the given (deterministic) order.
-    for model, fit in fits.items():
+    total = len(fits)
+    for index, (model, fit) in enumerate(fits.items(), start=1):
         state.load(model, ctx=fit.ctx, keep_alive=keep_alive)
         snapshot = state.snapshot() or {}
         logger.info("[fit] ps after loading %s @%d: %s", model, fit.ctx,
                     json.dumps(snapshot, sort_keys=True, default=str))
-    for model, fit in fits.items():
+        if progress:
+            progress(f"loaded {model} ({index}/{total}); inspected /api/ps")
+    for index, (model, fit) in enumerate(fits.items(), start=1):
         if state.generate(model, "OK", ctx=fit.ctx, keep_alive=keep_alive) is None:
             warnings.append(f"{model} produced no generation during verification")
+        if progress:
+            progress(f"generated verification prompt for {model} ({index}/{total})")
 
     snapshot = state.snapshot() or {}
     ok = True
@@ -637,6 +645,7 @@ def search(
     ctx_caps: Mapping[str, int] | None = None,
     spare_ctx: bool = False,
     keep_alive: Any = "10m",
+    progress: Callable[[str], None] | None = None,
 ) -> FitResult:
     """Choose the resident set at floors; grow contexts only on request.
 
@@ -718,6 +727,7 @@ def search(
                 state, candidate_fits,
                 discrete_budget=budget.source != "empirical",
                 keep_alive=keep_alive,
+                progress=progress,
             )
             all_warnings.extend(verify_warnings)
             if not ok:
@@ -738,6 +748,7 @@ def search(
         ok, verify_warnings = verify_residency(
             state, fits, discrete_budget=budget.source != "empirical",
             keep_alive=keep_alive,
+            progress=progress,
         )
         all_warnings.extend(verify_warnings)
         if not ok:
@@ -780,6 +791,7 @@ def search(
             ok, grow_warnings = verify_residency(
                 state, grown_fits, discrete_budget=budget.source != "empirical",
                 keep_alive=keep_alive,
+                progress=progress,
             )
             all_warnings.extend(grow_warnings)
             if not ok:
@@ -791,7 +803,7 @@ def search(
                 # Re-establish the last good set.
                 verify_residency(state, best,
                                  discrete_budget=budget.source != "empirical",
-                                 keep_alive=keep_alive)
+                                 keep_alive=keep_alive, progress=progress)
                 break
             best = grown_fits
             step_trace.update(result="ok")

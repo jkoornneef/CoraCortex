@@ -29,13 +29,14 @@ from __future__ import annotations
 import logging
 import statistics
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from src.llm.model_routing.ollama_state import normalize_model
 
 logger = logging.getLogger(__name__)
 
 _MB = 1024 * 1024
+DEFAULT_BENCH_RUNS = 3
 
 #: Fixed benchmark prompt: big enough that prefill timing is meaningful,
 #: ending in a directive for a SHORT reply so decode timing is bounded.
@@ -110,6 +111,7 @@ def bench_footprint(
     ctx: int,
     *,
     keep_alive: Any = "30m",
+    progress: Callable[[str, str], None] | None = None,
 ) -> FootprintPoint | None:
     """Footprint at one ctx via a short real generation.
 
@@ -120,7 +122,11 @@ def bench_footprint(
     canonical = normalize_model(model)
     payload = state.generate(canonical, "OK", ctx=ctx, keep_alive=keep_alive)
     if payload is None:
+        if progress:
+            progress(canonical, f"footprint @ctx {ctx} (no response)")
         return None
+    if progress:
+        progress(canonical, f"footprint @ctx {ctx}")
     size_mb, size_vram_mb = _footprint_from_snapshot(state, canonical)
     if size_mb is None:
         return None
@@ -132,8 +138,9 @@ def bench_model(
     model: str,
     *,
     ctx: int,
-    runs: int = 3,
+    runs: int = DEFAULT_BENCH_RUNS,
     keep_alive: Any = "30m",
+    progress: Callable[[str, str], None] | None = None,
 ) -> ModelBench | None:
     """Full benchmark of *model* at *ctx*: cold load, speeds, footprint.
 
@@ -146,6 +153,8 @@ def bench_model(
         logger.warning("[bench] Could not unload %s before benching", canonical)
 
     cold = state.generate(canonical, BENCH_PROMPT, ctx=ctx, keep_alive=keep_alive)
+    if progress:
+        progress(canonical, "cold load")
     if cold is None:
         logger.warning("[bench] %s produced no response at ctx=%d — not benchmarked",
                        canonical, ctx)
@@ -154,8 +163,10 @@ def bench_model(
 
     prefill_runs: list[float] = []
     decode_runs: list[float] = []
-    for _ in range(max(1, runs)):
+    for run_index in range(max(1, runs)):
         payload = state.generate(canonical, BENCH_PROMPT, ctx=ctx, keep_alive=keep_alive)
+        if progress:
+            progress(canonical, f"speed sample {run_index + 1}/{max(1, runs)}")
         if payload is None:
             break
         prompt_count = payload.get("prompt_eval_count") or 0

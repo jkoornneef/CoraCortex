@@ -13,6 +13,7 @@ The generality scenarios the user required, pinned here:
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 from src.llm.model_routing.ollama_state import normalize_model
 from src.llm.model_routing.profiler import fit as fit_mod
@@ -181,6 +182,18 @@ class TestBudgetLadder:
         monkeypatch.setattr(fit_mod, "nvidia_total_mb", lambda: (12288, "Some GPU"))
         budget = detect_budget("http://localhost:11434")
         assert (budget.total_mb, budget.source, budget.gpu) == (12288, "nvidia-smi", "Some GPU")
+
+    def test_nvidia_probes_can_run_without_name_errors(self, monkeypatch):
+        monkeypatch.setattr(fit_mod.shutil, "which", lambda _: "nvidia-smi.exe")
+
+        def run(args, **kwargs):
+            if "memory.total" in args[1]:
+                return SimpleNamespace(returncode=0, stdout="NVIDIA Test, 12288\n")
+            return SimpleNamespace(returncode=0, stdout="1536\n")
+
+        monkeypatch.setattr(fit_mod.subprocess, "run", run)
+        assert fit_mod.nvidia_total_mb() == (12288, "NVIDIA Test")
+        assert fit_mod.nvidia_used_mb() == 1536
 
     def test_vendor_less_host_gets_empirical_without_nvidia_probe(self, monkeypatch):
         def explode():

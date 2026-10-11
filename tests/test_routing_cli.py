@@ -8,11 +8,13 @@ producing a spec §9 plan, the transition matrix, and TASK-045's
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from click.testing import CliRunner
 
+import src.llm.model_routing.cli as cli_module
 from src.llm.modality import ModelRoute, routing_meta
 from src.llm.model_routing import OptimalModelRouter
 from src.llm.model_routing.cli import (
@@ -27,6 +29,7 @@ from src.llm.model_routing.cli import (
 )
 from src.llm.model_routing.ollama_state import normalize_model
 from src.llm.model_routing.router import Resolution
+from src.llm.model_routing.plan import ProfilePlan, RoutingPlan
 
 _MB = 1024 * 1024
 
@@ -35,6 +38,131 @@ def test_optimize_help_exposes_spare_ctx():
     result = CliRunner().invoke(cli, ["optimize", "--help"])
     assert result.exit_code == 0
     assert "--spare-ctx" in result.output
+
+
+@pytest.mark.parametrize(
+    ("strict", "expected_exit", "workhorse"),
+    [(False, 0, "fake/s:latest"), (True, 2, "fake/s:latest"),
+     (False, 0, None)],
+)
+def test_verify_reports_residency_tradeoff(
+    monkeypatch, strict, expected_exit, workhorse,
+):
+    config = SimpleNamespace(
+        providers={"ollama": SimpleNamespace(base_url="http://h")},
+        model_routes=_routes(),
+    )
+    plan = RoutingPlan(
+        host_id="h",
+        ctx={"fake/a:latest": 4096},
+        resident_set=("fake/a:latest",),
+        verified_resident_set=("fake/a:latest",),
+        workhorse=workhorse,
+        cold_start=(
+            {"profile": "analysis", "step_kind": "decision", "model": workhorse, "ctx": 8192}
+            if workhorse else {}
+        ),
+        profiles={
+            "analysis": ProfilePlan(home="fake/a:latest"),
+            "synthesis": ProfilePlan(home="fake/s:latest"),
+        },
+    )
+
+    class FakeVerifyState:
+        def installed(self):
+            return {}
+
+    monkeypatch.setattr(
+        cli_module, "AppConfig", SimpleNamespace(from_file=lambda _path: config)
+    )
+    monkeypatch.setattr(cli_module, "OllamaState", lambda _url: FakeVerifyState())
+    monkeypatch.setattr(cli_module, "default_plan_path", lambda _url: Path("plan.json"))
+    monkeypatch.setattr(cli_module, "load_plan", lambda _path, installed: plan)
+    monkeypatch.setattr(
+        cli_module, "OverrideFile", lambda: SimpleNamespace(current=lambda: {})
+    )
+    monkeypatch.setattr(
+        cli_module, "apply_overrides",
+        lambda current_plan, _overrides, installed: SimpleNamespace(
+            plan=current_plan, overridden_keys=frozenset()
+        ),
+    )
+    monkeypatch.setattr(cli_module.fit_mod, "verify_residency", lambda *a, **k: (True, []))
+    monkeypatch.setattr(cli_module, "native_context_caps", lambda *a, **k: {})
+
+    args = ["verify"] + (["--strict"] if strict else [])
+    result = CliRunner().invoke(cli, args)
+
+    assert result.exit_code == expected_exit
+    assert "RESIDENCY TRADE-OFF:" in result.output
+    if workhorse:
+        assert "starts analysis decision on workhorse fake/s:latest" in result.output
+        assert "first request still has to load that model" in result.output
+    else:
+        assert "Requests for a nonresident home may need a model load" in result.output
+
+
+def _verify_plan(workhorse_ctx=8192):
+    return RoutingPlan(
+        host_id="h",
+        ctx={"fake/a:latest": 4096},
+        resident_set=("fake/a:latest",),
+        verified_resident_set=("fake/a:latest",),
+        workhorse="fake/w:latest",
+        cold_start={"profile": "analysis", "step_kind": "decision",
+                    "model": "fake/w:latest", "ctx": workhorse_ctx},
+        profiles={
+            "analysis": ProfilePlan(home="fake/a:latest"),
+            "synthesis": ProfilePlan(home="fake/a:latest"),
+        },
+    )
+
+
+def _run_verify_with_residency(monkeypatch, residency):
+    config = SimpleNamespace(
+        providers={"ollama": SimpleNamespace(base_url="http://h")},
+        model_routes=_routes(),
+    )
+    plan = _verify_plan()
+    monkeypatch.setattr(
+        cli_module, "AppConfig", SimpleNamespace(from_file=lambda _path: config)
+    )
+    monkeypatch.setattr(cli_module, "OllamaState", lambda _url: SimpleNamespace(installed=lambda: {}))
+    monkeypatch.setattr(cli_module, "default_plan_path", lambda _url: Path("plan.json"))
+    monkeypatch.setattr(cli_module, "load_plan", lambda _path, installed: plan)
+    monkeypatch.setattr(
+        cli_module, "OverrideFile", lambda: SimpleNamespace(current=lambda: {})
+    )
+    monkeypatch.setattr(
+        cli_module, "apply_overrides",
+        lambda current_plan, _overrides, installed: SimpleNamespace(
+            plan=current_plan, overridden_keys=frozenset()
+        ),
+    )
+    monkeypatch.setattr(cli_module.fit_mod, "verify_residency", residency)
+    monkeypatch.setattr(cli_module, "native_context_caps", lambda *a, **k: {})
+    return CliRunner().invoke(cli, ["verify"])
+
+
+@pytest.mark.parametrize("workhorse_passes", [True, False])
+def test_verify_checks_workhorse_at_cold_start_context(monkeypatch, workhorse_passes):
+    calls = []
+
+    def residency(state, fits, *, discrete_budget, **kwargs):
+        calls.append({model: fit.ctx for model, fit in fits.items()})
+        if "fake/w:latest" in fits and not workhorse_passes:
+            return False, ["fake/w:latest is partially offloaded after verification"]
+        return True, []
+
+    result = _run_verify_with_residency(monkeypatch, residency)
+
+    assert calls == [{"fake/a:latest": 4096}, {"fake/w:latest": 8192}]
+    if workhorse_passes:
+        assert result.exit_code == 0
+        assert "resident set and workhorse load fully in VRAM" in result.output
+    else:
+        assert result.exit_code == 1
+        assert "WORKHORSE: fake/w:latest did not stay fully in VRAM at ctx 8192" in result.output
 
 
 def test_idle_baseline_requires_confirmed_empty_local_host():
@@ -217,7 +345,7 @@ class TestOptimizeGuards:
             assume_yes=False, dry_run=False,
             trace_path=tmp_path / "none.jsonl", report=lambda s: None,
         )
-        assert result is None
+        assert result.refused
         assert quiet == {}   # nothing written
 
     def test_refuses_with_resident_models_without_force(self, quiet, tmp_path):
@@ -228,7 +356,7 @@ class TestOptimizeGuards:
             base_url="http://h", assume_yes=True, force=False,
             trace_path=tmp_path / "none.jsonl", report=lambda s: None,
         )
-        assert result is None
+        assert result.refused
 
     def test_cloud_only_writes_trivial_plan(self, quiet, tmp_path):
         routes = {"analysis": ModelRoute(provider="openai", model="gpt-x",
@@ -238,9 +366,9 @@ class TestOptimizeGuards:
             base_url="http://h", assume_yes=True,
             trace_path=tmp_path / "none.jsonl", report=lambda s: None,
         )
-        assert result is not None
-        assert result["resident_set"] == []
-        assert any("cloud-bound" in w for w in result["warnings"])
+        assert result.plan is not None
+        assert result.plan["resident_set"] == []
+        assert any("cloud-bound" in w for w in result.plan["warnings"])
 
     def test_dry_run_touches_nothing(self, quiet, tmp_path):
         result = run_optimize(
@@ -248,8 +376,28 @@ class TestOptimizeGuards:
             base_url="http://h", assume_yes=True, dry_run=True,
             trace_path=tmp_path / "none.jsonl", report=lambda s: None,
         )
-        assert result is None
+        assert not result.refused
+        assert result.plan is None
         assert quiet == {}
+
+    def test_dry_run_refusal_exits_nonzero(self, monkeypatch):
+        class BusyState(FakeCliState):
+            def snapshot(self):
+                return {"qwen3.5:latest": {}}
+
+        config = SimpleNamespace(
+            providers={"ollama": SimpleNamespace(base_url="http://h")},
+            model_routes=_routes(),
+        )
+        monkeypatch.setattr(
+            cli_module, "AppConfig", SimpleNamespace(from_file=lambda path: config)
+        )
+        monkeypatch.setattr(cli_module, "OllamaState", lambda url: BusyState())
+
+        result = CliRunner().invoke(cli, ["optimize", "--dry-run"])
+
+        assert result.exit_code == 1
+        assert "REFUSING: models are currently loaded" in result.output
 
 
 class TestOverrideReason:

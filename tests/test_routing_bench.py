@@ -10,7 +10,6 @@ offload recorded not judged, ``None`` (never guessed numbers) on failure.
 from __future__ import annotations
 
 from src.llm.model_routing.ollama_state import normalize_model
-from src.llm.model_routing.profiler import bench as bench_mod
 from src.llm.model_routing.profiler.bench import (
     bench_footprint,
     bench_model,
@@ -120,6 +119,18 @@ class TestBenchModel:
         bench_model(state, "fake/model", ctx=4096, runs=1)
         assert state.generate_calls == 1 + 1
 
+    def test_progress_callback_ticks_for_each_generation(self):
+        state = FakeBenchState()
+        events = []
+        result = bench_model(
+            state, "fake/model", ctx=4096,
+            progress=lambda model, phase: events.append((model, phase)),
+        )
+        assert result is not None
+        assert len(events) == state.generate_calls == 4
+        assert [phase for _, phase in events] == [
+            "cold load", "speed sample 1/3", "speed sample 2/3", "speed sample 3/3",
+        ]
 
 class TestBenchFootprint:
     def test_reads_snapshot_after_real_generation(self):
@@ -131,6 +142,16 @@ class TestBenchFootprint:
 
     def test_failure_returns_none(self):
         assert bench_footprint(FakeBenchState(fails=True), "fake/model", 1024) is None
+
+    def test_progress_marks_a_missing_footprint_response(self):
+        events = []
+        assert bench_footprint(
+            FakeBenchState(fails=True), "fake/model", 1024,
+            progress=lambda model, phase: events.append((model, phase)),
+        ) is None
+        assert events == [
+            (normalize_model("fake/model"), "footprint @ctx 1024 (no response)")
+        ]
 
 
 class TestBenchVision:

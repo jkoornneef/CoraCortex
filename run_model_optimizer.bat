@@ -13,19 +13,42 @@ if not exist "src\main.py" (
 )
 
 @echo Running model optimizer in preview mode...
-"%~dp0.venv\Scripts\python.exe" -m src.llm.model_routing optimize
+"%~dp0.venv\Scripts\python.exe" -m src.llm.model_routing optimize --dry-run
+if errorlevel 1 goto preview_failed
 
-@echo Model optimizer run completed. 
 @echo This will now run the model optimizer in full mode.
 @echo This will take several minutes depending on the number of models and the system's performance.
 @echo Press any key to continue or close this window.
 pause
 
 @echo Running model optimizer in full mode...
-"%~dp0.venv\Scripts\python.exe" -m src.llm.model_routing optimize --yes
-@echo Model optimizer run in full mode completed.
-"%~dp0.venv\Scripts\python.exe" -m src.llm.model_routing show
-"%~dp0.venv\Scripts\python.exe" -m src.llm.model_routing verify
-@echo Model optimizer completed.
+"%~dp0.venv\Scripts\python.exe" -m src.llm.model_routing optimize --yes --vram-percent 90
+if errorlevel 1 goto optimize_failed
 
+"%~dp0.venv\Scripts\python.exe" -m src.llm.model_routing show
+if errorlevel 1 goto show_failed
+"%~dp0.venv\Scripts\python.exe" -m src.llm.model_routing verify
+if errorlevel 1 goto verify_failed
+@echo Model optimizer completed.
 endlocal
+exit /b 0
+
+:preview_failed
+@echo ERROR: Optimizer preview failed.
+endlocal
+exit /b 1
+
+:optimize_failed
+@echo ERROR: Optimizer failed. Existing plan was not displayed or verified as current.
+endlocal
+exit /b 1
+
+:show_failed
+@echo ERROR: Could not display the generated plan.
+endlocal
+exit /b 1
+
+:verify_failed
+@echo ERROR: Plan verification failed.
+endlocal
+exit /b 1
