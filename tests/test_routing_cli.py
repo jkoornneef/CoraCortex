@@ -19,6 +19,7 @@ from src.llm.modality import ModelRoute, routing_meta
 from src.llm.model_routing import OptimalModelRouter
 from src.llm.model_routing.cli import (
     cli,
+    fetch_missing_facts,
     local_bindings,
     report_fit_advisor,
     read_idle_baseline,
@@ -26,6 +27,7 @@ from src.llm.model_routing.cli import (
     simulate_turn,
     transition_matrix,
     typical_turn_summary,
+    write_model_metric_csv,
 )
 from src.llm.model_routing.ollama_state import normalize_model
 from src.llm.model_routing.router import Resolution
@@ -253,7 +255,13 @@ class FakeCliState:
         self.unloads += 1
         return True
 
-    def generate(self, model, prompt, *, ctx=None, keep_alive=None, images=None):
+    def show(self, model):
+        return {"modelinfo": {"general.parameter_size": "7B"},
+                "model_info": {"general.context_length": 8192},
+                "capabilities": ["completion"]}
+
+    def generate(self, model, prompt, *, ctx=None, keep_alive=None, images=None,
+                 num_predict=None):
         size = 3000 if "a:" in normalize_model(model) or normalize_model(model).startswith("fake/a") else 4000
         return {
             "load_duration": int(5e9),
@@ -534,3 +542,164 @@ class TestOverrideReason:
         router._plan = plan
         router._effective = apply_overrides(plan, None)
         assert router.resolve("analysis").reason == "home"
+
+
+class TestModelMetricCsv:
+    """model_metric.csv — one row per benched model (specs §13 CLI).
+
+    GPU/CPU % mirror what ``ollama ps`` reports: size_vram / size from the
+    post-generation snapshot.
+    """
+
+    @staticmethod
+    def _measurements():
+        return {
+            "benches": {
+                "fake/s:latest": {
+                    "model": "fake/s:latest", "ctx": 8192, "load_s": 4.8,
+                    "prefill_tps": 9675.4, "decode_tps": 44.8,
+                    "size_mb": 5660, "size_vram_mb": 5660,
+                },
+                "fake/partial:latest": {
+                    "model": "fake/partial:latest", "ctx": 4096,
+                    "load_s": 2.0, "prefill_tps": 1000.0, "decode_tps": 20.0,
+                    "size_mb": 4000, "size_vram_mb": 3000,
+                },
+            },
+            "caps": {
+                "fake/s:latest": {
+                    "tools": True, "vision": False,
+                    "thinking": True, "audio": False,
+                },
+            },
+        }
+
+    @staticmethod
+    def _profiles():
+        from src.llm.model_routing.profiler.probe import ModelProfile
+        return {
+            "ollama/fake/s:latest": ModelProfile(
+                provider="ollama", model="fake/s:latest",
+                facts={"param_size": "8B", "native_ctx": 131072,
+                       "capabilities": ["completion", "tools"]},
+            ),
+        }
+
+    @staticmethod
+    def _read(path):
+        import csv
+        with path.open(newline="", encoding="utf-8") as handle:
+            return {row["model"]: row for row in csv.DictReader(handle)}
+
+    def test_writes_one_row_per_benched_model(self, tmp_path):
+        path = write_model_metric_csv(
+            tmp_path, self._measurements(), profiles=self._profiles(),
+        )
+        assert path == tmp_path / "model_metric.csv"
+        rows = self._read(path)
+        assert set(rows) == {"fake/s:latest", "fake/partial:latest"}
+        full = rows["fake/s:latest"]
+        assert full["vram_gb"] == "5.53"
+        assert full["load_s"] == "4.80"
+        assert full["tok_s"] == "44.8"
+        assert full["params_b"] == "8B"
+        assert full["ctx"] == "8192"
+        # Fully offloaded: 100% GPU, 0% CPU (as ollama ps reports).
+        assert full["gpu_pct"] == "100"
+        assert full["cpu_pct"] == "0"
+        assert (full["tools"], full["vision"], full["thinking"],
+                full["completion"], full["audio"]) == (
+            "yes", "no", "yes", "yes", "no")
+
+    def test_partial_offload_splits_gpu_and_cpu(self, tmp_path):
+        path = write_model_metric_csv(
+            tmp_path, self._measurements(), profiles=self._profiles(),
+        )
+        partial = self._read(path)["fake/partial:latest"]
+        assert partial["gpu_pct"] == "75"
+        assert partial["cpu_pct"] == "25"
+        # Unknown capabilities stay blank, never guessed.
+        assert partial["tools"] == ""
+        assert partial["thinking"] == ""
+        assert partial["params_b"] == ""
+        # Benched model completed a generation → completion is yes.
+        assert partial["completion"] == "yes"
+
+    def test_embedding_model_is_not_marked_completed(self, tmp_path):
+        from src.llm.model_routing.profiler.probe import ModelProfile
+        profiles = {
+            "ollama/fake/s:latest": ModelProfile(
+                provider="ollama", model="fake/s:latest",
+                facts={"param_size": "0.2B", "embedding": True,
+                       "capabilities": ["embedding"]},
+            ),
+        }
+        path = write_model_metric_csv(
+            tmp_path, self._measurements(), profiles=profiles,
+        )
+        assert self._read(path)["fake/s:latest"]["completion"] == "no"
+
+    def test_measurements_facts_win_over_profile_store(self, tmp_path):
+        """Facts captured live at optimize time beat the (stale) store."""
+        from src.llm.model_routing.profiler.probe import ModelProfile
+        profiles = {
+            "ollama/fake/s:latest": ModelProfile(
+                provider="ollama", model="fake/s:latest",
+                facts={"param_size": "1B"},  # stale cache
+            ),
+        }
+        data = self._measurements()
+        data["facts"] = {"fake/s:latest": {"param_size": "8B"}}
+        path = write_model_metric_csv(tmp_path, data, profiles=profiles)
+        assert self._read(path)["fake/s:latest"]["params_b"] == "8B"
+
+    def test_fetch_missing_facts_uses_cache_then_live(self, monkeypatch):
+        from src.llm.model_routing.profiler.probe import ModelProfile
+
+        store = SimpleNamespace(get=lambda model: (
+            ModelProfile(provider="ollama", model="fake/cached",
+                         facts={"param_size": "3B"})
+            if model == "fake/cached" else None
+        ))
+        fetched = []
+
+        def fake_show(base_url, model):
+            fetched.append(model)
+            return {"param_size": "7B", "native_ctx": 8192}
+
+        # fetch_missing_facts imports the probe module lazily and reads
+        # fetch_show_facts at call time, so patching the module attr works.
+        monkeypatch.setattr(
+            "src.llm.model_routing.profiler.probe.fetch_show_facts", fake_show
+        )
+        result = fetch_missing_facts(
+            ["fake/cached", "fake/uncached"], "http://h", store=store,
+        )
+        assert result["fake/cached"] == {"param_size": "3B"}
+        assert result["fake/uncached"] == {"param_size": "7B", "native_ctx": 8192}
+        assert fetched == ["fake/uncached"]  # cached model skipped the network
+
+    def test_optimize_outputs_include_metric_csv(self, tmp_path, monkeypatch):
+        """The optimize path writes plan + measurements + metrics CSV.
+
+        Runs the REAL ``_write_outputs`` under a temp cwd so the relative
+        ``data/routing/<host>`` path lands in tmp; only the ask transport is
+        stubbed (no host calls in tests).
+        """
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            "src.llm.model_routing.cli._ask_transport",
+            lambda: (lambda model, prompt: '{"intent": "statement"}'),
+        )
+        result = run_optimize(
+            state=FakeCliState(), config=SimpleNamespace(model_routes=_routes()),
+            base_url="http://h", assume_yes=True,
+            trace_path=tmp_path / "none.jsonl", report=lambda s: None,
+        )
+        assert result.plan is not None
+        from src.llm.model_routing.ollama_state import host_id
+        csv_path = (tmp_path / "data" / "routing" / host_id("http://h")
+                    / "model_metric.csv")
+        assert csv_path.exists()
+        rows = self._read(csv_path)
+        assert set(rows) == {"fake/a:latest", "fake/s:latest"}

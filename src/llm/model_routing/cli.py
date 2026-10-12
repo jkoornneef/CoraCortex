@@ -18,6 +18,7 @@ contract (REQ-008): no model name, vendor or VRAM size appears here.
 
 from __future__ import annotations
 
+import csv
 import json
 import logging
 import os
@@ -58,6 +59,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_TRACE = Path("./data/llm_traces.jsonl")
 MEASUREMENTS_NAME = "measurements.json"
+METRIC_CSV_NAME = "model_metric.csv"
 
 
 @dataclass(frozen=True)
@@ -363,6 +365,9 @@ def run_optimize(
     report(f"Benchmark probes accounted for: {completed_probes}/{planned_probes}.")
     report("Checking model capabilities and native context limits...")
     refresh_missing_caps(caps, sorted(benches), base_url)
+    # Capture /api/show facts for the metrics CSV (params, quant, native ctx).
+    report("Fetching model facts (/api/show) for the metrics CSV...")
+    measurements_facts = fetch_missing_facts(sorted(benches), base_url, store=store)
     native_caps = native_context_caps(state, benches, store)
     if native_caps:
         report("Native ctx ceilings: " + ", ".join(
@@ -553,6 +558,7 @@ def run_optimize(
     )
     measurements["fit_trace"] = [dict(e) for e in fit_result.trace]
     measurements["caps"] = {m: dict(c) for m, c in caps.items()}
+    measurements["facts"] = {m: dict(f) for m, f in measurements_facts.items()}
     measurements["rejections"] = list(rejections)
     _write_outputs(base_url, plan, measurements, report)
     return OptimizeOutcome(plan=plan)
@@ -593,6 +599,43 @@ def refresh_missing_caps(caps: dict, models, base_url: str) -> None:
             logger.debug("[cli] think-refresh failed for %s", model, exc_info=True)
 
 
+def fetch_missing_facts(models, base_url: str,
+                        store: Any = None) -> dict[str, dict[str, Any]]:
+    """``/api/show`` facts per benched model for the metrics CSV.
+
+    Cached profile facts are used when present; models without them get a
+    live best-effort ``/api/show`` read (cheap, and optimize already talks
+    to this host).  A failed probe writes NO facts, so without this the
+    params column would stay blank for exactly the models the user is
+    comparing.  Never raises: facts are metadata.
+    """
+    from src.llm.model_routing.profiler import probe
+    result: dict[str, dict[str, Any]] = {}
+    for model in models:
+        cached: dict[str, Any] = {}
+        if store is not None:
+            try:
+                profile = store.get(model)
+                cached = dict(getattr(profile, "facts", None) or {})
+            except Exception:  # noqa: BLE001 — metadata only
+                cached = {}
+        if cached.get("param_size"):
+            result[model] = cached
+            continue
+        try:
+            fetched = probe.fetch_show_facts(base_url, model)
+        except Exception:  # noqa: BLE001 — best-effort metadata
+            fetched = {}
+        if fetched:
+            # Cached non-empty keys (e.g. native_ctx) survive; fresh wins.
+            merged = dict(cached)
+            merged.update(fetched)
+            result[model] = merged
+        elif cached:
+            result[model] = cached
+    return result
+
+
 def bench_mod_point(bench) -> Any:
     from src.llm.model_routing.profiler.bench import FootprintPoint
     return FootprintPoint(ctx=bench.ctx, size_mb=bench.size_mb or 0,
@@ -616,6 +659,127 @@ def _ask_transport() -> Callable[[str, str], str]:
     return ask
 
 
+# ---------------------------------------------------------------------------
+# Model metrics CSV (one row per benched model)
+# ---------------------------------------------------------------------------
+
+#: model_metric.csv columns. One row per benchmarked model so operators can
+#: compare bindings by measured speed/footprint/capabilities (e.g. share one
+#: model between the tools and vision profiles).
+METRIC_COLUMNS = (
+    "model", "vram_gb", "load_s", "tok_s", "params_b", "ctx",
+    "gpu_pct", "cpu_pct", "tools", "vision", "thinking", "completion",
+    "audio",
+)
+
+
+def _metric_facts(profiles: Mapping[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Bare model name → ``facts`` block (param_size, embedding, ...).
+
+    ``profiles`` is the profile store's ``all()`` mapping; when None the
+    on-disk store is loaded (best-effort — facts are metadata, never a
+    reason to fail the CSV).
+    """
+    if profiles is None:
+        store = ModelProfileStore(Path("./data/model_profiles.json"))
+        store.load()
+        profiles = store.all()
+    facts: dict[str, dict[str, Any]] = {}
+    for profile in profiles.values():
+        model = normalize_model(str(getattr(profile, "model", "")))
+        block = getattr(profile, "facts", None) or {}
+        if model and block:
+            facts.setdefault(model, dict(block))
+    return facts
+
+
+def _yes_no(value: Any) -> str:
+    """Capability cell: yes/no, or blank when the probe never reported."""
+    if value is None:
+        return ""
+    return "yes" if value else "no"
+
+
+def write_model_metric_csv(
+    root: Path,
+    measurements: Mapping[str, Any],
+    *,
+    profiles: Mapping[str, Any] | None = None,
+    report: Callable[[str], None] | None = None,
+) -> Path:
+    """Write ``<root>/model_metric.csv`` — one row per benchmarked model.
+
+    GPU/CPU % mirror what ``ollama ps`` reports: the share of the model's
+    measured footprint that sits in VRAM (``size_vram / size``) and the
+    remainder, from the post-generation snapshot.  Facts (parameter size)
+    prefer the measurements' own ``facts`` block (captured live at optimize
+    time), then the capability profile store; unknown cells stay blank rather
+    than guessed — except ``completion``: a benched model completed a real
+    generation, so it is ``yes`` unless its facts say it is an embedding
+    model.
+    """
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    facts_by_model = _metric_facts(profiles)
+    # Measurements-carried facts win: they were fetched live for THIS run,
+    # while the store can lag (a failed probe writes no facts at all).
+    for model, block in (measurements.get("facts") or {}).items():
+        if isinstance(block, dict) and block:
+            facts_by_model[normalize_model(str(model))] = dict(block)
+    caps_by_model = {
+        normalize_model(str(model)): dict(caps or {})
+        for model, caps in (measurements.get("caps") or {}).items()
+    }
+    rows: list[dict[str, str]] = []
+    for model_key in sorted(measurements.get("benches") or {}):
+        bench = measurements["benches"][model_key] or {}
+        model = normalize_model(str(bench.get("model") or model_key))
+        caps = caps_by_model.get(model, {})
+        facts = facts_by_model.get(model, {})
+        size_mb = bench.get("size_mb")
+        vram_mb = bench.get("size_vram_mb")
+        gpu_pct: Any = ""
+        cpu_pct: Any = ""
+        if (isinstance(size_mb, (int, float)) and size_mb > 0
+                and isinstance(vram_mb, (int, float))):
+            gpu_pct = round(100 * min(vram_mb, size_mb) / size_mb)
+            cpu_pct = 100 - gpu_pct
+        caps_list = facts.get("capabilities")
+        if isinstance(caps_list, (list, tuple)):
+            completion = "yes" if "completion" in caps_list else "no"
+        elif facts.get("embedding") is True:
+            completion = "no"
+        else:
+            completion = "yes"
+        rows.append({
+            "model": model,
+            "vram_gb": (f"{vram_mb / 1024:.2f}"
+                        if isinstance(vram_mb, (int, float)) else ""),
+            "load_s": (f"{float(bench['load_s']):.2f}"
+                       if isinstance(bench.get("load_s"), (int, float)) else ""),
+            "tok_s": (f"{float(bench['decode_tps']):.1f}"
+                      if isinstance(bench.get("decode_tps"), (int, float)) else ""),
+            "params_b": str(facts.get("param_size") or ""),
+            "ctx": (str(int(bench["ctx"]))
+                    if isinstance(bench.get("ctx"), (int, float)) else ""),
+            "gpu_pct": str(gpu_pct) if gpu_pct != "" else "",
+            "cpu_pct": str(cpu_pct) if cpu_pct != "" else "",
+            "tools": _yes_no(caps.get("tools")),
+            "vision": _yes_no(caps.get("vision")),
+            "thinking": _yes_no(caps.get("thinking")),
+            "completion": completion,
+            "audio": _yes_no(caps.get("audio")),
+        })
+    path = root / METRIC_CSV_NAME
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(METRIC_COLUMNS))
+        writer.writeheader()
+        writer.writerows(rows)
+    if report is not None:
+        report(f"Wrote {path} ({len(rows)} model(s))")
+    return path
+
+
 def _write_outputs(base_url: str, plan: Mapping[str, Any],
                    measurements: Mapping[str, Any] | None,
                    report: Callable[[str], None]) -> None:
@@ -628,6 +792,7 @@ def _write_outputs(base_url: str, plan: Mapping[str, Any],
         path = root / MEASUREMENTS_NAME
         write_measurements(path, measurements)
         report(f"Wrote {path}")
+        write_model_metric_csv(root, measurements, report=report)
 
 
 # ---------------------------------------------------------------------------
@@ -892,6 +1057,11 @@ def compile_cmd(measurements_path, base_url):
     )
     plan = apply_compile_overrides(plan, OverrideFile().current())
     _write_outputs(url, plan, None, click.echo)
+    # Refresh the model metrics CSV from the same measurements (file-only;
+    # measurements.json itself is left untouched so a compile from an
+    # explicit --from-measurements path cannot overwrite the canonical one).
+    write_model_metric_csv(Path("./data/routing") / host_id(url), data,
+                           report=click.echo)
 
 
 def _caps_from_measurements(data: Mapping[str, Any]) -> dict[str, dict[str, bool]]:
@@ -956,6 +1126,10 @@ def show():
     )
     click.echo(_simulation_summary("steady turn", steady_plan, steady_baseline))
     click.echo(typical_turn_summary(simulation_plan))
+    # Refresh the model metrics CSV from saved measurements (no host access).
+    data = load_measurements(path.parent / MEASUREMENTS_NAME)
+    if data is not None:
+        write_model_metric_csv(path.parent, data, report=click.echo)
 
 
 def _print_simulation(

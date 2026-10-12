@@ -138,14 +138,32 @@ class TestFactsExtraction:
             "quant": "Q4_K_M",
             "native_ctx": 131072,
             "embedding": False,
+            "capabilities": ["completion", "tools", "vision"],
         }
 
     def test_embedding_flag_true(self):
         facts = _facts_from_show({"capabilities": ["embedding"]})
         assert facts["embedding"] is True
 
+    def test_reads_newer_details_shape(self):
+        """Ollama >= 0.40 moved metadata to `details` and scopes ctx by family."""
+        payload = {
+            "details": {
+                "family": "llama", "parameter_size": "8.0B",
+                "quantization_level": "Q4_K_M",
+            },
+            "model_info": {"llama.context_length": 131072},
+            "capabilities": ["completion", "tools"],
+        }
+        facts = _facts_from_show(payload)
+        assert facts["param_size"] == "8.0B"
+        assert facts["family"] == "llama"
+        assert facts["quant"] == "Q4_K_M"
+        assert facts["native_ctx"] == 131072
+        assert facts["capabilities"] == ["completion", "tools"]
+
     def test_sparse_payload_yields_partial_facts(self):
-        assert _facts_from_show({}) == {"embedding": False}
+        assert _facts_from_show({}) == {"embedding": False, "capabilities": []}
 
     def test_fetch_returns_empty_without_base_url(self):
         """Cloud providers have no /api/show; that is not an error."""

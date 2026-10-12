@@ -28,6 +28,29 @@ provide total VRAM explicitly, `--vram-percent N` to cap usable VRAM, and
 host. `verify` checks the plan against the live Ollama host and is not an
 offline test. Use it after changing installed models or relevant hardware.
 
+## Model metrics CSV
+
+`optimize`, `compile --from-measurements`, and `show` also write
+`data/routing/<host_id>/model_metric.csv` — one row per benchmarked model,
+for comparing models when choosing bindings (for example, sharing one model
+between the tools and vision profiles):
+
+| Column | Meaning |
+|--------|---------|
+| `model` | Ollama model name (normalized `name:tag`) |
+| `vram_gb` | Measured VRAM footprint in GB after a real generation |
+| `load_s` | Cold load time in seconds |
+| `tok_s` | Decode tokens/second (median of benchmark runs) |
+| `params_b` | Parameter count (from `/api/show`, e.g. `8B`); blank if unknown |
+| `ctx` | Context used for the benchmark (the plan's floor context) |
+| `gpu_pct` / `cpu_pct` | Share of the model's footprint in VRAM vs CPU, as `ollama ps` reports it |
+| `tools` / `vision` / `thinking` / `audio` | Capability probe results (`yes`/`no`, blank if unprobed) |
+| `completion` | Whether the model can complete text (`no` for embedding-only models) |
+
+The CSV is rebuilt from the latest `measurements.json`; running `show`
+refreshes it without touching the host. GPU/CPU percentages come from the
+post-generation `/api/ps` snapshot, matching `ollama ps`.
+
 `simulate` is offline and does not contact Ollama, launch a browser, or use the
 GPU. It replays profile labels from `--log PATH` when a JSONL trace exists,
 otherwise it runs a canonical analysis/synthesis turn. Its fake host models

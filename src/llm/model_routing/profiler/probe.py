@@ -408,29 +408,49 @@ def _probe_thinking(client: OpenAI, model: str) -> bool:
 
 
 def _facts_from_show(payload: dict[str, Any]) -> dict[str, Any]:
-    """Extract the ``facts`` block from an ``/api/show`` response."""
+    """Extract the ``facts`` block from an ``/api/show`` response.
+
+    Handles two Ollama response shapes: the legacy ``modelinfo`` dict with
+    ``general.*`` keys, and the newer one that moved metadata to a top-level
+    ``details`` dict (family / parameter_size / quantization_level) with the
+    context length under ``<family>.context_length`` in ``model_info``.
+    """
     info = payload.get("modelinfo") or {}
     model_info = payload.get("model_info") or {}
+    details = payload.get("details") or {}
     caps = payload.get("capabilities") or []
     if isinstance(caps, str):
         caps = [caps]
     if not isinstance(caps, (list, tuple, set)):
         caps = []
 
+    def _first(*keys: str) -> Any:
+        for key in keys:
+            value = info.get(key)
+            if value:
+                return value
+        return None
+
     facts: dict[str, Any] = {}
-    family = info.get("general.family")
+    family = _first("general.family") or details.get("family")
     if family:
         facts["family"] = str(family)
-    param_size = info.get("general.parameter_size")
+    param_size = _first("general.parameter_size") or details.get("parameter_size")
     if param_size:
         facts["param_size"] = str(param_size)
-    quant = info.get("general.quantization_level")
+    quant = _first("general.quantization_level") or details.get("quantization_level")
     if quant:
         facts["quant"] = str(quant)
     native_ctx = model_info.get("general.context_length")
+    if not isinstance(native_ctx, (int, float)) and family:
+        # Newer Ollama: llama.context_length / qwen2.context_length / ...
+        native_ctx = model_info.get(f"{family}.context_length")
     if isinstance(native_ctx, (int, float)):
         facts["native_ctx"] = int(native_ctx)
     facts["embedding"] = "embedding" in caps
+    # Additive (2026-10-12): full capability list for the model-metrics CSV
+    # (completion/vision/tools/thinking/insert...). Old consumers ignore it.
+    facts["capabilities"] = sorted(str(cap) for cap in caps)
     return facts
 
 
