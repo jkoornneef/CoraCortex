@@ -89,6 +89,54 @@ def test_after_call_prewarms_plan_target_with_pinned_context():
     assert state.loads == [("synthesis:latest", 8192, "30m", None)]
 
 
+def test_prewarm_confirms_verified_pair_is_resident(caplog):
+    caplog.set_level("INFO")
+    analysis = normalize_model("ollama/analysis")
+    synthesis = normalize_model("ollama/synthesis")
+    plan = _plan(
+        prewarm={"after:analysis": synthesis},
+        resident=[analysis, synthesis],
+        verified=[analysis, synthesis],
+        ctx={analysis: 4096, synthesis: 6144},
+    )
+    state = FakeState([analysis])
+    manager = PrewarmManager(
+        state, FakeLock(), plan_provider=lambda: plan, executor=InlineExecutor()
+    )
+
+    manager.after_call("analysis")
+
+    assert set(state.resident) == {analysis, synthesis}
+    assert state.loads == [(synthesis, 6144, "30m", None)]
+    assert "Prewarmed synthesis:latest; resident=['analysis:latest', 'synthesis:latest']" in caplog.text
+
+
+def test_prewarm_warns_when_loading_target_evicts_existing_planned_model(caplog):
+    analysis = normalize_model("ollama/analysis")
+    synthesis = normalize_model("ollama/synthesis")
+    plan = _plan(
+        prewarm={"after:analysis": synthesis},
+        resident=[analysis, synthesis],
+        verified=[analysis, synthesis],
+        ctx={analysis: 4096, synthesis: 6144},
+    )
+
+    class EvictingState(FakeState):
+        def load(self, model, *, ctx=None, keep_alive=None, think=None):
+            self.resident.pop(analysis, None)
+            return super().load(model, ctx=ctx, keep_alive=keep_alive, think=think)
+
+    state = EvictingState([analysis])
+    manager = PrewarmManager(
+        state, FakeLock(), plan_provider=lambda: plan, executor=InlineExecutor()
+    )
+
+    manager.after_call("analysis")
+
+    assert set(state.resident) == {synthesis}
+    assert "did not retain planned resident model(s): analysis:latest" in caplog.text
+
+
 def test_prewarm_skips_background_busy_and_resident_eviction_cases():
     plan = _plan(
         prewarm={"after:analysis": "ollama/next"},

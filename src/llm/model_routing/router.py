@@ -290,16 +290,12 @@ class OptimalModelRouter:
             (REQ-004: never option drift)."""
             options: dict[str, Any] = {}
             ctx = plan.model_ctx(model)
-            if (model == plan.workhorse
-                    and normalize_model(str(plan.cold_start.get("model") or "")) == model
-                    and plan.cold_start.get("ctx") is not None):
-                ctx = plan.cold_start["ctx"]
             if ctx is not None:
                 options["num_ctx"] = ctx
             think = profile_plan.think
             if think is not None:
                 options["think"] = think
-            if model in resident_set or model == plan.workhorse:
+            if model in resident_set:
                 options["keep_alive"] = _resident_keep_alive()
             elif is_excursion:
                 options["keep_alive"] = _excursion_keep_alive()
@@ -310,6 +306,10 @@ class OptimalModelRouter:
                 turn.loaded.add(normalize_model(model))
                 if is_excursion:
                     turn.excursion = True
+            logger.info(
+                "[routing] profile=%s model=%s reason=%s",
+                profile, normalize_model(model), reason,
+            )
             return Resolution(route.provider, model, _options(model, is_excursion=is_excursion), reason)
 
         # 3. force: 'home' skips accept-lists; a model id pins the model
@@ -354,20 +354,10 @@ class OptimalModelRouter:
             # drops gate=="fail" on load as a second line of defence).
             return _finish(entry.model, "resident_accept")
 
-        cold_start = plan.cold_start
-        if (priority != "background"
-            and (turn is None or not turn.loaded)
-                and cold_start.get("profile") == profile
-                and cold_start.get("step_kind") == kind):
-            candidate = normalize_model(str(cold_start.get("model") or ""))
-            eligible = {
-                entry.model for entry in accept_lists.get(kind, ())
-            }
-            if candidate and candidate in eligible:
-                return _finish(candidate, "cold_start")
-
-        # 7. Nothing resident serves us: go home.  Successful completion
-        # offers the configured prewarm hook after the Ollama lock is released.
+        # 7. Nothing resident serves us: load this profile's home.  Optimizer
+        # workhorse/cold-start metadata must not substitute another profile's
+        # home when the host is empty. Successful completion offers the
+        # configured prewarm hook after the Ollama lock is released.
         return _finish(profile_plan.home, home_reason)
 
     # -- staleness watcher (spec §11 tail) -----------------------------------

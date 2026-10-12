@@ -61,8 +61,8 @@ class RoutingPlan:
     ctx: dict[str, int] = field(default_factory=dict)          # model → num_ctx
     resident_set: tuple[str, ...] = ()
     verified_resident_set: tuple[str, ...] | None = None
-    workhorse: str | None = None
-    cold_start: dict[str, Any] = field(default_factory=dict)
+    workhorse: str | None = None                 # optimizer/verification metadata
+    cold_start: dict[str, Any] = field(default_factory=dict)  # advisory only; never a runtime override
     profiles: dict[str, ProfilePlan] = field(default_factory=dict)
     prewarm: dict[str, str] = field(default_factory=dict)      # hook → target
     stats: dict[str, dict[str, Any]] = field(default_factory=dict)

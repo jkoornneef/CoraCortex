@@ -139,7 +139,12 @@ class PrewarmManager:
         ):
             return
         after = self._state.snapshot() or {}
-        evicted = resident.intersection(before) - set(after)
-        if evicted:
-            logger.warning("[routing] Prewarm of %s evicted planned resident model(s): %s",
-                           target, ", ".join(sorted(evicted)))
+        expected = resident.intersection(before) | {target}
+        missing = expected - set(after)
+        if missing:
+            logger.warning(
+                "[routing] Prewarm of %s did not retain planned resident model(s): %s",
+                target, ", ".join(sorted(missing)),
+            )
+            return
+        logger.info("[routing] Prewarmed %s; resident=%s", target, sorted(after))

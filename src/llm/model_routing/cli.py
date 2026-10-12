@@ -512,10 +512,10 @@ def run_optimize(
             or alone_fits.get(synthesis_home)
             or floors.get(synthesis_home, fit_mod.DEFAULT_CTX_FLOOR),
         }
-        report(f"Workhorse: {workhorse}; cold-start analysis via {synthesis_home} "
-               f"(estimated {cold_start['seconds_saved']:.1f}s saved)")
+        report(f"Workhorse candidate: {workhorse}; cold-start alternative would save "
+               f"{cold_start['seconds_saved']:.1f}s, but runtime honors profile homes")
     elif workhorse:
-        report(f"Workhorse: {workhorse}; no eligible cold-start substitute")
+        report(f"Workhorse candidate: {workhorse}; no eligible cold-start alternative")
     if fit_result.candidate_index != 0 and workhorse:
         warnings.append("Co-residency unavailable; workhorse policy selected from measured accept lists")
 
@@ -695,9 +695,6 @@ def simulate_turn(
         (profile, "decision" if profile == "analysis" else "final")
         for profile in profile_sequence
     )
-    resident_set = {
-        normalize_model(str(model)) for model in plan.get("resident_set", [])
-    } if use_plan else set()
     host = FakeOllama.from_plan(plan, vram_mb=vram_mb)
     stats = plan.get("stats") or {}
     contexts = {
@@ -717,7 +714,7 @@ def simulate_turn(
     swap_seconds = 0.0
     turn_loaded: set[str] = set()
 
-    for index, (profile, kind) in enumerate(steps):
+    for profile, kind in steps:
         entry = profiles.get(profile) or {}
         home = normalize_model(str(entry.get("home") or ""))
         choice = home
@@ -735,23 +732,7 @@ def simulate_turn(
             if candidate:
                 choice = normalize_model(str(candidate.get("model") or ""))
                 reason = "resident_accept"
-            elif (index == 0 and not loaded
-                  and cold_start.get("profile") == profile
-                  and cold_start.get("step_kind") == kind):
-                cold_model = normalize_model(str(cold_start.get("model") or home))
-                eligible = {
-                    normalize_model(str(item.get("model") or ""))
-                    for item in accepts.get(kind, [])
-                    if item.get("scope", "any") != "same_turn"
-                }
-                if cold_model in eligible:
-                    choice = cold_model
-                    reason = "cold_start"
-
         ctx = contexts.get(choice)
-        if (choice == normalize_model(str(cold_start.get("model") or ""))
-                and cold_start.get("ctx") is not None):
-            ctx = int(cold_start["ctx"])
         if ctx is None:
             model_stats = stats.get(choice) or {}
             ctx = int(model_stats.get("ctx") or 4096)
@@ -950,9 +931,10 @@ def show():
     if resident_changed:
         click.echo("UNVERIFIED OVERRIDE: resident_set differs from the optimizer-verified set")
     if p.workhorse:
-        click.echo(f"Workhorse: {p.workhorse}")
+        click.echo(f"Workhorse candidate (advisory): {p.workhorse}")
     if p.cold_start:
-        click.echo("Cold start: " + json.dumps(p.cold_start, sort_keys=True))
+        click.echo("Cold-start candidate (advisory; runtime honors profile homes): "
+                   + json.dumps(p.cold_start, sort_keys=True))
     for name, entry in sorted(p.profiles.items()):
         home_mark = " (overridden)" if f"profiles.{name}.home" in badge else ""
         click.echo(f"  {name:<16} → {entry.home}{home_mark}")
@@ -1125,11 +1107,10 @@ def verify(strict):
             missing_homes = ", ".join(sorted(homes - resident))
             cold_start = effective.cold_start
             if workhorse and cold_start.get("model") == workhorse:
-                cold_route = (f" The plan starts {cold_start.get('profile')} "
-                              f"{cold_start.get('step_kind')} on workhorse {workhorse}; "
-                              "the first request still has to load that model.")
+                cold_route = (f" Workhorse candidate: {workhorse}; runtime still starts "
+                              "each request on its configured profile home.")
             elif workhorse:
-                cold_route = f" The selected workhorse is {workhorse}."
+                cold_route = f" Workhorse candidate: {workhorse}."
             else:
                 cold_route = " Requests for a nonresident home may need a model load."
             click.echo("RESIDENCY TRADE-OFF: analysis and synthesis homes are not "

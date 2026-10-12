@@ -96,8 +96,8 @@ def test_verify_reports_residency_tradeoff(
     assert result.exit_code == expected_exit
     assert "RESIDENCY TRADE-OFF:" in result.output
     if workhorse:
-        assert "starts analysis decision on workhorse fake/s:latest" in result.output
-        assert "first request still has to load that model" in result.output
+        assert "Workhorse candidate: fake/s:latest" in result.output
+        assert "runtime still starts each request on its configured profile home" in result.output
     else:
         assert "Requests for a nonresident home may need a model load" in result.output
 
@@ -328,7 +328,7 @@ def test_fit_advisor_includes_percent_cap_in_shortfall():
 
 
 class TestTransitionMatrix:
-    def test_ten_call_co_resident_turn_avoids_legacy_evictions(self):
+    def test_tight_budget_uses_home_then_resident_synthesis_fallback(self):
         model_a = normalize_model("m-a")
         model_s = normalize_model("m-s")
         plan = {
@@ -355,23 +355,28 @@ class TestTransitionMatrix:
         planned = simulate_turn(plan, sequence=sequence)
         legacy = simulate_turn(plan, sequence=sequence, use_plan=False)
 
-        assert planned["swaps"] == 0
+        assert planned["swaps"] == 1
         assert legacy["swaps"] >= 4
         assert set(planned["loaded"]) == {model_s}
-        assert planned["load_seconds"] == 5
+        assert planned["load_seconds"] == 9
         assert legacy["load_seconds"] == 45
+        assert [event["reason"] for event in planned["events"][:3]] == [
+            "home", "home", "resident_accept",
+        ]
 
-    def test_workhorse_simulation_has_zero_steady_state_swaps(self):
+    def test_verified_pair_starts_on_analysis_home_and_keeps_both_resident(self):
         model_a = normalize_model("m-a")
         model_s = normalize_model("m-s")
         plan = {
+            "host": {"vram_budget_mb": 12000, "vram_reserve_mb": 0,
+                     "vram_percent_cap": 100},
             "profiles": {
                 "analysis": {"home": model_a, "accept_resident": {
                     "decision": [{"model": model_s, "gate": "pass"}],
                 }},
                 "synthesis": {"home": model_s, "accept_resident": {"final": []}},
             },
-            "resident_set": [model_s],
+            "resident_set": [model_a, model_s],
             "workhorse": model_s,
             "cold_start": {"profile": "analysis", "step_kind": "decision",
                            "model": model_s, "seconds_saved": 9.0},
@@ -381,11 +386,12 @@ class TestTransitionMatrix:
         steady = simulate_turn(plan, start_model=model_s)
         baseline = simulate_turn(plan, use_plan=False)
         assert [event["reason"] for event in empty["events"]] == [
-            "cold_start", "home", "resident_accept",
+            "home", "home", "home",
         ]
         assert empty["swaps"] == 0
+        assert set(empty["loaded"]) == {model_a, model_s}
         assert steady["swaps"] == 0
-        assert baseline["swaps"] == 2
+        assert baseline["swaps"] == 0
 
     def test_accepted_hop_is_no_swap_and_rows_have_kind(self):
         """§17.5: both kinds, same-profile rows, and the summary line."""

@@ -300,3 +300,14 @@ line on the deleted profiler module.
   offline routing/scenario tests passed, including fit, compiler, router,
   simulator, prewarm, pinning, skill, and tool-policy suites. No live host or
   provider was contacted. Physical CPU/iGPU/AMD acceptance remains open.
+- **2026-10-12 (Profile-home cold start and residency evidence):** Live app
+  logs showed analysis calls using the synthesis model because the router
+  treated optimizer `cold_start` metadata as a runtime override. Runtime and
+  simulator now always begin with the requested profile home; eligible
+  resident alternatives remain available afterward. Routing INFO logs record
+  profile/model/reason, and lifecycle prewarm logs the actual post-load
+  resident snapshot or warns when an existing planned resident was evicted.
+  Tests cover empty-start analysis → synthesis → analysis home selection,
+  resident-alternative fallback, tight-budget steady state, and fake-host
+  co-residency. The optimizer's verified set remains a capacity result, not a
+  claim about live residency. Live Ollama acceptance is still required.

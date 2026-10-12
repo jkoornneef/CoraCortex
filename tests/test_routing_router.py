@@ -162,6 +162,38 @@ class TestDecisionOrder:
         assert resolution.options["num_ctx"] == 4096
         assert resolution.options["think"] is False
 
+    def test_empty_start_then_warm_pair_uses_each_profile_home(self, tmp_path, caplog):
+        caplog.set_level("INFO")
+        plan_path = _write_plan(tmp_path, accept_decision=[
+            {"model": "ollama/heavy", "scope": "any", "gate": "pass"},
+        ])
+        raw = json.loads(plan_path.read_text(encoding="utf-8"))
+        raw["resident_set"] = ["ollama/light", "ollama/heavy"]
+        raw["verified_resident_set"] = ["ollama/light", "ollama/heavy"]
+        plan_path.write_text(json.dumps(raw), encoding="utf-8")
+        state = FakeState(_installed("ollama/light", "ollama/heavy"))
+        router = _router(tmp_path, plan_path, state)
+
+        first_analysis = router.resolve("analysis")
+        state._resident.add(first_analysis.model)
+        synthesis = router.resolve("synthesis")
+        state._resident.add(synthesis.model)
+        second_analysis = router.resolve("analysis")
+
+        assert [first_analysis.model, synthesis.model, second_analysis.model] == [
+            normalize_model("ollama/light"),
+            normalize_model("ollama/heavy"),
+            normalize_model("ollama/light"),
+        ]
+        assert [first_analysis.reason, synthesis.reason, second_analysis.reason] == [
+            "home", "home", "home",
+        ]
+        assert set(state._resident) == {
+            normalize_model("ollama/light"), normalize_model("ollama/heavy"),
+        }
+        assert "profile=analysis model=light:latest reason=home" in caplog.text
+        assert "profile=synthesis model=heavy:latest reason=home" in caplog.text
+
     def test_analysis_think_off_reaches_provider_adapter(self, tmp_path, monkeypatch):
         from src.config import AppConfig
         from src.llm import llmrequest
@@ -366,7 +398,8 @@ class TestDecisionOrder:
         router.after_call("analysis")
         assert warmed == ["analysis"]
 
-    def test_cold_start_uses_eligible_workhorse_and_keeps_it_warm(self, tmp_path):
+    def test_cold_start_metadata_never_overrides_profile_home(self, tmp_path, caplog):
+        caplog.set_level("INFO")
         plan = _write_plan(tmp_path, accept_decision=[
             {"model": "ollama/heavy", "scope": "any", "gate": "pass"},
         ])
@@ -384,17 +417,28 @@ class TestDecisionOrder:
         router = _router(tmp_path, plan, state)
 
         resolution = router.resolve("analysis")
-        assert resolution.reason == "cold_start"
-        assert resolution.model == normalize_model("ollama/heavy")
+        assert resolution.reason == "home"
+        assert resolution.model == normalize_model("ollama/light")
         assert resolution.options["keep_alive"] == "30m"
-        assert resolution.options["num_ctx"] == 6144
+        assert resolution.options["num_ctx"] == 4096
+        assert "[routing] profile=analysis model=light:latest reason=home" in caplog.text
 
-        busy_state = FakeState(
+        resident_state = FakeState(
+            _installed("ollama/light", "ollama/heavy"), resident=["ollama/heavy"]
+        )
+        resident_router = _router(tmp_path, plan, resident_state)
+        resident = resident_router.resolve("analysis")
+        assert resident.reason == "resident_accept"
+        assert resident.model == normalize_model("ollama/heavy")
+
+        unrelated_state = FakeState(
             _installed("ollama/light", "ollama/heavy", "ollama/unrelated"),
             resident=["ollama/unrelated"],
         )
-        busy_router = _router(tmp_path, plan, busy_state)
-        assert busy_router.resolve("analysis").reason == "cold_start"
+        unrelated_router = _router(tmp_path, plan, unrelated_state)
+        unrelated = unrelated_router.resolve("analysis")
+        assert unrelated.reason == "home"
+        assert unrelated.model == normalize_model("ollama/light")
 
     def test_image_requests_use_only_image_conditioned_accepts(self, tmp_path):
         plan = _write_plan(tmp_path, accept_decision=[
