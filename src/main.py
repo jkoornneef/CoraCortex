@@ -512,11 +512,20 @@ class PersonalAssistant:
         # (Phase 5).  The state client never talks to the network at
         # construction, so an absent Ollama is not an error here.
         from src.llm.model_routing import OllamaState, OptimalModelRouter
+        from src.llm.model_routing.prewarm import PrewarmManager
         ollama_cfg = (config.providers or {}).get("ollama")
         ollama_base = getattr(ollama_cfg, "base_url", "") if ollama_cfg else ""
+        ollama_state = OllamaState(ollama_base) if ollama_base else None
         self.optimal_router = OptimalModelRouter(
             config.model_routes,
-            state=OllamaState(ollama_base) if ollama_base else None,
+            state=ollama_state,
+            on_prewarm=lambda profile: self.prewarm_manager.after_call(profile),
+            on_turn_end=lambda turn: self.prewarm_manager.end_turn(turn),
+        )
+        self.prewarm_manager = PrewarmManager(
+            ollama_state,
+            self.llm_lock,
+            plan_provider=lambda: self.optimal_router.effective_plan,
         )
         self.model_router.set_optimal_router(self.optimal_router)
 

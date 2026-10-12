@@ -37,6 +37,7 @@ from src.llm.model_routing.plan import (
     default_plan_path,
     load_plan,
 )
+from src.llm.model_routing.simulator import FakeOllama
 from src.llm.model_routing.profiler import fit as fit_mod
 from src.llm.model_routing.profiler.bench import (
     DEFAULT_BENCH_RUNS, bench_footprint, bench_model,
@@ -541,6 +542,7 @@ def run_optimize(
         workhorse=workhorse,
         cold_start=cold_start,
         verified_resident_set=fit_result.resident,
+        footprints=points,
     )
     raw_overrides = OverrideFile().current()
     plan = apply_compile_overrides(plan, raw_overrides)
@@ -684,8 +686,9 @@ def simulate_turn(
     start_model: str | None = None,
     use_plan: bool = True,
     sequence: list[str] | None = None,
+    vram_mb: int | None = None,
 ) -> dict[str, Any]:
-    """Simulate analysis → synthesis → analysis from a stated warm state."""
+    """Simulate routing against a VRAM-limited fake Ollama host."""
     profiles = plan.get("profiles") or {}
     profile_sequence = sequence or ["analysis", "synthesis", "analysis"]
     steps = tuple(
@@ -695,47 +698,87 @@ def simulate_turn(
     resident_set = {
         normalize_model(str(model)) for model in plan.get("resident_set", [])
     } if use_plan else set()
-    loaded = {normalize_model(start_model)} if start_model else set()
+    host = FakeOllama.from_plan(plan, vram_mb=vram_mb)
     stats = plan.get("stats") or {}
+    contexts = {
+        normalize_model(str(model)): int(ctx)
+        for model, ctx in (plan.get("ctx") or {}).items()
+        if isinstance(ctx, (int, float)) and ctx > 0
+    }
     cold_start = plan.get("cold_start") or {} if use_plan else {}
+    if start_model:
+        start = normalize_model(start_model)
+        start_ctx = contexts.get(start)
+        if start_ctx is None and cold_start.get("model") == start:
+            start_ctx = cold_start.get("ctx")
+        host.load(start, ctx=int(start_ctx or 4096))
     events: list[dict[str, Any]] = []
     swaps = 0
     swap_seconds = 0.0
+    turn_loaded: set[str] = set()
 
     for index, (profile, kind) in enumerate(steps):
         entry = profiles.get(profile) or {}
         home = normalize_model(str(entry.get("home") or ""))
         choice = home
         reason = "home"
+        loaded = set(host.snapshot())
         if use_plan and home in loaded:
             pass
         elif use_plan:
             accepts = entry.get("accept_resident") or {}
-            candidate = next((normalize_model(str(item.get("model") or ""))
-                              for item in accepts.get(kind, [])
-                              if normalize_model(str(item.get("model") or "")) in loaded), None)
+            candidate = next((item for item in accepts.get(kind, [])
+                              if normalize_model(str(item.get("model") or "")) in loaded
+                              and (item.get("scope", "any") != "same_turn"
+                                   or normalize_model(str(item.get("model") or ""))
+                                   in turn_loaded)), None)
             if candidate:
-                choice, reason = candidate, "resident_accept"
-            elif (index == 0 and cold_start.get("profile") == profile
+                choice = normalize_model(str(candidate.get("model") or ""))
+                reason = "resident_accept"
+            elif (index == 0 and not loaded
+                  and cold_start.get("profile") == profile
                   and cold_start.get("step_kind") == kind):
-                choice = normalize_model(str(cold_start.get("model") or home))
-                reason = "cold_start"
+                cold_model = normalize_model(str(cold_start.get("model") or home))
+                eligible = {
+                    normalize_model(str(item.get("model") or ""))
+                    for item in accepts.get(kind, [])
+                    if item.get("scope", "any") != "same_turn"
+                }
+                if cold_model in eligible:
+                    choice = cold_model
+                    reason = "cold_start"
 
-        changed = bool(loaded and choice not in loaded)
+        ctx = contexts.get(choice)
+        if (choice == normalize_model(str(cold_start.get("model") or ""))
+                and cold_start.get("ctx") is not None):
+            ctx = int(cold_start["ctx"])
+        if ctx is None:
+            model_stats = stats.get(choice) or {}
+            ctx = int(model_stats.get("ctx") or 4096)
+        was_loaded = host.is_loaded(choice, ctx)
+        loaded_ok = host.load(choice, ctx=ctx)
         load_s = float((stats.get(choice) or {}).get("load_s") or 0.0)
-        if changed:
+        evicted = list(host.last_evicted)
+        if evicted:
             swaps += 1
             swap_seconds += load_s
-        if not loaded or changed:
-            loaded = {choice}
-        if use_plan and choice in resident_set:
-            loaded.add(choice)
+        if loaded_ok:
+            turn_loaded.add(choice)
+        else:
+            reason = "load_failed"
         events.append({
             "profile": profile, "kind": kind, "model": choice,
-            "reason": reason, "swap_seconds": load_s if changed else 0.0,
-            "swap": changed,
+            "reason": reason, "ctx": ctx,
+            "swap_seconds": load_s if evicted else 0.0,
+            "load_seconds": load_s if not was_loaded and loaded_ok else 0.0,
+            "swap": bool(evicted), "evicted": evicted,
+            "loaded_after": sorted(host.snapshot()),
         })
-    return {"events": events, "swaps": swaps, "swap_seconds": swap_seconds}
+    return {
+        "events": events, "swaps": swaps, "swap_seconds": swap_seconds,
+        "load_seconds": host.load_seconds,
+        "loaded": sorted(host.snapshot()), "vram_budget_mb": host.budget_mb,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -935,13 +978,16 @@ def show():
 
 def _print_simulation(
     plan: Mapping[str, Any], *, start_model: str | None = None,
-    sequence: list[str] | None = None,
+    sequence: list[str] | None = None, vram_mb: int | None = None,
 ) -> None:
-    result = simulate_turn(plan, start_model=start_model, sequence=sequence)
+    result = simulate_turn(plan, start_model=start_model, sequence=sequence,
+                          vram_mb=vram_mb)
     for event in result["events"]:
         swap = f"swap ~{event['swap_seconds']:.1f}s" if event["swap"] else "no swap"
         click.echo(f"  {event['profile']:<10} {event['kind']:<8} → "
-                   f"{event['model']:<22} [{event['reason']}, {swap}]")
+                   f"{event['model']}@{event['ctx']} "
+                   f"[{event['reason']}, load {event['load_seconds']:.1f}s, {swap}; "
+                   f"loaded: {', '.join(event['loaded_after']) or '(none)'}]")
 
 
 def _simulation_summary(label: str, planned: Mapping[str, Any],
@@ -949,12 +995,14 @@ def _simulation_summary(label: str, planned: Mapping[str, Any],
     return (f"{label}: {planned['swaps']} swap(s), "
             f"{planned['swap_seconds']:.1f}s under plan vs "
             f"{baseline['swaps']} swap(s), "
-            f"{baseline['swap_seconds']:.1f}s with no plan")
+            f"{baseline['swap_seconds']:.1f}s with no plan; cumulative load time "
+            f"{planned['load_seconds']:.1f}s vs {baseline['load_seconds']:.1f}s")
 
 
 def _plan_dict(plan) -> dict[str, Any]:
     """RoutingPlan → the dict shape transition_matrix expects."""
     return {
+        "host": dict(plan.host),
         "profiles": {
             name: {
                 "home": entry.home,
@@ -1111,20 +1159,20 @@ def verify(strict):
 @cli.command()
 @click.option("--log", "log_path", type=click.Path(path_type=Path), default=None,
               help="JSONL trace to replay (defaults to the configured prompt log).")
-def simulate(log_path):
+@click.option("--vram-mb", type=click.IntRange(min=1), default=None,
+              help="Simulate a different total VRAM size (uses the plan's reserve and cap).")
+def simulate(log_path, vram_mb):
     """Simulate the plan's turn choices from empty and steady-state hosts."""
     config = AppConfig.from_file(Path("./config/app.yaml"))
     ollama_cfg = (config.providers or {}).get("ollama")
     url = getattr(ollama_cfg, "base_url", "") or "http://localhost:11434"
     path = default_plan_path(url)
-    plan = load_plan(path, installed=OllamaState(url).installed() or {})
+    plan = load_plan(path)
     if plan is None:
         click.echo("No usable plan to simulate.", err=True)
         raise SystemExit(1)
     raw_overrides = OverrideFile().current()
-    effective = apply_overrides(
-        plan, raw_overrides, installed=OllamaState(url).installed() or {}
-    ).plan
+    effective = apply_overrides(plan, raw_overrides).plan
     plan_data = _plan_dict(effective)
     trace_path = Path(log_path) if log_path else resolve_trace_path(None)
     sequence: list[str] = []
@@ -1143,25 +1191,26 @@ def simulate(log_path):
     else:
         click.echo(f"Replaying {len(sequence)} profile call(s) from {trace_path}.")
     click.echo("Starting empty:")
-    planned = simulate_turn(plan_data, sequence=sequence)
-    baseline = simulate_turn(plan_data, use_plan=False, sequence=sequence)
-    for event in planned["events"]:
-        swap = f"swap ~{event['swap_seconds']:.1f}s" if event["swap"] else "no swap"
-        click.echo(f"  {event['profile']:<16} → {event['model']:<22} "
-                   f"[{event['reason']}, {swap}]")
-    click.echo(f"Simulation summary: {planned['swaps']} swap(s), "
-               f"{planned['swap_seconds']:.1f}s under plan vs "
-               f"{baseline['swaps']} swap(s), {baseline['swap_seconds']:.1f}s with no plan.")
+    if vram_mb is not None:
+        click.echo(f"Simulated total VRAM: {vram_mb} MB")
+    planned = simulate_turn(plan_data, sequence=sequence, vram_mb=vram_mb)
+    baseline = simulate_turn(plan_data, use_plan=False, sequence=sequence,
+                             vram_mb=vram_mb)
+    _print_simulation(plan_data, sequence=sequence, vram_mb=vram_mb)
+    click.echo(_simulation_summary("Simulation summary", planned, baseline))
     warm_start = effective.workhorse or (
         effective.resident_set[0] if effective.resident_set else None
     )
     click.echo(f"Steady state (starting {warm_start or 'empty'}):")
-    steady_plan = simulate_turn(plan_data, start_model=warm_start, sequence=sequence)
-    _print_simulation(plan_data, start_model=warm_start, sequence=sequence)
+    steady_plan = simulate_turn(plan_data, start_model=warm_start,
+                                sequence=sequence, vram_mb=vram_mb)
+    _print_simulation(plan_data, start_model=warm_start, sequence=sequence,
+                      vram_mb=vram_mb)
     no_plan_warm = (effective.profiles["synthesis"].home
                     if "synthesis" in effective.profiles else warm_start)
     steady_baseline = simulate_turn(
         plan_data, start_model=no_plan_warm, use_plan=False, sequence=sequence,
+        vram_mb=vram_mb,
     )
     click.echo(_simulation_summary("Steady-state summary", steady_plan, steady_baseline))
 

@@ -220,7 +220,7 @@ class PluginToolPolicy:
 
     def to_permission_request(
         self,
-        model_category: str = "analysis",
+        model_category: str | None = None,
         requested_tools: list[str] | None = None,
     ) -> LLMPermissionRequest:
         """Build an ``LLMPermissionRequest`` incorporating plugin requirements.
@@ -233,7 +233,9 @@ class PluginToolPolicy:
         ----------
         model_category:
             The routing category for model selection (e.g.
-            ``"analysis"``, ``"synthesis"``, ``"vision"``).
+            ``"analysis"``, ``"synthesis"``, ``"vision"``). If omitted,
+            filtered tool requests default to ``"synthesis"``; tool-free
+            requests default to ``"analysis"``.
         requested_tools:
             Tool names the plugin wants to use (before filtering).
             ``None`` means no tools requested.
@@ -244,8 +246,10 @@ class PluginToolPolicy:
         """
         filtered = self.filter_tools(requested_tools)
 
-        # If plugin says tools not needed, don't request them
+        # If plugin says tools not needed, don't request them.
         need_tools = bool(filtered) and self.model_tools
+        if model_category is None:
+            model_category = "synthesis" if filtered else "analysis"
 
         return LLMPermissionRequest(
             model_category=model_category,

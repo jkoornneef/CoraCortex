@@ -37,6 +37,7 @@ logger = logging.getLogger(__name__)
 
 _MB = 1024 * 1024
 DEFAULT_BENCH_RUNS = 3
+BENCH_MAX_PREDICT = 128
 
 #: Fixed benchmark prompt: big enough that prefill timing is meaningful,
 #: ending in a directive for a SHORT reply so decode timing is bounded.
@@ -152,7 +153,10 @@ def bench_model(
     if state.unload(canonical) is False:
         logger.warning("[bench] Could not unload %s before benching", canonical)
 
-    cold = state.generate(canonical, BENCH_PROMPT, ctx=ctx, keep_alive=keep_alive)
+    cold = state.generate(
+        canonical, BENCH_PROMPT, ctx=ctx, num_predict=BENCH_MAX_PREDICT,
+        keep_alive=keep_alive,
+    )
     if progress:
         progress(canonical, "cold load")
     if cold is None:
@@ -164,7 +168,10 @@ def bench_model(
     prefill_runs: list[float] = []
     decode_runs: list[float] = []
     for run_index in range(max(1, runs)):
-        payload = state.generate(canonical, BENCH_PROMPT, ctx=ctx, keep_alive=keep_alive)
+        payload = state.generate(
+            canonical, BENCH_PROMPT, ctx=ctx, num_predict=BENCH_MAX_PREDICT,
+            keep_alive=keep_alive,
+        )
         if progress:
             progress(canonical, f"speed sample {run_index + 1}/{max(1, runs)}")
         if payload is None:

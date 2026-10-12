@@ -162,6 +162,38 @@ class TestDecisionOrder:
         assert resolution.options["num_ctx"] == 4096
         assert resolution.options["think"] is False
 
+    def test_analysis_think_off_reaches_provider_adapter(self, tmp_path, monkeypatch):
+        from src.config import AppConfig
+        from src.llm import llmrequest
+        from src.llm.model_router import ModelRouter
+
+        plan = _write_plan(tmp_path)
+        state = FakeState(_installed("ollama/light", "ollama/heavy"),
+                          resident=["ollama/light"])
+        optimal_router = _router(tmp_path, plan, state)
+        config = AppConfig(model_routes={
+            "analysis": _route("ollama/configured"),
+        })
+        model_router = ModelRouter(config)
+        model_router.set_optimal_router(optimal_router)
+        routed_model = model_router._model(
+            config.model_routes["analysis"], profile="analysis",
+            step_kind="decision",
+        )
+        observed = {}
+
+        class FakeChatAgent:
+            def __init__(self, **kwargs):
+                observed.update(kwargs)
+
+            def run(self, *_args, **_kwargs):
+                return "ok", []
+
+        monkeypatch.setattr(llmrequest, "ChatAgent", FakeChatAgent)
+
+        assert routed_model.generate("classify") == "ok"
+        assert observed["options"]["think"] is False
+
     def test_accept_list_beats_a_cold_home(self, tmp_path):
         plan = _write_plan(tmp_path, accept_decision=[
             {"model": "ollama/heavy", "scope": "any", "margin_s": 6.0, "gate": "pass"},
@@ -191,6 +223,97 @@ class TestDecisionOrder:
         resolution = router.resolve("analysis", turn=turn)
         assert resolution.reason == "resident_accept"
         assert resolution.model == normalize_model("ollama/heavy")
+
+    def test_trip_decision_may_use_hot_strong_model_but_final_may_not(self, tmp_path):
+        strong = "ollama/reasoning-strong"
+        path = _write_plan(tmp_path, accept_decision=[
+            {"model": strong, "scope": "same_turn"},
+        ])
+        router = _router(
+            tmp_path, path,
+            FakeState(_installed("ollama/light", "ollama/heavy", strong),
+                      resident=[strong]),
+        )
+        turn = TurnContext(loaded={normalize_model(strong)})
+
+        decision = router.resolve("analysis", step_kind="decision", turn=turn)
+        final = router.resolve("analysis", step_kind="final", turn=turn)
+
+        assert decision.model == normalize_model(strong)
+        assert decision.reason == "resident_accept"
+        assert final.model == normalize_model("ollama/light")
+        assert final.reason == "home"
+
+    def test_trip_sequence_uses_strong_only_for_later_decisions(self, tmp_path):
+        reasoning = "ollama/reasoning"
+        strong = "ollama/reasoning-strong"
+        synthesis = "ollama/heavy"
+        path = _write_plan(tmp_path)
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw["profiles"]["synthesis"]["home"] = synthesis
+        raw["profiles"]["reasoning"] = {
+            "home": reasoning,
+            "accept_resident": {
+                "decision": [{"model": strong, "scope": "same_turn"}],
+                "final": [],
+            },
+        }
+        raw["profiles"]["reasoning_strong"] = {
+            "home": strong,
+            "release": "after_turn",
+            "accept_resident": {"decision": [], "final": []},
+        }
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        installed = _installed(
+            "ollama/light", synthesis, reasoning, strong,
+        )
+        state = FakeState(installed, resident=[synthesis, strong])
+        released = []
+        router = _router(
+            tmp_path, path, state,
+            bindings={
+                "analysis": _route("ollama/light"),
+                "synthesis": _route(synthesis),
+                "reasoning": _route(reasoning),
+                "reasoning_strong": _route(strong),
+            },
+            on_turn_end=lambda turn: released.extend(
+                model for model in turn.loaded if model == normalize_model(strong)
+            ),
+        )
+        turn = begin_turn("trip-scenario")
+        sequence = [
+            ("synthesis", "final"),
+            ("reasoning", "decision"),
+            ("reasoning_strong", "decision"),
+            ("reasoning", "decision"),
+            ("reasoning_strong", "decision"),
+            ("reasoning", "decision"),
+            ("synthesis", "final"),
+        ]
+
+        try:
+            resolutions = [
+                router.resolve(profile, step_kind=kind, turn=turn)
+                for profile, kind in sequence
+            ]
+        finally:
+            end_turn()
+
+        assert [resolution.model for resolution in resolutions] == [
+            normalize_model(synthesis),
+            normalize_model(reasoning),
+            normalize_model(strong),
+            normalize_model(strong),
+            normalize_model(strong),
+            normalize_model(strong),
+            normalize_model(synthesis),
+        ]
+        assert [resolution.reason for resolution in resolutions] == [
+            "home", "home", "home", "resident_accept", "home",
+            "resident_accept", "home",
+        ]
+        assert released == [normalize_model(strong)]
 
     def test_force_home_skips_accept_lists(self, tmp_path):
         plan = _write_plan(tmp_path, accept_decision=[
@@ -239,6 +362,8 @@ class TestDecisionOrder:
         router = _router(tmp_path, plan, state, on_prewarm=warmed.append)
         resolution = router.resolve("analysis")
         assert resolution.reason == "home"
+        assert warmed == []
+        router.after_call("analysis")
         assert warmed == ["analysis"]
 
     def test_cold_start_uses_eligible_workhorse_and_keeps_it_warm(self, tmp_path):
@@ -294,6 +419,8 @@ class TestDecisionOrder:
         router = _router(tmp_path, plan, state, on_prewarm=warmed.append)
         resolution = router.resolve("analysis", priority="background")
         assert resolution.reason == "home"
+        assert warmed == []
+        router.after_call("analysis", priority="background")
         assert warmed == []
 
     def test_resident_set_gets_long_keep_alive(self, tmp_path):
@@ -361,6 +488,22 @@ class TestTurnContext:
             assert current_turn().turn_id == "turn-42"
         finally:
             end_turn()
+
+    def test_end_turn_runs_router_lifecycle_once(self, tmp_path):
+        plan = _write_plan(tmp_path)
+        state = FakeState(_installed("ollama/light", "ollama/heavy"))
+        ended = []
+        router = _router(tmp_path, plan, state, on_turn_end=ended.append)
+        begin_turn()
+        router.resolve("analysis")
+        router.resolve("synthesis")
+
+        end_turn()
+
+        assert len(ended) == 1
+        assert ended[0].loaded == {
+            normalize_model("ollama/light"), normalize_model("ollama/heavy")
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -526,6 +669,98 @@ class TestIngestFirewall:
 
     def test_call_defaults_pin_home_and_background(self):
         assert INGEST_CALL_DEFAULTS == {"force": "home", "priority": "background"}
+
+    def test_text_metadata_extraction_uses_locked_analysis_route(self, monkeypatch):
+        from src.ingestion import metadata_extractor
+
+        calls = {}
+
+        class FakeModel:
+            def generate(self, _prompt):
+                return '{"document_type": "note", "tags": []}'
+
+        class FakeRouter:
+            def __init__(self, _config):
+                pass
+
+            def _configured_route(self, profile):
+                calls["configured_profile"] = profile
+                return object()
+
+            def _model(self, _route, **kwargs):
+                calls["model_options"] = kwargs
+                return FakeModel()
+
+        monkeypatch.setattr(metadata_extractor, "ModelRouter", FakeRouter)
+        extractor = metadata_extractor.MetadataExtractor(config=None)
+        result = extractor.extract(
+            "Some source text", "Notebook", "Section", "Page",
+            structured_data={"source": "fixture"},
+        )
+
+        assert calls["configured_profile"] == "analysis"
+        assert calls["model_options"] == {
+            "profile": "analysis", "force": "home", "priority": "background",
+        }
+        assert result["document_type"] == "note"
+        assert result["structured_data"] == {"source": "fixture"}
+
+    def test_text_ingest_and_vision_paths_keep_distinct_profiles(self, monkeypatch):
+        from src.config import AppConfig
+        from src.ingestion import image_enrich, metadata_extractor
+        from src.llm.llm_call import llm_call
+        from src.llm.modality import LLMPermissionRequest
+        from src.llm.model_router import ModelRouter
+
+        class RecordingModel:
+            def __init__(self, response):
+                self.response = response
+                self.calls = []
+
+            def generate(self, prompt, system=None, **_kwargs):
+                self.calls.append((prompt, system))
+                return self.response
+
+        text_model = RecordingModel('{"document_type": "note", "tags": []}')
+        ingest_vision_model = RecordingModel("Ingest description")
+        chat_vision_model = RecordingModel("Chat description")
+        config = AppConfig(model_routes={
+            "analysis": _route("text-home"),
+            "vision_ingest": _route("ingest-vision"),
+            "vision": _route("chat-vision"),
+        })
+        router = ModelRouter(config, fake_models={
+            ("ollama", "text-home"): text_model,
+            ("ollama", "ingest-vision"): ingest_vision_model,
+            ("ollama", "chat-vision"): chat_vision_model,
+        })
+        monkeypatch.setattr(
+            metadata_extractor, "ModelRouter", lambda _config: router,
+        )
+
+        metadata = metadata_extractor.MetadataExtractor(config=None).extract(
+            "fixture text", "Notebook", "Section", "Page",
+        )
+        image_description = image_enrich.describe_image(
+            b"fixture image",
+            "Describe this image",
+            options=image_enrich.ImageEnrichOptions(describe=True),
+            model_router=router,
+        )
+        chat_description, _ = llm_call(
+            LLMPermissionRequest(
+                model_category="vision", vision=True, requested_tools=[],
+            ),
+            prompt="Describe this image",
+            model_router=router,
+        )
+
+        assert metadata["document_type"] == "note"
+        assert image_description == "Ingest description"
+        assert chat_description == "Chat description"
+        assert len(text_model.calls) == 1
+        assert len(ingest_vision_model.calls) == 1
+        assert len(chat_vision_model.calls) == 1
 
     def test_no_ingestion_module_hardcodes_a_profile(self):
         """src/ingestion may only request the two locked profiles."""

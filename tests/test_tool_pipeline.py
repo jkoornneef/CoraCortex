@@ -763,6 +763,29 @@ class TestToolPipelineCascade:
     correctly enables/disables tools.
     """
 
+    def test_policy_request_defaults_to_synthesis_when_tools_survive(self):
+        from src.plugins.tool_policy import PluginToolPolicy
+
+        request = PluginToolPolicy().to_permission_request(
+            requested_tools=["read_file"],
+        )
+        plain_request = PluginToolPolicy().to_permission_request()
+
+        assert request.model_category == "synthesis"
+        assert request.requested_tools == ["read_file"]
+        assert plain_request.model_category == "analysis"
+
+    def test_policy_request_with_tools_and_no_capability_requirement_uses_synthesis(self):
+        from src.plugins.tool_policy import PluginToolPolicy
+
+        request = PluginToolPolicy(model_tools=False).to_permission_request(
+            requested_tools=["read_file"],
+        )
+
+        assert request.model_category == "synthesis"
+        assert request.tools is False
+        assert request.requested_tools == ["read_file"]
+
     def test_policy_allows_tools_through_to_handler(self):
         """Tools requested by plugin, not disallowed, model supports →
         handler is called."""
@@ -780,7 +803,7 @@ class TestToolPipelineCascade:
             tools_disallowed=[],
         )
         request = policy.to_permission_request(
-            model_category="analysis",
+            model_category="synthesis",
             requested_tools=["read_file"],
         )
 
@@ -803,7 +826,7 @@ class TestToolPipelineCascade:
 
         # Model capabilities: tools enabled, nothing disallowed
         resolver = CapabilityResolver({})
-        resolver._cache["analysis"] = ModelCapabilities(
+        resolver._cache["synthesis"] = ModelCapabilities(
             provider="fake", model="test", tools=True,
         )
 
@@ -836,7 +859,7 @@ class TestToolPipelineCascade:
             tools_disallowed=["write_file"],
         )
         request = policy.to_permission_request(
-            model_category="analysis",
+            model_category="synthesis",
             requested_tools=["read_file", "write_file"],
         )
 
@@ -853,7 +876,7 @@ class TestToolPipelineCascade:
         router = ModelRouter(config, fake_models={("fake", "test"): fake_model})
 
         resolver = CapabilityResolver({})
-        resolver._cache["analysis"] = ModelCapabilities(
+        resolver._cache["synthesis"] = ModelCapabilities(
             provider="fake", model="test", tools=True,
         )
 
@@ -881,7 +904,7 @@ class TestToolPipelineCascade:
 
         policy = PluginToolPolicy(tools_enabled=False)
         request = policy.to_permission_request(
-            model_category="analysis",
+            model_category="synthesis",
             requested_tools=["read_file"],
         )
         assert request.tools is False
@@ -922,7 +945,7 @@ class TestToolPipelineCascade:
         # Plugin allows everything
         policy = PluginToolPolicy()
         request = policy.to_permission_request(
-            model_category="analysis",
+            model_category="synthesis",
             requested_tools=["read_file", "write_file"],
         )
 
@@ -940,7 +963,7 @@ class TestToolPipelineCascade:
 
         # Model disallows write_file
         resolver = CapabilityResolver({})
-        resolver._cache["analysis"] = ModelCapabilities(
+        resolver._cache["synthesis"] = ModelCapabilities(
             provider="fake", model="test", tools=True,
             tools_disallowed=("write_file",),
         )
@@ -970,7 +993,7 @@ class TestToolPipelineCascade:
 
         policy = PluginToolPolicy()
         request = policy.to_permission_request(
-            model_category="analysis",
+            model_category="synthesis",
             requested_tools=["read_file"],
         )
 
@@ -987,7 +1010,7 @@ class TestToolPipelineCascade:
         router = ModelRouter(config, fake_models={("fake", "test"): fake_model})
 
         resolver = CapabilityResolver({})
-        resolver._cache["analysis"] = ModelCapabilities(
+        resolver._cache["synthesis"] = ModelCapabilities(
             provider="fake", model="test", tools=False,
         )
 

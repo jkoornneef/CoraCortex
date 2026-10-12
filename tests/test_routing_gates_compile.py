@@ -8,10 +8,12 @@ the plan shape of spec §9.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from src.llm.model_routing.ollama_state import normalize_model
-from src.llm.model_routing.profiler.bench import ModelBench
+from src.llm.model_routing.profiler.bench import FootprintPoint, ModelBench
 from src.llm.model_routing.profiler.compile import (
     ProfileBinding,
     apply_compile_overrides,
@@ -227,6 +229,73 @@ class TestAcceptLists:
         synthesis_accepts = {e["model"] for e in lists["synthesis"]["decision"]}
         assert "m-a" not in synthesis_accepts
 
+    def test_eligibility_tracks_profiles_not_model_names(self, tmp_path):
+        bindings, homes = _bindings_and_homes()
+        renamed = {
+            "analysis": "cpu-host",
+            "synthesis": "amd-gpu",
+            "reasoning_strong": "intel-igpu",
+            "vision_ingest": "apple-neural",
+        }
+        bindings = {
+            name: ProfileBinding(**{
+                **binding.__dict__, "model": renamed[name],
+            })
+            for name, binding in bindings.items()
+        }
+        homes = renamed.copy()
+        model_ids = set(renamed.values())
+        lists = build_accept_lists(
+            bindings=bindings,
+            homes=homes,
+            resident_ctx={model: 8192 for model in model_ids},
+            benches={model: _bench(model) for model in model_ids},
+            floors={model: 4096 for model in model_ids},
+            gates={},
+            caps={model: {"tools": True, "vision": False, "thinking": True}
+                  for model in model_ids},
+        )
+
+        analysis_decisions = {
+            entry["model"] for entry in lists["analysis"]["decision"]
+        }
+        assert analysis_decisions == {"amd-gpu", "intel-igpu"}
+        assert all(
+            entry["model"] != "apple-neural"
+            for entries in lists["vision_ingest"].values()
+            for entry in entries
+        )
+
+        plan = compile_plan(
+            host={"id": "renamed-bindings"},
+            bindings=bindings,
+            homes=homes,
+            resident_ctx={model: 8192 for model in renamed.values()},
+            benches={model: _bench(model) for model in renamed.values()},
+            floors={model: 4096 for model in renamed.values()},
+            accept_lists=lists,
+            digests={model: "" for model in renamed.values()},
+            profiles_hash="renamed-bindings",
+            verified_resident_set=renamed.values(),
+        )
+        plan_path = tmp_path / "renamed-plan.json"
+        plan_path.write_text(json.dumps(plan), encoding="utf-8")
+        installed = {
+            normalize_model(model): {"digest": ""}
+            for model in renamed.values()
+        }
+        from src.llm.model_routing.plan import load_plan
+
+        loaded = load_plan(plan_path, installed=installed)
+
+        assert loaded is not None
+        assert loaded.profiles["analysis"].home == normalize_model("cpu-host")
+        assert loaded.profiles["synthesis"].home == normalize_model("amd-gpu")
+        assert {
+            entry.model
+            for entry in loaded.profiles["analysis"].accept_resident["decision"]
+        } == {normalize_model("amd-gpu"), normalize_model("intel-igpu")}
+
     def test_gate_none_serves_decision_only(self):
         """An ungated candidate (rank-3 reasoning) may serve a synthesis
         DECISION step but never a FINAL one (spec §8.5)."""
@@ -363,6 +432,23 @@ class TestCompilePlan:
         assert plan["profiles"]["analysis"]["home"] == normalize_model("m-a")
         assert plan["profiles"]["reasoning_strong"]["release"] == "after_turn"
         assert plan["stats"][normalize_model("m-a")]["load_s"] == 9.0
+
+    def test_compile_preserves_context_specific_vram_footprints(self):
+        bindings, homes = _bindings_and_homes()
+        plan = compile_plan(
+            host={}, bindings=bindings, homes=homes,
+            resident_ctx={"m-a": 8192}, benches={"m-a": _bench("m-a")},
+            floors={}, accept_lists={}, digests={}, profiles_hash="",
+            footprints={"m-a": (
+                FootprintPoint(ctx=4096, size_mb=3500, size_vram_mb=3200),
+                FootprintPoint(ctx=16384, size_mb=6000, size_vram_mb=5700),
+            )},
+        )
+
+        assert plan["stats"][normalize_model("m-a")]["size_by_ctx"] == {
+            "4096": 3200,
+            "16384": 5700,
+        }
 
     def test_compile_preserves_verified_residency_separately(self):
         bindings, homes = _bindings_and_homes()

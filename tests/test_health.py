@@ -70,7 +70,7 @@ class TestCheckChroma:
 class TestCheckScheduler:
     def test_ok_when_running(self):
         scheduler = MagicMock()
-        scheduler._running = True
+        scheduler.running = True
         scheduler._scheduler.get_jobs.return_value = [MagicMock(), MagicMock()]
         result = check_scheduler(scheduler)
         assert result.state == HealthState.OK
@@ -79,7 +79,7 @@ class TestCheckScheduler:
 
     def test_degraded_when_not_started(self):
         scheduler = MagicMock()
-        scheduler._running = False
+        scheduler.running = False
         scheduler._scheduler.get_jobs.return_value = []
         result = check_scheduler(scheduler)
         assert result.state == HealthState.DEGRADED

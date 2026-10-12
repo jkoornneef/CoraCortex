@@ -99,6 +99,10 @@ class TurnContext:
     loaded: set[str] = field(default_factory=set)
     #: True while an excursion model (release: after_turn) is in play.
     excursion: bool = False
+    #: Router-owned cleanup actions run when the user turn closes.
+    _end_callbacks: dict[int, Callable[["TurnContext"], None]] = field(
+        default_factory=dict, repr=False
+    )
 
 
 _current_turn: ContextVar[TurnContext | None] = ContextVar(
@@ -120,6 +124,13 @@ def begin_turn(turn_id: str | None = None) -> TurnContext:
 def end_turn(token: Token | None = None) -> None:
     """Clear the turn.  Passing the token from ``begin_turn``'s caller is
     optional; the contextvar is per-context so a simple reset suffices."""
+    context = _current_turn.get()
+    if context is not None:
+        for callback in tuple(context._end_callbacks.values()):
+            try:
+                callback(context)
+            except Exception:  # noqa: BLE001 — cleanup must never fail a turn
+                logger.debug("[routing] Turn-end callback failed", exc_info=True)
     _current_turn.set(None)
 
 
@@ -144,6 +155,7 @@ class OptimalModelRouter:
         plan_path: Any = None,
         overrides: OverrideFile | None = None,
         on_prewarm: Callable[[str], None] | None = None,
+        on_turn_end: Callable[[TurnContext], None] | None = None,
     ):
         self._bindings = dict(bindings)
         self._state = state
@@ -152,6 +164,7 @@ class OptimalModelRouter:
         self._plan_path = plan_path
         self._overrides = overrides or OverrideFile()
         self._on_prewarm = on_prewarm
+        self._on_turn_end = on_turn_end
         self._plan: RoutingPlan | None = None
         self._effective: EffectivePlan | None = None
         self._loaded = False
@@ -200,6 +213,15 @@ class OptimalModelRouter:
         if not self._loaded:
             self.reload()
         return self._effective.plan if self._effective else None
+
+    def after_call(self, profile: str, *, priority: str = "interactive") -> None:
+        """Offer the completed profile call to the nonblocking prewarm hook."""
+        if priority == "background" or self._on_prewarm is None:
+            return
+        try:
+            self._on_prewarm(profile)
+        except Exception:  # noqa: BLE001 — prewarm is advisory
+            logger.debug("[routing] prewarm hook failed for %r", profile, exc_info=True)
 
     # -- resolution ---------------------------------------------------------
 
@@ -251,6 +273,8 @@ class OptimalModelRouter:
 
         resident_set = set(plan.resident_set)
         turn = turn if turn is not None else (current_turn() if priority != "background" else None)
+        if turn is not None and self._on_turn_end is not None:
+            turn._end_callbacks.setdefault(id(self), self._on_turn_end)
         # TASK-045 (spec §11): a home that came from the OVERRIDE file
         # reports reason="override", not "home" — the ``show`` badges and
         # debug logs then agree about where the choice came from.
@@ -342,12 +366,8 @@ class OptimalModelRouter:
             if candidate and candidate in eligible:
                 return _finish(candidate, "cold_start")
 
-        # 7. Nothing resident serves us: go home and offer a prewarm hook.
-        if self._on_prewarm is not None and priority != "background":
-            try:
-                self._on_prewarm(profile)
-            except Exception:  # noqa: BLE001 — prewarm is fire-and-forget
-                logger.debug("[routing] prewarm hook failed for %r", profile, exc_info=True)
+        # 7. Nothing resident serves us: go home.  Successful completion
+        # offers the configured prewarm hook after the Ollama lock is released.
         return _finish(profile_plan.home, home_reason)
 
     # -- staleness watcher (spec §11 tail) -----------------------------------

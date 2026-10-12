@@ -247,6 +247,14 @@ class TestMemoryGrant:
 # ---------------------------------------------------------------------------
 
 class TestRequestConstruction:
+    def test_tool_request_defaults_to_synthesis_profile(self):
+        runner, llm = make_runner()
+        runner.run("calculate", tools=["calculate"])
+        runner.run("summarize")
+
+        assert llm.calls[0]["request"].model_category == "synthesis"
+        assert llm.calls[1]["request"].model_category == "analysis"
+
     def test_tools_are_declared_on_the_request(self):
         runner, llm = make_runner()
         runner.run("x", route_name="synthesis", tools=["calculate", "load_skill"])

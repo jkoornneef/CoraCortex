@@ -226,7 +226,7 @@ class SubagentRunner:
         *,
         relation: Relation = Relation.SIDE,
         conversation: Conversation | None = None,
-        route_name: str = "analysis",
+        route_name: str | None = None,
         system: str | None = None,
         tools: list[str] | None = None,
         vision: bool = False,
@@ -263,7 +263,11 @@ class SubagentRunner:
         and the question worth answering is what *that workflow* cost — so
         the caller passes one scope across its steps and reads the total
         back from the usage store (see :mod:`src.llm.usage`).
+
+        If ``route_name`` is omitted, tool-bearing calls use ``synthesis``
+        and tool-free calls use ``analysis``. Explicit routes are preserved.
         """
+        route_name = route_name or ("synthesis" if tools else "analysis")
         skill_session, time_state, shares_clock = self._state_for(
             relation, conversation,
         )

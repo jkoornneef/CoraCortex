@@ -74,10 +74,11 @@ class FakeRouted:
 def _router(model_obj) -> ModelRouter:
     config = MagicMock()
     config.model_routes = {
-        "analysis": MagicMock(provider="ollama", model="m", tier=ProcessingTier.STANDARD)
+        "analysis": MagicMock(provider="ollama", model="m", tier=ProcessingTier.STANDARD),
+        "synthesis": MagicMock(provider="ollama", model="m", tier=ProcessingTier.STANDARD),
     }
     router = ModelRouter(config)
-    router._configured_route = lambda name: config.model_routes["analysis"]
+    router._configured_route = lambda name: config.model_routes[name]
     # Accepts and ignores the plan-routing kwargs (profile/step_kind/
     # force/priority) that llm_call now passes — the stub's only job is
     # to hand back the fake model regardless of how it was resolved.
@@ -110,7 +111,7 @@ def _req(**kw) -> LLMPermissionRequest:
     routing is suppressed by anything in the cascading filter.
     """
     base = dict(
-        model_category="analysis",
+        model_category="synthesis",
         tools=True,
         requested_tools=["read_file", "load_skill"],
     )
@@ -203,6 +204,43 @@ class TestTwoPhaseHappyPath:
         # Phase 2 carries the original tool, with the skill's instructions.
         assert model.tool_names(1) == {"read_file"}
         assert "`calculate`" in model.calls[1]["system"]
+
+    def test_probe_uses_decision_route_and_execution_uses_final_route(self, inject_library):
+        decision_model = FakeRouted([("tools", "")])
+        final_model = FakeRouted([("tools", "Final answer.")])
+        original_probe = decision_model.generate_with_tools
+
+        def route_skill(prompt, **kwargs):
+            if kwargs.get("stop_after_tool_call"):
+                kwargs["handlers"]["load_skill"]({"name": "calculator"})
+            return original_probe(prompt, **kwargs)
+
+        decision_model.generate_with_tools = route_skill
+        router = _router(decision_model)
+        resolved_kinds = []
+
+        def resolve(_route, **kwargs):
+            step_kind = kwargs.get("step_kind")
+            resolved_kinds.append(step_kind)
+            return {
+                "decision": decision_model,
+                "final": final_model,
+            }.get(step_kind, decision_model)
+
+        router._model = resolve
+
+        response, _history = llm_call(
+            _req(),
+            prompt="Multiply 17 by 6",
+            model_router=router,
+            capability_resolver=_resolver(),
+            step_kind="final",
+        )
+
+        assert response == "Final answer."
+        assert resolved_kinds == ["decision", "final"]
+        assert len(decision_model.calls) == 1
+        assert len(final_model.calls) == 1
 
     def test_load_skill_is_not_offered_in_phase_two(self, inject_library):
         model = FakeRouted([("tools", ""), ("tools", "done")])

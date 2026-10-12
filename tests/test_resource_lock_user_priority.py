@@ -98,6 +98,47 @@ class TestUserTurnDoesNotWaitOnItsOwnFlag:
 # ---------------------------------------------------------------------------
 
 class TestBackgroundStillDefers:
+    def test_try_acquire_only_takes_an_immediately_free_resource(self):
+        lock = ResourceLock(ResourceLockConfig(enabled=True, idle_timeout=30))
+        try:
+            lock.claim_user_priority("chat")
+            token = lock.current_user_token
+            assert lock.try_acquire("prewarm", allow_user_token=token) is True
+            assert lock.try_acquire("second-prewarm", allow_user_token=token) is False
+            lock.release("prewarm")
+            assert lock.try_acquire("prewarm", allow_user_token=token) is True
+            lock.release("prewarm")
+        finally:
+            lock.shutdown()
+
+    def test_try_acquire_defers_to_a_different_active_user_turn(self):
+        lock = ResourceLock(ResourceLockConfig(enabled=True, idle_timeout=30))
+        lock.claim_user_priority("chat:one")
+        token = lock.current_user_token
+        entered = threading.Event()
+        finish = threading.Event()
+
+        def other_user():
+            lock.claim_user_priority("chat:two")
+            entered.set()
+            finish.wait(timeout=5)
+            lock.clear_user_priority()
+
+        thread = threading.Thread(target=other_user)
+        thread.start()
+        try:
+            assert entered.wait(timeout=2)
+            assert lock.try_acquire("prewarm", allow_user_token=token) is False
+            finish.set()
+            thread.join(timeout=2)
+            assert lock.try_acquire("prewarm", allow_user_token=token) is True
+            lock.release("prewarm")
+        finally:
+            finish.set()
+            thread.join(timeout=2)
+            lock.clear_user_priority()
+            lock.shutdown()
+
     def test_a_background_thread_waits_for_the_idle_timeout(self):
         """If user threads are exempt, background must NOT be.
 

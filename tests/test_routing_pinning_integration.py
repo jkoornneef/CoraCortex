@@ -22,6 +22,7 @@ import httpx
 import pytest
 
 from src.llm.llmrequest import ChatAgent, _native_base
+from src.llm.model_routing.ollama_state import normalize_model
 
 pytestmark = pytest.mark.integration
 
@@ -43,8 +44,24 @@ def _unload() -> None:
         })
 
 
+def _model_is_installed() -> bool:
+    with httpx.Client(timeout=5.0) as client:
+        response = client.get(f"{BASE}/api/tags")
+        response.raise_for_status()
+        models = response.json().get("models") or []
+    expected = normalize_model(MODEL)
+    return any(normalize_model(str(item.get("name") or "")) == expected
+               for item in models if isinstance(item, dict))
+
+
 @pytest.fixture()
 def clean_host():
+    try:
+        installed = _model_is_installed()
+    except httpx.HTTPError as exc:
+        pytest.skip(f"Ollama is unavailable at {BASE}: {exc}")
+    if not installed:
+        pytest.skip(f"Ollama model {MODEL!r} is not installed at {BASE}")
     _unload()
     yield
     _unload()

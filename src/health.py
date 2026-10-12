@@ -122,7 +122,7 @@ def check_scheduler(scheduler: Any) -> SubsystemStatus:
         )
 
     try:
-        running = getattr(scheduler, "_running", False)
+        running = getattr(scheduler, "running", False)
         aps = getattr(scheduler, "_scheduler", None)
         job_count = 0
         if aps is not None:

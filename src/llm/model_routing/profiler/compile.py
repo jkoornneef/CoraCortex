@@ -336,6 +336,7 @@ def compile_plan(
     workhorse: str | None = None,
     cold_start: Mapping[str, Any] | None = None,
     verified_resident_set: Iterable[str] | None = None,
+    footprints: Mapping[str, tuple[Any, Any]] | None = None,
 ) -> dict[str, Any]:
     """Assemble the spec §9 plan dict (not yet written to disk).
 
@@ -365,12 +366,21 @@ def compile_plan(
 
     stats: dict[str, dict[str, Any]] = {}
     for model, bench in benches.items():
-        stats[normalize_model(model)] = {
+        canonical = normalize_model(model)
+        footprint_points = (footprints or {}).get(model) or (footprints or {}).get(canonical)
+        size_by_ctx = {
+            str(point.ctx): int(point.size_vram_mb or point.size_mb or 0)
+            for point in footprint_points or ()
+            if point is not None and (point.size_vram_mb or point.size_mb)
+        }
+        stats[canonical] = {
+            "ctx": bench.ctx,
             "load_s": bench.load_s,
             "prefill_tps": bench.prefill_tps,
             "decode_tps": bench.decode_tps,
             "size_mb": bench.size_mb,
             "size_vram_mb": bench.size_vram_mb,
+            "size_by_ctx": size_by_ctx,
             "sec_per_image": getattr(bench, "sec_per_image", None),
         }
 

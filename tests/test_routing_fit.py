@@ -15,6 +15,8 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from src.llm.model_routing.ollama_state import normalize_model
 from src.llm.model_routing.profiler import fit as fit_mod
 from src.llm.model_routing.profiler.bench import bench_footprint
@@ -314,6 +316,168 @@ class TestSearch:
         assert result.candidate_index == 2
         assert result.resident == (normalize_model("fake/analysis"),)
 
+    def test_eight_gb_fallback_warns_and_compiles_a_valid_swapping_plan(self, tmp_path):
+        from src.llm.model_routing.cli import report_fit_advisor
+        from src.llm.model_routing.plan import load_plan
+        from src.llm.model_routing.profiler.compile import compile_plan
+        from src.llm.model_routing.simulator import FakeOllama
+
+        result = self._run(6000)
+        analysis = normalize_model("fake/analysis")
+        synthesis = normalize_model("fake/synthesis")
+        messages = []
+        report_fit_advisor(result, result.budget, report=messages.append)
+
+        def bench(model, size_mb):
+            return SimpleNamespace(
+                ctx=4096, load_s=1.0, prefill_tps=10.0, decode_tps=5.0,
+                size_mb=size_mb, size_vram_mb=size_mb, sec_per_image=None,
+            )
+
+        plan = compile_plan(
+            host={"id": "offline", "vram_budget_mb": 6000,
+                  "vram_reserve_mb": 0, "vram_percent_cap": 100},
+            bindings={
+                "analysis": SimpleNamespace(
+                    model=analysis, think=None, release=None,
+                    max_seconds_per_item=None,
+                ),
+                "synthesis": SimpleNamespace(
+                    model=synthesis, think=None, release=None,
+                    max_seconds_per_item=None,
+                ),
+            },
+            homes={"analysis": analysis, "synthesis": synthesis},
+            resident_ctx=result.ctx,
+            benches={analysis: bench(analysis, 3000), synthesis: bench(synthesis, 4000)},
+            floors={analysis: 4096, synthesis: 4096},
+            accept_lists={}, digests={analysis: "", synthesis: ""},
+            profiles_hash="offline",
+            warnings=list(result.warnings),
+            verified_resident_set=result.resident,
+        )
+
+        plan_path = tmp_path / "plan.json"
+        plan_path.write_text(json.dumps(plan), encoding="utf-8")
+        loaded = load_plan(
+            plan_path,
+            installed={analysis: {"digest": ""}, synthesis: {"digest": ""}},
+        )
+
+        assert any("no multi-model set verified" in message for message in messages)
+        assert loaded is not None
+        assert loaded.resident_set == (analysis,)
+        assert loaded.verified_resident_set == (analysis,)
+        assert any(synthesis in warning and "needs" in warning
+               for warning in plan["warnings"])
+
+        host = FakeOllama.from_plan(plan)
+        assert host.load(analysis, ctx=4096)
+        assert host.load(synthesis, ctx=4096)
+        assert not host.is_loaded(analysis)
+
+    @pytest.mark.parametrize(
+        "base_url",
+        [
+            "http://cpu-host.lan:11434",
+            "http://integrated-gpu.lan:11434",
+            "http://amd-host.lan:11434",
+        ],
+        ids=["cpu", "igpu", "amd"],
+    )
+    def test_vendorless_partial_offload_composes_into_valid_plan(
+        self, base_url, monkeypatch, tmp_path,
+    ):
+        from src.llm.model_routing.plan import load_plan
+        from src.llm.model_routing.profiler.compile import compile_plan
+        from src.llm.model_routing.simulator import FakeOllama
+
+        monkeypatch.setattr(
+            fit_mod, "nvidia_total_mb",
+            lambda: pytest.fail("vendor-less budget detection must not probe NVIDIA"),
+        )
+        detected = detect_budget(base_url)
+        assert detected.source == "empirical"
+
+        analysis = normalize_model("fake/analysis")
+        synthesis = normalize_model("fake/synthesis")
+        vision = normalize_model("fake/vision_ing")
+        models = [analysis, synthesis, vision]
+
+        class PartialOffloadState(FakeFitState):
+            def snapshot(self):
+                snapshot = super().snapshot()
+                for entry in snapshot.values():
+                    entry["size_vram"] //= 2
+                return snapshot
+
+        state = PartialOffloadState(PAIR, budget_mb=9500)
+        budget = probe_budget_empirically(
+            state, models, floor_ctx=1024, headroom_mb=0,
+        )
+        floors = {model: FloorInfo(1024, True) for model in models}
+        points = _points(models, floor_ctx=1024)
+        fit_result = search(
+            state,
+            analysis=analysis,
+            synthesis=synthesis,
+            vision_ingest=vision,
+            floors=floors,
+            budget=budget,
+            points=points,
+            spare_ctx=False,
+        )
+
+        assert fit_result.candidate_index == 2
+        assert fit_result.resident == (analysis,)
+        assert not any("partially offloaded" in warning
+                   for warning in fit_result.warnings)
+
+        def bench(model):
+            point = points[model][0]
+            return SimpleNamespace(
+                ctx=point.ctx, load_s=1.0, prefill_tps=10.0, decode_tps=5.0,
+                size_mb=point.size_mb, size_vram_mb=point.size_vram_mb,
+                sec_per_image=None,
+            )
+
+        plan = compile_plan(
+            host={"id": "offline", "vram_budget_mb": budget.total_mb,
+                  "vram_reserve_mb": 0, "vram_percent_cap": 100},
+            bindings={
+                "analysis": SimpleNamespace(
+                    model=analysis, think=None, release=None,
+                    max_seconds_per_item=None,
+                ),
+                "synthesis": SimpleNamespace(
+                    model=synthesis, think=None, release=None,
+                    max_seconds_per_item=None,
+                ),
+            },
+            homes={"analysis": analysis, "synthesis": synthesis},
+            resident_ctx=fit_result.ctx,
+            benches={model: bench(model) for model in models},
+            floors={model: 1024 for model in models},
+            accept_lists={}, digests={model: "" for model in models},
+            profiles_hash="vendor-less",
+            warnings=list(fit_result.warnings),
+            verified_resident_set=fit_result.resident,
+        )
+        plan_path = tmp_path / "vendor-less-plan.json"
+        plan_path.write_text(json.dumps(plan), encoding="utf-8")
+        loaded = load_plan(
+            plan_path,
+            installed={model: {"digest": ""} for model in models},
+        )
+
+        assert loaded is not None
+        assert loaded.resident_set == (analysis,)
+        assert loaded.verified_resident_set == (analysis,)
+        host = FakeOllama.from_plan(plan)
+        assert host.load(analysis, ctx=fit_result.ctx[analysis])
+        assert host.is_loaded(analysis)
+        assert not host.is_loaded(synthesis)
+
     def test_nothing_fits_is_legacy_with_warning(self):
         result = self._run(1000)  # even analysis needs 3000
         assert result.candidate_index == 3
@@ -395,6 +559,31 @@ class TestVerify:
         state = FakeFitState(PAIR)
         ok, warnings = verify_residency(state, fits, discrete_budget=True)
         assert ok is True and warnings == []
+
+    def test_partial_offload_is_rejected_only_for_discrete_budgets(self):
+        from src.llm.model_routing.profiler.fit import ModelFit
+
+        class PartialOffloadState(FakeFitState):
+            def snapshot(self):
+                snapshot = super().snapshot()
+                for entry in snapshot.values():
+                    entry["size_vram"] = entry["size"] // 2
+                return snapshot
+
+        canonical = normalize_model("fake/analysis")
+        fits = {canonical: ModelFit(model=canonical, ctx=4096, size_mb=3800)}
+
+        discrete_ok, discrete_warnings = verify_residency(
+            PartialOffloadState(PAIR), fits, discrete_budget=True,
+        )
+        empirical_ok, empirical_warnings = verify_residency(
+            PartialOffloadState(PAIR), fits, discrete_budget=False,
+        )
+
+        assert discrete_ok is False
+        assert any("partially offloaded" in warning for warning in discrete_warnings)
+        assert empirical_ok is True
+        assert empirical_warnings == []
 
     def test_eviction_fails(self):
         from src.llm.model_routing.profiler.fit import ModelFit

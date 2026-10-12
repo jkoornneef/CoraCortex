@@ -36,6 +36,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
@@ -105,6 +106,7 @@ class ResourceLock:
         self._user_active = threading.Event()
         self._idle_timer: threading.Timer | None = None
         self._held_by: str | None = None
+        self._active_user_tokens: set[str] = set()
         #: Marks the *calling thread* as serving a user turn.  Set by
         #: ``claim_user_priority``; consulted by ``acquire`` so a user turn
         #: does not wait on the very flag it raised.  Thread-local because
@@ -185,6 +187,26 @@ class ResourceLock:
             if deadline and time.monotonic() >= deadline:
                 return False
 
+    def try_acquire(
+        self, task_id: str = "maintenance", *, allow_user_token: str | None = None
+    ) -> bool:
+        """Acquire immediately if free and no other user turn is active."""
+        if not self.config.enabled:
+            return True
+        with self._lock:
+            if (not self._resource_free.is_set()
+                    or self._active_user_tokens - {allow_user_token}):
+                return False
+            self._resource_free.clear()
+            self._held_by = task_id or "maintenance"
+            self._stats["total_acquisitions"] += 1
+            logger.debug(
+                "[%s] %s acquired resource without waiting",
+                self.config.resource_name,
+                self._held_by,
+            )
+            return True
+
     def release(self, task_id: str = "") -> None:
         """Release the resource so the next waiter can proceed."""
         if not self.config.enabled:
@@ -214,6 +236,12 @@ class ResourceLock:
             return
 
         self._local.is_user = True
+        token = getattr(self._local, "user_token", None)
+        if token is None:
+            token = uuid.uuid4().hex
+            self._local.user_token = token
+            with self._lock:
+                self._active_user_tokens.add(token)
         self._stats["user_priority_claims"] += 1
         self._user_active.set()
         logger.debug(
@@ -234,6 +262,11 @@ class ResourceLock:
         provide.
         """
         self._local.is_user = False
+        token = getattr(self._local, "user_token", None)
+        if token is not None:
+            with self._lock:
+                self._active_user_tokens.discard(token)
+            self._local.user_token = None
 
     def release_user_priority(self) -> None:
         """Immediately release user priority (e.g. after explicit idle).
@@ -277,6 +310,10 @@ class ResourceLock:
     @property
     def is_user_active(self) -> bool:
         return self._user_active.is_set()
+
+    @property
+    def current_user_token(self) -> str | None:
+        return getattr(self._local, "user_token", None)
 
     @property
     def is_free(self) -> bool:

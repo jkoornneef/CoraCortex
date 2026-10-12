@@ -1,0 +1,97 @@
+# Model Routing
+
+Cora's model-routing plan is generated from benchmarks for the current Ollama
+host. It pins model contexts, chooses among configured profiles, and can keep
+compatible models resident when the measured VRAM budget allows. Without a
+usable plan, calls continue through the configured legacy routes.
+
+## Commands
+
+Run commands from the repository root with the project's Python environment.
+
+```bat
+.venv\Scripts\python.exe -m src.llm.model_routing optimize
+.venv\Scripts\python.exe -m src.llm.model_routing show
+.venv\Scripts\python.exe -m src.llm.model_routing simulate
+.venv\Scripts\python.exe -m src.llm.model_routing verify
+```
+
+`optimize` measures installed models and writes a host-specific plan. It is a
+live operation: it calls Ollama and may load models. Review its preview and
+pass `--yes` to perform optimization. `--force` is required to proceed when
+models are already resident or jobs are running. `--dry-run` does not perform
+measurements. Use `--host URL` to select an Ollama server, `--vram-mb N` to
+provide total VRAM explicitly, `--vram-percent N` to cap usable VRAM, and
+`--headroom-mb N` to choose the fallback reserve.
+
+`show` prints the effective plan and routing choices without changing the
+host. `verify` checks the plan against the live Ollama host and is not an
+offline test. Use it after changing installed models or relevant hardware.
+
+`simulate` is offline and does not contact Ollama, launch a browser, or use the
+GPU. It replays profile labels from `--log PATH` when a JSONL trace exists,
+otherwise it runs a canonical analysis/synthesis turn. Its fake host models
+measured context-specific GPU footprints, load times, residency, LRU eviction,
+and Ollama-like `/api/ps` state. To test another total VRAM size while retaining
+the plan's reserve and cap, use:
+
+```bat
+.venv\Scripts\python.exe -m src.llm.model_routing simulate --vram-mb 16384
+.venv\Scripts\python.exe -m src.llm.model_routing simulate --log data\llm_traces.jsonl --vram-mb 8192
+```
+
+Simulation results are estimates from the plan's measurements, not a
+substitute for `verify` on the actual host. Older plans without per-context
+footprint data use their recorded model size and context, with a conservative
+default context when those are absent.
+
+## Reading The Plan
+
+`resident_set` contains the models selected for co-residency at their pinned
+contexts. A workhorse may serve compatible analysis steps when the profile's
+accept list allows it. The plan does not infer compatibility from speed alone:
+tool, thinking, modality, quality-gate, and scope constraints still apply.
+`show` includes a transition table to make the expected warm/cold behavior
+visible. A `simulate` trace reports the selected model, context, evictions,
+and resident models after each call.
+
+Hand edits belong in `config/routing_overrides.json`, not in the generated
+host plan. Overrides can pin contexts, resident models, and profile choices;
+invalid entries are ignored with a warning. Re-run `optimize` after changing
+model bindings or replacing a model, then inspect with `show` and `simulate`
+before using `verify`.
+
+## Small Cards And Laptops
+
+An 8 GB card may not fit both analysis and synthesis models at useful contexts.
+The expected policy is then a valid analysis-focused resident set, with a
+synthesis load when an answer is needed. Expect that transition to cost the
+measured cold-load time; prewarming can move the delay into an idle gap, but it
+cannot make an oversized pair co-resident. Compare candidate contexts and
+load costs with `simulate --vram-mb 8192` before accepting a plan.
+
+Quantized KV cache can reduce context-dependent VRAM use on supported Ollama
+builds. For example, `OLLAMA_FLASH_ATTENTION=1` enables flash attention and
+`OLLAMA_KV_CACHE_TYPE=q8_0` selects an 8-bit KV cache when supported. Measure
+again after changing server settings; do not assume the same footprints. Keep
+`OLLAMA_NUM_PARALLEL=1` when predictable per-model memory is more important
+than parallel throughput, and set `OLLAMA_MAX_LOADED_MODELS` high enough for
+the planned resident set. Ollama's server-side cap and available VRAM still
+constrain actual residency.
+
+iGPU and CPU-only systems may not expose a discrete VRAM total. The optimizer
+can use its empirical loading path instead; when empirical detection is not
+available, provide `--vram-mb N` and `--headroom-mb N` explicitly. On an
+AMD host without NVIDIA tooling, explicit sizing or empirical detection avoids
+depending on `nvidia-smi`. Partial GPU offload is measured as GPU memory use;
+the simulator uses `size_vram_mb` when available and never treats a partially
+offloaded model as fully GPU-resident evidence by itself.
+
+## Trace Files
+
+Set `CORA_TRACE_FILE` to a JSONL path to retain call metadata for trace replay
+and optimizer context-floor estimates. `CORA_TRACE_PROMPTS=1` enables prompt
+capture, and `CORA_TRACE_ANALYSIS_PROMPTS=1` opts in to retaining analysis
+prompt and system bodies. Prompt logs can contain personal information; keep
+them local and protect them accordingly. The default trace path, when enabled
+without an explicit file, is `data/llm_traces.jsonl`.

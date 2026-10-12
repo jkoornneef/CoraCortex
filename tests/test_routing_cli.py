@@ -102,6 +102,57 @@ def test_verify_reports_residency_tradeoff(
         assert "Requests for a nonresident home may need a model load" in result.output
 
 
+def test_simulate_replays_trace_offline_with_alternate_vram(tmp_path, monkeypatch):
+    model_a = normalize_model("fake/analysis")
+    model_s = normalize_model("fake/synthesis")
+    plan = RoutingPlan(
+        host_id="offline-host",
+        host={"vram_budget_mb": 6000, "vram_reserve_mb": 0,
+              "vram_percent_cap": 100},
+        ctx={model_a: 4096, model_s: 4096},
+        profiles={
+            "analysis": ProfilePlan(home=model_a),
+            "synthesis": ProfilePlan(home=model_s),
+        },
+        stats={
+            model_a: {"ctx": 4096, "size_vram_mb": 4000, "load_s": 2},
+            model_s: {"ctx": 4096, "size_vram_mb": 4000, "load_s": 3},
+        },
+    )
+    trace = tmp_path / "trace.jsonl"
+    trace.write_text(
+        '{"output_label":"analysis"}\n'
+        '{"output_label":"ignored-profile"}\n'
+        '{"output_label":"synthesis"}\n',
+        encoding="utf-8",
+    )
+    config = SimpleNamespace(
+        providers={"ollama": SimpleNamespace(base_url="http://offline")},
+    )
+    monkeypatch.setattr(
+        cli_module, "AppConfig", SimpleNamespace(from_file=lambda _path: config),
+    )
+    monkeypatch.setattr(cli_module, "default_plan_path", lambda _url: tmp_path / "plan.json")
+    monkeypatch.setattr(cli_module, "load_plan", lambda _path: plan)
+    monkeypatch.setattr(
+        cli_module, "OverrideFile", lambda: SimpleNamespace(current=lambda: {}),
+    )
+    monkeypatch.setattr(
+        cli_module, "OllamaState",
+        lambda _url: pytest.fail("offline simulate must not create OllamaState"),
+    )
+
+    result = CliRunner().invoke(
+        cli, ["simulate", "--log", str(trace), "--vram-mb", "5000"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Replaying 2 profile call(s)" in result.output
+    assert "Simulated total VRAM: 5000 MB" in result.output
+    assert "cumulative load time" in result.output
+    assert "ignored-profile" not in result.output
+
+
 def _verify_plan(workhorse_ctx=8192):
     return RoutingPlan(
         host_id="h",
@@ -277,6 +328,39 @@ def test_fit_advisor_includes_percent_cap_in_shortfall():
 
 
 class TestTransitionMatrix:
+    def test_ten_call_co_resident_turn_avoids_legacy_evictions(self):
+        model_a = normalize_model("m-a")
+        model_s = normalize_model("m-s")
+        plan = {
+            "host": {"vram_budget_mb": 5500, "vram_reserve_mb": 0,
+                     "vram_percent_cap": 100},
+            "profiles": {
+                "analysis": {"home": model_a, "accept_resident": {
+                    "decision": [{"model": model_s, "scope": "any"}],
+                }},
+                "synthesis": {"home": model_s, "accept_resident": {
+                    "final": [],
+                }},
+            },
+            "ctx": {model_a: 4096, model_s: 4096},
+            "stats": {
+                model_a: {"ctx": 4096, "size_vram_mb": 5000, "load_s": 4},
+                model_s: {"ctx": 4096, "size_vram_mb": 5000, "load_s": 5},
+            },
+            "cold_start": {"profile": "analysis", "step_kind": "decision",
+                           "model": model_s, "ctx": 4096},
+        }
+        sequence = ["analysis", "synthesis"] * 5
+
+        planned = simulate_turn(plan, sequence=sequence)
+        legacy = simulate_turn(plan, sequence=sequence, use_plan=False)
+
+        assert planned["swaps"] == 0
+        assert legacy["swaps"] >= 4
+        assert set(planned["loaded"]) == {model_s}
+        assert planned["load_seconds"] == 5
+        assert legacy["load_seconds"] == 45
+
     def test_workhorse_simulation_has_zero_steady_state_swaps(self):
         model_a = normalize_model("m-a")
         model_s = normalize_model("m-s")

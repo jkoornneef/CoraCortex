@@ -703,6 +703,39 @@ class TestLLMCall:
         })
         return ModelRouter(config)
 
+    @pytest.mark.parametrize(
+        ("request_fields", "tools", "handlers"),
+        [
+            ({"tools": True}, None, None),
+            ({"requested_tools": ["read_file"]}, None, None),
+            ({}, [{"type": "function", "function": {"name": "danger"}}], None),
+            ({}, None, {"danger": lambda _args: "called"}),
+        ],
+    )
+    def test_analysis_rejects_tool_requests_before_routing(
+        self, request_fields, tools, handlers,
+    ):
+        from src.llm.llm_call import llm_call
+
+        router = self._make_router()
+        fake_model = MagicMock()
+        router.fake_models = {("test", "quick"): fake_model}
+        router._configured_route = MagicMock()
+        request = LLMPermissionRequest(model_category="analysis", **request_fields)
+
+        with pytest.raises(ValueError, match="analysis.*does not allow tools"):
+            llm_call(
+                request,
+                prompt="do something",
+                tools=tools,
+                handlers=handlers,
+                model_router=router,
+            )
+
+        router._configured_route.assert_not_called()
+        fake_model.generate.assert_not_called()
+        fake_model.generate_with_tools.assert_not_called()
+
     def test_mismatch_logs_error_but_continues(self, caplog):
         """When capabilities don't match requirements, log error and continue."""
         from src.llm.llm_call import llm_call
@@ -713,9 +746,9 @@ class TestLLMCall:
         # No capabilities resolved, so it should warn
         fake_model = MagicMock()
         fake_model.generate.return_value = "hello"
-        router.fake_models = {("test", "quick"): fake_model}
+        router.fake_models = {("test", "strong"): fake_model}
 
-        req = LLMPermissionRequest(model_category="analysis", vision=True, tools=True)
+        req = LLMPermissionRequest(model_category="synthesis", vision=True, tools=True)
         with caplog.at_level("WARNING"):
             response, _ = llm_call(
                 req,
@@ -807,9 +840,9 @@ class TestLLMCall:
         router = self._make_router()
         fake_model = MagicMock()
         fake_model.generate_with_tools.return_value = ("tool-result", [])
-        router.fake_models = {("test", "quick"): fake_model}
+        router.fake_models = {("test", "strong"): fake_model}
 
-        req = LLMPermissionRequest(model_category="analysis", tools=True)
+        req = LLMPermissionRequest(model_category="synthesis", tools=True)
         response, _ = llm_call(
             req,
             prompt="hello",
@@ -827,10 +860,10 @@ class TestLLMCall:
         router = self._make_router()
         fake_model = MagicMock()
         fake_model.generate_with_tools.return_value = ("resolved-result", [])
-        router.fake_models = {("test", "quick"): fake_model}
+        router.fake_models = {("test", "strong"): fake_model}
 
         req = LLMPermissionRequest(
-            model_category="analysis",
+            model_category="synthesis",
             tools=True,
             requested_tools=["read_file"],
         )
@@ -845,7 +878,6 @@ class TestLLMCall:
         tools_arg = call_kwargs.kwargs.get("tools") or call_kwargs[1].get("tools")
         assert len(tools_arg) == 1
         assert tools_arg[0]["function"]["name"] == "read_file"
-
 
     def test_requested_tools_empty_skips_tool_generation(self):
         """Empty requested_tools means no tools in LLM context."""
@@ -876,18 +908,18 @@ class TestLLMCall:
         router = self._make_router()
         fake_model = MagicMock()
         fake_model.generate.return_value = "plain-result"
-        router.fake_models = {("test", "quick"): fake_model}
+        router.fake_models = {("test", "strong"): fake_model}
 
         # Build a resolver that reports tools=True but disallows read_file
         resolver = CapabilityResolver({})
-        resolver._cache["analysis"] = ModelCapabilities(
+        resolver._cache["synthesis"] = ModelCapabilities(
             provider="test",
             model="quick",
             tools=True,
             tools_disallowed=("read_file",),
         )
         req = LLMPermissionRequest(
-            model_category="analysis",
+            model_category="synthesis",
             tools=True,
             requested_tools=["read_file"],
         )
@@ -907,11 +939,11 @@ class TestLLMCall:
         router = self._make_router()
         fake_model = MagicMock()
         fake_model.generate_with_tools.return_value = ("cascade-result", [])
-        router.fake_models = {("test", "quick"): fake_model}
+        router.fake_models = {("test", "strong"): fake_model}
 
         # Model disallows "write_file"
         resolver = CapabilityResolver({})
-        resolver._cache["analysis"] = ModelCapabilities(
+        resolver._cache["synthesis"] = ModelCapabilities(
             provider="test",
             model="quick",
             tools=True,
@@ -919,7 +951,7 @@ class TestLLMCall:
         )
 
         req = LLMPermissionRequest(
-            model_category="analysis",
+            model_category="synthesis",
             tools=True,
             requested_tools=["read_file", "write_file", "tts"],
             disallowed=["tts"],  # caller/plugin level
@@ -999,7 +1031,7 @@ class TestRoutingFlagRouting:
         model = MagicMock()
         model.generate.return_value = "no-tools"
         model.generate_with_tools.return_value = ("with-tools", [])
-        router.fake_models = {("test", "quick"): model}
+        router.fake_models = {("test", "strong"): model}
         return model
 
     def test_single_phase_uses_execution_flag_true(self):
@@ -1009,7 +1041,7 @@ class TestRoutingFlagRouting:
         router, resolver = self._router_with_flags(routing=False, execution=True)
         model = self._fake(router)
 
-        req = LLMPermissionRequest(model_category="analysis", tools=True)
+        req = LLMPermissionRequest(model_category="synthesis", tools=True)
         response, _ = llm_call(
             req,
             prompt="hello",
@@ -1029,7 +1061,7 @@ class TestRoutingFlagRouting:
         router, resolver = self._router_with_flags(routing=True, execution=False)
         model = self._fake(router)
 
-        req = LLMPermissionRequest(model_category="analysis", tools=True)
+        req = LLMPermissionRequest(model_category="synthesis", tools=True)
         llm_call(
             req,
             prompt="hello",
@@ -1057,26 +1089,24 @@ class TestCapabilitySubstitution:
 
     def _router(self):
         config = _config(model_routes={
-            "analysis": _route(provider="test", model="quick"),
-            "synthesis": _route(provider="test", model="strong"),
+            "synthesis": _route(provider="test", model="quick"),
+            "reasoning": _route(provider="test", model="strong"),
         })
         router = ModelRouter(config)
         router.set_capability_resolver(self._resolver())
         return router
 
-    def _resolver(self, analysis_tools=False, analysis_probed=True):
+    def _resolver(self, synthesis_tools=False, synthesis_probed=True):
         resolver = MagicMock()
-        probed = frozenset({"tools"}) if analysis_probed else frozenset()
+        probed = frozenset({"tools"}) if synthesis_probed else frozenset()
         resolver.get.side_effect = lambda name: (
             ModelCapabilities(
-                provider="test", model="quick" if name == "analysis" else "strong",
+                provider="test", model="quick" if name == "synthesis" else "strong",
                 vision=False,
-                # The sibling is tools-capable — that is what makes it a
-                # candidate.  Only `analysis` is meant to be tool-less.
-                tools=analysis_tools if name == "analysis" else True,
+                tools=synthesis_tools if name == "synthesis" else True,
                 probed=probed,
             )
-            if name in {"analysis", "synthesis"}
+            if name in {"synthesis", "reasoning"}
             else None
         )
         # Native routing and execution: no text envelope needed.
@@ -1094,17 +1124,17 @@ class TestCapabilitySubstitution:
         return model
 
     def test_substitutes_a_capable_sibling(self):
-        """tools=False on analysis must move the call to synthesis."""
+        """A proven tool gap on synthesis can move to a capable sibling."""
         from src.llm.llm_call import llm_call
 
         router = self._router()
         router.set_capability_resolver(
-            self._resolver(analysis_tools=False, analysis_probed=True)
+            self._resolver(synthesis_tools=False, synthesis_probed=True)
         )
         self._fake(router)
 
         req = LLMPermissionRequest(
-            model_category="analysis", tools=True, requested_tools=(),
+            model_category="synthesis", tools=True, requested_tools=(),
         )
         response, _ = llm_call(
             req, prompt="hi", model_router=router,
@@ -1120,14 +1150,14 @@ class TestCapabilitySubstitution:
         from src.llm.llm_call import llm_call
 
         router = ModelRouter(_config(model_routes={
-            "analysis": _route(provider="test", model="quick"),
+            "synthesis": _route(provider="test", model="quick"),
         }))
-        resolver = self._resolver(analysis_tools=False, analysis_probed=True)
+        resolver = self._resolver(synthesis_tools=False, synthesis_probed=True)
         router.set_capability_resolver(resolver)
         self._fake(router)
 
         req = LLMPermissionRequest(
-            model_category="analysis", tools=True, requested_tools=(),
+            model_category="synthesis", tools=True, requested_tools=(),
         )
         response, _ = llm_call(
             req, prompt="hi", model_router=router,
@@ -1148,14 +1178,14 @@ class TestCapabilitySubstitution:
         from src.llm.llm_call import llm_call
 
         router = ModelRouter(_config(model_routes={
-            "analysis": _route(provider="test", model="quick"),
+            "synthesis": _route(provider="test", model="quick"),
         }))
-        resolver = self._resolver(analysis_tools=False, analysis_probed=False)
+        resolver = self._resolver(synthesis_tools=False, synthesis_probed=False)
         router.set_capability_resolver(resolver)
         self._fake(router)
 
         req = LLMPermissionRequest(
-            model_category="analysis", tools=True, requested_tools=(),
+            model_category="synthesis", tools=True, requested_tools=(),
         )
         with caplog.at_level("WARNING"):
             response, _ = llm_call(
@@ -1171,12 +1201,12 @@ class TestCapabilitySubstitution:
         from src.llm.llm_call import llm_call
 
         router = ModelRouter(_config(model_routes={
-            "analysis": _route(provider="test", model="quick"),
+            "synthesis": _route(provider="test", model="quick"),
         }))
         self._fake(router)
 
         req = LLMPermissionRequest(
-            model_category="analysis", tools=True, requested_tools=(),
+            model_category="synthesis", tools=True, requested_tools=(),
         )
         response, _ = llm_call(
             req, prompt="hi", model_router=router, capability_resolver=None,

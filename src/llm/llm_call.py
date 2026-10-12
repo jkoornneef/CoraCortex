@@ -18,9 +18,9 @@ Usage::
 
     # Call with specific agent tools enabled (only these 2 schemas sent to LLM)
     request = LLMPermissionRequest(
-        model_category="analysis",
+        model_category="synthesis",
         tools=True,
-        requested_tools=["read_file", "write_file"],
+        requested_tools=["calculate", "convert_units"],
     )
     result = llm_call(
         request,
@@ -53,9 +53,9 @@ Requesting the ``load_skill`` tool *is* the opt-in for the two-phase skill
 flow — there is no separate flag::
 
     request = LLMPermissionRequest(
-        model_category="analysis",
+        model_category="synthesis",
         tools=True,
-        requested_tools=["read_file", "write_file", "load_skill"],
+        requested_tools=["calculate", "load_skill"],
     )
 
 Because the trigger is a tool that has already survived the cascading
@@ -755,6 +755,14 @@ def llm_call(
         raise ValueError("model_router is required")
 
     route_name = request.model_category
+    if route_name == "analysis" and (
+        request.tools or request.requested_tools or tools or handlers
+    ):
+        raise ValueError(
+            "The analysis profile does not allow tools; "
+            "use synthesis for tool-enabled calls."
+        )
+
     caps: ModelCapabilities | None = None
 
     # Resolve the model first.  Capability checking and the tool-rights
@@ -764,10 +772,13 @@ def llm_call(
     # substitution already solved, and gating tools on the original's
     # allow-list would strip tools the replacement can legitimately run.
     route = model_router._configured_route(route_name)
+    route_step_kind = step_kind
+    if LOAD_SKILL in (request.requested_tools or []) or _has_load_skill(tools):
+        route_step_kind = "decision"
     routed_model = model_router._model(
         route,
         profile=route_name,
-        step_kind=step_kind,
+        step_kind=route_step_kind,
         force=force,
         priority=priority,
         has_images=_attachments_have_images(attachments),
@@ -840,7 +851,14 @@ def llm_call(
                     substitute.provider, substitute.model,
                 )
                 route = substitute
-                routed_model = model_router._model(route)
+                routed_model = model_router._model(
+                    route,
+                    profile=_route_name_for(model_router, substitute) or route_name,
+                    step_kind=route_step_kind,
+                    force=force,
+                    priority=priority,
+                    has_images=_attachments_have_images(attachments),
+                )
                 # Re-read capabilities for the model we actually chose, and
                 # recompute the gap.  Leaving ``proven`` pointing at the
                 # original model would report a problem the substitution
@@ -978,6 +996,15 @@ def llm_call(
         )
 
     if exec_prompt:
+        execution_profile = _route_name_for(model_router, route) or route_name
+        execution_model = model_router._model(
+            route,
+            profile=execution_profile,
+            step_kind="final",
+            force=force,
+            priority=priority,
+            has_images=_attachments_have_images(attachments),
+        )
         # ── Phase 2: execute the loaded skill ─────────────────────────────
         # load_skill belongs to the routing phase only — drop it from the
         # execution tool set so the model does not re-load a skill it already
@@ -998,7 +1025,7 @@ def llm_call(
             skill_session.consume_turn()
 
         if exec_tools and exec_handlers:
-            response, history_out = routed_model.generate_with_tools(
+            response, history_out = execution_model.generate_with_tools(
                 prompt,
                 system=exec_prompt,
                 history=history,
@@ -1008,16 +1035,16 @@ def llm_call(
                 text_tool_calls=execution_fb,
                 time_awareness=_time_enabled,
                 **_usage_kwargs(
-                    routed_model.generate_with_tools,
+                    execution_model.generate_with_tools,
                     usage_scope=request.usage_scope,
                     usage_label=request.usage_label or "skill-execution",
                 ),
             )
         else:
-            response = routed_model.generate(
+            response = execution_model.generate(
                 f"{exec_prompt}\n\n{prompt}",
                 **_usage_kwargs(
-                    routed_model.generate,
+                    execution_model.generate,
                     usage_scope=request.usage_scope,
                     usage_label=request.usage_label or "skill-execution",
                 ),

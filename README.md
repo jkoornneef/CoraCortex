@@ -19,6 +19,7 @@ Most AI assistants are LLM-first: the model orchestrates, calls tools, and hopes
 - **[Sync & Push](docs/SYNC-PUSH.md)** — Gmail/Graph incremental sync, restart catch-up, Gmail Pub/Sub push setup
 - **[Microsoft Graph Auth](docs/MICROSOFT-AUTH.md)** — Entra app registration, delegated permissions, sign-in, troubleshooting
 - **[Plugin Guide](docs/PLUGIN-GUIDE.md)** — The four plugin families, and how to build Document Plugins and Skill (capability) Plugins
+- **[Model Routing](docs/ROUTING.md)** — Optimize, inspect, simulate, and verify Ollama model routing plans
 - **[Security](SECURITY.md)** — Threat model, credential handling, skill risks
 - **[Contributing](CONTRIBUTING.md)** — Development setup, code style, PR process
 

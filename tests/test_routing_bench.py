@@ -9,8 +9,9 @@ offload recorded not judged, ``None`` (never guessed numbers) on failure.
 
 from __future__ import annotations
 
-from src.llm.model_routing.ollama_state import normalize_model
+from src.llm.model_routing.ollama_state import OllamaState, normalize_model
 from src.llm.model_routing.profiler.bench import (
+    BENCH_MAX_PREDICT,
     bench_footprint,
     bench_model,
     bench_vision,
@@ -51,10 +52,14 @@ class FakeBenchState:
             }
         }
 
-    def generate(self, model, prompt, *, ctx=None, keep_alive=None, images=None):
+    def generate(
+        self, model, prompt, *, ctx=None, num_predict=None, keep_alive=None,
+        images=None,
+    ):
         self.generate_calls += 1
         self.calls.append({"model": model, "prompt": prompt, "ctx": ctx,
-                           "keep_alive": keep_alive, "images": images})
+                           "num_predict": num_predict, "keep_alive": keep_alive,
+                           "images": images})
         if self._fails:
             return None
         if images and self._images_rejected:
@@ -114,6 +119,11 @@ class TestBenchModel:
             assert call["ctx"] == 8192
             assert call["keep_alive"] == "10m"
 
+    def test_bounds_output_tokens_for_every_benchmark_generation(self):
+        state = FakeBenchState()
+        bench_model(state, "fake/model", ctx=4096)
+        assert all(call["num_predict"] == BENCH_MAX_PREDICT for call in state.calls)
+
     def test_runs_respected(self):
         state = FakeBenchState()
         bench_model(state, "fake/model", ctx=4096, runs=1)
@@ -167,3 +177,43 @@ class TestBenchVision:
         result = bench_vision(state, "fake/model", [b"a", b"b", b"c"])
         assert result is not None and result >= 0
         assert all(call["images"] for call in state.calls)
+
+
+def test_ollama_generate_merges_output_limit_with_context_options(monkeypatch):
+    requests = []
+
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"response": "ok"}
+
+    class Client:
+        def __init__(self, *, timeout):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def post(self, url, *, json):
+            requests.append((url, json))
+            return Response()
+
+    monkeypatch.setattr(
+        "src.llm.model_routing.ollama_state.httpx.Client", Client,
+    )
+    state = OllamaState("http://ollama")
+
+    result = state.generate(
+        "fake/model", "prompt", ctx=16384, num_predict=BENCH_MAX_PREDICT,
+    )
+
+    assert result == {"response": "ok"}
+    assert requests[0][1]["options"] == {
+        "num_ctx": 16384,
+        "num_predict": BENCH_MAX_PREDICT,
+    }

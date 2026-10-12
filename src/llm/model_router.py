@@ -24,6 +24,14 @@ class RoutedModel:
     # Resolution.options (plan Phase 4).  Empty = unpinned = today's
     # behavior (REQ-001).  ChatAgent decides the transport per option.
     options: Mapping[str, Any] = field(default_factory=dict)
+    on_complete: Callable[[], None] | None = None
+
+    def _notify_complete(self) -> None:
+        if self.on_complete is not None:
+            try:
+                self.on_complete()
+            except Exception:  # noqa: BLE001 — lifecycle hooks are advisory
+                logger.debug("[model_router] completion hook failed", exc_info=True)
 
     def generate(self, prompt: str, system: str | None = None,
                  *, usage_scope: str = "", usage_label: str = "") -> str:
@@ -46,9 +54,10 @@ class RoutedModel:
                 response, _ = agent.run(prompt, system=system,
                                         usage_scope=usage_scope,
                                         usage_label=usage_label)
-                return response
             finally:
                 lock.release(task_id=f"model:{self.provider}/{self.model}")
+            self._notify_complete()
+            return response
         else:
             agent = ChatAgent(
                 provider=self.provider,
@@ -59,7 +68,8 @@ class RoutedModel:
             response, _ = agent.run(prompt, system=system,
                                     usage_scope=usage_scope,
                                     usage_label=usage_label)
-            return response
+        self._notify_complete()
+        return response
 
     def generate_with_tools(
         self,
@@ -109,7 +119,7 @@ class RoutedModel:
                     provider_configs=configs,
                     options=self.options or None,
                 )
-                return agent.run(
+                result = agent.run(
                     prompt,
                     system=system,
                     history=history,
@@ -124,6 +134,8 @@ class RoutedModel:
                 )
             finally:
                 lock.release(task_id=f"model:{self.provider}/{self.model}")
+            self._notify_complete()
+            return result
         else:
             agent = ChatAgent(
                 provider=self.provider,
@@ -131,7 +143,7 @@ class RoutedModel:
                 provider_configs=configs,
                 options=self.options or None,
             )
-            return agent.run(
+            result = agent.run(
                 prompt,
                 system=system,
                 history=history,
@@ -144,6 +156,8 @@ class RoutedModel:
                 usage_scope=usage_scope,
                 usage_label=usage_label,
             )
+            self._notify_complete()
+            return result
 
 class ModelRouter:
     """Route tasks to appropriate model/provider"""
@@ -357,6 +371,7 @@ class ModelRouter:
         # still comes from `route` — routing picks a model, never a
         # contract (REQ-002).  Any failure degrades to legacy resolution.
         pinned_options: dict[str, Any] = {}
+        completion_callback = None
         if self._optimal_router is not None:
             name = profile or self._unique_profile_name(route)
             if name is not None:
@@ -381,6 +396,10 @@ class ModelRouter:
                         model=resolution.model,
                     )
                     pinned_options = dict(resolution.options)
+                    optimal_router = self._optimal_router
+                    completion_callback = (
+                        lambda: optimal_router.after_call(name, priority=priority)
+                    )
                 else:
                     pinned_options = {}
         factory = self.model_factory
@@ -388,7 +407,7 @@ class ModelRouter:
         if factory is None and fake is not None:
             factory = lambda _provider, _model: fake
         if factory is not None:
-            return _FactoryRoutedModel(route, factory)
+            return _FactoryRoutedModel(route, factory, completion_callback)
         # Wrap provider_configs in a tuple so it's hashable for frozen dataclass
         configs = (self._provider_configs,) if self._provider_configs else ()
         return RoutedModel(
@@ -397,6 +416,7 @@ class ModelRouter:
             provider_configs=configs,
             resource_lock=self._resource_lock,
             options=pinned_options,
+            on_complete=completion_callback,
         )
 
     def get_route(self, interaction_mode: InteractionMode, input_modality: InputModality = InputModality.TEXT,
@@ -543,8 +563,8 @@ class ModelRouter:
 
 
 class _FactoryRoutedModel(RoutedModel):
-    def __init__(self, route: ModelRoute, factory):
-        super().__init__(route.provider, route.model)
+    def __init__(self, route: ModelRoute, factory, on_complete=None):
+        super().__init__(route.provider, route.model, on_complete=on_complete)
         object.__setattr__(self, "_factory", factory)
 
     def generate(self, prompt: str, system: str | None = None, *,
@@ -564,7 +584,9 @@ class _FactoryRoutedModel(RoutedModel):
             usage_scope=usage_scope,
             usage_label=usage_label,
         )
-        return delegate.generate(prompt, **extra)
+        response = delegate.generate(prompt, **extra)
+        self._notify_complete()
+        return response
 
     def generate_with_tools(
         self,
@@ -588,7 +610,7 @@ class _FactoryRoutedModel(RoutedModel):
         from src.llm.usage import usage_kwargs_for
 
         delegate = self._factory(self.provider, self.model)
-        return delegate.generate_with_tools(
+        result = delegate.generate_with_tools(
             prompt,
             system=system,
             history=history,
@@ -604,4 +626,6 @@ class _FactoryRoutedModel(RoutedModel):
                 usage_label=usage_label,
             ),
         )
+        self._notify_complete()
+        return result
     

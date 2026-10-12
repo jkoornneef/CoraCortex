@@ -126,17 +126,13 @@ traffic.
 
 ## 7. Turn concurrency model
 
-- The web server is a `ThreadingHTTPServer` (`src/api/web.py`); each request
   is its own thread, so a `contextvar`-based `TurnContext` is per-request
   safe.
-- All LLM calls serialize through `ResourceLock` (`src/llm/resource_lock.py`)
   which tracks `_held_by` — prewarm's "skip when busy" check consults this.
-- The web adapter claims user priority around each turn
   (`src/channels/web.py:_user_priority`); background priority must never
   claim it (spec §11 ingest contract aligns with this).
-
-## 8. Hardware baseline (this host, 2026-10-08/09)
-
+ busy hosts, concurrent user turns, unverified resident-set overrides,
+ foreign resident models, eviction-risk targets, and models without a pinned context. Offline tests
 - GPU: NVIDIA RTX 3060, 12288 MiB total.
 - Resident measurement: `mistral` 8.1 GB in VRAM **at 32k context**
   (4.4 GB weights + ~3.7 GB KV). `qwen3.5:latest` 6.6 GB on disk.
@@ -237,3 +233,70 @@ line on the deleted profiler module.
   on identical pins, host left clean. Per-call `[ollama.native]` stats
   logged (load/prefill/decode, spec §7). Also deleted the dead
   `src/ingestion/metadata_extractor.py` (user-approved).
+- **2026-10-11 (Lifecycle hooks):** Successful `RoutedModel` calls now
+  schedule plan prewarm hooks after releasing the shared LLM lock. Turn-end
+  callbacks schedule release of touched `after_turn` models outside the
+  effective resident set, then the `after:turn` prewarm. Maintenance uses
+  nonblocking `ResourceLock.try_acquire()`; prewarm skips background calls,
+  busy hosts, unverified resident-set overrides, foreign resident models,
+  eviction-risk targets, and models without a pinned context. Offline tests
+  cover lock contention, resident protection, cold-start workhorse context,
+  turn release, and completion-hook ordering. This does not run live Ollama.
+- **2026-10-11 (Simulator):** Added `FakeOllama` with context-specific measured
+  VRAM footprints, LRU eviction, failed oversized loads, timing-shaped
+  generation results, and `/api/ps` snapshots. Plan compilation preserves the
+  low/high context GPU footprint probes; `simulate` replays trace labels through
+  the fake host and accepts an offline `--vram-mb` override. Focused scenario
+  tests cover LRU behavior, context reloads, alternate budgets, and a 10-call
+  co-resident turn. Validation: focused simulator, CLI, compiler, and router
+  tests passed; no live Ollama/GPU/browser/network access.
+- **2026-10-11 (Scenario coverage):** Added focused regressions for the
+  discrete-host partial-offload rejection versus empirical-host acceptance,
+  same-turn `reasoning_strong` decision reuse without final-step reuse, and
+  offline `simulate --log --vram-mb` replay. The CLI test explicitly fails if
+  it constructs `OllamaState`. Validation: 106 focused fit, router, CLI,
+  simulator, and prewarm tests passed; no live Ollama/GPU/browser/network
+  access. Remaining §14 generality permutations are not claimed complete.
+- **2026-10-11 (Two-phase step kinds):** `llm_call` now resolves the skill
+  routing probe with `step_kind="decision"` and the executed skill with
+  `step_kind="final"`; single-phase calls keep their existing resolution.
+  Regression: `tests/test_two_phase_routing.py` asserts distinct resolutions.
+  Validation: 147 two-phase, `llm_call`, and router tests passed; no live
+  Ollama/GPU/browser/network access.
+- **2026-10-11 (Integration preflight and trip scenario):** The pinned-context
+  integration fixture now checks `/api/tags` before unloading; it skips when
+  Ollama is unreachable or the configured model is absent. Added the complete
+  seven-call trip sequence regression, including turn-end excursion release
+  notification. Validation: 231 focused offline fit, router, CLI, simulator,
+  prewarm, two-phase, `llm_call`, and pinning tests passed. The integration
+  test was compiled but not run; no live host was contacted.
+- **2026-10-11 (Text ingest call path):** Added a mocked flow-level regression
+  through `MetadataExtractor.extract`, asserting that text extraction resolves
+  the `analysis` home with `force="home"` and `priority="background"` and
+  returns parsed metadata without live model access. The complete router
+  module passed 48 tests. Composed vision/text branch and analysis think-off
+  scenarios remain outstanding.
+- **2026-10-11 (Binding generality):** Added compiler
+  coverage with renamed CPU/GPU model identifiers; analysis eligibility still
+  follows profile rank and lender policy, and the vision-ingest firewall
+  remains intact. The focused compiler/router/`llm_call` subset passed 153
+  tests; the expanded offline routing regression set passed 259 tests.
+  Hardware-specific host acceptance remains outstanding.
+- **2026-10-11 (Analysis tool firewall):** §14 now states that `analysis` is
+  no-tools regardless of serving-model capability and that tool-bearing
+  callers use `synthesis`. `llm_call` rejects tool capability declarations,
+  requested tool names, explicit schemas, or handlers on `analysis` before
+  route resolution. `SubagentRunner` and `PluginToolPolicy` choose `synthesis`
+  when tools survive and no profile was specified; explicit tool-free analysis
+  remains unchanged. Tool-bearing tests/examples were migrated to `synthesis`;
+  its configured allow-list was not broadened. Validation: 176 focused
+  LLM-call, two-phase, subagent, tool-policy-config, and policy-cascade tests
+  passed.
+- **2026-10-11 (Phase 7 composed scenarios):** Added an offline regression
+  through text metadata extraction, image-ingest description, and chat vision;
+  each reaches its distinct `analysis`, `vision_ingest`, or `vision` fake
+  model. Added a facade-to-provider-adapter regression proving the plan's
+  `analysis.think=false` option survives routing. Validation: 336 focused
+  offline routing/scenario tests passed, including fit, compiler, router,
+  simulator, prewarm, pinning, skill, and tool-policy suites. No live host or
+  provider was contacted. Physical CPU/iGPU/AMD acceptance remains open.

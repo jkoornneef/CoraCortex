@@ -239,6 +239,7 @@ class OllamaState:
         prompt: str,
         *,
         ctx: int | None = None,
+        num_predict: int | None = None,
         keep_alive: Any = None,
         images: list[bytes] | None = None,
     ) -> dict[str, Any] | None:
@@ -258,8 +259,13 @@ class OllamaState:
             "prompt": prompt,
             "stream": False,
         }
+        options: dict[str, int] = {}
         if ctx is not None:
-            body["options"] = {"num_ctx": int(ctx)}
+            options["num_ctx"] = int(ctx)
+        if num_predict is not None:
+            options["num_predict"] = int(num_predict)
+        if options:
+            body["options"] = options
         if keep_alive is not None:
             body["keep_alive"] = keep_alive
         if images:

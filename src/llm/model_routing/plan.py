@@ -57,6 +57,7 @@ class RoutingPlan:
 
     host_id: str
     host_url: str = ""
+    host: dict[str, Any] = field(default_factory=dict)
     ctx: dict[str, int] = field(default_factory=dict)          # model → num_ctx
     resident_set: tuple[str, ...] = ()
     verified_resident_set: tuple[str, ...] | None = None
@@ -216,6 +217,7 @@ def load_plan(
     plan = RoutingPlan(
         host_id=str(host.get("id") or ""),
         host_url=str(host.get("url") or ""),
+        host=dict(host) if isinstance(host, dict) else {},
         ctx=ctx,
         resident_set=resident_set,
         verified_resident_set=(
