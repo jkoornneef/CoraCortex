@@ -18,11 +18,51 @@ import json
 import logging
 from typing import Any, Callable
 
-from src.core.contracts import SkillSchema
+from src.core.contracts import ActionCatalogEntry, SkillSchema
 from src.config import FlightPlannerConfig
 from src.plugins.skills.base import SkillPlugin
 
 logger = logging.getLogger(__name__)
+
+
+#: Declared intent catalog — the single source of truth for the action enum
+#: description and the extraction prompt.  No follow-up eligible actions yet:
+#: flight_planner does not opt into plugin mode, so every call is a
+#: first message and the base extractor sees the full catalog.
+ACTION_CATALOG: tuple[ActionCatalogEntry, ...] = (
+    ActionCatalogEntry(
+        "search",
+        "find flight options between two cities",
+        examples=(
+            "flights from New York to Miami",
+            "find me a cheap flight to Denver next month",
+        ),
+    ),
+    ActionCatalogEntry(
+        "compare",
+        "compare specific flight options side by side",
+        examples=("compare the first and third options",),
+    ),
+    ActionCatalogEntry(
+        "build_itinerary",
+        "create a full trip itinerary from selected flights",
+        examples=("build the itinerary with the Delta flight",),
+    ),
+    ActionCatalogEntry(
+        "add_flight",
+        "add a one-off flight to the itinerary",
+        examples=("add the 5pm United flight to the itinerary",),
+    ),
+    ActionCatalogEntry(
+        "get_itinerary", "retrieve the current itinerary",
+        examples=("show my flight itinerary",),
+    ),
+    ActionCatalogEntry(
+        "create_todos",
+        "create booking reminders for the itinerary",
+        examples=("set reminders to book these flights",),
+    ),
+)
 
 
 class FlightPlannerSkill(SkillPlugin):
@@ -60,7 +100,13 @@ class FlightPlannerSkill(SkillPlugin):
 
     # -- SkillPlugin interface ----------------------------------------------
 
+    def get_action_catalog(self) -> list[ActionCatalogEntry]:
+        """The declared intent catalog — see ACTION_CATALOG."""
+        return list(ACTION_CATALOG)
+
     def get_tool_schema(self) -> SkillSchema:
+        # Enum and description generated from ACTION_CATALOG so the model's
+        # view and the extraction prompt describe the same actions.
         return SkillSchema(
             name=self.name,
             description=self.description,
@@ -69,21 +115,10 @@ class FlightPlannerSkill(SkillPlugin):
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": [
-                            "search",
-                            "compare",
-                            "build_itinerary",
-                            "add_flight",
-                            "get_itinerary",
-                            "create_todos",
-                        ],
-                        "description": (
-                            "search: find flight options between two cities. "
-                            "compare: compare specific flight options side by side. "
-                            "build_itinerary: create a full trip itinerary from selected flights. "
-                            "add_flight: add a one-off flight to the itinerary. "
-                            "get_itinerary: retrieve the current itinerary. "
-                            "create_todos: create booking reminders for the itinerary."
+                        "enum": [entry.name for entry in ACTION_CATALOG],
+                        "description": " ".join(
+                            f"{entry.name}: {entry.description}."
+                            for entry in ACTION_CATALOG
                         ),
                     },
                     "origin": {

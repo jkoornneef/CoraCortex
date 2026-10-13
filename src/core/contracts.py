@@ -278,6 +278,31 @@ class SkillCapability:
     context_description: str = ""    # e.g. "Upcoming calendar events"
 
 
+@dataclass(frozen=True)
+class ActionCatalogEntry:
+    """One action a skill dispatches, declared with its *intent*.
+
+    The tool schema's ``action`` enum says which names exist; this says what
+    each name *means* — in prose, plus the phrasings a user actually types.
+    The sticky-mode extraction prompt is built from these entries, so a
+    follow-up like *"find a hotel near Scranton"* maps to ``suggest_stay``
+    because the catalog says so, not because a keyword list happened to grow
+    the right word.
+
+    ``followup_eligible`` replaces hand-maintained follow-up allowlists: an
+    action a follow-up may legitimately request is declared here, and the
+    clamp keeps extracted actions inside that set.  Ineligible actions are
+    also filtered *out* of the follow-up extraction prompt, so the model is
+    never offered a name the clamp would discard.
+    """
+    name: str
+    description: str
+    #: Example user phrasings that should map to this action.  Shown to the
+    #: extraction model; keep them short and varied, not exhaustive.
+    examples: tuple[str, ...] = ()
+    followup_eligible: bool = False
+
+
 # ---------------------------------------------------------------------------
 # Calendar & todo data models
 # ---------------------------------------------------------------------------

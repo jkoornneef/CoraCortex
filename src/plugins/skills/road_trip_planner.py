@@ -20,7 +20,7 @@ import re
 import uuid
 from typing import Any, Callable
 
-from src.core.contracts import SkillSchema
+from src.core.contracts import ActionCatalogEntry, SkillSchema
 from src.core.progress import ProgressStage, current_set
 from src.config import RoadTripPlannerConfig
 from src.plugins.skills.base import SkillPlugin
@@ -304,13 +304,100 @@ def _trip_id_for(origin: str, destination: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
 
 
-#: Actions a follow-up message may legitimately request. A follow-up is about
-#: *changing* the active trip, so ``plan`` (a re-cut) is the default; the rest
-#: are the edits a traveller makes mid-conversation.
-_FOLLOWUP_ACTIONS = frozenset({
-    "plan", "add_stop", "remove_stop", "set_hotel", "choose_stay",
-    "choose_scope", "remove_suggestion",
-})
+#: The intent catalog: every action this skill dispatches, with the phrasings
+#: a traveller actually types.  Single source of truth for (a) the action
+#: enum and description the model sees in the tool schema, (b) the sticky-mode
+#: extraction prompt, and (c) follow-up eligibility — ``_FOLLOWUP_ACTIONS`` is
+#: derived from it below, so the prompt and the clamp cannot drift.
+#:
+#: ``followup_eligible`` marks what a *mid-conversation* message may request
+#: against the active trip: the re-cut (``plan``) and the edits a traveller
+#: makes while the plan is on screen.  View and archive actions are handled
+#: by the view path or the first-message path, never by follow-up extraction,
+#: so they are not eligible and are filtered out of the follow-up prompt.
+ACTION_CATALOG: tuple[ActionCatalogEntry, ...] = (
+    ActionCatalogEntry(
+        "plan",
+        "create a new full road trip plan, or re-cut the active plan with "
+        "changed parameters (more days, a different daily driving cap, a "
+        "new start time)",
+        examples=(
+            "plan a trip from Baltimore to Raleigh",
+            "make it 3 days",
+            "extend the driving day on day 2",
+            "change the plan to 6.5 hours a day",
+        ),
+        followup_eligible=True,
+    ),
+    ActionCatalogEntry(
+        "add_stop",
+        "add a stop to the active plan",
+        examples=(
+            "add a stop at the top of the pass",
+            "stop for lunch in Wilmington",
+        ),
+        followup_eligible=True,
+    ),
+    ActionCatalogEntry(
+        "remove_stop",
+        "drop a place the user no longer wants (e.g. a place that has "
+        "closed) and remember not to suggest it again",
+        examples=("remove the Wilmington break", "skip that rest area"),
+        followup_eligible=True,
+    ),
+    ActionCatalogEntry("get_plan", "retrieve the current plan"),
+    ActionCatalogEntry(
+        "get_table",
+        "render the plan as a day-by-day table with dates, times, and "
+        "per-day mileage",
+    ),
+    ActionCatalogEntry("create_todos", "create booking todos for the plan"),
+    ActionCatalogEntry("list_plans", "list saved plans, newest first"),
+    ActionCatalogEntry("load_plan", "make a saved plan the current one"),
+    ActionCatalogEntry(
+        "active_plan", "report which plan is current and when it was last used"),
+    ActionCatalogEntry("archive_plan", "snapshot a plan as a revision"),
+    ActionCatalogEntry("revisions", "list a plan's archived revisions"),
+    ActionCatalogEntry(
+        "suggest_stay",
+        "offer real hotels near where a day ends and ask the user to choose "
+        "one",
+        examples=(
+            "find a hotel for the second night near Scranton",
+            "where should we stay overnight",
+        ),
+        followup_eligible=True,
+    ),
+    ActionCatalogEntry(
+        "choose_stay",
+        "record the hotel the user picked (or a hotel they name themselves)",
+        examples=("the second one", "let's do the Marriott"),
+        followup_eligible=True,
+    ),
+    ActionCatalogEntry(
+        "choose_scope",
+        "record how long a rejected place should be avoided — 'scope:day', "
+        "'scope:trip' or 'scope:all'",
+        examples=("just for that day", "for the whole trip"),
+        followup_eligible=True,
+    ),
+    ActionCatalogEntry(
+        "choose_calendar",
+        "record the answer to the 'add this trip to your calendar?' question",
+        followup_eligible=True,
+    ),
+)
+
+#: Actions a follow-up message may legitimately request, derived from
+#: ACTION_CATALOG.  A follow-up is about *changing* the active trip, so
+#: ``plan`` (a re-cut) is the default; the rest are the edits a traveller
+#: makes mid-conversation.  Deriving this from the catalog is what keeps
+#: ``suggest_stay`` eligible — it was missing from the old hand-written set,
+#: so "find a hotel near Scranton" was extracted correctly and then clamped
+#: back to a full replan.
+_FOLLOWUP_ACTIONS = frozenset(
+    entry.name for entry in ACTION_CATALOG if entry.followup_eligible
+)
 
 
 def _add_days(iso_date: str, days: int = 1) -> str:
@@ -557,10 +644,18 @@ class RoadTripPlannerSkill(SkillPlugin):
     #: Verbs that *edit* the trip.  A view request carrying one of these is a
     #: change wearing a question's clothes — "add more days" is not a request
     #: to see the itinerary — so the edit path must win.
+    #:
+    #: The multi-word lodging forms ("find a hotel", "hotel near") exist
+    #: because "hotel" alone is a *view* cue and "find" alone is far too
+    #: broad.  A hotel the plan does not yet contain is an edit wearing a
+    #: view's clothes: "find a hotel near Scranton" asks for suggest_stay,
+    #: not for the lodging column of the table already on screen.
     _EDIT_CUES: frozenset[str] = frozenset({
         "add", "remove", "delete", "drop", "skip", "change", "swap", "move",
         "shorten", "lengthen", "reduce", "increase", "cap", "limit",
         "instead", "reschedule", "extend", "start", "book", "make",
+        "find a hotel", "find a motel", "find hotels", "find lodging",
+        "book a hotel", "book a room", "hotel near", "hotels near",
     })
 
     #: What a view request is *about*, mapped to the vocabulary the corpus and
@@ -944,7 +1039,16 @@ class RoadTripPlannerSkill(SkillPlugin):
 
     # -- SkillPlugin interface ----------------------------------------------
 
+    def get_action_catalog(self) -> list[ActionCatalogEntry]:
+        """The declared intent catalog — see ACTION_CATALOG."""
+        return list(ACTION_CATALOG)
+
     def get_tool_schema(self) -> SkillSchema:
+        # The action enum and its description are generated from
+        # ACTION_CATALOG so the model's view, the extraction prompt and the
+        # follow-up clamp all describe the same set of actions.  A hand-written
+        # enum is how suggest_stay worked when routed by keyword and stayed
+        # invisible to the model for months (see tests/test_road_trip_tool_schema.py).
         return SkillSchema(
             name=self.name,
             description=self.description,
@@ -953,36 +1057,10 @@ class RoadTripPlannerSkill(SkillPlugin):
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["plan", "add_stop", "remove_stop", "get_plan",
-                                 "get_table", "create_todos", "list_plans",
-                                 "load_plan", "active_plan", "archive_plan",
-                                 "revisions", "suggest_stay", "choose_stay",
-                                 "choose_scope", "choose_calendar"],
-                        "description": (
-                            "plan: create a full road trip plan. "
-                            "add_stop: add a stop to an existing plan. "
-                            "remove_stop: drop a place the user no longer "
-                            "wants (e.g. a place that has closed) and "
-                            "remember not to suggest it again. "
-                            "get_plan: retrieve the current plan. "
-                            "get_table: render the plan as a day-by-day table "
-                            "with dates, times, and per-day mileage. "
-                            "list_plans: list saved plans, newest first. "
-                            "load_plan: make a saved plan the current one. "
-                            "active_plan: report which plan is current and "
-                            "when it was last used. "
-                            "archive_plan: snapshot a plan as a revision. "
-                            "revisions: list a plan's archived revisions. "
-                            "create_todos: create booking todos for the plan. "
-                            "suggest_stay: offer real hotels near where a "
-                            "day ends and ask the user to choose one. "
-                            "choose_stay: record the hotel the user picked "
-                            "(or a hotel they name themselves). "
-                            "choose_scope: record how long a rejected place "
-                            "should be avoided — 'scope:day', 'scope:trip' "
-                            "or 'scope:all'. "
-                            "choose_calendar: record the answer to the "
-                            "'add this trip to your calendar?' question."
+                        "enum": [entry.name for entry in ACTION_CATALOG],
+                        "description": " ".join(
+                            f"{entry.name}: {entry.description}."
+                            for entry in ACTION_CATALOG
                         ),
                     },
                     "origin": {
@@ -4444,6 +4522,13 @@ class RoadTripPlannerSkill(SkillPlugin):
             "remove", "drop", "skip", "start over", "replan", "re-plan",
             "leave at", "depart at", "stay in", "overnight in", "one day",
             "two day", "three day", "1 day", "2 day", "3 day",
+            # Lodging and schedule edits that have no other cue.  "hotel" is
+            # safe here because a pure *view* of the hotels ("where are the
+            # hotels") is caught by _wants_detail before this runs — anything
+            # that reaches this point and names a hotel is asking for one to
+            # be found or recorded, i.e. suggest_stay / choose_stay.
+            "hotel", "motel", "lodging", "book", "extend",
+            "where should we stay", "where do we stay",
         )
         # NOTE: "hmm", "actually" and "wait" are NOT cues. They are the sound of
         # a user thinking and carry no instruction -- matching them replans a
@@ -4734,14 +4819,27 @@ class RoadTripPlannerSkill(SkillPlugin):
         try:
             schema = self.get_tool_schema()
             params = schema.parameters
+            # Follow-up extraction offers ONLY the actions a follow-up may
+            # request (ACTION_CATALOG with followup_eligible), with the
+            # example phrasings attached.  Ineligible actions are filtered
+            # out of the prompt rather than offered and then discarded by the
+            # clamp — and suggest_stay is in this set, so "find a hotel near
+            # Scranton" is no longer clamped back to a full replan.
+            followup_catalog = [
+                entry for entry in ACTION_CATALOG if entry.followup_eligible
+            ]
             prompt = (
                 f"Extract structured parameters from this user message for the "
-                f"\"{self.name}\" skill.\n\n"
+                f"\"{self.name}\" skill. The user is continuing a road trip "
+                f"planning conversation; the active plan already exists.\n\n"
                 f"User message: \"{query}\"\n\n"
-                f"Available parameters:\n"
+                f"Available actions (choose 'action' from these):\n"
+                f"{self._format_action_catalog(followup_catalog)}\n\n"
+                f"Other parameters:\n"
                 + "\n".join(
                     f"  - {k}: {v.get('description', '')}"
                     for k, v in params.get("properties", {}).items()
+                    if k != "action"
                 )
                 + "\n\n"
                 "Respond with JSON only. Include 'action' and any parameter "

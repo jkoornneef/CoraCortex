@@ -238,3 +238,6 @@ data/cora.log*
 data/exits.db
 data/pit_stop_sitemap.xml
 data/trip_plans.db
+
+# MiMo coding agent
+.mimocode/

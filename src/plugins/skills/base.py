@@ -42,7 +42,12 @@ import logging
 import re
 from typing import Any
 
-from src.core.contracts import Evidence, SkillCapability, SkillSchema
+from src.core.contracts import (
+    ActionCatalogEntry,
+    Evidence,
+    SkillCapability,
+    SkillSchema,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -259,20 +264,39 @@ class SkillPlugin(ABC):
         """
         # Build extraction prompt
         tool_schema = self.get_tool_schema()
-        params_desc = "\n".join(
-            f"  - {k}: {v.get('description', '')}"
-            for k, v in tool_schema.parameters.get("properties", {}).items()
-        )
-        required = tool_schema.parameters.get("required", [])
+        properties = tool_schema.parameters.get("properties", {})
+        catalog = self.get_action_catalog()
+        if catalog:
+            params_desc = "\n".join(
+                f"  - {k}: {v.get('description', '')}"
+                for k, v in properties.items() if k != "action"
+            )
+            action_desc = self._format_action_catalog(catalog)
+            required = tool_schema.parameters.get("required", [])
+            extraction_prompt = (
+                f"Extract structured parameters from this user query for the \"{self.name}\" skill.\n\n"
+                f"User query: \"{query}\"\n\n"
+                f"Available actions (choose 'action' from these):\n{action_desc}\n\n"
+                f"Other parameters:\n{params_desc}\n\n"
+                f"Required: {required}\n\n"
+                f"Respond with JSON only. Include 'action' and any relevant parameters.\n"
+                f"Omit any parameter the query does not mention rather than guessing."
+            )
+        else:
+            params_desc = "\n".join(
+                f"  - {k}: {v.get('description', '')}"
+                for k, v in properties.items()
+            )
+            required = tool_schema.parameters.get("required", [])
 
-        extraction_prompt = (
-            f"Extract structured parameters from this user query for the \"{self.name}\" skill.\n\n"
-            f"User query: \"{query}\"\n\n"
-            f"Available parameters:\n{params_desc}\n\n"
-            f"Required: {required}\n\n"
-            f"Respond with JSON only. Include 'action' and any relevant parameters.\n"
-            f"Example: {{\"action\": \"create\", \"title\": \"...\"}}"
-        )
+            extraction_prompt = (
+                f"Extract structured parameters from this user query for the \"{self.name}\" skill.\n\n"
+                f"User query: \"{query}\"\n\n"
+                f"Available parameters:\n{params_desc}\n\n"
+                f"Required: {required}\n\n"
+                f"Respond with JSON only. Include 'action' and any relevant parameters.\n"
+                f"Example: {{\"action\": \"create\", \"title\": \"...\"}}"
+            )
 
         # Tier-1 extraction on the ANALYSIS profile (plan D-003): the old
         # hardcoded ChatAgent(ollama/mistral) broke cloud-only deployments.
@@ -313,6 +337,57 @@ class SkillPlugin(ABC):
         ``context_description``.
         """
         return SkillCapability(skill_name=self.name)
+
+    def get_action_catalog(self) -> list[ActionCatalogEntry]:
+        """Declare the actions this skill dispatches, with intent.
+
+        Override in skills that have an ``action`` enum in their tool schema.
+        The catalog is the single source of truth for:
+
+        * the extraction prompt's action descriptions and example phrasings
+          (``execute_from_query`` / follow-up extractors), and
+        * follow-up eligibility — see :meth:`followup_action_names`.
+
+        Returning ``[]`` (the default) keeps the old behaviour: the action
+        enum's inline description string is passed through unchanged.
+        """
+        return []
+
+    def followup_action_names(self) -> frozenset[str]:
+        """Actions a follow-up message may legitimately request.
+
+        Derived from :meth:`get_action_catalog` — an action is eligible when
+        its entry sets ``followup_eligible=True``.  Skills that clamp
+        extracted follow-up actions should use this instead of a
+        hand-maintained allowlist, so the prompt and the clamp cannot drift.
+        """
+        return frozenset(
+            entry.name for entry in self.get_action_catalog()
+            if entry.followup_eligible
+        )
+
+    @staticmethod
+    def _format_action_catalog(
+        catalog: list[ActionCatalogEntry],
+    ) -> str:
+        """Render a catalog as the action block of an extraction prompt.
+
+        Example phrasings ride along with each action because they are the
+        part a bare description cannot carry: *what the user actually types*
+        for "find a hotel near where day 2 ends" is the thing the extractor
+        must recognise, and it varies far more than the action's name.
+        """
+        lines = []
+        for entry in catalog:
+            line = f"  - {entry.name}: {entry.description}"
+            if entry.examples:
+                line += (
+                    "  (e.g. "
+                    + "; ".join(f'"{ex}"' for ex in entry.examples)
+                    + ")"
+                )
+            lines.append(line)
+        return "\n".join(lines)
 
     # -- helpers ------------------------------------------------------------
 

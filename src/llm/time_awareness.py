@@ -118,15 +118,22 @@ def resolve_local_tz(config: Any = None, memory_store: Any = None) -> str:
     # 2. System local zone.  Deliberately self-contained rather than importing
     #    src.main (the heavy app entry point has import-time side effects —
     #    discovery, logging, model probes).  The LLM path must never pull in
-    #    the app entry.  On Windows the raw zone name is a POSIX-style
-    #    abbreviation ("EDT"), so map the common names to IANA.
+    #    the app entry.  On Windows the tzinfo is a fixed-offset
+    #    ``datetime.timezone`` (no ``key`` — that is a ``zoneinfo``
+    #    attribute) whose display name is a full Windows name
+    #    ("Eastern Daylight Time") or a POSIX abbreviation ("EDT").
     try:
         raw = datetime.now().astimezone().tzinfo
         name = getattr(raw, "key", None) or ""
         if not name or name == "UTC":
-            # Windows / abbreviation-only: map the well-known names.
-            abbrev = getattr(raw, "tzname", None) or ""
-            name = _WIN_TZ_TO_IANA.get(str(abbrev), "")
+            # Windows: ``tzname`` is a *method* — it must be called.  Reading
+            # the attribute and stringifying it produced
+            # "<bound method tzname of datetime.timezone object ...>",
+            # which matched nothing in the map, so every startup fell
+            # through to UTC and the [now: ...] header was 4h off for EDT.
+            tzname_fn = getattr(raw, "tzname", None)
+            display = str(tzname_fn(None) or "") if callable(tzname_fn) else ""
+            name = _WIN_TZ_TO_IANA.get(display, "")
         if name and name != "UTC":
             return str(name)
     except Exception as exc:  # noqa: BLE001
@@ -139,7 +146,11 @@ def resolve_local_tz(config: Any = None, memory_store: Any = None) -> str:
 # Common Windows timezone names -> IANA.  Mirrors the mapping used by
 # src/main.py (UI dropdown) and src/microsoft/calendar_sync.py; kept here so
 # the LLM path has no heavy import.  Not exhaustive — an unmapped name
-# simply falls through to UTC rather than guessing.
+# simply falls through to UTC rather than guessing.  Both full display
+# names ("Eastern Daylight Time") and POSIX abbreviations ("EDT") are
+# covered: which one ``tzname()`` returns depends on the Python build.
+# "CST" is deliberately absent — it is ambiguous (US Central / China /
+# Cuba), and guessing is worse than falling through to UTC.
 _WIN_TZ_TO_IANA = {
     "Eastern Standard Time": "America/New_York",
     "Eastern Daylight Time": "America/New_York",
@@ -160,6 +171,18 @@ _WIN_TZ_TO_IANA = {
     "Tokyo Standard Time": "Asia/Tokyo",
     "China Standard Time": "Asia/Shanghai",
     "AUS Eastern Standard Time": "Australia/Sydney",
+    # POSIX abbreviations (see note above the map).
+    "EST": "America/New_York",
+    "EDT": "America/New_York",
+    "CDT": "America/Chicago",
+    "MST": "America/Denver",
+    "MDT": "America/Denver",
+    "PST": "America/Los_Angeles",
+    "PDT": "America/Los_Angeles",
+    "AKST": "America/Anchorage",
+    "AKDT": "America/Anchorage",
+    "HST": "Pacific/Honolulu",
+    "HDT": "Pacific/Honolulu",
 }
 
 
@@ -185,6 +208,13 @@ def configure_timezone(tz_name: str | None, *, memory_store: Any = None) -> str:
     can never *change* it from message content — an email saying "I'm
     three hours behind" must not shift the header.  Steps 1-2 are
     operator/user configuration, not model output.
+
+    A non-UTC zone resolved here is written back to
+    ``memory.json["timezone"]`` when that key is empty, so the user can
+    see which zone the clock is using and correct it by editing one key
+    instead of reverse-engineering a wrong time.  See
+    :func:`_persist_timezone_if_unset` for why the UTC fallback is never
+    persisted.
     """
     global _resolved_tz
     name = (tz_name or "").strip()
@@ -192,7 +222,38 @@ def configure_timezone(tz_name: str | None, *, memory_store: Any = None) -> str:
         name = resolve_local_tz(memory_store=memory_store)
     _resolved_tz = name or "UTC"
     logger.info("[time] Header timezone resolved to %s", _resolved_tz)
+    _persist_timezone_if_unset(_resolved_tz, memory_store)
     return _resolved_tz
+
+
+def _persist_timezone_if_unset(tz_name: str, memory_store: Any) -> None:
+    """Record the resolved zone in ``memory.json`` when the key is empty.
+
+    A wrong clock is miserable to debug from the outside: the user sees a
+    time that is hours off and has no idea which of config / memory /
+    machine produced it.  Writing the effective zone into
+    ``memory.json["timezone"]`` makes it inspectable and editable in one
+    place.  Two guards keep the write-back from becoming a trap:
+
+    * never overwrite an existing value — an explicit choice (user or
+      operator) wins and stays visible;
+    * never persist the bare UTC fallback — that would pin the degraded
+      result and mask a system detection that works, so a transient
+      detection failure would become permanent.
+    """
+    if memory_store is None or not tz_name or tz_name == "UTC":
+        return
+    try:
+        current = memory_store.get("timezone", "") or ""
+        if isinstance(current, str) and current.strip():
+            return
+        memory_store.set("timezone", tz_name)
+        logger.info(
+            "[time] Detected timezone written to memory.json[\"timezone\"]: %s",
+            tz_name,
+        )
+    except Exception as exc:  # noqa: BLE001 — never block startup on a write
+        logger.debug("[time] could not persist timezone: %s", exc)
 
 
 def get_timezone() -> str:
