@@ -245,6 +245,23 @@ class WebSearchConfig:
         if self.failover_order is None:
             self.failover_order = []
 
+    @classmethod
+    def from_mapping(cls, data: Any) -> "WebSearchConfig":
+        """Build from a settings mapping (dedicated file or legacy block)."""
+        if not isinstance(data, dict):
+            data = {}
+        return cls(
+            enabled=bool(data.get("enabled", True)),
+            engine=str(data.get("engine", "duckduckgo")),
+            engines=data.get("engines") or {"duckduckgo": {}},
+            providers=data.get("providers") or {},
+            failover_order=data.get("failover_order") or [],
+            locale_aware=bool(data.get("locale_aware", True)),
+            max_results=int(data.get("max_results", 5)),
+            timeout=int(data.get("timeout", 10)),
+            aggressive=bool(data.get("aggressive", False)),
+        )
+
 
 @dataclass
 class CurrencyConfig:
@@ -735,6 +752,47 @@ class RoadTripPlannerConfig:
         if self.meals is None:
             self.meals = MealTimes()
 
+    @classmethod
+    def from_mapping(cls, data: Any) -> "RoadTripPlannerConfig":
+        """Build from a settings mapping (dedicated file or legacy block)."""
+        if not isinstance(data, dict):
+            data = {}
+        meals_data = data.get("meals") or {}
+        meals = MealTimes(
+            **{
+                field_name: float(meals_data.get(field_name, default))
+                for field_name, default in _MEAL_FIELD_DEFAULTS
+            }
+        ) if meals_data else MealTimes()
+        return cls(
+            enabled=bool(data.get("enabled", True)),
+            max_drive_hours_per_day=float(
+                data.get("max_drive_hours_per_day", 8)
+            ),
+            drive_hours_hard_max=float(
+                data.get("drive_hours_hard_max", 11)
+            ),
+            extra_driver_hours=float(data.get("extra_driver_hours", 1)),
+            min_slack_hours=float(data.get("min_slack_hours", 1.5)),
+            earliest_on_road=str(data.get("earliest_on_road", "08:00") or ""),
+            latest_end_drive=str(data.get("latest_end_drive", "21:00") or ""),
+            end_time_tolerance_min=float(
+                data.get("end_time_tolerance_min", 30)
+            ),
+            drive_time_inflation_pct=float(
+                data.get("drive_time_inflation_pct", 100)
+            ),
+            break_duration_min=float(data.get("break_duration_min", 15)),
+            meals=meals,
+            default_hotel_type=str(
+                data.get("default_hotel_type", "mid-range")
+            ),
+            require_llm=bool(data.get("require_llm", False)),
+            default_local_currency=str(
+                data.get("default_local_currency", "") or ""
+            ),
+        )
+
 
 @dataclass
 class FlightPlannerConfig:
@@ -763,6 +821,20 @@ class FlightPlannerConfig:
     require_llm: bool = False
     default_cabin_class: str = "economy"
     default_passengers: int = 1
+
+    @classmethod
+    def from_mapping(cls, data: Any) -> "FlightPlannerConfig":
+        """Build from a settings mapping (dedicated file or legacy block)."""
+        if not isinstance(data, dict):
+            data = {}
+        return cls(
+            enabled=bool(data.get("enabled", True)),
+            require_llm=bool(data.get("require_llm", False)),
+            default_cabin_class=str(
+                data.get("default_cabin_class", "economy")
+            ),
+            default_passengers=int(data.get("default_passengers", 1)),
+        )
 
 
 @dataclass

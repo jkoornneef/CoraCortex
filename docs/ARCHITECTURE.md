@@ -153,12 +153,20 @@ provider id for every row.
 
 ## Plugin Types
 
-CoraCortex has two plugin families, serving different roles:
+CoraCortex has four plugin families, serving different roles (see
+[PLUGIN-GUIDE.md](PLUGIN-GUIDE.md) for how to add one):
 
 | Plugin Type | Base Class | Purpose | Registry |
 |-------------|-----------|---------|----------|
 | **Document Plugin** | `DocumentPlugin` | Ingest sources → RAG corpus | `PluginRegistry` |
-| **Skill Plugin** | `SkillPlugin` | LLM-callable actions & context | `SkillRegistry` |
+| **Skill Plugin** | `SkillPlugin` | LLM-callable actions & context | `SkillRegistry` via **PluginHost** |
+| **Orchestrator Plugin** | `OrchestratorPlugin` | Multi-phase workflows (plugin directs; LLM assists) | `OrchestratorRegistry` via **PluginHost** |
+| **SKILL.md docs** | *(Markdown)* | Progressive-disclosure instructions | `SkillLibrary.discover` |
+
+Capability and orchestrator plugins are registered at launch by
+`src/plugins/host.py` + `src/plugins/builtins.py` (per-plugin
+`config/<name>.yaml`, with legacy multi-plugin files as fallback). Adding
+a built-in factory does not require editing `main.py`.
 
 Stores (`TodoStore`, `CalendarStore`) inherit `ChangeTracked` for automatic
 change detection — the Gradio UI polls `store.version` and refreshes when

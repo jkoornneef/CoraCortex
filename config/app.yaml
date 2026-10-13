@@ -166,7 +166,7 @@ models:
   #     max_seconds_per_item: 12     # benchmark budget (vision_ingest)
   analysis:
     provider: "ollama"
-    model: "mistral"
+    model: "neural-chat:latest"
     tier: "fast"
     vision: true
     tools:
@@ -188,7 +188,7 @@ models:
   # re-load itself mid-execution.  Requires `enabled: true` above.
   synthesis:
     provider: "ollama"
-    model: "qwen3.5:latest"
+    model: "llama3.1:latest"
     tier: "standard"
     tools:
       enabled: true
@@ -212,7 +212,7 @@ models:
   # is a legitimate choice; the name states the ROLE, you choose the model.
   reasoning:
     provider: "ollama"
-    model: "llama3.1:latest"
+    model: "qwen3.5:latest"
     tier: "standard"
     tools:
       enabled: true

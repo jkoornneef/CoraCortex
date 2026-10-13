@@ -1,0 +1,13 @@
+# config/vacation_planner.yaml
+#
+# Orchestrator plugin settings for the vacation planner.
+# Read by src/plugins/builtins.py → create_vacation_planner.
+# Preferred over config/orchestrator_plugins.json (legacy multi-plugin file).
+#
+# "enabled": false means the orchestrator is never registered, so the
+# ActionClassifier cannot activate it.
+
+enabled: true
+checkin_offsets_days: [60, 30, 14, 7]
+auto_create_artifacts: true
+document_check_threshold_days: 60

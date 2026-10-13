@@ -1,0 +1,30 @@
+# config/road_trip_planner.yaml
+#
+# SkillPlugin settings for the road trip planner (composite skill).
+# Read by src/plugins/builtins.py → create_road_trip_planner.
+# Preferred over config/capabilities_plugins.yaml → road_trip_planner.
+#
+# enabled: false means the skill is never registered, so it disappears
+# from the tool schemas offered to the LLM and from the vacation
+# orchestrator's drive-to-port path.
+
+enabled: true
+max_drive_hours_per_day: 8
+drive_hours_hard_max: 11
+extra_driver_hours: 1.0
+min_slack_hours: 1.5
+earliest_on_road: "08:00"
+latest_end_drive: "21:00"
+end_time_tolerance_min: 30
+drive_time_inflation_pct: 100
+break_duration_min: 15
+meals:
+  breakfast_sitdown_min: 30
+  breakfast_fast_min: 15
+  lunch_sitdown_min: 45
+  lunch_fast_min: 20
+  dinner_sitdown_min: 60
+  dinner_fast_min: 25
+default_hotel_type: "mid-range"
+require_llm: false
+default_local_currency: ""

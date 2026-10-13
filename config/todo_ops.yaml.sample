@@ -1,0 +1,6 @@
+# config/todo_ops.yaml
+#
+# Atomic SkillPlugin — task management. Settings live in app.yaml storage;
+# this file is an enable gate.
+
+enabled: true

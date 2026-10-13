@@ -18,7 +18,7 @@ Most AI assistants are LLM-first: the model orchestrates, calls tools, and hopes
 - **[Web API](docs/WEB-API.md)** — JSON endpoints (`/health`, `/chat`, todos/calendar) for building your own front-end
 - **[Sync & Push](docs/SYNC-PUSH.md)** — Gmail/Graph incremental sync, restart catch-up, Gmail Pub/Sub push setup
 - **[Microsoft Graph Auth](docs/MICROSOFT-AUTH.md)** — Entra app registration, delegated permissions, sign-in, troubleshooting
-- **[Plugin Guide](docs/PLUGIN-GUIDE.md)** — The four plugin families, and how to build Document Plugins and Skill (capability) Plugins
+- **[Plugin Guide](docs/PLUGIN-GUIDE.md)** — Four plugin families; Document, Skill (capability), and Orchestrator registration via the plugin host (`config/<name>.yaml`)
 - **[Model Routing](docs/ROUTING.md)** — Optimize, inspect, simulate, and verify Ollama model routing plans
 - **[Security](SECURITY.md)** — Threat model, credential handling, skill risks
 - **[Contributing](CONTRIBUTING.md)** — Development setup, code style, PR process
@@ -335,6 +335,7 @@ At most one account may set `channel_enabled: true`. The legacy
 * \[x] Photo Album plugin — image file ingestion with EXIF, path metadata, and optional LLM description.
   * Each directory can handle a ``context.md`` or ``context.txt`` file to add LLM-friendly context for that directory's contents. (i.e. "Today's photos taken at Magens Bay, St Thomas, USVI during the vacation.")
 * \[x] **Skill plugin architecture** — action-oriented plugins with OpenAI-compatible tool schemas, context providers, and the `SkillPlugin` ABC.
+* \[x] **Plugin host** — capability + orchestrator plugins register via `src/plugins/host.py` factories and `config/<name>.yaml` (no hand-wiring in `main.py`).
 * \[x] **Action routing** — two-phase `ActionClassifier` (question/action/both) routes queries to relevant skills; tool-aware synthesis lets the LLM invoke skills during response generation.
 * \[x] **Calendar & Todo system** — `CalendarOpsSkill` and `TodoOpsSkill` with full CRUD, context providers for upcoming events/todos, and SQLite persistence.
 * \[x] **REST API & Web UI** — CRUD endpoints for todos and calendar (`/api/todos`, `/api/calendar`, `/api/dashboard`) plus a dark-themed tri-fold web SPA.

@@ -1,0 +1,32 @@
+# config/web_search.yaml
+#
+# SkillPlugin settings for web search (multi-provider failover).
+# Read by src/plugins/builtins.py → create_web_search.
+# Preferred over config/capabilities_plugins.yaml → web_search.
+#
+# data_dir is injected by the host from app.yaml storage.data_root —
+# do not set it here.
+
+enabled: true
+locale_aware: true
+max_results: 5
+timeout: 10
+aggressive: false
+failover_order:
+  - ddgs
+  - tavily
+  - exa
+  - brave
+providers:
+  ddgs:
+    enabled: true
+    backend: "auto"
+  tavily:
+    enabled: false
+    api_key: ""
+  exa:
+    enabled: false
+    api_key: ""
+  brave:
+    enabled: false
+    api_key: ""

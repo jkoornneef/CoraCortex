@@ -181,6 +181,16 @@ class ShoppingCoordinator(OrchestratorPlugin):
             "they do not use the word buy."
         )
 
+    def get_activation_markers(self) -> tuple[str, ...]:
+        return (
+            "buy", "bought", "shop", "shopping", "purchase", "product",
+            "compare", "comparison", "recommend", "choose", "looking for",
+            "need a", "want a", "get a", "under $", "budget", "price",
+            "deal", "item", "laptop", "phone", "headphones", "monitor",
+            "graphics card", "computer", "toaster", "fridge", "refrigerator",
+            "speaker", "camera", "tablet", "keyboard", "mouse",
+        )
+
     @property
     def phase(self) -> str:
         if self._session:

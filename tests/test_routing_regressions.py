@@ -159,6 +159,47 @@ def test_prompt_separates_planning_from_asking_about_past_trips(classifier_sourc
 class TestOrchestratorRouting:
     """Parsing side: a returned orchestrator must survive into the plan."""
 
+    def test_travel_request_does_not_fall_into_shopping(self):
+        from tests.test_phase_b_integration import FakeModel, _router_with_fake
+
+        registry = _FakeRegistry(["shopping_coordinator"])
+        fake = FakeModel(json.dumps({
+            "intent": "action",
+            "search_type": "none",
+            "relevant_skills": [],
+            "context_sources": [],
+            "activate_orchestrator": "shopping_coordinator",
+        }))
+        clf = ActionClassifier(_router_with_fake(fake),
+                               orchestrator_registry=registry)
+
+        plan = clf.classify("Let's plan a road trip", [])
+
+        assert plan.activate_orchestrator is None
+
+    @pytest.mark.parametrize("query", ["Hi", "Hey there", "How are you today"])
+    def test_social_openers_are_greetings(self, query):
+        from tests.test_phase_b_integration import FakeModel, _router_with_fake
+        from src.core.contracts import IntentType
+
+        registry = _FakeRegistry(["shopping_coordinator"])
+        fake = FakeModel(json.dumps({
+            "intent": "question",
+            "search_type": "document_search",
+            "relevant_skills": ["shopping_coordinator"],
+            "context_sources": [],
+            "activate_orchestrator": "shopping_coordinator",
+        }))
+        clf = ActionClassifier(_router_with_fake(fake),
+                               orchestrator_registry=registry)
+
+        plan = clf.classify(query, [])
+
+        assert plan.intent is IntentType.GREETING
+        assert plan.search_type == "none"
+        assert plan.relevant_skills == ()
+        assert plan.activate_orchestrator is None
+
     def test_orchestrator_is_carried_into_the_plan(self, tmp_path):
         from tests.test_phase_b_integration import (  # noqa: PLC0415
             FakeModel, _router_with_fake,
@@ -220,16 +261,80 @@ class TestOrchestratorRouting:
                               orchestrator_registry=registry)
         assert clf.classify("buy a toaster", []).activate_orchestrator is None
 
+    def test_orchestrators_supply_their_own_activation_markers(self):
+        """The classifier should query orchestrators for their own domain markers."""
+        from tests.test_phase_b_integration import FakeModel, _router_with_fake
+
+        class MarkerOrchestrator:
+            name = "marker_orchestrator"
+            description = "Product choice workflow for buying and comparing items."
+
+            def get_activation_markers(self):
+                return ("buy", "purchase", "compare")
+
+            def matches_query(self, query):
+                return any(marker in query.lower() for marker in self.get_activation_markers())
+
+        class MarkerRegistry:
+            def __init__(self, orch):
+                self._orch = orch
+
+            def list_all(self):
+                return [self._orch]
+
+            def get(self, name):
+                return self._orch if name == self._orch.name else None
+
+            def has(self, name):
+                return name == self._orch.name
+
+        registry = MarkerRegistry(MarkerOrchestrator())
+        fake = FakeModel(json.dumps({
+            "intent": "action",
+            "search_type": "none",
+            "relevant_skills": [],
+            "context_sources": [],
+            "activate_orchestrator": "marker_orchestrator",
+        }))
+        clf = ActionClassifier(_router_with_fake(fake), orchestrator_registry=registry)
+
+        assert clf.classify("buy a new monitor", []).activate_orchestrator == "marker_orchestrator"
+        assert clf.classify("plan a road trip", []).activate_orchestrator is None
+
 
 class _FakeRegistry:
     def __init__(self, names: list[str]) -> None:
         self._names = set(names)
+        self._orchestrators = {name: _FakeOrchestrator(name) for name in names}
 
     def list_all(self):  # pragma: no cover - not used by these tests
-        return []
+        return list(self._orchestrators.values())
+
+    def get(self, name: str):
+        return self._orchestrators.get(name)
 
     def has(self, name: str) -> bool:
         return name in self._names
+
+
+class _FakeOrchestrator:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.description = f"{name} workflow"
+
+    def matches_query(self, query: str) -> bool:
+        text = query.lower()
+        if self.name == "shopping_coordinator":
+            return any(marker in text for marker in (
+                "buy", "purchase", "product", "shop", "compare",
+                "graphics card", "laptop", "monitor", "toaster", "fridge",
+            ))
+        if self.name == "vacation_planner":
+            return any(marker in text for marker in (
+                "trip", "vacation", "travel", "road trip", "cruise",
+                "itinerary", "hotel", "destination",
+            ))
+        return False
 
 
 

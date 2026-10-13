@@ -99,6 +99,11 @@ HOW TO DECIDE: read each orchestrator's description above and ask "is the
 user asking for that?" — do NOT match on keywords. Any product, brand, or
 item belongs to the shopping workflow just as much as the ones you can name;
 decide from the DESCRIPTION, not from a list of things you remember.
+Never substitute an available orchestrator for a missing one: travel, road-trip,
+vacation, or other general planning is NOT shopping unless the user explicitly
+asks to buy, compare, choose, or find a product. If no listed orchestrator
+clearly owns the request, set "activate_orchestrator" to null. When uncertain,
+leave it null and let the normal answer path say what it can and cannot do.
 Deciding from the description is what generalises to products never seen
 before.
 
@@ -136,7 +141,7 @@ Classify this user query:
 "{query}"
 
 Determine:
-1. Is this a question (needs information), an action (wants to create/modify/delete something), a statement (sharing a personal fact/preference), or both?
+1. Is this a greeting (casual hello or social check-in), a question (needs information), an action (wants to create/modify/delete something), a statement (sharing a personal fact/preference), or both? Greetings use intent="greeting", search_type="none", and no skills.
 2. Does the user want to START or CONTINUE a multi-step workflow for one of the orchestrators listed above? Answer this FIRST — if yes, set activate_orchestrator and skip the rest.
 3. Which skills, if any, are relevant?
 4. Should the assistant search personal documents, the web, both, or neither?
@@ -209,7 +214,14 @@ Do NOT search documents or the web for these. Just acknowledge.
 - "I love hiking in the mountains" → statement
 - "My home address is 123 Main St" → statement
 
-CRITICAL: If the query starts with a question word (what, how, when, where, who, why, which, whose) or contains a question mark (?), it is a QUESTION — NEVER classify it as a statement, even if it mentions personal topics.
+GREETING / SOCIAL CHECK-IN (ALWAYS greeting / search_type=none — NO search,
+NO memory write, and NO orchestrator):
+- "Hi" / "Hey there" / "Hello" → greeting
+- "How are you today?" → greeting
+- A greeting with no concrete request is still a greeting; do not infer a
+    shopping, travel, calendar, or todo workflow from it.
+
+CRITICAL: If the query starts with a question word (what, how, when, where, who, why, which, whose) or contains a question mark (?), it is a QUESTION — NEVER classify it as a statement, even if it mentions personal topics. The explicit social check-ins listed above are the exception: "How are you?" is a greeting, not a knowledge question.
 - "What color do I like?" → question / document_search (NOT statement)
 - "What's my cat's name?" → question / document_search (NOT statement)
 - "When is my birthday?" → question / document_search (NOT statement)
@@ -236,10 +248,12 @@ TIER 1 SKILLS — extract structured params directly (code executes them):
 """
         response = self._call_llm(prompt, mode=mode, modality=modality, route=route)
 
+        parsed_result = True
         try:
             result = json.loads(response)
         except (TypeError, ValueError, json.JSONDecodeError):
             logger.warning("ActionClassifier JSON parse failed, defaulting to question/document_search")
+            parsed_result = False
             result = {
                 "intent": "question",
                 "search_type": "document_search",
@@ -252,6 +266,7 @@ TIER 1 SKILLS — extract structured params directly (code executes them):
         # Handle non-dict JSON (e.g. LLM returns a bare string)
         if not isinstance(result, dict):
             logger.warning("ActionClassifier got non-dict JSON: %s", type(result).__name__)
+            parsed_result = False
             result = {
                 "intent": "question",
                 "search_type": "document_search",
@@ -268,8 +283,20 @@ TIER 1 SKILLS — extract structured params directly (code executes them):
         except ValueError:
             intent = IntentType.QUESTION
 
+        # Keep the common social openers out of the statement and workflow
+        # paths even when the analysis model chooses a nearby label.
+        if parsed_result and self._looks_like_greeting(query):
+            intent = IntentType.GREETING
+            result["search_type"] = "none"
+            result["relevant_skills"] = []
+            result["context_sources"] = []
+            result["activate_orchestrator"] = None
+
         # Personal statements should never search — just acknowledge
         if intent == IntentType.STATEMENT:
+            search_type = "none"
+
+        if intent == IntentType.GREETING:
             search_type = "none"
 
         # Normalise search_type
@@ -313,28 +340,51 @@ TIER 1 SKILLS — extract structured params directly (code executes them):
         keywords = tuple(result.get("keywords_to_search", ()))
         reasoning = result.get("reasoning", "")
 
-        # Validate activate_orchestrator
-        activate_orch = result.get("activate_orchestrator")
-        if activate_orch and self._orchestrator_registry:
-            if not self._orchestrator_registry.has(activate_orch):
+        # Validate activate_orchestrator.  An explicitly hallucinated name is not
+        # a cue to auto-route to any matching orchestrator; it must be treated as
+        # a rejected suggestion and left unset.
+        explicit_orch = result.get("activate_orchestrator")
+        invalid_orchestrator = False
+        if explicit_orch and self._orchestrator_registry:
+            if not self._orchestrator_registry.has(explicit_orch):
                 logger.debug(
-                    "Classifier suggested unknown orchestrator: %s", activate_orch
+                    "Classifier suggested unknown orchestrator: %s", explicit_orch
                 )
+                invalid_orchestrator = True
                 activate_orch = None
+            else:
+                activate_orch = explicit_orch
         else:
-            activate_orch = None
+            activate_orch = explicit_orch if explicit_orch is not None else None
+
+        # Ask the orchestrator itself whether the message clearly falls in its
+        # domain.  This keeps orchestration generic and plugin-owned: adding a
+        # new orchestrator requires only its own marker list, not another
+        # hard-coded branch in this classifier.  A bad explicit suggestion does
+        # not unlock the generic auto-match fallback.
+        activate_orch = self._resolve_orchestrator_activation(
+            query,
+            activate_orch,
+            allow_auto_match=not invalid_orchestrator,
+        )
 
         # Prefer an orchestrator named in the skills list ONLY when the
         # dedicated field is empty.  An explicit ``activate_orchestrator``
         # is the model's considered answer and must not be overridden — this
         # is a fallback for the field mix-up, not a second opinion.
         if activate_orch is None and misplaced_orch is not None:
-            activate_orch = misplaced_orch
-            logger.info(
-                "Recovered orchestrator %r from relevant_skills/context_sources "
-                "(classifier put it in the wrong field); reasoning: %s",
-                misplaced_orch, (reasoning or "")[:160],
-            )
+            candidate = misplaced_orch
+            if self._orchestrator_registry is not None:
+                plugin = self._orchestrator_registry.get(candidate)
+                if plugin is None or plugin.matches_query(query):
+                    activate_orch = candidate
+                    logger.info(
+                        "Recovered orchestrator %r from relevant_skills/context_sources "
+                        "(classifier put it in the wrong field); reasoning: %s",
+                        candidate, (reasoning or "")[:160],
+                    )
+            else:
+                activate_orch = candidate
 
         plan = ActionPlan(
             intent=intent,
@@ -368,6 +418,73 @@ TIER 1 SKILLS — extract structured params directly (code executes them):
             desc = cap.context_description or "(no description)"
             lines.append(f"- {cap.skill_name}{flag_str}: {desc}")
         return "\n".join(lines)
+
+    @staticmethod
+    def _looks_like_greeting(query: str) -> bool:
+        """Recognise short social openers without guessing at a workflow."""
+        text = " ".join(query.lower().strip().split()).strip("!?.,")
+        return text in {
+            "hi", "hello", "hey", "hey there", "hello there",
+            "how are you", "how are you today",
+        }
+
+    def _resolve_orchestrator_activation(
+        self,
+        query: str,
+        activate_orch: str | None,
+        *,
+        allow_auto_match: bool = True,
+    ) -> str | None:
+        """Ask registered orchestrators whether the query clearly matches them.
+
+        This is the generic plugin interface: a plugin owns its own domain
+        markers, and the classifier remains a coordinator rather than a second
+        hard-coded routing table.  A bad explicit name does not unlock the
+        generic auto-match fallback; it stays rejected.
+        """
+        if self._orchestrator_registry is None:
+            return activate_orch
+
+        registry = self._orchestrator_registry
+
+        def _matches(plugin: object) -> bool:
+            matcher = getattr(plugin, "matches_query", None)
+            if callable(matcher):
+                return bool(matcher(query))
+            return False
+
+        if activate_orch is not None:
+            plugin = registry.get(activate_orch) if hasattr(registry, "get") else None
+            if plugin is None and hasattr(registry, "_orchestrators"):
+                plugin = registry._orchestrators.get(activate_orch)
+            if plugin is None:
+                return None
+            if _matches(plugin):
+                return activate_orch
+            logger.info(
+                "Declined orchestrator %r for query %r; markers did not match.",
+                activate_orch,
+                query[:120],
+            )
+            return None
+
+        if not allow_auto_match:
+            return None
+
+        matches = []
+        for plugin in registry.list_all():
+            if _matches(plugin):
+                matches.append(plugin.name)
+
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            logger.info(
+                "Multiple orchestrators matched query %r: %s; leaving activation unset.",
+                query[:120],
+                matches,
+            )
+        return None
 
     @staticmethod
     def _classify_mode(query: str) -> tuple[InteractionMode, InputModality]:

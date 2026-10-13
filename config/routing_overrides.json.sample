@@ -1,0 +1,90 @@
+{
+    "_comment": [
+        "User overrides for model routing. Copy this file to",
+        "config/routing_overrides.json and edit THAT copy — the optimizer",
+        "and runtime never write this path; hand edits belong here, not in",
+        "data/routing/<host_id>/plan.json (docs/ROUTING.md).",
+        "",
+        "Merge semantics (src/llm/model_routing/overrides.py):",
+        "  * a present key replaces the plan value for that key;",
+        "  * null removes it (e.g. \"release\": null clears after_turn);",
+        "  * an absent key falls through to the optimizer plan.",
+        "Invalid entries (unknown profile, model not installed, bad type)",
+        "warn and are ignored — a bad override degrades to the plan.",
+        "Changes take effect on the next resolve (file re-read on mtime).",
+        "",
+        "host:",
+        "  Optional gate. When set, the whole file is ignored unless it",
+        "  equals the plan's host id (see: python -m src.llm.model_routing",
+        "  show). Leave it unset for a single-machine setup.",
+        "",
+        "ctx:",
+        "  Per-model num_ctx pin (positive integer tokens). Every request",
+        "  to that model carries this pin so Ollama never reloads on option",
+        "  drift. Also a hard compile constraint on the next optimize run.",
+        "  Use null to drop a pin the plan added.",
+        "",
+        "resident_set:",
+        "  Models the plan keeps co-resident (normalized name:tag, same as",
+        "  /api/ps). A list replaces the plan's set; null clears it. Also a",
+        "  hard compile constraint on the next optimize run.",
+        "",
+        "profiles:",
+        "  Per-profile plan edits. Known names: analysis, synthesis,",
+        "  reasoning, reasoning_strong, vision, vision_ingest, speech,",
+        "  video.",
+        "",
+        "  home:",
+        "    Model that serves this profile when nothing better is",
+        "    resident. Must be installed. null is not allowed (warn).",
+        "    Also a hard compile constraint on the next optimize run.",
+        "  think:",
+        "    true | false | null. Forces or clears the think toggle.",
+        "  release:",
+        "    \"after_turn\" releases the model after the turn; null keeps",
+        "    the plan's policy (resident / long keep-alive).",
+        "  accept_resident:",
+        "    Substitutes for this profile's step kinds while that model is",
+        "    already resident. null clears the whole accept map; a null",
+        "    list for one kind clears just that kind.",
+        "    Each entry: {model, scope, margin_s, gate}",
+        "      model  - installed resident candidate (name:tag)",
+        "      scope  - \"any\" | \"same_turn\" (same_turn only while the",
+        "               model was loaded during this turn)",
+        "      margin_s - planned seconds saved vs swapping home in",
+        "               (optimizer fills this; optional here)",
+        "      gate   - \"none\" | \"pass\" (never \"fail\")"
+    ],
+
+    "ctx": {
+        "neural-chat:latest": 8192,
+        "llama3.1:latest": 8192
+    },
+
+    "resident_set": [
+        "neural-chat:latest",
+        "llama3.1:latest"
+    ],
+
+    "profiles": {
+        "analysis": {
+            "home": "neural-chat:latest",
+            "think": false,
+            "accept_resident": {
+                "decision": [
+                    {
+                        "model": "llama3.1:latest",
+                        "scope": "any",
+                        "margin_s": 8.0,
+                        "gate": "pass"
+                    }
+                ],
+                "final": []
+            }
+        },
+        "synthesis": {
+            "home": "llama3.1:latest",
+            "release": null
+        }
+    }
+}

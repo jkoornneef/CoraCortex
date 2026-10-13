@@ -1,0 +1,13 @@
+# config/flight_planner.yaml
+#
+# SkillPlugin settings for the flight planner (composite skill).
+# Read by src/plugins/builtins.py → create_flight_planner.
+# Preferred over config/capabilities_plugins.yaml → flight_planner.
+#
+# require_llm: true refuses to search rather than inventing airlines and
+# prices when the LLM is unavailable.
+
+enabled: true
+require_llm: false
+default_cabin_class: "economy"
+default_passengers: 1

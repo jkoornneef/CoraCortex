@@ -1,0 +1,6 @@
+# config/calendar_ops.yaml
+#
+# Atomic SkillPlugin — event management. Settings live in app.yaml storage;
+# this file is an enable gate.
+
+enabled: true

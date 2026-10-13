@@ -26,7 +26,9 @@ every test, because nothing tested this method. Keep the module logger defined.
 Lifecycle
 ---------
 1. Instantiate with any config / dependencies.
-2. Register via :meth:`SkillRegistry.register`.
+2. Register via :meth:`SkillRegistry.register` (app launch path:
+   PluginHost + a factory in ``src/plugins/builtins.py`` — see
+   docs/PLUGIN-GUIDE.md).
 3. The orchestrator collects tool schemas and passes them to the synthesis
    LLM when the ``ActionClassifier`` determines actions are needed.
 4. If the LLM issues a tool call, the handler wrapper invokes

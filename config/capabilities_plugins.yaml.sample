@@ -20,9 +20,15 @@
 #   1. File converters    -> src/ingestion/conversion.py (ConversionRegistry)
 #   2. Ingestion plugins  -> config/ingestion_plugins.json (DocumentPlugin:
 #                            photo_album, onenote, music_collection, email, ...)
-#   3. Orchestrator       -> config/orchestrator_plugins.json
-#                            (OrchestratorPlugin)
-#   4. Capabilities (this)-> config/capabilities_plugins.yaml (SkillPlugin)
+#   3. Orchestrator       -> config/<name>.yaml preferred
+#                            (legacy: config/orchestrator_plugins.json)
+#   4. Capabilities (this)-> config/<name>.yaml preferred
+#                            (legacy: this file's capabilities_plugins: block)
+#
+# Dedicated per-plugin files win when present — e.g. config/web_search.yaml
+# overrides capabilities_plugins.web_search here.  Samples:
+# config/web_search.yaml.sample, road_trip_planner.yaml.sample, …
+# See docs/PLUGIN-GUIDE.md (Plugin host).
 #
 # config/app.yaml holds shared application settings (storage, providers,
 # models, transport, and the skill_docs block for SKILL.md documents).  It is

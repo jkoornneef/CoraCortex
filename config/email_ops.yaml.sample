@@ -1,0 +1,8 @@
+# config/calendar_ops.yaml / config/todo_ops.yaml / config/email_ops.yaml
+#
+# Atomic SkillPlugins. Credentials for email_ops still come from app.yaml
+# (email / dual_email) — a dedicated file is only an enable gate.
+#
+# enabled: false → the skill is never registered (no tool schema for the LLM).
+
+enabled: true

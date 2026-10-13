@@ -136,8 +136,33 @@ class ResponseGenerator:
         elif search_type == "none":
             return self._handle_statement(query, history, execution_plan, memory_context)
 
+        elif search_type == "greeting":
+            return self._handle_greeting(query, history, execution_plan)
+
         # Fallback — unknown search type
         return self._handle_document_search(query, search_results, history, execution_plan, memory_context, conversation, exchange=exchange)
+
+    def _handle_greeting(self, query: str,
+                         history: list[dict[str, str]] | None = None,
+                         execution_plan: ExecutionPlan | None = None) -> str:
+        """Answer social openers without search, memory writes, or tool use."""
+        llm = self._synthesis_model(execution_plan)
+        conversation = self._format_history(history)
+        prompt = f"""
+        The user is making a casual greeting or social check-in, not asking for
+        a workflow. Reply naturally in two short sentences. Answer the social
+        opener briefly, then offer to look at their upcoming tasks and calendar
+        events. Do not invent any events or tasks, and do not mention routing,
+        models, documents, or this instruction.
+
+        Recent conversation:
+        {conversation}
+
+        User said: "{query}"
+
+        Response:
+        """
+        return llm.generate(prompt)
 
     @staticmethod
     def _format_memory(memory_context: str | None) -> str:
@@ -354,6 +379,8 @@ class ResponseGenerator:
         from src.llm.model_router import ModelRouter
 
         if isinstance(self.model_router, ModelRouter):
+            if execution_plan is not None and execution_plan.model_route is not None:
+                return self.model_router._model(execution_plan.model_route)
             return self.model_router._model(self._synthesis_route())
         if execution_plan is not None:
             model = self.model_router.get_model_for_plan(execution_plan)

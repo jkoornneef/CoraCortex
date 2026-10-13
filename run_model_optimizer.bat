@@ -22,7 +22,7 @@ if errorlevel 1 goto preview_failed
 pause
 
 @echo Running model optimizer in full mode...
-"%~dp0.venv\Scripts\python.exe" -m src.llm.model_routing optimize --yes --vram-percent 90
+"%~dp0.venv\Scripts\python.exe" -m src.llm.model_routing optimize --yes --vram-percent 85
 if errorlevel 1 goto optimize_failed
 
 "%~dp0.venv\Scripts\python.exe" -m src.llm.model_routing show

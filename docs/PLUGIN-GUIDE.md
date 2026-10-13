@@ -7,29 +7,69 @@ registry, and config file:
 |---|---|---|---|---|
 | 1 | **File converters** — content-type → handler | *(none; callables)* | `ConversionRegistry` | *(registered in code)* |
 | 2 | **Ingestion plugins** — sources → RAG | `DocumentPlugin` | `PluginRegistry` | `config/ingestion_plugins.json` |
-| 3 | **Orchestrator plugins** — long-running workflows | `OrchestratorPlugin` | `OrchestratorRegistry` | `config/orchestrator_plugins.json` |
-| 4 | **Capability plugins** — code-backed LLM tools | `SkillPlugin` | `SkillRegistry` | `config/capabilities_plugins.yaml` |
+| 3 | **Orchestrator plugins** — long-running workflows | `OrchestratorPlugin` | `OrchestratorRegistry` via **PluginHost** | `config/<name>.yaml` (legacy: `orchestrator_plugins.json`) |
+| 4 | **Capability plugins** — code-backed LLM tools | `SkillPlugin` | `SkillRegistry` via **PluginHost** | `config/<name>.yaml` (legacy: `capabilities_plugins.yaml`) |
 
-This guide covers families 2 and 4 in depth — the two you extend by
-subclassing an ABC. Family 1 registers plain callables at startup; family 3
-is covered in [`ORCHESTRATOR-DESIGN.md`](ORCHESTRATOR-DESIGN.md).
+This guide covers families 2, 3, and 4 — the ones you extend by
+subclassing an ABC. Family 1 registers plain callables at startup.
+Family 3 phase-machine design is in
+[`ORCHESTRATOR-DESIGN.md`](ORCHESTRATOR-DESIGN.md); research notes for the
+generic host are in `plan/generic_plugin_interface.md`.
 
 > **"Skill" is overloaded here.** A `SkillPlugin` (family 4) is Python code
 > with a tool schema. A **SKILL.md** document is a Markdown prompt with no
 > code — user-authored, Copilot/Claude compatible, discovered via the
 > `skill_docs:` block in `config/app.yaml`. They are different extension
-> points and are configured in different files.
+> points and are configured in different files. SKILL.md does **not** use
+> the plugin host — it stays on `SkillLibrary.discover`.
+
+### Design philosophy (families 3 and 4)
+
+**Code-first, LLM second.**
+
+| Family | LLM role | Plugin role |
+|---|---|---|
+| **Orchestrator** | **Recognize** which workflow should handle the turn, then **assist** (extract entities, draft prose) | **Direct and control** — state machine, next question, side effects |
+| **SkillPlugin** | **First** — the LLM decides to call the tool | **Assist / enhance** (math, time, conversion, weather) |
+
+Soft-coding here means *how plugins are found, configured, and registered*,
+not how they decide or execute.
 
 ## Quick Reference
 
-| | Document Plugin | Skill Plugin |
-|---|---|---|
-| **Base class** | `DocumentPlugin` | `SkillPlugin` |
-| **Purpose** | Ingest files → RAG corpus | LLM-invoked actions |
-| **Registry** | `PluginRegistry` | `SkillRegistry` |
-| **Config file** | `config/ingestion_plugins.json` | `config/capabilities_plugins.yaml` |
-| **Carries tool policy** | ✅ Yes | ❌ No |
-| **Calls LLM directly** | Rarely (photo plugin only) | Never — orchestrator calls LLM |
+| | Document Plugin | Skill Plugin | Orchestrator Plugin |
+|---|---|---|---|
+| **Base class** | `DocumentPlugin` | `SkillPlugin` | `OrchestratorPlugin` |
+| **Purpose** | Ingest files → RAG corpus | LLM-invoked actions | Multi-phase workflows |
+| **Registry** | `PluginRegistry` | `SkillRegistry` (via PluginHost) | `OrchestratorRegistry` (via PluginHost) |
+| **Config file** | `config/ingestion_plugins.json` | `config/<name>.yaml` | `config/<name>.yaml` |
+| **Launch path** | `PluginRegistry` | `src/plugins/builtins.py` factory | same |
+| **Carries tool policy** | ✅ Yes | ❌ No | ❌ No |
+| **Calls LLM directly** | Rarely (photo plugin only) | Rarely (composite planners) | Yes — as a tool under its own control |
+
+### Plugin host (families 3 and 4)
+
+Launch registration is no longer hand-wired in `main.py`:
+
+| Piece | Module |
+|---|---|
+| Config contract + host | `src/plugins/host.py` — `PluginConfig` (`is_enabled` + settings), `PluginDeps`, `PluginHost` |
+| Built-in factories | `src/plugins/builtins.py` — append `(name, factory)` to `CAPABILITY_FACTORIES` or `ORCHESTRATOR_FACTORIES` |
+| Startup loop | `src/main.py` builds `PluginDeps` and iterates those lists |
+
+**Config resolution order** (per plugin name):
+
+1. `config/<name>.yaml` (or `.yml` / `.json`) — preferred, dedicated file  
+2. Legacy multi-plugin file entry  
+   - orchestrators → `config/orchestrator_plugins.json[name]`  
+   - capabilities → `config/capabilities_plugins.yaml` → `capabilities_plugins[name]`  
+3. Defaults (`enabled: true`)
+
+Samples ship as `config/<name>.yaml.sample`. Copy to `<name>.yaml` and edit.
+A missing or malformed file degrades to defaults; the app must still boot.
+
+`enabled: false` → the plugin is **never registered** (invisible to the
+ActionClassifier / tool schemas). A factory exception is logged and skipped.
 
 ---
 
@@ -235,15 +275,43 @@ class MySkill(SkillPlugin):
 
 ### Registering a Skill Plugin
 
-Wire it into `main.py` in the `PersonalAssistant.__init__()`:
+Do **not** edit `main.py`. Write a factory and add one line to the
+built-in list:
 
 ```python
-from src.plugins.skills.my_skill import MySkill
+# src/plugins/builtins.py (or your plugin module, imported from there)
 
-# In __init__:
-self.my_skill = MySkill()
-self.registry.register_skill("my_skill", self.my_skill)
+from src.plugins.host import PluginConfig, PluginDeps
+
+
+def create_my_skill(deps: PluginDeps, cfg: PluginConfig) -> MySkill | None:
+    # cfg.settings is the raw mapping from config/my_skill.yaml
+    # (or the legacy capabilities_plugins block).  Extended keys stay
+    # private to this factory / the skill object.
+    if not cfg.is_enabled:  # host already gates on this; keep as belt-and-braces
+        return None
+    store = deps.calendar_store  # shared services from PluginDeps
+    return MySkill(store=store, options=cfg.as_dict())
 ```
+
+Append to `CAPABILITY_FACTORIES` in `src/plugins/builtins.py`:
+
+```python
+CAPABILITY_FACTORIES = [
+    # ...
+    ("my_skill", create_my_skill),
+]
+```
+
+Optional enable gate / settings file — `config/my_skill.yaml.sample`:
+
+```yaml
+enabled: true
+# plugin-private keys…
+```
+
+Copy to `config/my_skill.yaml`, re-launch. The host injects
+`deps.model_router` into any skill that exposes `set_model_router`.
 
 ### Skill Plugin Rules
 
@@ -465,16 +533,61 @@ def test_kill_switch():
 
 ---
 
+## Orchestrator Plugins
+
+Orchestrators are long-running, multi-phase workflows. When active they
+**own the turn**: the LLM only recognized the domain (via description)
+and assists with extraction; the plugin drives the phase machine.
+
+See [`ORCHESTRATOR-DESIGN.md`](ORCHESTRATOR-DESIGN.md) for the state
+machine and pipeline intercept. Registration follows the same host path
+as SkillPlugins.
+
+### Registering an Orchestrator Plugin
+
+1. Implement `OrchestratorPlugin` (`src/plugins/orchestrators/base.py`).
+2. Write a factory in `src/plugins/builtins.py`:
+
+```python
+def create_my_workflow(deps: PluginDeps, cfg: PluginConfig) -> MyOrchestrator | None:
+    from src.plugins.orchestrators.config import VacationConfig  # or your typed config
+    typed = MyConfig.from_dict(cfg.as_dict())
+    if not typed.enabled:
+        return None
+    store = deps.extras.get("my_store") or MyStore(Path(deps.app.data_root) / "my.db")
+    return MyOrchestrator(store=store, config=typed)
+```
+
+3. Append `("my_workflow", create_my_workflow)` to `ORCHESTRATOR_FACTORIES`.
+4. Ship `config/my_workflow.yaml.sample` with `enabled: true` and any keys
+   the factory understands.
+5. Re-launch. The ActionClassifier picks up the new `name` + `description`
+   from the registry automatically — no classifier code change.
+
+`config/my_workflow.yaml`:
+
+```yaml
+enabled: true
+# orchestrator-private settings…
+```
+
+Legacy fallback: the same keys under `orchestrator_plugins.json` still
+work until you move to a dedicated file.
+
+---
+
 ## Plugin Checklist
 
 Before submitting a new plugin:
 
-- [ ] Implements the correct ABC (`DocumentPlugin` or `SkillPlugin`)
-- [ ] Has `name`, `description`, and `version` attributes
-- [ ] `execute()` returns a JSON-serialisable dict
-- [ ] LLM calls go through `llm_call()` with a request built from `tool_policy.to_permission_request()`
+- [ ] Implements the correct ABC (`DocumentPlugin`, `SkillPlugin`, or `OrchestratorPlugin`)
+- [ ] Has `name`, `description`, and (DocumentPlugin) `version` attributes
+- [ ] `execute()` returns a JSON-serialisable dict (SkillPlugin)
+- [ ] LLM calls go through `llm_call()` with a request built from `tool_policy.to_permission_request()` (when the plugin calls the LLM)
 - [ ] Long-running LLM operations acquire the resource lock
-- [ ] `ingestion_plugins.json` entry has appropriate `tools` and `model_requirements`
+- [ ] Ingestion only: `ingestion_plugins.json` entry has appropriate `tools` and `model_requirements`
+- [ ] Skill/Orchestrator only: factory in `builtins.py` + one line in `CAPABILITY_FACTORIES` or `ORCHESTRATOR_FACTORIES`
+- [ ] Skill/Orchestrator only: `config/<name>.yaml.sample` documents `enabled` and private keys
 - [ ] Only requests the tools it actually needs
 - [ ] Has tests for core functionality
 - [ ] Does not hardcode personal paths or credentials

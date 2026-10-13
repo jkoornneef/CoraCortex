@@ -47,10 +47,6 @@ from src.ui.choice_picker import (
 from src.tasks import TaskDefinition, TaskStore
 from src.wiki import WikiStore
 from src.knowledge_sources import KnowledgeSourceStore
-from src.plugins.skills.web_search import WebSearchSkill
-from src.plugins.skills.email_ops import EmailOpsSkill
-from src.plugins.skills.calendar_ops import CalendarOpsSkill
-from src.plugins.skills.todo_ops import TodoOpsSkill
 from src.stores.todo_store import TodoStore
 from src.stores.calendar_store import CalendarStore
 from src.stores.goal_store import GoalStore
@@ -58,12 +54,11 @@ from src.stores.memory_store import MemoryStore, split_memory_update
 from src.ingestion.conversion import register_defaults as register_conversions
 from src.llm.resource_lock import ResourceLock, ResourceLockConfig
 from src.llm.idle_signal import is_explicit_idle
-from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
 from src.plugins.orchestrators.vacation.store import TripStore
-from src.plugins.orchestrators.shopping.coordinator import ShoppingCoordinator
-from src.plugins.orchestrators.shopping.store import ShoppingStore
-from src.plugins.orchestrators.config import (
-    load_configs as load_orchestrator_configs,
+from src.plugins.host import PluginDeps, PluginHost
+from src.plugins.builtins import (
+    CAPABILITY_FACTORIES,
+    ORCHESTRATOR_FACTORIES,
 )
 from src.plugins.registry import PluginRegistry
 import chromadb
@@ -796,143 +791,59 @@ class PersonalAssistant:
             self._ensure_email_retention_task()
         self.task_scheduler = TaskScheduler(self.task_store)
 
-        # Web search skill (multi-provider failover)
-        self.web_search = WebSearchSkill(
-            config={
-                "enabled": config.web_search.enabled,
-                "engine": config.web_search.engine,
-                "engines": config.web_search.engines,
-                "providers": config.web_search.providers,
-                "failover_order": config.web_search.failover_order,
-                "locale_aware": config.web_search.locale_aware,
-                "max_results": config.web_search.max_results,
-                "timeout": config.web_search.timeout,
-                "data_dir": str(config.data_root),
-            },
-            locale={
-                "city": "",  # city not in LocaleConfig yet; use province/country
-                "province": config.locale.province,
-                "country": config.locale.country,
-            },
-        )
-        self.registry.register_skill("web_search", self.web_search)
-        
-        # Email operations skill — LLM tool for read/send/delete/move
-        self.email_ops_skill = EmailOpsSkill(config=config.chat_email)
-        self.registry.register_skill("email_ops", self.email_ops_skill)
-
-        # Calendar, todo, and goal stores (SQLite)
+        # Calendar, todo, and goal stores (SQLite) — shared with plugins
         self.todo_store = TodoStore(config.data_root / "todos.db")
         self.calendar_store = CalendarStore(config.data_root / "calendar.db")
         self.goal_store = GoalStore(config.data_root / "goals.db")
-
-        # Calendar operations skill — LLM tool for event management
-        self.calendar_ops_skill = CalendarOpsSkill(store=self.calendar_store)
-        self.registry.register_skill("calendar_ops", self.calendar_ops_skill)
-
-        # Todo operations skill — LLM tool for task management
-        self.todo_ops_skill = TodoOpsSkill(store=self.todo_store)
-        self.registry.register_skill("todo_ops", self.todo_ops_skill)
-
-        # Road trip planner — composite skill (coordinates calendar + todo + web)
-        # Configured under `capabilities_plugins:` in
-        # config/capabilities_plugins.yaml, alongside web_search,
-        # currency, and weather.  Disabled means the skill is never
-        # registered, so it disappears from the tool schemas offered to
-        # the LLM.
-        if config.road_trip_planner.enabled:
-            from src.plugins.skills.road_trip_planner import RoadTripPlannerSkill
-            self.road_trip_planner = RoadTripPlannerSkill(
-                llm_call=self._orchestrator_llm_call,
-                config=config.road_trip_planner,
-                # Created above with the other stores.  The skill asks the
-                # traveller whether the trip belongs on the calendar and, on
-                # a yes, writes the event itself — so it needs the store, not
-                # another skill's ``execute``.
-                calendar_store=self.calendar_store,
-            )
-            self.registry.register_skill(
-                "road_trip_planner", self.road_trip_planner
-            )
-        else:
-            logger.info(
-                "Skill road_trip_planner disabled in "
-                "config/capabilities_plugins.yaml"
-            )
-
-        # Flight planner — composite skill (coordinates calendar + todo + web)
-        if config.flight_planner.enabled:
-            from src.plugins.skills.flight_planner import FlightPlannerSkill
-            self.flight_planner = FlightPlannerSkill(
-                llm_call=self._orchestrator_llm_call,
-                config=config.flight_planner,
-            )
-            self.registry.register_skill("flight_planner", self.flight_planner)
-        else:
-            logger.info(
-                "Skill flight_planner disabled in "
-                "config/capabilities_plugins.yaml"
-            )
-
-        # Plan-aware routing (plan Phase 3, D-003): inject the app router
-        # into every skill so Tier-1 param extraction resolves through the
-        # ANALYSIS profile instead of a hardcoded ChatAgent(ollama/mistral)
-        # — a cloud-only deployment must never see that model string.
-        for _skill_name, _skill in (
-            ("web_search", getattr(self, "web_search", None)),
-            ("email_ops", getattr(self, "email_ops_skill", None)),
-            ("calendar_ops", getattr(self, "calendar_ops_skill", None)),
-            ("todo_ops", getattr(self, "todo_ops_skill", None)),
-            ("road_trip_planner", getattr(self, "road_trip_planner", None)),
-            ("flight_planner", getattr(self, "flight_planner", None)),
-        ):
-            if _skill is not None and hasattr(_skill, "set_model_router"):
-                _skill.set_model_router(self.model_router)
-
-        # ── Orchestrators (long-running workflows) ───────────────────────
-        orch_configs = load_orchestrator_configs()
-
         self.trip_store = TripStore(config.data_root / "trips.db")
-        if orch_configs.vacation.enabled:
-            self.vacation_planner = VacationPlannerOrchestrator(
-                trip_store=self.trip_store,
-                config=orch_configs.vacation,
-            )
-            self.registry.orchestrator_registry.register(self.vacation_planner)
-            logger.info("Registered orchestrator: vacation_planner")
-        else:
-            logger.info(
-                "Orchestrator vacation_planner disabled in "
-                "config/orchestrator_plugins.json"
-            )
 
-        # An orchestrator with "enabled": false is never registered, so the
-        # ActionClassifier cannot activate it at all.
-        if orch_configs.shopping.enabled:
-            self.shopping_store = ShoppingStore(config.data_root / "shopping.db")
-            self.shopping_coordinator = ShoppingCoordinator(
-                store=self.shopping_store,
-                browser_enabled=orch_configs.shopping.resolve_browser(),
-                fetch_timeout=orch_configs.shopping.fetch_timeout,
-                browser_idle_timeout=(
-                    orch_configs.shopping.browser_idle_timeout
-                ),
-                # Market from app.yaml locale — decides which retailers are
-                # searched. Left empty, profiles_for would always fall back to
-                # the US list and a Canadian shopper would be shown US prices.
-                country=config.locale.country,
-            )
-            self.registry.orchestrator_registry.register(self.shopping_coordinator)
-            logger.info("Registered orchestrator: shopping_coordinator")
-            if self.shopping_coordinator.browser_enabled:
-                logger.info(
-                    "Shopping browser escalation ENABLED — thin pages will be "
-                    "fetched with Playwright."
-                )
-        else:
+        # ── Capability + orchestrator plugins (generic host) ────────────
+        # Soft-coding: each plugin factory lives in src/plugins/builtins.py
+        # (or a future user include list).  Config is config/<name>.yaml
+        # first, then legacy capabilities_plugins.yaml / orchestrator_plugins.json.
+        # Adding a built-in must not require editing this file.
+        plugin_deps = PluginDeps(
+            app=config,
+            registry=self.registry,
+            config_dir=Path("./config"),
+            model_router=self.model_router,
+            llm_call=self._orchestrator_llm_call,
+            calendar_store=self.calendar_store,
+            todo_store=self.todo_store,
+            extras={"trip_store": self.trip_store},
+        )
+        self.plugin_host = PluginHost(plugin_deps)
+        for _pname, _factory in CAPABILITY_FACTORIES:
+            self.plugin_host.register_capability(_pname, _factory)
+        for _pname, _factory in ORCHESTRATOR_FACTORIES:
+            self.plugin_host.register_orchestrator(_pname, _factory)
+
+        # Attribute aliases used by later pipeline code and tests.
+        self.web_search = self.plugin_host.capabilities.get("web_search")
+        self.email_ops_skill = self.plugin_host.capabilities.get("email_ops")
+        self.calendar_ops_skill = self.plugin_host.capabilities.get(
+            "calendar_ops"
+        )
+        self.todo_ops_skill = self.plugin_host.capabilities.get("todo_ops")
+        self.road_trip_planner = self.plugin_host.capabilities.get(
+            "road_trip_planner"
+        )
+        self.flight_planner = self.plugin_host.capabilities.get(
+            "flight_planner"
+        )
+        self.vacation_planner = self.plugin_host.orchestrators.get(
+            "vacation_planner"
+        )
+        self.shopping_coordinator = self.plugin_host.orchestrators.get(
+            "shopping_coordinator"
+        )
+        self.shopping_store = self.plugin_host.deps.extras.get("shopping_store")
+        if self.shopping_coordinator is not None and getattr(
+            self.shopping_coordinator, "browser_enabled", False
+        ):
             logger.info(
-                "Orchestrator shopping_coordinator disabled in "
-                "config/orchestrator_plugins.json"
+                "Shopping browser escalation ENABLED — thin pages will be "
+                "fetched with Playwright."
             )
 
         # ── Google Workspace integration ──────────────────────────────────
@@ -2610,11 +2521,33 @@ class PersonalAssistant:
                      action_plan.intent.value, action_plan.search_type,
                      action_plan.relevant_skills, action_plan.context_sources,
                      action_plan.activate_orchestrator)
+        from src.core.contracts import IntentType
         print(f"ActionPlan: intent={action_plan.intent.value} "
               f"search={action_plan.search_type} "
               f"skills={action_plan.relevant_skills} "
               f"context={action_plan.context_sources} "
               f"orch={action_plan.activate_orchestrator}")
+
+        if action_plan.intent == IntentType.GREETING:
+            from src.llm.modality import ExecutionPlan, InteractionMode, InputModality, ProcessingTier
+            exec_plan = ExecutionPlan(
+                interaction_mode=InteractionMode.CHAT,
+                input_modality=InputModality.TEXT,
+                processing_tier=ProcessingTier.FAST,
+                model_route=self.model_router.get_analysis_route(),
+                search_type="none",
+                keywords_to_search=(),
+            )
+            current_set(ProgressStage.WRITING)
+            return self.response_generator.generate(
+                query=query,
+                search_results=[],
+                search_type="greeting",
+                history=history or [],
+                execution_plan=exec_plan,
+                memory_context=None,
+                conversation=conversation,
+            )
 
         # 1b. Activate orchestrator if the classifier suggests one
         if action_plan.activate_orchestrator:
@@ -2765,7 +2698,7 @@ class PersonalAssistant:
             """Execute web search with error handling — never crash the request."""
             current_set(ProgressStage.SEARCHING)
             try:
-                if not self.web_search.enabled:
+                if self.web_search is None or not self.web_search.enabled:
                     return None
                 web_response = self.web_search.execute(query)
                 results = web_response.results

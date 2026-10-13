@@ -612,6 +612,13 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             "vacation, cruise, or travel."
         )
 
+    def get_activation_markers(self) -> tuple[str, ...]:
+        return (
+            "trip", "vacation", "travel", "road trip", "drive",
+            "itinerary", "hotel", "flight", "destination", "cruise",
+            "pack for", "stay in", "visit", "journey", "route",
+        )
+
     @property
     def phase(self) -> str:
         if self._trip:

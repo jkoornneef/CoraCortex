@@ -207,6 +207,7 @@ class ChannelRequest:
 
 class IntentType(str, Enum):
     """High-level intent classification for user queries."""
+    GREETING = "greeting"    # Casual greeting or social check-in
     QUESTION = "question"    # User wants information
     ACTION = "action"        # User wants to perform a task
     BOTH = "both"            # Question with an implicit or explicit action

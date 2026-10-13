@@ -16,7 +16,9 @@ Unlike :class:`SkillPlugin` (single-turn, stateless), orchestrators:
 Lifecycle
 ---------
 1. Instantiate with a store / dependencies.
-2. Register via :meth:`OrchestratorRegistry.register`.
+2. Register via :meth:`OrchestratorRegistry.register` (app launch path:
+   PluginHost + a factory in ``src/plugins/builtins.py`` — see
+   docs/PLUGIN-GUIDE.md).
 3. When the ``ActionClassifier`` detects the orchestrator's domain, it
    activates the orchestrator via :meth:`OrchestratorRegistry.activate`.
 4. While active, the orchestrator intercepts all messages in
@@ -116,6 +118,28 @@ class OrchestratorPlugin(ABC):
     def description(self) -> str:
         """Human-readable description for the ``ActionClassifier``."""
         ...
+
+    def get_activation_markers(self) -> tuple[str, ...]:
+        """Return query fragments that clearly indicate this workflow should activate.
+
+        Orchestrators own this contract; skill plugins do not.  The default is
+        intentionally empty so a new orchestrator does not silently activate on
+        every vague message unless it explicitly supplies markers.
+        """
+        return ()
+
+    @property
+    def activation_markers(self) -> tuple[str, ...]:
+        """Compatibility alias for orchestrator code and tests that prefer an attribute."""
+        return self.get_activation_markers()
+
+    def matches_query(self, query: str) -> bool:
+        """Does *query* clearly fall within this orchestrator's activation domain?"""
+        if not query or not query.strip():
+            return False
+        text = " ".join(query.lower().strip().split())
+        markers = self.get_activation_markers()
+        return any(marker.lower() in text for marker in markers)
 
     # -- state --------------------------------------------------------------
 

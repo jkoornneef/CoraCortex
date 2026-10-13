@@ -1,0 +1,18 @@
+# config/shopping_coordinator.yaml
+#
+# Orchestrator plugin settings for the shopping coordinator.
+# Read by src/plugins/builtins.py → create_shopping_coordinator.
+# Preferred over config/orchestrator_plugins.json (legacy multi-plugin file).
+#
+# enabled           - false means the orchestrator is never registered.
+# browser_enabled   - escalates thin responses to a real Chromium via
+#                     Playwright. OFF BY DEFAULT: launching a browser is a
+#                     visible, side-effecting action. Override for a one-off
+#                     run with CORA_SHOPPING_ENABLE_BROWSER=1.
+# browser_idle_timeout - seconds of inactivity before the browser auto-closes.
+# fetch_timeout     - per-request HTTP timeout in seconds.
+
+enabled: true
+browser_enabled: false
+browser_idle_timeout: 120
+fetch_timeout: 20
