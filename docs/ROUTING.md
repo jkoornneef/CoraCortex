@@ -8,9 +8,30 @@ usable plan, calls continue through the configured legacy routes.
 ## Commands
 
 Run commands from the repository root with the project's Python environment.
+The Windows launcher runs the preview, prompts before measuring, then optimizes
+and verifies the resulting plan:
 
 ```bat
-.venv\Scripts\python.exe -m src.llm.model_routing optimize
+.\run_model_optimizer.bat
+.venv\Scripts\python.exe -m src.llm.model_routing show
+.venv\Scripts\python.exe -m src.llm.model_routing verify
+```
+
+On macOS and Linux, use the virtual-environment interpreter directly. Preview
+first; `--yes` starts the live benchmark and plan generation:
+
+```bash
+.venv/bin/python -m src.llm.model_routing optimize --dry-run
+.venv/bin/python -m src.llm.model_routing optimize --yes --vram-percent 85
+.venv/bin/python -m src.llm.model_routing show
+.venv/bin/python -m src.llm.model_routing verify
+```
+
+Individual commands are also available on Windows:
+
+```bat
+.venv\Scripts\python.exe -m src.llm.model_routing optimize --dry-run
+.venv\Scripts\python.exe -m src.llm.model_routing optimize --yes
 .venv\Scripts\python.exe -m src.llm.model_routing show
 .venv\Scripts\python.exe -m src.llm.model_routing simulate
 .venv\Scripts\python.exe -m src.llm.model_routing verify
@@ -23,6 +44,12 @@ models are already resident or jobs are running. `--dry-run` does not perform
 measurements. Use `--host URL` to select an Ollama server, `--vram-mb N` to
 provide total VRAM explicitly, `--vram-percent N` to cap usable VRAM, and
 `--headroom-mb N` to choose the fallback reserve.
+
+The optimizer uses Ollama's API and does not require CUDA. `nvidia-smi` is an
+optional source for NVIDIA VRAM totals and idle usage; without it, including on
+Apple Silicon and other non-NVIDIA systems, the optimizer uses empirical
+measurement. You can set `--vram-mb N` when you want to provide the budget
+explicitly.
 
 `show` prints the effective plan and routing choices without changing the
 host. `verify` checks the plan against the live Ollama host and is not an
@@ -61,6 +88,13 @@ the plan's reserve and cap, use:
 ```bat
 .venv\Scripts\python.exe -m src.llm.model_routing simulate --vram-mb 16384
 .venv\Scripts\python.exe -m src.llm.model_routing simulate --log data\llm_traces.jsonl --vram-mb 8192
+```
+
+On macOS and Linux, use POSIX paths:
+
+```bash
+.venv/bin/python -m src.llm.model_routing simulate --vram-mb 16384
+.venv/bin/python -m src.llm.model_routing simulate --log data/llm_traces.jsonl --vram-mb 8192
 ```
 
 Simulation results are estimates from the plan's measurements, not a

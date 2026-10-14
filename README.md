@@ -12,6 +12,41 @@ CoraCortex is a modular, local-first AI framework (Cora) for personal knowledge 
 
 Most AI assistants are LLM-first: the model orchestrates, calls tools, and hopes it picked the right ones. This flips it. Your query hits a plugin-first architecture: LLM parses intent → plugin executes deterministically → LLM synthesizes results → plugin acts and formats response. No hallucinated function calls. No tool ambiguity. Just: understand → execute → interpret → respond. Everything runs locally. Swap your LLM backend (OpenAI, Ollama, whatever) without touching your plugin logic.
 
+## The Model Optimizer
+
+CoraCortex includes a host-specific Ollama model optimizer. Rather than guessing
+from model names or GPU labels, it benchmarks the models configured on your
+machine, measures their speed and memory use, tests which compatible models can
+stay loaded together, and writes a routing plan for that host. That measured,
+verified plan is what makes this more than a model picker.
+
+A full optimization is a live operation: it loads models and runs generations
+through Ollama. Make sure Ollama is running with your configured models
+available, and run it when those models are not needed for other work. CUDA is
+not required. The optimizer talks to Ollama; `nvidia-smi` is only an optional
+source of NVIDIA VRAM information. Macs and other non-NVIDIA systems use the
+optimizer's empirical measurement path, or can provide `--vram-mb` explicitly.
+
+**Windows:** the launcher previews the operation, asks before proceeding, then
+optimizes, displays, and verifies the plan:
+
+```bat
+run_model_optimizer.bat
+```
+
+**macOS / Linux:** from the repository root, first preview, then run the full
+optimization and inspect the result:
+
+```bash
+.venv/bin/python -m src.llm.model_routing optimize --dry-run
+.venv/bin/python -m src.llm.model_routing optimize --yes --vram-percent 85
+.venv/bin/python -m src.llm.model_routing show
+.venv/bin/python -m src.llm.model_routing verify
+```
+
+See [Model Routing](docs/ROUTING.md) for options, simulation, plan details, and
+hardware notes.
+
 ## Documentation
 
 - **[Architecture](docs/ARCHITECTURE.md)** — System overview, data flow, LLM call hierarchy, tool permission pipeline
@@ -20,6 +55,7 @@ Most AI assistants are LLM-first: the model orchestrates, calls tools, and hopes
 - **[Microsoft Graph Auth](docs/MICROSOFT-AUTH.md)** — Entra app registration, delegated permissions, sign-in, troubleshooting
 - **[Plugin Guide](docs/PLUGIN-GUIDE.md)** — Four plugin families; Document, Skill (capability), and Orchestrator registration via the plugin host (`config/<name>.yaml`)
 - **[Model Routing](docs/ROUTING.md)** — Optimize, inspect, simulate, and verify Ollama model routing plans
+- **[Email Architecture](docs/EMAIL-ARCHITECTURE.md)** — Multi-account email channel and ingestion design, configuration, and key modules
 - **[Security](SECURITY.md)** — Threat model, credential handling, skill risks
 - **[Contributing](CONTRIBUTING.md)** — Development setup, code style, PR process
 
@@ -192,103 +228,11 @@ promotion still require additional implementation.
 
 ### Email Architecture
 
-CoraCortex supports email as both a **communication channel** (interactive chat)
-and a **datasource** (document ingestion), with shared MIME parsing utilities.
+Email works as both a communication channel and a knowledge-ingestion source.
+The multi-account flow, configuration example, module map, and design decisions
+are documented in [Email Architecture](docs/EMAIL-ARCHITECTURE.md).
 
-The system uses a **multi-account architecture** that supports two modes
-(config flags per account, symmetric with `google_workspace:gmail` and
-`microsoft_graph:mail`):
-
-- **Single-account mode:** One IMAP connection with both
-  `channel_enabled: true` and `ingestion_enabled: true` handles ingestion
-  and chat. Chat messages are identified by sender whitelist + assistant
-  name in the subject. Everything else is ingested into the RAG corpus.
-- **Dual-account mode:** Flags split across accounts — the
-  `channel_enabled` account routes whitelisted senders directly to the
-  conversation (no subject trigger needed); `ingestion_enabled` accounts
-  process incoming email for RAG. Any number of ingestion accounts can be
-  attached (each gets its own IDLE connection and state file).
-
-```
-                        ┌──────────────────────────────────┐
-                        │ app.yaml config                 │
-                        │ smtp_imap.email:                │
-                        │   assistant_name, whitelist     │
-                        │   accounts:                     │
-                        │     primary: (both flags)       │
-                        │     archive: (ingestion only)   │
-                        └───────────┬──────────────────────┘
-                                    │
-        ┌───────────────────────────┼───────────────────────────┐
-        │                           │                           │
-┌───────▼────────┐         ┌────────▼───────┐         ┌─────────▼──────┐
-│ Primary IMAP   │         │ Extra ingest   │         │ Chat IMAP      │
-│ IDLE Service   │         │ IDLE Services  │         │ IDLE Service   │
-│ (combined or   │         │ (one per       │         │ (dual mode:    │
-│  ingest-only)  │         │  account)      │         │  channel acct) │
-└───────┬────────┘         └────────┬───────┘         └─────────┬──────┘
-        │                           │                           │
-        ├─► Save to cache (.eml)    ├─► Save to cache (.eml)    ├─► Whitelist check
-        │                           │                           │
-        └─► EmailPlugin → RAG corpus┘                           ├─► EmailAdapter → ConversationService
-                                                                │     → LLM response → smtplib reply
-                                                (single mode: same IMAP, subject trigger)
-```
-
-**Key modules:**
-
-| Module | Purpose |
-|--------|---------|
-| `src/channels/email.py` | `EmailAdapter(ChannelAdapter)` — maps email to conversation service |
-| `src/channels/email_transport.py` | `IMAPClientManager` (persistent + IDLE + move/copy/delete) + smtplib sender |
-| `src/channels/email_idle.py` | `EmailIdleService` — push-based monitoring, routing, startup catch-up |
-| `src/mail/operations.py` | `EmailOperations` — high-level IMAP ops: read, search, send, move, copy, delete, folders |
-| `src/ingestion/email_utils.py` | Shared MIME parsing, header extraction, thread mapping |
-| `src/ingestion/email_to_md.py` | Email → Markdown converter |
-| `src/ingestion/email_metadata.py` | `EmailMetadata` — structured metadata extraction (sender, recipients, date, thread ID) |
-| `src/ingestion/chunking.py` | `chunk_email_thread()` — thread-aware chunker preserving email boundaries |
-| `src/plugins/email/plugin.py` | `EmailPlugin(DocumentPlugin)` — ingest emails as RAG documents |
-| `src/plugins/skills/email_ops.py` | `EmailOpsSkill` — LLM tool for email read/send/reply/delete/move |
-
-**Email configuration** in `config/app.yaml` (named accounts with role
-flags — the same `channel_enabled` / `ingestion_enabled` shape used by
-`google_workspace:gmail` and `microsoft_graph:mail`):
-
-```yaml
-smtp_imap:
-  email:
-    assistant_name: "Cora"          # subject trigger + mark-as-read filter
-    whitelist:                      # senders allowed to chat
-      - "you@example.com"
-
-    accounts:
-      primary:
-        channel_enabled: true       # use as communication channel
-        ingestion_enabled: true     # use as RAG ingestion source
-        cache_path: "./data/email_cache"
-        mailbox: "INBOX"
-        imap_host: ""               # e.g. imap.gmail.com
-        imap_port: 993
-        imap_username: ""
-        imap_password: ""           # prefer env CORA_IMAP_PASSWORD
-        imap_use_ssl: true
-        smtp_host: ""               # e.g. smtp.gmail.com
-        smtp_port: 587
-        smtp_username: ""
-        smtp_password: ""           # prefer env CORA_SMTP_PASSWORD
-        smtp_use_tls: true
-
-      # archive:                    # any number of extra accounts
-      #   channel_enabled: false
-      #   ingestion_enabled: true
-      #   imap_host: "imap.oldhost.com"
-      #   imap_username: "you@oldhost.com"
-```
-
-At most one account may set `channel_enabled: true`. The legacy
-`email.account/ingest/chat` format is still accepted.
-
-**LLM Tool Calling:**
+### LLM Tool Calling
 - Agentic tool calling can be enabled and disabled per model, and plugin.
 - Individual tools can also be allowed or disallowed per model and plugin.
 - All tools are enabled by default unless explicitly disallowed.
@@ -298,18 +242,6 @@ At most one account may set `channel_enabled: true`. The legacy
 - List of supported tools: 
   - ["read_file", "write_file", "read_image", "list_directory", "get_file_info", "run_command", "run_python", "query_rag", "copy_file", "delete_file", "create_directory", "delete_directory", "get_system_info", "clipboard", "screenshot", "ocr_image"]
   
-**Design decisions:**
-- IMAPClient IDLE mode: server pushes notifications, no polling/scheduler
-- smtplib: stdlib for outbound email, no new dependency
-- Shared MIME parsing between ingestion and communication paths
-- Thread mapping via Message-ID / In-Reply-To / References headers
-- Dual-instance: separate IMAP connections when ingest and chat differ
-- Single-account: `assistant_name` in subject triggers chat routing
-- Plugin email manipulation: `EmailOperations` provides read/send/move/copy/delete/search
-- Email metadata extraction: `EmailMetadata` dataclass with structured fields for all headers, thread context, and body preview
-- Thread-aware chunking: `chunk_email_thread()` preserves email boundaries and keeps headers attached to bodies during RAG ingestion
-- LLM email tool: `EmailOpsSkill` exposes search, read, send, reply, move, copy, delete, and folder listing to the assistant
-
 ### MVP Progress
 
 ###### See `plan/mvpplan.md` for detailed phase-wise progress and next steps.
