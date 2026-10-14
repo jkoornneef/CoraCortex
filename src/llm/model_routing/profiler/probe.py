@@ -15,10 +15,10 @@ What is probed
    yet fail to execute natively.
 2. **Reported capabilities** (cheap metadata, merged in by the resolver
    from ``/api/tags``): vision / tools / audio / tts.
-3. **``thinking``** (inference, cheap): whether the model *accepts*
-   ``think: false``.  Acceptance is recorded, not proof the model thinks —
-   a model that ignores the parameter still answers the call.  Consumers
-   in the routing optimizer treat it as "the toggle is safe to send".
+3. **``thinking``**: read from Ollama's reported capabilities, where
+    available.  For providers without that metadata, an inference probe
+    checks whether ``think: false`` is accepted; acceptance alone does not
+    prove the model honors the parameter.
 4. **``facts``** (cheap metadata from ``/api/show``): ``family``,
    ``param_size``, ``quant``, ``native_ctx``, ``embedding``.  These cost a
    per-model round-trip, so — like the inference probe — they are fetched
@@ -496,9 +496,10 @@ def detect_profile(
     natively yet fail to execute natively under a different prompt.
 
     On success the profile is enriched with the cheap additions (2026-10-09,
-    plan Phase 2): the ``thinking`` toggle probe and the ``facts`` block
-    from ``/api/show``.  Both are best-effort — a facts read failure or a
-    rejected think probe degrades those fields, never the profile itself.
+    plan Phase 2): the ``thinking`` capability and the ``facts`` block from
+    ``/api/show``.  Ollama's reported capabilities are authoritative; other
+    providers without that metadata use the think-toggle probe.  Enrichment
+    is best-effort and never invalidates the routing profile itself.
 
     Returns ``None`` when the model could not be probed at all, so the
     caller can skip persistence (mirrors the reference testbed's guarantee
@@ -583,14 +584,18 @@ def detect_profile(
 
 
 def _enrich(profile: ModelProfile, *, client: OpenAI, base_url: str) -> ModelProfile:
-    """Attach the additive probe products: think toggle + show facts.
+    """Attach thinking capability and show facts.
 
     Both are best-effort and must never turn a successful routing probe
     into a failure — the routing answer is what this function exists to
-    produce; facts and the toggle are refinements on top of it.
+    produce; capability metadata and the toggle fallback are refinements.
     """
-    thinking = _probe_thinking(client, profile.model)
     facts = fetch_show_facts(base_url, profile.model)
+    if profile.provider == "ollama":
+        reported = facts.get("capabilities")
+        thinking = "thinking" in reported if isinstance(reported, list) else False
+    else:
+        thinking = _probe_thinking(client, profile.model)
     caps = dict(profile.reported_capabilities)
     caps["thinking"] = thinking
     return replace(profile, reported_capabilities=caps, facts=facts)

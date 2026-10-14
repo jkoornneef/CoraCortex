@@ -679,6 +679,32 @@ class TestModelMetricCsv:
         assert result["fake/uncached"] == {"param_size": "7B", "native_ctx": 8192}
         assert fetched == ["fake/uncached"]  # cached model skipped the network
 
+    def test_refresh_thinking_uses_show_capabilities_and_replaces_stale_values(
+        self, monkeypatch,
+    ):
+        from src.llm.model_routing.profiler import probe
+
+        show = {
+            "fake/neural-chat:latest": {"capabilities": ["completion"]},
+            "fake/qwen3.5:latest": {"capabilities": ["completion", "thinking"]},
+        }
+        monkeypatch.setattr(probe, "fetch_show_facts", lambda base, model: show[model])
+        monkeypatch.setattr(
+            probe, "_probe_thinking",
+            lambda client, model: pytest.fail("optimizer must not infer from request acceptance"),
+        )
+        caps = {
+            "fake/neural-chat:latest": {"thinking": True},
+            "fake/qwen3.5:latest": {"thinking": False},
+        }
+
+        cli_module.refresh_missing_caps(
+            caps, list(show), "http://localhost:11434/v1",
+        )
+
+        assert caps["fake/neural-chat:latest"]["thinking"] is False
+        assert caps["fake/qwen3.5:latest"]["thinking"] is True
+
     def test_optimize_outputs_include_metric_csv(self, tmp_path, monkeypatch):
         """The optimize path writes plan + measurements + metrics CSV.
 

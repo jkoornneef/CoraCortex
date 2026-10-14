@@ -211,15 +211,33 @@ class TestThinkingProbe:
 
 class TestEnrichment:
     def test_enrich_sets_thinking_and_facts(self, monkeypatch):
-        monkeypatch.setattr(probe, "_probe_thinking", lambda client, model: True)
-        monkeypatch.setattr(probe, "fetch_show_facts", lambda base, model: {"family": "llama"})
+        monkeypatch.setattr(
+            probe, "_probe_thinking",
+            lambda client, model: pytest.fail("Ollama thinking must use show metadata"),
+        )
+        monkeypatch.setattr(probe, "fetch_show_facts", lambda base, model: {
+            "family": "qwen3", "capabilities": ["completion", "thinking"],
+        })
         client = MagicMock()
         profile = probe._enrich(
             ModelProfile(provider="ollama", model="m"),
             client=client, base_url="http://localhost:11434/v1",
         )
         assert profile.reported_capabilities["thinking"] is True
-        assert profile.facts == {"family": "llama"}
+        assert profile.facts == {
+            "family": "qwen3", "capabilities": ["completion", "thinking"],
+        }
+
+    def test_enrich_marks_ollama_without_thinking_capability_false(self, monkeypatch):
+        monkeypatch.setattr(probe, "_probe_thinking", lambda client, model: True)
+        monkeypatch.setattr(probe, "fetch_show_facts", lambda base, model: {
+            "capabilities": ["completion"],
+        })
+        profile = probe._enrich(
+            ModelProfile(provider="ollama", model="neural-chat:latest"),
+            client=MagicMock(), base_url="http://localhost:11434/v1",
+        )
+        assert profile.reported_capabilities["thinking"] is False
 
     def test_probe_helpers_never_raise(self):
         """The guarded layer is the helpers themselves: any exception is

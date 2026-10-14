@@ -578,23 +578,22 @@ def resolve_trace_path(option: Path | str | None) -> Path | None:
 
 
 def refresh_missing_caps(caps: dict, models, base_url: str) -> None:
-    """Live-probe the think toggle when the cached profile lacks it (§17.4).
+    """Refresh Ollama's thinking capability from authoritative show metadata.
 
-    Pre-Phase-2 caches have no ``thinking`` key; treating UNKNOWN as
-    "cannot disable thinking" would exclude a perfectly good synthesis
-    model from the analysis accept-list — exactly the empty-lists defect
-    of the first run.
+    The OpenAI-compatible endpoint can silently ignore ``think: false``, so
+    accepting that request does not establish that a model supports thinking.
+    Refresh existing values too: older profiles may contain that false
+    positive.  A failed/malformed metadata read leaves the capability unknown.
     """
     from src.llm.model_routing.profiler import probe
-    client = None
     for model in models:
         entry = caps.setdefault(model, {})
-        if "thinking" in entry:
-            continue
         try:
-            if client is None:
-                client = probe._make_probe_client(base_url, "")
-            entry["thinking"] = probe._probe_thinking(client, model)
+            reported = probe.fetch_show_facts(base_url, model).get("capabilities")
+            if isinstance(reported, list):
+                entry["thinking"] = "thinking" in reported
+            else:
+                entry.pop("thinking", None)
         except Exception:  # noqa: BLE001 — best-effort refresh
             logger.debug("[cli] think-refresh failed for %s", model, exc_info=True)
 
