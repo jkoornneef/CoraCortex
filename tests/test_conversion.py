@@ -221,6 +221,9 @@ plugins:
 
     def test_resolve_config_path_project_root(self, tmp_path, monkeypatch):
         from src.config import _resolve_config_path
+        # The suite sets CORA_CONFIG to config/test.yaml (conftest); this
+        # test pins the project-root *fallback*, so the env var must be gone.
+        monkeypatch.delenv("CORA_CONFIG", raising=False)
         monkeypatch.chdir(tmp_path)
         (tmp_path / "config").mkdir()
         (tmp_path / "config" / "app.yaml").write_text("app: {}")
@@ -237,6 +240,7 @@ plugins:
 
     def test_resolve_config_path_not_found(self, tmp_path, monkeypatch):
         from src.config import _resolve_config_path
+        monkeypatch.delenv("CORA_CONFIG", raising=False)
         monkeypatch.chdir(tmp_path)
         result = _resolve_config_path()
         assert result is None

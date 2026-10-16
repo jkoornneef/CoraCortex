@@ -542,10 +542,19 @@ class ChatAgent:
         endpoint handles those via ``extra_body`` and its message/tool
         shapes are the ones every consumer already speaks.
         """
+        # getattr, not attribute access — the same contract as
+        # ``_record_usage`` above: tests construct ChatAgent via ``__new__``
+        # and set only the fields they need.  A partial agent has no
+        # transport pins, so it takes the compat path, which is also the
+        # path those tests mock.  Real agents always come from ``__init__``,
+        # where all three fields are set.
+        provider = getattr(self, "provider", "")
+        base_url = getattr(self, "_base_url", "")
+        pinned = getattr(self, "_pinned", None) or {}
         return bool(
-            self.provider == "ollama"
-            and self._base_url
-            and self._pinned.get("num_ctx") is not None
+            provider == "ollama"
+            and base_url
+            and pinned.get("num_ctx") is not None
         )
 
     def _compat_extra(self) -> dict[str, Any]:
@@ -554,11 +563,12 @@ class ChatAgent:
         ``num_ctx`` is deliberately absent — the server ignores it there,
         and sending it would pretend REQ-004 is satisfied when it is not.
         """
+        pinned = getattr(self, "_pinned", None) or {}
         extra: dict[str, Any] = {}
-        if self._pinned.get("keep_alive") is not None:
-            extra["keep_alive"] = self._pinned["keep_alive"]
-        if self._pinned.get("think") is not None:
-            extra["think"] = self._pinned["think"]
+        if pinned.get("keep_alive") is not None:
+            extra["keep_alive"] = pinned["keep_alive"]
+        if pinned.get("think") is not None:
+            extra["think"] = pinned["think"]
         return extra
 
     def _native_create(

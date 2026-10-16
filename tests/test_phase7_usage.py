@@ -515,9 +515,11 @@ def _pricing(**overrides):
 class TestConfiguredPricing:
     def test_the_shipped_yaml_prices_a_local_provider_at_zero(self):
         """The config an operator actually gets, not a hand-built stub."""
+        import os
+
         from src.config import AppConfig
 
-        cfg = AppConfig.from_file("config/app.yaml")
+        cfg = AppConfig.from_file(os.environ.get("CORA_CONFIG") or "config/app.yaml")
         table, unknown_free, currency = resolve_price_table(cfg)
         assert table["ollama"] == (0.0, 0.0)
         assert unknown_free is False
@@ -525,9 +527,13 @@ class TestConfiguredPricing:
 
     def test_the_sample_yaml_matches_the_live_yaml(self):
         """A sample that drifts from the real file teaches the wrong defaults."""
+        import os
+
         from src.config import AppConfig
 
-        live = AppConfig.from_file("config/app.yaml").pricing
+        live = AppConfig.from_file(
+            os.environ.get("CORA_CONFIG") or "config/app.yaml"
+        ).pricing
         sample = AppConfig.from_file("config/app.yaml.sample").pricing
         assert sample.providers == live.providers
         assert sample.currency == live.currency

@@ -66,7 +66,10 @@ class TestNoPollutedSkipsRemains:
 
     FORMERLY_SKIPPED = (
         "test_scope_and_routing.py",
-        "test_microsoft_tasks_sync.py",
+        # "test_microsoft_tasks_sync.py" is gone — deleted with a batch of
+        # tests in commit 5236cfd.  The guard now covers the one surviving
+        # formerly-skipped file; an unrelated control file rides along in
+        # the collection below to prove multi-file collection works.
     )
 
     def test_conftest_has_no_polluted_file_exclusion(self):
@@ -96,7 +99,7 @@ class TestNoPollutedSkipsRemains:
             )
 
     def test_these_files_are_not_skipped_in_a_full_run(self):
-        """Assert both files still contribute tests to a real collection.
+        """Assert the formerly-skipped files still contribute tests to a real collection.
 
         The old skip was applied by ``pytest_collection_modifyitems``, which
         *marks* items skipped rather than removing them.  That makes an
@@ -117,9 +120,9 @@ class TestNoPollutedSkipsRemains:
         result = subprocess.run(
             [
                 sys.executable, "-m", "pytest",
-                f"tests/{self.FORMERLY_SKIPPED[0]}",
-                f"tests/{self.FORMERLY_SKIPPED[1]}",
-                "tests/test_skills_library.py",
+                *(f"tests/{name}" for name in self.FORMERLY_SKIPPED),
+                # Unrelated control file — proves a multi-file run collects.
+                "tests/test_llm_call.py",
                 "--collect-only", "-q", "--no-header",
                 "-p", "no:cacheprovider",
             ],

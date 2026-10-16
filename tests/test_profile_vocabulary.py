@@ -28,6 +28,7 @@ happy paths:
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 
 import pytest
@@ -37,7 +38,10 @@ from src.config import AppConfig
 from src.llm.agent_tools import list_available_tools
 from src.llm.model_router import ModelRouter
 
-APP_YAML = Path("config/app.yaml")
+# The active config for this run: ``CORA_CONFIG`` (set by conftest to
+# config/test.yaml) when present, else the live app.yaml.  Reading the env
+# here is what keeps local app.yaml edits from failing these tests.
+APP_YAML = Path(os.environ.get("CORA_CONFIG") or "config/app.yaml")
 APP_YAML_SAMPLE = Path("config/app.yaml.sample")
 
 #: The closed vocabulary.  Kept as a literal here on purpose: this test is the

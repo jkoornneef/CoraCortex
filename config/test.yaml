@@ -1,0 +1,608 @@
+# config/app.yaml
+
+app:
+  name: "Personal Knowledge Assistant"
+  version: "0.1.0"
+  logging_level: "INFO"  # DEBUG | INFO | WARNING | ERROR | CRITICAL
+  log_file: "data/cora.log"  # rotating file log (10 MB x5); "" = console only
+
+storage:
+  vector_db_path: "./data/chroma.db"
+  metadata_db_path: "./data/metadata.db"
+  conversation_db_path: "./data/conversations.db"
+  task_root: "./tasks"
+  kb_root: "./kb"
+  wiki_root: "./wiki"
+  data_root: "./data"
+  auto_wiki_write: false
+
+  # If auto_wiki_write AND auto_promote is NOT enabled → user must manually save (legacy mode)
+  # If auto_wiki_write=true AND auto_promote is NOT enabled → save everything (legacy mode)
+  # If auto_promote.enabled=true → apply confidence/type/tag filters
+  # If both are true → auto_promote takes precedence (filtered saves)
+
+# ── LLM Providers ─────────────────────────────────────────────────────────
+# Built-in providers (ollama, openai, google) are pre-configured.
+# Override any field here, or add custom providers (openrouter, mimo, etc.).
+# API keys can be set here or via environment variables (api_key_env).
+# Set enabled: false to remove a built-in provider.
+providers:
+  ollama:
+    base_url: "http://localhost:11434/v1"
+    default_model: "llama3.1"
+    api_key_env: "OLLAMA_API_KEY"
+
+  openai:
+    base_url: ""                          # uses OpenAI default
+    default_model: "gpt-4o"
+    api_key_env: "OPENAI_API_KEY"
+
+  google:
+    base_url: ""                          # uses Google default
+    default_model: "gemini-2.0-flash"
+    api_key_env: "GOOGLE_API_KEY"
+
+  # ── Custom provider examples (uncomment and configure) ──
+  # openrouter:
+  #   base_url: "https://openrouter.ai/api/v1"
+  #   api_key: ""
+  #   api_key_env: "OPENROUTER_API_KEY"
+  #   default_model: "mistralai/mixtral-8x7b-instruct"
+  #
+  # mimo:
+  #   base_url: "https://api.mimo.xiaomi.com/v1"
+  #   api_key: ""
+  #   api_key_env: "MIMO_API_KEY"
+  #   default_model: "mimo-7b"
+
+# ── Skill Documents (progressive disclosure) ───────────────────────────────
+# Instruction documents loaded on demand in a second LLM phase. Each skill
+# lives at <root>/<name>/SKILL.md with YAML frontmatter (name, description).
+# Distinct from the `skills:` block further down, which configures web search.
+#
+# At startup each model's tool-calling style is probed once (native vs. text
+# JSON envelope) and cached in data/model_profiles.json. Set
+# CORA_SKIP_ROUTING_PROBE=1 to skip that probe and assume native tools.
+skill_docs:
+  enabled: true
+  roots:
+    - "./skills"          # add "./config/skills" here if preferred
+  session_ttl: 3          # turns a loaded skill stays active before re-routing
+  # Withheld from the ROUTING catalog; still loadable via `load_skill`.
+  # See app.yaml for the full rationale.
+  exclude_from_routing: ["calculator", "currency", "weather"]
+  # Per-skill memory.  OFF BY DEFAULT PER SKILL: a skill participates only
+  # when its SKILL.md frontmatter carries `memory: true`.  That keeps a
+  # stateless skill (calculator) paying neither prompt tokens nor reflection
+  # cost, and keeps a portable SKILL.md free of machine-local state — the
+  # learning lives here, in app data, not in the shared skills root.
+  memory:
+    enabled: true
+    root: "./data/skill_memory"   # one <skill>.md per opted-in skill
+    max_chars: 4000               # per file; over-cap writes are rejected, not truncated
+    capture: true                 # ask the model to review skill memory during staleness sync
+
+# ── Time Awareness ────────────────────────────────────────────────────────
+# Prefix every outgoing user message with a [now: ...] header (local + UTC).
+# See app.yaml for the full rationale.
+time_awareness:
+  enabled: true
+  stale_after_s: 900             # 15 minutes
+  timezone: ""                   # blank = memory.json / system zone / UTC
+
+models:
+  # Every model route declares an explicit tool policy below.  Tool names must
+  # match a registered tool (see src/llm/agent_tools.py `_TOOL_DEFS`) — an
+  # unrecognised name is silently ignored, so a typo would make a deny-list look
+  # like it is working when it is not.  tests/test_tool_policy_config.py
+  # validates every name here against the registry.
+  #
+  #   allowed:      allow-list.  absent = no allow-list (every tool minus
+  #                 `disallowed`, for backwards compatibility); `["*"]` = every
+  #                 tool INCLUDING ones added later; `[]` = NO tools at all.
+  #   disallowed:   deny-list; if a name is in BOTH, it is EXCLUDED
+  #                 ("disallowed wins").
+  #   enabled:      false disables tools for this route entirely.
+  #
+  # "disallowed wins" holds for `["*"]` too: it collapses onto the deny-only
+  # path, so a wildcard never re-admits a denied tool.
+
+  # ── ANALYSIS ────────────────────────────────────────────────────────────
+  # The FAST-tier route: intent classification, structured extraction, and the
+  # other code-authored "respond with JSON only" tasks (orchestrators, memory
+  # sync, skill-memory review).  It is NOT the answer-synthesis route — see
+  # `synthesis` below for the model that actually gets the agent toolset.
+  #
+  # TOOLS ARE OFF HERE, DELIBERATELY.  Every live caller of this route is a
+  # structured-extraction task that must NEVER be offered the toolset:
+  #   * the intent classifier (src/query/action_classifier.py) calls plain
+  #     llm.generate() and parses JSON — it has no tools and needs none;
+  #   * orchestrator / memory-sync helpers (src/main.py _orchestrator_llm_call)
+  #     pass requested_tools=[] on purpose, so two-phase skill routing is
+  #     provably inert on that path rather than merely unlikely.
+  # Granting tools here would be a wildcard on the component that first sees
+  # raw user input — the one most exposed to prompt injection from ingested
+  # documents.  If a future caller on this route genuinely needs a tool, give
+  # it a named allow-list there, not a wildcard here.
+  #
+  # vision: true is correct and stays — classification/extraction may receive
+  # image input, which is handled by modality, not by the toolset.
+  analysis:
+    provider: "ollama"
+    model: "mistral"
+    tier: "fast"
+    vision: true
+    tools:
+      enabled: false
+      allowed: []
+      disallowed: []
+
+  # Answer synthesis.  `allowed` is a strict allow-list: the model is offered
+  # ONLY the tools named here (minus anything in `disallowed`).  This is what
+  # lets the model do exact arithmetic (scaling a recipe, totalling a trip)
+  # and exact unit conversion (450F to C, kg to lb) instead of guessing.
+  # qwen3.5 has native tool support (neural-chat did not, which is why this
+  # block moved off it).  View data/model_profiles.json to confirm what the
+  # probe actually found for a given model.
+  #
+  # `load_skill` is here because SKILL.md documents are progressive-disclosure:
+  # the model must be able to REQUEST a skill in order to ever run one.  It is
+  # stripped again before phase 2 (see src/llm/llm_call.py) so a skill cannot
+  # re-load itself mid-execution.  Requires `enabled: true` above.
+  synthesis:
+    provider: "ollama"
+    model: "qwen3.5:latest"
+    tier: "standard"
+    tools:
+      enabled: true
+      allowed: ["calculate", "convert_units", "load_skill",
+                "convert_currency", "get_weather", "get_current_time"]
+      disallowed: []
+
+  # ── Reasoning ───────────────────────────────────────────────────────────
+  # A model for MULTI-STEP work: chaining several tool calls, following a
+  # skill's instructions across turns, holding a large working set.  It is a
+  # step above `synthesis` in expected effort — not a different KIND of task.
+  #
+  # Use it when a plugin must genuinely reason over tool output: comparing
+  # many candidates against several criteria, converting between unit systems
+  # mid-comparison, deciding which of several retrieved documents actually
+  # answers the question.  `synthesis` is for writing the reply; this is for
+  # working it out.
+  #
+  # It MAY be configured to a more capable model than `synthesis` — that is
+  # expected, not a contradiction.  Pointing every profile at one cloud model
+  # is a legitimate choice; the name states the ROLE, you choose the model.
+  reasoning:
+    provider: "ollama"
+    model: "llama3.1:latest"
+    tier: "standard"
+    tools:
+      enabled: true
+      # Everything synthesis gets, plus the file/code tools a multi-step task
+      # needs: read a file the search surfaced, run a calculation over many
+      # rows, check a result.  Destructive tools (delete_*, write_file,
+      # run_command) are deliberately NOT granted here — a reasoning profile
+      # that starts deleting things is a much worse failure than one that
+      # cannot.  Grant those on a route whose owner has decided that.
+      allowed: ["calculate", "convert_units", "load_skill",
+                "convert_currency", "get_weather", "get_current_time",
+                "read_file", "list_directory", "get_file_info",
+                "query_rag", "run_python"]
+      disallowed: []
+
+  # ── Reasoning (strong) ──────────────────────────────────────────────────
+  # The SAME contract as `reasoning`, on a stronger model.  Not a new kind of
+  # work — a stronger instance of the same one.  Think of the pair as a ladder:
+  # `reasoning` is the default heavy lifter, `reasoning_strong` is reserved for
+  # work that genuinely needs the top of it (a multi-day roadtrip plan, an
+  # agent authoring its own skill).  Having both means the expensive profile is
+  # only used where it earns its cost.
+  reasoning_strong:
+    provider: "ollama"
+    model: "gemma4:e4b"
+    tier: "complex"
+    tools:
+      enabled: true
+      allowed: ["calculate", "convert_units", "load_skill",
+                "convert_currency", "get_weather", "get_current_time",
+                "read_file", "list_directory", "get_file_info",
+                "query_rag", "run_python"]
+      disallowed: []
+
+  # ── Vision (CHAT) ───────────────────────────────────────────────────────
+  # This route is for the CHAT path only: it is selected when a *question* is
+  # about an image — the query contains "image", "photo", "picture", or
+  # "visual".  Use a strong, slow, accurate model here; chat is interactive and
+  # can afford it.
+  #
+  # Background ingest uses `vision_ingest` below, NOT this route.  The two run
+  # identical code (src/ingestion/image_enrich.py) and differ only in which
+  # model they resolve — so if you find the ingest path answering on the model
+  # configured here, that is the bug this split fixed.
+  #
+  # There is no third "ingest" model to configure: `ingestion.images` no longer
+  # carries vision_provider/vision_model.  The profile IS the configuration.
+  # A per-source override, if you ever need one, belongs here as a new profile
+  # — not as a model name buried in an ingestion block.
+  vision:
+    provider: "ollama"
+    model: "qwen2.5vl:7b"
+    tier: "complex"
+    vision: true
+    tools:
+      enabled: false
+      allowed: []
+
+  # ── Vision (INGEST) ─────────────────────────────────────────────────────
+  # The same vision capability, in a different context: continuous background
+  # enrichment of images being ingested (photo albums, loose files, email
+  # attachments).  Split from `vision` for the same reason `analysis` and
+  # `synthesis` are split — the two want OPPOSITE models.  Chat is interactive
+  # and can wait for a strong model; ingest runs constantly in the background
+  # and wants a small, fast one it can afford to run on every photo.
+  #
+  # Both profiles are OFF by default at the ingest call sites
+  # (ingestion.images.describe, email_attachments.images.describe_photos) —
+  # a profile existing does not mean a vision call happens.
+  vision_ingest:
+    provider: "ollama"
+    model: "llava:7b"
+    tier: "fast"
+    vision: true
+    tools:
+      enabled: false
+      allowed: []
+
+  speech:
+    provider: "ollama"
+    model: "neural-chat"
+    tier: "complex"
+    tools:
+      enabled: false
+      allowed: []
+
+  video:
+    provider: "google"
+    model: "video-api"
+    tier: "complex"
+    tools:
+      enabled: false
+      allowed: []
+
+locale:
+  country: "CA"
+  province: "ON"
+  language: "en"
+  currency: "CAD"
+
+search:
+  top_k: 10
+  min_score: 0.5  # ChromaDB cosine distance: 0=identical, 1=orthogonal, 2=opposite
+
+# ── SkillPlugin settings moved ──────────────────────────────────────────
+# web_search, currency, weather, road_trip_planner and flight_planner now
+# live in their own file: config/capabilities_plugins.yaml (one entry per
+# code-backed skill).  This block was a `skills:` key here until 2026-10-02,
+# when it passed 100 lines and started crowding out everything else.
+#
+# This is NOT the same as `skill_docs:` above, which configures
+# Copilot/Claude-compatible SKILL.md prompt documents — no code,
+# user-authored.  To add a folder of SKILL.md files, use
+# `skill_docs.roots`; the block that moved holds the Python-backed tools.
+
+google_workspace:
+  enabled: false
+  credentials_path: "config/google_credentials.json"   # OAuth2 client secrets
+  token_path: "data/google_tokens.json"                # auto-managed token store
+  scopes: ["gmail", "calendar", "tasks", "drive"]    # services to request
+  # Gmail — alternative channel and/or ingestion source
+  gmail:
+    enabled: false
+    channel_enabled: false          # true = use as communication channel
+    ingestion_enabled: false        # true = use as RAG ingestion source
+    labels: ["INBOX"]              # Gmail label IDs to monitor
+    max_results: 25                 # per-fetch limit (rate-limited)
+    sync_interval_minutes: 5        # cheap historyId catch-up + safety net
+    # Push (Phase 2) — IMAP-IDLE-style Pub/Sub watch; no public endpoint needed.
+    # Setup: docs/SYNC-PUSH.md  (topic must live in the OAuth client's GCP project,
+    # and "pubsub" must be in google_workspace.scopes + re-authenticate).
+    push:
+      enabled: false
+      project_id: ""                # GCP project id (same as OAuth client's project)
+      topic: "cora-gmail-push"      # topic short name
+      subscription: ""              # pull subscription; empty = "<topic>-sub"
+      auth_mode: "oauth"            # oauth (pubsub scope) | service_account
+      service_account_path: ""      # for auth_mode: service_account
+      poll_interval: 10             # seconds between Pub/Sub pulls
+  # Calendar — bidirectional sync with local CalendarStore
+  calendar:
+    enabled: false
+    sync_enabled: true
+    sync_interval_minutes: 15
+    calendar_id: "primary"          # "primary" | calendar address/ID | display name (auto-resolved)
+  # Tasks — bidirectional sync with local TodoStore
+  tasks:
+    enabled: false
+    sync_enabled: true
+    sync_interval_minutes: 15
+    task_list_id: "@default"        # list display name or ID; "@default" = My Tasks
+  # Drive — ingestion source for Docs/Sheets/Slides/PDFs (and, opt-in,
+  # images and audio — a Drive folder then ingests like any loose folder
+  # of mixed files: pdf→md, image→exif, audio→tags, text→plain)
+  drive:
+    enabled: false
+    folder_ids: []                  # folder names or IDs; empty = entire Drive
+    # categories: document | spreadsheet | presentation | pdf | image | audio
+    file_types: ["document", "spreadsheet", "presentation", "pdf"]
+    max_file_size_mb: 25
+    sync_interval_minutes: 60
+    describe_images: false          # LLM describe (omit to inherit ingestion.images)
+    ocr_images: false               # OCR via vision model (omit to inherit)
+
+# ── Microsoft Graph API ──────────────────────────────────────────────────────
+# Unified Microsoft Graph integration for Outlook Mail, Calendar, To-Do, OneDrive.
+# Uses MSAL (Microsoft Authentication Library) for OAuth2.
+# Works with personal Microsoft accounts (outlook.com, hotmail.com, live.com).
+# enable outlook_mail plugin in config/ingestion_plugins.json to use Outlook Mail ingestion or channel.
+# Register an app at https://entra.microsoft.com → App registrations
+# Full walkthrough: docs/MICROSOFT-AUTH.md
+microsoft_graph:
+  enabled: false
+  client_id: ""  # Application (client) ID
+  token_path: "data/microsoft_tokens.json"  # auto-managed token store
+  authority: "consumers"              # consumers | organizations
+  scopes: ["mail", "calendar", "tasks", "files"]
+  # Outlook Mail — alternative channel and/or ingestion source
+  mail:
+    enabled: false
+    channel_enabled: false            # true = use as communication channel
+    ingestion_enabled: false          # true = use as RAG ingestion source
+    folder: "inbox"
+    max_results: 25
+    # The ONLY new-mail latency knob for Outlook: Graph has no push /
+    # webhook equivalent to Gmail's `gmail.push` block (it would require
+    # a public HTTPS endpoint), so worst-case chat latency = this value.
+    # A no-change delta round is one cheap GET, so 1 is fine. See docs/SYNC-PUSH.md
+    sync_interval_minutes: 5
+  # Outlook Calendar — bidirectional sync with local CalendarStore
+  calendar:
+    enabled: false
+    sync_enabled: true
+    sync_interval_minutes: 15
+    calendar_id: "default"            # "default" | calendar ID | display name (auto-resolved)
+  # Microsoft To-Do — bidirectional sync with local TodoStore
+  tasks:
+    enabled: false
+    sync_enabled: true
+    sync_interval_minutes: 15
+    task_list_id: ""                  # list display name or ID; "" = default list
+  # OneDrive — ingestion source (off by default; local sync covers Windows)
+  # This block is the SINGLE source of truth for OneDrive scope (folder,
+  # size, extensions, cadence).  The onedrive entry in config/ingestion_plugins.json
+  # only carries identity/tooling: source_type, tools, model_requirements.
+  onedrive:
+    enabled: false
+    folder_path: "/"                  # OneDrive folder to sync
+    max_file_size_mb: 25
+    file_extensions: []               # empty = all readable files; "txt" or ".txt" both work
+    sync_interval_minutes: 60         # ingestion cadence; startup run = downtime catch-up
+    describe_images: false          # LLM describe (omit to inherit ingestion.images)
+    ocr_images: false               # OCR via vision model (omit to inherit)
+
+# ── Web Server ──────────────────────────────────────────────────────────────
+# JSON API: GET /health, POST /chat, /api/todos, /api/calendar, /api/dashboard
+# See docs/WEB-API.md for endpoints and front-end integration.
+web_server:
+  host: "127.0.0.1"
+  port: 8765
+  api_key: ""                    # set via env CORA_API_KEY or paste here; empty = no auth
+  allowed_origins: ["*"]         # CORS allow-list, e.g. ["http://localhost:5173"]; [] = CORS off
+  max_body_bytes: 4194304        # 4 MB
+  rate_limit: 30                 # requests per window
+  rate_window: 60                # seconds
+
+# ── Data Retention ──────────────────────────────────────────────────────────
+data_retention:
+  conversation_days: 0           # 0 = keep forever
+  task_log_days: 90
+
+# ── Ingestion enrichment (optional) ───────────────────────────────────────
+# LLM describe / OCR for ingested images.  Scopes resolve most-specific-
+# wins: photo_album (ingestion_plugins.json) > per-source block (onedrive / drive)
+# > these globals — an absent per-source key inherits the global value.
+# Overridable keys at each scope: describe_images / ocr_images.
+# The plugin must also have model_requirements.vision: true in
+# config/ingestion_plugins.json before any vision call is allowed.
+#
+# THE MODEL is not configured here.  Vision calls made during ingest go
+# through the `models.vision_ingest` profile like every other LLM call, so
+# they get capability checking, the resource lock, and time awareness.  An
+# earlier `vision_provider` / `vision_model` pair here looked like it chose
+# the ingest model but was inert on the wired path — the code had been
+# rerouted through the shared entry point and this block was never updated.
+# See src/ingestion/image_enrich.py `describe_image`.
+#
+# There is no routed OCR: for OCR, use `ocr: true` here, which runs the
+# LOCAL rapidocr engine (no LLM cost at all).  That is also why a PDF's OCR
+# fallback is free — it never touches a model profile.
+ingestion:
+  images:
+    describe: false               # LLM vision description of loose images
+    ocr: false                    # transcribe visible text (local rapidocr)
+    vision_prompt: ""             # empty = built-in describe prompt
+
+  # ── Email attachments ──────────────────────────────────────────────────
+  # Attachments are extracted from each message, written to a
+  # content-addressed store (originals retained so a better extractor can
+  # re-parse them later), and ingested as their OWN documents routed
+  # through the same conversion path as local folders / Drive / OneDrive.
+  # Each carries parent-email provenance and, when the same logical
+  # document is re-sent, a supersedes link to the revision it replaces.
+  email_attachments:
+    enabled: true
+    root: "data/email_attachments"
+    max_mb: 25                    # skip any single attachment larger than this
+    include_inline: true          # also extract inline parts (signature imgs)
+    versioning: true              # link revisions of the same document
+    images:
+      enabled: true
+      # Gate — applied before any OCR or vision work, so logos, spacer gifs
+      # and tracking pixels are dropped at near-zero cost.
+      min_bytes: 10000            # below this it is almost certainly chrome
+      min_dimension: 120          # icons and thin banners carry no content
+      # Enrichment — applied to whatever survives the gate.
+      ocr: true                   # capture text baked into images (receipts)
+      describe_photos: true       # vision "describe" for likely personal photos
+      describe_min_dimension: 640 # photo must be at least this big to be worth it
+      # No model keys here on purpose — an attachment photo is described by
+      # the `models.vision_ingest` profile, the same as a photo album and a
+      # loose file.  If attachments ever need their own model, that is a new
+      # profile in `models:`, not a model name in this block.
+
+# ── Plugins (source connectors & file-type handlers) ────────────────────────
+# Global plugin configuration.  Per-instance overrides live in ingestion_plugins.json.
+plugins:
+  onenote:
+    clean_html: true
+    extract_path_metadata: true
+
+# Email age gate: messages whose Date header is older than this are
+# dropped at ingest (never chunked/embedded). 0 = ingest mail of any age.
+# Day-level precision — ±1 day tolerance for timezones/clock skew.
+email:
+  maximum_age_days: 90
+
+# ── Email (SMTP/IMAP) ──────────────────────────────────────────────────────
+# Symmetric with google_workspace:gmail and microsoft_graph:mail:
+#   channel_enabled   = true → use as communication channel
+#   ingestion_enabled = true → use as RAG ingestion source
+# Accounts are a named map, so any number of mailboxes can be attached.
+# Both flags on ONE account   → single-account mode (whitelist + assistant-name
+#                               subject trigger route chat; rest is ingested)
+# Flags split across ACCOUNTS → dual-account mode (one chat, one ingest, ...)
+smtp_imap:
+  email:
+    # Assistant name for mark-as-read filter and single-account subject
+    # trigger. Only emails addressed to this name will be marked as read.
+    assistant_name: "Cora"
+    # Senders allowed to chat — service-level, applied to the
+    # channel_enabled account (single-account mode: the combined account)
+    whitelist:
+      - "you@example.com"     # home
+      - "you@example.com"             # work
+      - "you@example.com"            # personal gmail
+
+    accounts:
+      primary:
+        channel_enabled: true       # true = use as communication channel
+        ingestion_enabled: true     # true = use as RAG ingestion source
+        cache_path: "./data/email_cache"
+        mailbox: "INBOX"
+        source_type: "email"
+        # IMAP (receiving) — credentials via env vars or set here
+        imap_host: ""
+        imap_port: 993
+        imap_username: ""
+        imap_password: ""              # prefer env CORA_IMAP_PASSWORD
+        imap_use_ssl: true
+        imap_idle_timeout: 1740
+        # Throttle: max messages per catch-up cycle (important for first run or restart)
+        max_fetch_per_cycle: 25
+        # SMTP (sending) — used by chat adapter for replies
+        smtp_host: ""
+        smtp_port: 587
+        smtp_username: ""
+        smtp_password: ""              # prefer env CORA_SMTP_PASSWORD
+        smtp_use_tls: true
+
+      # Example: a second ingestion-only mailbox. Uncomment and configure.
+      # Each account gets its own IDLE connection + state file; .eml files
+      # land in its cache_path for the EmailPlugin to discover (point the
+      # plugin's cache_path at a parent directory to cover all accounts).
+
+      # archive:
+      #   channel_enabled: false
+      #   ingestion_enabled: true
+      #   cache_path: "./data/email_cache/archive"
+      #   imap_host: "imap.oldhost.com"
+      #   imap_username: "you@example.com"
+
+# ── Wiki ──────────────────────────────────────────────────────────────────
+wiki:
+  # Automatic wiki promotion: when enabled, high-confidence conclusions
+  # from grounded answers are automatically promoted to the wiki.
+  # Users can also always promote manually via the "Save to Wiki" button.
+  # Also gates the statement path (tier 3): personal statements are always
+  # routed to memory.json/memory.md, but only reach the wiki when enabled
+  # and the extracted confidence meets min_confidence.
+  #   If auto_wiki_write AND auto_promote is NOT enabled → user must manually save (legacy mode)
+  #   If auto_wiki_write=true AND auto_promote is NOT enabled → save everything (legacy mode)
+  #   If auto_promote.enabled=true → apply confidence/type/tag filters
+  #   If both are true → auto_promote takes precedence (filtered saves)
+  auto_promote:
+    enabled: true                 # master switch (also via CORA_WIKI_AUTO_PROMOTE=true)
+    min_confidence: 0.7            # minimum proposal confidence (0.0–1.0)
+    page_types: []                 # empty = all types; e.g. ["travel", "reference"]
+    tags: []                       # empty = all tags; e.g. ["important", "verified"]
+
+# ── Memory ───────────────────────────────────────────────────────────────
+# Shared structured (memory.json) + freeform (memory.md) memory. Code can
+# read/write memory.json keys directly at any time; the LLM only merges in
+# new/updated keys during the periodic staleness review.
+memory:
+  enabled: true                   # master switch
+  sync_interval_minutes: 5        # idle threshold before a conversation is reviewed
+  sync_on_shutdown: true          # also via CORA_MEMORY_SYNC_ON_SHUTDOWN — one
+                                   # best-effort LLM review at shutdown; disable for
+                                   # a faster shutdown at the cost of a small delta
+                                   # of unsynced memory
+
+# ── Resource Lock ────────────────────────────────────────────────────────
+# Serialises access to scarce single-instance resources (LLM, OCR, TTS).
+# When the user is chatting, background tasks pause and resume after idle.
+resource_lock:
+  enabled: true                   # master switch (also via CORA_RESOURCE_LOCK_ENABLED)
+  idle_timeout: 120               # seconds before background tasks resume (2 min)
+  resource_name: "llm"            # label for logging
+
+# ── Token pricing ────────────────────────────────────────────────────────
+# Turns recorded token usage into a cost. Purely a reporting concern:
+# usage is captured whether or not a provider is priced here, and nothing
+# about routing or capture depends on this block.
+#
+# Prices are per MILLION tokens, in `currency` below. Update them when
+# your provider's rates change — these are the number a budget report is
+# built from, so a stale entry silently misstates spend.
+#
+# This table REPLACES the built-in defaults rather than adding to them, so
+# a provider you leave out here is reported as unpriced (`cost_known:
+# false`) instead of quietly falling back to a guess.
+pricing:
+  currency: "USD"
+  providers:
+    ollama:
+      input_per_1m: 0.0           # local inference — free to run, not to host
+      output_per_1m: 0.0
+    openai:
+      input_per_1m: 2.50          # representative mid-tier; set YOUR model's
+      output_per_1m: 10.00        # rate (see your provider's pricing page)
+    google:
+      input_per_1m: 1.25
+      output_per_1m: 5.00
+  # When true, a provider missing from `providers` is costed at $0.00
+  # instead of reported as unknown. Off by default: a $0.00 in a budget
+  # report reads as "this was free" and gets trusted.
+  default_unknown_is_free: false
+
+# ── Background sync cadence ───────────────────────────────────────────────
+# Cadence for BACKGROUND jobs only — not provider pull cadence (that lives
+# under google_workspace.* / microsoft_graph.* sync_interval_minutes).
+#   local_push_sync      — flushes LOCAL scope=user todos + calendar events
+#                          to Google/Microsoft (todos routed by target_list,
+#                          system rows never sent)
+#   system_event_tick    — checks/fires scope=system calendar events
+# Both run their first cycle immediately at startup (downtime catch-up).
+background_sync:
+  push_interval_minutes: 2        # local_push_sync cadence (todos + calendar)
+  system_event_tick_seconds: 10   # system_event_tick cadence

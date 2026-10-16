@@ -1,3 +1,4 @@
+import os
 import sys
 from pathlib import Path
 from datetime import datetime, timezone
@@ -8,6 +9,37 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+
+# ---------------------------------------------------------------------------
+# Test config — every run loads config/test.yaml, never the live app.yaml
+# ---------------------------------------------------------------------------
+# The suite used to load ``config/app.yaml`` — the *live* config — which
+# made tests fail whenever the operator's local model/profile choices
+# drifted from what the tests assumed (vision model lockstep,
+# ``reasoning_strong`` distinctness, plugin enablement: three separate
+# failures observed 2026-10-15).
+#
+# ``AppConfig.from_file`` already resolves the ``CORA_CONFIG`` env var
+# before falling back to ``./config/app.yaml`` (src/config.py
+# ``_resolve_config_path``), so pointing tests at another file needs no
+# file swapping at all — no backup to restore, nothing to corrupt when a
+# run is killed, and no risk of the test config being committed as live.
+#
+# Set at conftest IMPORT time, not in a fixture: several test modules
+# compute module-level constants like ``APP_YAML = Path(...)`` during
+# collection, which happens before any fixture runs.  Those constants
+# read ``CORA_CONFIG`` (see the ``APP_YAML`` lines in
+# test_profile_vocabulary / test_tool_policy_config /
+# test_capabilities_config) — together with this env var, the suite and
+# the production loads agree on one file.
+#
+# ``setdefault`` keeps an explicit ``CORA_CONFIG=... pytest`` winning.
+# ``config/test.yaml`` starts as a copy of ``config/app.yaml.sample``;
+# the sample-vs-active lockstep tests keep it honest.
+_TEST_CONFIG = ROOT / "config" / "test.yaml"
+if _TEST_CONFIG.exists():
+    os.environ.setdefault("CORA_CONFIG", str(_TEST_CONFIG))
 
 
 # ---------------------------------------------------------------------------

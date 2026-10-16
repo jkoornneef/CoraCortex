@@ -16,6 +16,7 @@ Covers:
 from __future__ import annotations
 
 import logging
+import os
 import tempfile
 from pathlib import Path
 
@@ -27,7 +28,9 @@ from src.config import CAPABILITIES_FILENAME, AppConfig, RoadTripPlannerConfig
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CAPS = REPO_ROOT / "config" / "capabilities_plugins.yaml"
 CAPS_SAMPLE = REPO_ROOT / "config" / "capabilities_plugins.yaml.sample"
-APP_YAML = REPO_ROOT / "config" / "app.yaml"
+# Active config for this run: ``CORA_CONFIG`` (set by conftest to
+# config/test.yaml) when present, else the live app.yaml.
+APP_YAML = Path(os.environ.get("CORA_CONFIG") or (REPO_ROOT / "config" / "app.yaml"))
 APP_YAML_SAMPLE = REPO_ROOT / "config" / "app.yaml.sample"
 
 # The five members of the SkillPlugin family.

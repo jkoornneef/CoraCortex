@@ -45,7 +45,23 @@ def test_execution_plan_synthesis_uses_stronger_configured_route():
         ("fake-analysis", "quick"): analysis_model,
         ("fake-synthesis", "strong"): synthesis_model,
     })
-    plan = QueryAnalyzer(router).analyze("Where is my note?")
+    analyzed = QueryAnalyzer(router).analyze("Where is my note?")
+
+    # ``_answer_impl`` builds its own execution plan for generation and
+    # stamps the SYNTHESIS route on it (the three non-greeting ``exec_plan``
+    # sites in main.py); the analyzer's plan carries the analysis route by
+    # design — see ``test_analyzer_returns_mapping_compatible_plan_...`` —
+    # and feeding that straight into ``generate()`` was the stale wiring
+    # this test used to rely on before the generator started honouring
+    # ``execution_plan.model_route`` (which it must, so the tool allow-list
+    # and the model cannot disagree).
+    from dataclasses import replace
+
+    plan = replace(
+        analyzed,
+        model_route=routed_config().model_routes["synthesis"],
+        processing_tier=ProcessingTier.STANDARD,
+    )
 
     answer = ResponseGenerator(router, rag_search=None).generate(
         "Where is my note?",

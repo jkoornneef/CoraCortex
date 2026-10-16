@@ -21,6 +21,7 @@ because of a truthiness bug in the config parser.
 """
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -31,7 +32,9 @@ from src.llm.agent_tools import list_available_tools, resolve_agent_tools
 from src.llm.modality import ModelRoute
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-APP_YAML = REPO_ROOT / "config" / "app.yaml"
+# Active config for this run: ``CORA_CONFIG`` (set by conftest to
+# config/test.yaml) when present, else the live app.yaml.
+APP_YAML = Path(os.environ.get("CORA_CONFIG") or (REPO_ROOT / "config" / "app.yaml"))
 APP_YAML_SAMPLE = REPO_ROOT / "config" / "app.yaml.sample"
 PLUGINS_JSON = REPO_ROOT / "config" / "ingestion_plugins.json"
 PLUGINS_JSON_SAMPLE = REPO_ROOT / "config" / "ingestion_plugins.json.sample"

@@ -2185,8 +2185,13 @@ Respond with JSON only: {{"intent": "..."}}
         if not date_str:
             return None
         try:
+            # src.clock, not datetime.now: the app-wide clock is what tests
+            # freeze, and a direct datetime.now made this helper report real
+            # time while every other "now" in the suite reported frozen time.
+            from src.clock import now as clock_now
+
             target = datetime.fromisoformat(date_str)
-            now = datetime.now(timezone.utc)
+            now = clock_now()
             # If target is naive, assume UTC
             if target.tzinfo is None:
                 target = target.replace(tzinfo=timezone.utc)

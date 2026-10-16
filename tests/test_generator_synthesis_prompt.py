@@ -58,7 +58,9 @@ class _FakeRouter:
         self._model_obj = model
         self._capability_resolver = None
 
-    def _model(self, route):
+    def _model(self, route, **kwargs):
+        # ``**kwargs``: llm_call passes ``profile=`` (model-optimizer work);
+        # the stub only decides which fake model to hand back.
         return self._model_obj
 
     def _configured_route(self, name):
