@@ -25,8 +25,18 @@ from pathlib import Path
 from typing import Any
 
 from src.helper.atomic_write import atomic_write_text
+from src.core.untrusted import wrap_untrusted
 
 logger = logging.getLogger(__name__)
+
+#: Longest freeform ``memory.md`` an LLM review may write.
+#:
+#: Freeform notes are model-authored (possibly derived from ingested email/
+#: web content) and are re-injected near the top of nearly every synthesis
+#: prompt, so an unbounded write is a durable injection amplifier.  Paired
+#: with :func:`sanitize_freeform`, this is the code-level boundary — the
+#: review prompt alone is not a boundary.
+MAX_FREEFORM_CHARS = 8_000
 
 #: Structured keys an LLM review is allowed to write.
 #:
@@ -101,13 +111,35 @@ def reject_non_memory_keys(data: dict[str, Any]) -> tuple[dict[str, Any], list[s
     return kept, rejected
 
 
+def sanitize_freeform(text: str) -> str:
+    """Validate LLM-authored freeform memory before it is persisted.
+
+    Code enforcement, not a prompt request (the same lesson as
+    :data:`ALLOWED_STRUCTURED_KEYS`): cap the length and neutralise the
+    ``<untrusted_data>`` fence markers so notes cannot break out of the
+    frame :func:`format_memory_context` wraps them in when they are
+    re-injected into later prompts.
+    """
+    from src.core.untrusted import neutralize_untrusted
+
+    text = neutralize_untrusted(text).strip()
+    if len(text) > MAX_FREEFORM_CHARS:
+        text = text[:MAX_FREEFORM_CHARS].rstrip() + "\n… (truncated)"
+    return text
+
+
 def format_memory_context(structured: dict[str, Any], freeform: str) -> str:
-    """Render structured + freeform memory for injection into an LLM prompt."""
+    """Render structured + freeform memory for injection into an LLM prompt.
+
+    Both halves are untrusted relative to the system prompt: structured
+    values and freeform notes are model-authored (from earlier reviews of
+    possibly-injected conversations), so they are fenced as data.
+    """
     return (
         "Current structured memory (JSON):\n"
         f"{json.dumps(structured, indent=2, ensure_ascii=True)}\n\n"
-        "Current freeform memory (Markdown):\n"
-        f"{freeform or '(empty)'}"
+        "Current freeform memory (Markdown notes):\n"
+        + wrap_untrusted("memory_notes", freeform or "(empty)")
     )
 
 
@@ -288,8 +320,10 @@ class MemoryStore:
                 self._save_structured(data)
                 changed = True
             if new_freeform:  # truthy — an empty part must never wipe notes
-                self._save_freeform(new_freeform)
-                changed = True
+                cleaned = sanitize_freeform(new_freeform)
+                if cleaned:  # sanitize may empty a whitespace-only blob
+                    self._save_freeform(cleaned)
+                    changed = True
             return changed
 
     def apply_statement_reply(self, reply: str) -> dict[str, Any] | None:
@@ -335,5 +369,7 @@ class MemoryStore:
                 data.update(new_structured)
                 self._save_structured(data)
             if new_freeform:  # non-empty only — never wipe existing notes
-                self._save_freeform(new_freeform)
+                cleaned = sanitize_freeform(new_freeform)
+                if cleaned:
+                    self._save_freeform(cleaned)
         return meta

@@ -1098,10 +1098,18 @@ def llm_call(
                 ),
             )
         else:
-            # Build full prompt with system context if provided
+            # Concatenate with explicit role markers rather than a bare
+            # join.  Providers on this path have no system role, and a bare
+            # ``f"{system}\n\n{prompt}"`` gives the model no structural
+            # signal about where instructions end and data begins — untrusted
+            # retrieved content in ``prompt`` then reads as a continuation
+            # of the system prompt.
             full_prompt = prompt
             if system:
-                full_prompt = f"{system}\n\n{prompt}"
+                full_prompt = (
+                    f"[SYSTEM]\n{system}\n[/SYSTEM]\n\n"
+                    f"[USER]\n{prompt}\n[/USER]"
+                )
             response = routed_model.generate(
                 full_prompt,
                 **_usage_kwargs(

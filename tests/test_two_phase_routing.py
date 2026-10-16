@@ -536,7 +536,14 @@ class TestOrchestratorNoTools:
         assert _without_time_header(call["prompt"]) == "go"
 
     def test_default_still_inlines_system(self):
-        """Default behaviour is unchanged: system is prepended to the prompt."""
+        """Default behaviour: system is inlined into the single text prompt,
+        now with explicit role markers.
+
+        The bare ``f"{system}\n\n{prompt}"`` join gave the model no structural
+        signal about where instructions end — and untrusted retrieved content
+        in the prompt could read as a continuation of the system prompt
+        (prompt-injection hardening). The content of both halves is unchanged.
+        """
         model = FakeRouted([("generate", "ok")])
         llm_call(
             LLMPermissionRequest(model_category="analysis", requested_tools=[]),
@@ -547,7 +554,10 @@ class TestOrchestratorNoTools:
         )
         call = model.calls[0]
         assert call["system"] is None
-        assert _without_time_header(call["prompt"]) == "Respond with JSON only.\n\ngo"
+        assert _without_time_header(call["prompt"]) == (
+            "[SYSTEM]\nRespond with JSON only.\n[/SYSTEM]\n\n"
+            "[USER]\ngo\n[/USER]"
+        )
 
     def test_time_header_is_present_by_default(self):
         """Time awareness stamps every outgoing prompt unless disabled.

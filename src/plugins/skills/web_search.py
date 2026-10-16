@@ -687,6 +687,22 @@ class WebSearchSkill:
     name = "web_search"
     description = "Search the web for current events, facts, or local information."
 
+    def get_capabilities(self):
+        """Read-only context provider — safe on untrusted channels.
+
+        Declared explicitly so the channel trust gate in
+        ``PersonalAssistant._answer_impl`` does not hold this skill: undeclared
+        skills are assumed side-effecting by default.
+        """
+        from src.core.contracts import SkillCapability
+
+        return SkillCapability(
+            skill_name=self.name,
+            provides_context=True,
+            has_side_effects=False,
+            context_description="Current web search results",
+        )
+
     def __init__(self, config: dict, locale: Optional[dict] = None):
         self.enabled: bool = config.get("enabled", True)
         self.max_results: int = config.get("max_results", 5)
