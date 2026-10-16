@@ -35,6 +35,33 @@ generic host are in `plan/generic_plugin_interface.md`.
 Soft-coding here means *how plugins are found, configured, and registered*,
 not how they decide or execute.
 
+#### Rules for any new plugin or orchestrator (agents: read this)
+
+1. **Code owns the facts and the structure.** Routes, stops, times, prices,
+   schedules, and anything else that can be computed or looked up are produced
+   by code. The LLM supports (extraction, phrasing); it does not author data.
+2. **If an LLM writes prose from specific facts, treat hallucination as a
+   known risk.** In the road-trip plugin the LLM injected extra stops and
+   non-existent attractions, and kept adding, removing, and reordering stops.
+   Most of the time the model is fine, but you cannot tell from the reader's
+   side. Choose one of:
+   - **Render in code** (what road-trip does now: the route and reply are
+     fully code-written and returned verbatim). Best when the output is mostly
+     structured facts.
+   - **LLM prose plus a verification round-trip** when natural wording is worth
+     keeping. Make a second, separate LLM call with a minimal prompt: no tools,
+     no history, no extra context, a fresh conversation. Give it only the
+     source facts and the written output, and ask: *"Given this input and this
+     output, is anything in the output absent from the input, misrepresented,
+     or out of place?"* On a "yes", fall back to the code-rendered text or
+     regenerate. Add this check when you observe hallucination; you do not
+     need it on every call.
+3. **Never feed a code-rendered answer back to the LLM as "evidence" to
+   rephrase.** See `_VERBATIM_REPLY_SKILLS` in `src/main.py`.
+
+History: `notes/vacation_planner_overview.md` (code-first fixes) and the
+road-trip comments in the planner code.
+
 ## Quick Reference
 
 | | Document Plugin | Skill Plugin | Orchestrator Plugin |
