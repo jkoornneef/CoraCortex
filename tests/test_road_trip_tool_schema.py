@@ -110,6 +110,11 @@ class TestTheSchemaParamsReachTheHandlers:
         # choose_stay / choose_scope are both driven by a free-text answer.
         assert "choice" in _declared_params(_skill())
 
+    def test_ordered_route_points_are_declared(self):
+        schema = _skill().get_tool_schema().parameters["properties"]
+        assert schema["via_points"]["type"] == "array"
+        assert schema["via_points"]["items"]["type"] == "string"
+
     def test_the_scope_enum_matches_the_ids_the_picker_sends(self):
         # The picker sends "scope:day|trip|all"; the schema says "day|trip|all".
         # If those drift, a model filling the schema produces an answer the

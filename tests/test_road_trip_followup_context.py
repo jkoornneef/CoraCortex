@@ -90,6 +90,20 @@ class TestTheSixPointFiveReachesThePlanner:
         assert call["destination"] == "Raleigh"
         assert call["travel_date"] == "2026-10-15"
 
+    def test_explicit_route_point_reaches_the_planner(self):
+        skill = _skill_with_active_plan(
+            extracted={"via_points": ["Sarnia, ON"]})
+        skill.execute_from_query("I'd rather go through Sarnia, ON")
+
+        assert skill.calls[0]["via_points"] == ["Sarnia, ON"]
+
+    def test_existing_route_point_is_inherited_on_another_replan(self):
+        skill = _skill_with_active_plan(extracted={})
+        skill._current_plan["via_points"] = ["Sarnia, ON"]
+        skill.execute_from_query("adjust the drive to 4 hours max")
+
+        assert skill.calls[0]["via_points"] == ["Sarnia, ON"]
+
     def test_an_unmentioned_cap_keeps_the_plans_own(self):
         """Not the default — the cap the trip was actually built with."""
         skill = _skill_with_active_plan(extracted={})
@@ -205,6 +219,7 @@ class TestChangeDetection:
         "add a stop in Wilmington",
         "remove the first break",
         "start over with 8 hours a day",
+        "I'd rather go through Sarnia, ON",
     ])
     def test_recognised_as_a_change(self, phrase):
         assert RoadTripPlannerSkill._mentions_a_change(phrase) is True
@@ -216,6 +231,11 @@ class TestChangeDetection:
     ])
     def test_recognised_as_not_a_change(self, phrase):
         assert RoadTripPlannerSkill._mentions_a_change(phrase) is False
+
+    def test_via_is_not_matched_inside_an_unrelated_word(self):
+        assert RoadTripPlannerSkill._mentions_a_change(
+            "that is a trivial question"
+        ) is False
 
     def test_empty_input_is_not_a_change(self):
         assert RoadTripPlannerSkill._mentions_a_change("") is False

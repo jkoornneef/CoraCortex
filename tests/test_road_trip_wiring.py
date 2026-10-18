@@ -163,6 +163,90 @@ class TestDaySplitting:
         )
 
 
+class TestExplicitRoutePoints:
+    @staticmethod
+    def _geo():
+        from types import SimpleNamespace
+
+        places = {
+            "whitby": SimpleNamespace(
+                lat=43.9, lon=-78.9,
+                display_name="Whitby, Ontario, Canada", kind="city",
+            ),
+            "kissimmee": SimpleNamespace(
+                lat=28.3, lon=-81.4,
+                display_name="Kissimmee, Florida, USA", kind="city",
+            ),
+            "sarnia": SimpleNamespace(
+                lat=42.97, lon=-82.4,
+                display_name="Sarnia, Ontario, Canada", kind="city",
+            ),
+        }
+
+        class _Geo:
+            def search(self, query, limit=8):
+                return [
+                    place for name, place in places.items()
+                    if name in query.casefold()
+                ]
+
+        return _Geo()
+
+    def test_named_via_point_is_routed_and_persisted(self):
+        class _Routing(_StubRouting):
+            def route(self, origin, destination, **kwargs):
+                self.last_call = (origin, destination, kwargs)
+                return super().route(origin, destination, **kwargs)
+
+        routing = _Routing()
+        skill = _skill(
+            routing_service=routing,
+            geocoding_service=self._geo(),
+        )
+        result = _plan(
+            skill,
+            origin="Whitby, ON",
+            destination="Kissimmee, FL",
+            via_points=["Sarnia, ON"],
+        )
+
+        assert routing.last_call[2]["via"] == [(42.97, -82.4)]
+        assert result["data"]["via_points"] == ["Sarnia, ON"]
+        assert skill._current_trip_plan.model_extra["via_points"] == [
+            "Sarnia, ON"
+        ]
+        restored = RoadTripPlannerSkill._plan_dict_from(
+            skill._current_trip_plan
+        )
+        assert restored["via_points"] == ["Sarnia, ON"]
+        assert "(via Sarnia, ON)" in result["output"]
+
+    def test_unresolvable_explicit_route_point_does_not_fall_back(self):
+        class _Routing(_StubRouting):
+            def __init__(self):
+                super().__init__()
+                self.calls = 0
+
+            def route(self, origin, destination, **kwargs):
+                self.calls += 1
+                return super().route(origin, destination, **kwargs)
+
+        routing = _Routing()
+        result = _skill(
+            routing_service=routing,
+            geocoding_service=self._geo(),
+        ).execute(
+            action="plan",
+            origin="Whitby, ON",
+            destination="Kissimmee, FL",
+            via_points=["Unknown Place"],
+        )
+
+        assert result["success"] is False
+        assert "Unknown Place" in result["output"]
+        assert routing.calls == 0
+
+
 # ---------------------------------------------------------------------------
 # The load-bearing guarantee: measured beats invented
 # ---------------------------------------------------------------------------

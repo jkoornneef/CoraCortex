@@ -320,9 +320,10 @@ ACTION_CATALOG: tuple[ActionCatalogEntry, ...] = (
         "plan",
         "create a new full road trip plan, or re-cut the active plan with "
         "changed parameters (more days, a different daily driving cap, a "
-        "new start time)",
+        "new start time, or a user-requested route through a named place)",
         examples=(
             "plan a trip from Baltimore to Raleigh",
+            "go through Sarnia, ON",
             "make it 3 days",
             "extend the driving day on day 2",
             "change the plan to 6.5 hours a day",
@@ -1028,6 +1029,9 @@ class RoadTripPlannerSkill(SkillPlugin):
             "name": getattr(trip_plan, "name", "") or "",
             "origin": getattr(trip_plan, "route_origin", "") or "",
             "destination": getattr(trip_plan, "route_destination", "") or "",
+            "via_points": list(
+                getattr(trip_plan, "model_extra", {}).get("via_points", [])
+            ),
             "total_distance_miles": round(
                 float(getattr(getattr(trip_plan, "route", None),
                               "total_distance_m", 0.0) or 0.0) / 1609.344, 1),
@@ -1070,6 +1074,17 @@ class RoadTripPlannerSkill(SkillPlugin):
                     "destination": {
                         "type": "string",
                         "description": "Ending city/location",
+                    },
+                    "via_points": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Ordered cities or locations the route must pass "
+                            "through, when the user explicitly requests them "
+                            "(e.g. [\"Sarnia, ON\"]). Do not infer these from "
+                            "the departure time, season, or a preferred border "
+                            "crossing."
+                        ),
                     },
                     "travel_date": {
                         "type": "string",
@@ -1257,6 +1272,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         return_date: str = "",
         start_at: str = "",
         max_drive_hours_per_day: float | None = None,
+        via_points: list[str] | None = None,
         hotel_type: str | None = None,
         food_preferences: str = "",
         preferences: dict | None = None,
@@ -1270,6 +1286,13 @@ class RoadTripPlannerSkill(SkillPlugin):
                 "output": "Both origin and destination are required.",
                 "data": None,
             }
+
+        if isinstance(via_points, str):
+            via_points = [via_points]
+        via_points = [
+            point.strip() for point in (via_points or [])
+            if isinstance(point, str) and point.strip()
+        ]
 
         current_set(
             ProgressStage.ROUTING, detail=f"{origin} → {destination}"
@@ -1292,7 +1315,19 @@ class RoadTripPlannerSkill(SkillPlugin):
         computed = self._build_computed_plan(
             origin, destination, travel_date, max_drive_hours_per_day,
             start_at=start_at,
+            via_points=via_points,
         )
+
+        if via_points and not computed:
+            return {
+                "success": False,
+                "output": (
+                    "I could not verify a route through "
+                    f"{', '.join(via_points)}. The trip was not replanned; "
+                    "please check the location or try another route point."
+                ),
+                "data": None,
+            }
 
         # ``require_llm`` is about the QUALITY of the answer, not availability.
         # The no-LLM fallback used to be the empty template -- structurally
@@ -1515,7 +1550,12 @@ class RoadTripPlannerSkill(SkillPlugin):
         total_hours = plan.get("total_driving_hours", 0)
         measured = plan.get("source") == "routing_service"
 
-        header = f"**{origin} → {destination}** — ~{total_miles} mi, ~{total_hours}h driving"
+        via_points = plan.get("via_points") or []
+        via_label = f" (via {' → '.join(via_points)})" if via_points else ""
+        header = (
+            f"**{origin} → {destination}**{via_label} — "
+            f"~{total_miles} mi, ~{total_hours}h driving"
+        )
         if measured:
             # A measured plan and an invented one carry different confidence,
             # so they must not be phrased identically.
@@ -3582,6 +3622,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         travel_date: str,
         max_hours: float,
         start_at: str = "",
+        via_points: list[str] | None = None,
     ) -> dict[str, Any] | None:
         """Build a plan whose distances and times are measured, not invented.
 
@@ -3626,6 +3667,9 @@ class RoadTripPlannerSkill(SkillPlugin):
         try:
             start_place = self._resolve_endpoint(origin)
             end_place = self._resolve_endpoint(destination)
+            via_places = [
+                self._resolve_endpoint(point) for point in (via_points or [])
+            ]
         except GeoError as exc:
             logger.info(
                 "Could not resolve %r or %r: %s", origin, destination, exc
@@ -3641,6 +3685,7 @@ class RoadTripPlannerSkill(SkillPlugin):
             route = routes.route(
                 (start_place.lat, start_place.lon),
                 (end_place.lat, end_place.lon),
+                via=[(place.lat, place.lon) for place in via_places],
             )
         except RouteError as exc:
             logger.info("Routing failed for %r -> %r: %s", origin, destination, exc)
@@ -3659,6 +3704,7 @@ class RoadTripPlannerSkill(SkillPlugin):
             travel_date=travel_date,
             max_hours=max_hours,
             start_at=start_at,
+            via_points=via_points or [],
             # ⚠️ CODE decides this, not the LLM.  "The destination is a hotel"
             # and "the destination is Disneyland" are both answerable from the
             # geocoder's own OSM tag (``Place.is_lodging``), so the question
@@ -3680,6 +3726,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         max_hours: float,
         destination_is_lodging: bool = False,
         start_at: str = "",
+        via_points: list[str] | None = None,
     ) -> dict[str, Any]:
         """Cut a route into days at the driving cap, measuring each one.
 
@@ -3780,6 +3827,7 @@ class RoadTripPlannerSkill(SkillPlugin):
             route_destination=destination_label,
             route_provider=str(getattr(route, "provider", "") or ""),
             days=days,
+            model_extra={"via_points": list(via_points or [])},
         )
         derive_days(
             trip_plan, config=self._config, start_date=travel_date or None,
@@ -3839,6 +3887,7 @@ class RoadTripPlannerSkill(SkillPlugin):
             "total_driving_hours": round(total_s / 3600.0, 2),
             "total_driving_time": format_hours(total_s),
             "days": out_days,
+            "via_points": list(via_points or []),
             "hotel_suggestions": [],
             # Whether the destination already IS somewhere to sleep.  Carried as
             # a measured fact so the narrative can be told "the user is already
@@ -4161,6 +4210,7 @@ class RoadTripPlannerSkill(SkillPlugin):
             "source",
             "destination_is_lodging",
             "has_overnight",
+            "via_points",
         ):
             if key in computed:
                 merged[key] = computed[key]
@@ -4347,6 +4397,11 @@ class RoadTripPlannerSkill(SkillPlugin):
         chosen_start = str(getattr(first[0], "start_at", "") or "") if first else ""
         if chosen_start:
             context["start_at"] = chosen_start
+        via_points = plan.get("via_points") or getattr(
+            self._current_trip_plan, "model_extra", {}
+        ).get("via_points", [])
+        if via_points:
+            context["via_points"] = list(via_points)
         return {k: v for k, v in context.items() if v}
 
     def _current_daily_cap_hours(self) -> float | None:
@@ -4528,13 +4583,16 @@ class RoadTripPlannerSkill(SkillPlugin):
             # that reaches this point and names a hotel is asking for one to
             # be found or recorded, i.e. suggest_stay / choose_stay.
             "hotel", "motel", "lodging", "book", "extend",
+            "through",
             "where should we stay", "where do we stay",
         )
         # NOTE: "hmm", "actually" and "wait" are NOT cues. They are the sound of
         # a user thinking and carry no instruction -- matching them replans a
         # trip nobody asked to change, which is the exact failure this path
         # exists to prevent. Listed because it was tried and removed.
-        return any(cue in text for cue in cues)
+        return any(cue in text for cue in cues) or RoadTripPlannerSkill._has_cue(
+            text, ("through", "via")
+        )
 
     def _wants_detail(self, query: str) -> bool:
         """Is this a request to *view* the plan in full, not to change it?
