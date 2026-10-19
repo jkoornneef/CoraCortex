@@ -409,6 +409,10 @@ def _day_row(plan: TripPlan, day: PlanDay, *, is_last: bool,
                 or _place_name(route.destination())
                 or destination
             )
+        if not origin and day.start_offset_s > 0:
+            origin = "(onward)"
+        if not destination and not is_last:
+            destination = "(overnight)"
 
     drive = _format_drive(day.drive_s())
     span_m = _distance_span_m(plan, day)

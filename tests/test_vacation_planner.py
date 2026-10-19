@@ -1522,6 +1522,49 @@ class TestEndpointResolution:
         assert "North Carolina" in place.display_name
         assert calls == ["Raleigh NC"], "should not have retried"
 
+    def test_ontario_address_matches_its_abbreviation(self):
+        from src.llm.geocoding import Place
+
+        query = "405 Dundas St W, Whitby, ON, Canada"
+        candidate = Place(
+            display_name="Dundas Street, Whitby, Ontario, Canada",
+            lat=43.878293070619364,
+            lon=-78.94603844495474,
+            kind="address",
+            importance=0.03,
+            address={"state": "Ontario"},
+        )
+
+        class _Geo:
+            def search(self, search_query, limit=1, **kwargs):
+                return [candidate] if search_query == query else []
+
+        place = self._skill(_Geo())._resolve_endpoint(query)
+        assert place is candidate
+
+    def test_coordinate_endpoint_does_not_call_geocoder(self):
+        from src.plugins.skills.road_trip_planner import RoadTripPlannerSkill
+
+        class _Geo:
+            def search(self, *args, **kwargs):
+                raise AssertionError("coordinates should bypass geocoding")
+
+        skill = RoadTripPlannerSkill(geocoding_service=_Geo())
+        place = skill._resolve_endpoint(
+            "Whitby Public Library coordinates: "
+            "43.878293070619364, -78.94603844495474"
+        )
+
+        assert place.display_name == "Whitby Public Library"
+        assert place.lat == pytest.approx(43.878293070619364)
+        assert place.lon == pytest.approx(-78.94603844495474)
+
+    def test_street_suffix_is_not_a_region_hint(self):
+        from src.plugins.skills.road_trip_planner import _wanted_regions
+
+        assert _wanted_regions("405 Dundas St W, Whitby, ON") == {"on"}
+        assert _wanted_regions("Whitby, Ontario") == {"on", "ontario"}
+
     def test_the_query_is_never_mangled_for_a_street_address(self):
         from src.plugins.skills.road_trip_planner import _strip_region
         # A house number is not a region and must survive intact.
@@ -1666,7 +1709,9 @@ class TestVacationPlannerPhase4:
             return "When would you like to leave?"
 
         first = planner.handle_message(
-            "Plan a road trip from Whitby, Ontario to Kissimmee, Florida. "
+            "Plan a road trip from Whitby Public Library coordinates: "
+            "43.878293070619364, -78.94603844495474 to Kissimmee, Florida "
+            "via Detroit, Michigan. "
             "Complete it in no more than 3 driving days, with at most 11 "
             "driving hours per day, and show the day-by-day schedule.",
             [],
@@ -1689,13 +1734,26 @@ class TestVacationPlannerPhase4:
 
         assert "at least 6 driving days" in second.message
         plan_call = road_trip_skill.calls[0][0]
-        assert plan_call["origin"] == "Whitby, Ontario"
+        assert plan_call["origin"] == (
+            "Whitby Public Library coordinates: "
+            "43.878293070619364, -78.94603844495474"
+        )
         assert plan_call["destination"] == "Kissimmee, Florida"
+        assert plan_call["via_points"] == ["Detroit, Michigan"]
         assert plan_call["travel_date"] == "2026-11-05"
         assert plan_call["max_drive_hours_per_day"] == 11
         assert plan_call["max_driving_days"] == 3
         assert plan_call["start_at"] == "08:00"
         assert "Plan a road trip. JSON only." not in llm_systems
+
+    def test_direct_road_trip_parser_only_sets_explicit_via_points(self):
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+
+        parsed = VacationPlannerOrchestrator._parse_direct_road_trip_request(
+            "Plan a road trip from Whitby to Kissimmee."
+        )
+
+        assert "via_points" not in parsed
 
     def test_home_origin_uses_memory_user_location(self, store, tmp_path):
         from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator

@@ -28,6 +28,13 @@ from src.plugins.skills.base import SkillPlugin
 
 logger = logging.getLogger(__name__)
 
+_COORDINATE_QUERY_RE = re.compile(
+    r"\bcoordinates?\s*[:=]?\s*"
+    r"(?P<lat>[+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*,\s*"
+    r"(?P<lon>[+-]?(?:\d+(?:\.\d*)?|\.\d+))",
+    re.IGNORECASE,
+)
+
 
 # Abbreviations Nominatim/OSM use in an address, mapped to the full word so
 # "Savannah GA" can be compared against "Georgia".
@@ -36,7 +43,8 @@ _STATE_ABBREV = {
     "il", "in", "ia", "ks", "ky", "la", "me", "md", "ma", "mi", "mn", "ms",
     "mo", "mt", "ne", "nv", "nh", "nj", "nm", "ny", "nc", "nd", "oh", "ok",
     "or", "pa", "ri", "sc", "sd", "tn", "tx", "ut", "vt", "va", "wa", "wv",
-    "wi", "wy", "dc",
+    "wi", "wy", "dc", "ab", "bc", "mb", "nb", "nl", "ns", "nt", "nu",
+    "on", "pe", "qc", "sk", "yt",
 }
 
 # :attr:`Place.kind` values that are not a settlement.  These come from the
@@ -124,8 +132,16 @@ def _wanted_regions(query: str) -> set[str]:
     """Region names/abbreviations present in *query*, lowercased."""
     tokens = set(re.findall(r"[a-z]+", (query or "").lower()))
     regions = {t for t in tokens if t in _STATE_ABBREV}
-    # A bare two-letter token is assumed to be a state abbreviation.
-    regions |= {t for t in tokens if len(t) == 2}
+    # Two-letter region codes are useful outside the US too, but street
+    # suffixes and compass directions must not be mistaken for region codes.
+    regions |= {
+        t for t in tokens
+        if len(t) == 2 and t not in _NOT_A_REGION_ABBREV
+    }
+    normalized = (query or "").lower()
+    for name, abbreviation in _ABBREV_BY_NAME.items():
+        if re.search(rf"\b{re.escape(name)}\b", normalized):
+            regions.update((name, abbreviation))
     return regions
 
 
@@ -156,7 +172,12 @@ _ABBREV_BY_NAME = {
     "south dakota": "sd", "tennessee": "tn", "texas": "tx", "utah": "ut",
     "vermont": "vt", "virginia": "va", "washington": "wa",
     "west virginia": "wv", "wisconsin": "wi", "wyoming": "wy",
-    "district of columbia": "dc",
+    "district of columbia": "dc", "alberta": "ab",
+    "british columbia": "bc", "manitoba": "mb",
+    "new brunswick": "nb", "newfoundland and labrador": "nl",
+    "nova scotia": "ns", "northwest territories": "nt",
+    "nunavut": "nu", "ontario": "on", "prince edward island": "pe",
+    "quebec": "qc", "saskatchewan": "sk", "yukon": "yt",
 }
 
 
@@ -3660,7 +3681,20 @@ class RoadTripPlannerSkill(SkillPlugin):
         found, so the caller degrades to the LLM path rather than routing to a
         confidently wrong city.
         """
-        from src.llm.geocoding import GeoError
+        from src.llm.geocoding import GeoError, Place
+
+        coordinate_match = _COORDINATE_QUERY_RE.search(query or "")
+        if coordinate_match:
+            latitude = float(coordinate_match.group("lat"))
+            longitude = float(coordinate_match.group("lon"))
+            if not -90 <= latitude <= 90 or not -180 <= longitude <= 180:
+                raise GeoError(f"coordinates are out of range in {query!r}")
+            label = query[:coordinate_match.start()].strip(" ,;:-")
+            return Place(
+                lat=latitude,
+                lon=longitude,
+                display_name=label or f"{latitude}, {longitude}",
+            )
 
         geo = self._geocoding()
         attempts = [query]

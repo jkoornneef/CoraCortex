@@ -21,6 +21,7 @@ from src.llm.plan_render import (
     derive_days,
     render_markdown_table,
     render_paragraph,
+    render_summary_rows,
     render_table,
 )
 from src.llm.routing import Route, RoutePoint, RouteStep
@@ -484,6 +485,42 @@ class TestRenderTable:
         plan = _plan(10, hours=8)
         rows = render_table(plan)
         assert rows[-1][4] == "Savannah GA"
+
+    def test_unnamed_intermediate_boundaries_are_labeled(self):
+        class RouteWithUnnamedBoundary:
+            total_duration_s = 7200.0
+            steps = ()
+
+            @staticmethod
+            def origin():
+                return RoutePoint(39.0, -76.0)
+
+            @staticmethod
+            def destination():
+                return RoutePoint(40.0, -75.0)
+
+            @staticmethod
+            def point_at(offset_s):
+                names = {0.0: "Start", 3600.0: "", 7200.0: "Finish"}
+                return RoutePoint(39.0, -76.0, name=names[offset_s])
+
+        plan = TripPlan(
+            plan_id="p-boundary",
+            trip_id="t-boundary",
+            name="Start to Finish",
+            route=RouteWithUnnamedBoundary(),
+            route_origin="Start",
+            route_destination="Finish",
+            days=[
+                PlanDay(day_index=0, start_offset_s=0, end_offset_s=3600),
+                PlanDay(day_index=1, start_offset_s=3600, end_offset_s=7200),
+            ],
+        )
+
+        rows = render_summary_rows(plan)
+
+        assert rows[1][2:4] == ["Start", "(overnight)"]
+        assert rows[2][2:4] == ["(onward)", "Finish"]
 
     def test_drive_column_carries_hours_and_miles(self):
         rows = render_table(_plan(10, hours=8))

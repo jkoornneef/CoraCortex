@@ -1575,7 +1575,7 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         details: dict[str, Any] = {}
         endpoints = re.search(
             r"\bfrom\s+(?P<origin>.+?)\s+to\s+(?P<destination>.+?)"
-            r"(?=\s+(?:i need|i want|do not|don't|show|depart|leave|"
+            r"(?=\s+(?:via|i need|i want|do not|don't|show|depart|leave|"
             r"no more than|at most)|[.!?;]|$)",
             message,
             re.IGNORECASE,
@@ -1583,6 +1583,16 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         if endpoints:
             details["origin"] = endpoints.group("origin").strip(" ,")
             details["destination"] = endpoints.group("destination").strip(" ,")
+
+        via = re.search(
+            r"\bvia\s+(?P<location>.+?)"
+            r"(?=\s+(?:i need|i want|do not|don't|show|depart|leave|"
+            r"no more than|at most)|[.!?;]|$)",
+            message,
+            re.IGNORECASE,
+        )
+        if via:
+            details["via_points"] = [via.group("location").strip(" ,")]
 
         hours = re.search(
             r"(?:no more than|at most|maximum(?: of)?|up to|more than)\s*"
@@ -2406,6 +2416,7 @@ Respond with JSON only: {{"intent": "..."}}
                     "max_daily_driving_hours"
                 ),
                 max_driving_days=trip.model_extra.get("max_driving_days"),
+                via_points=trip.model_extra.get("via_points", []),
                 food_preferences="family-friendly" if trip.travel_party == TravelParty.FAMILY else "",
             )
 
