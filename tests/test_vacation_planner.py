@@ -1163,22 +1163,22 @@ class TestRoadTripPlannerPlanWiring:
     """
 
     @staticmethod
-    def _long_route():
-        """A ten-hour, 600-mile route so day splitting actually happens."""
+    def _long_route(hours: float = 10.0):
+        """A measured 600-mile route with configurable wheel time."""
         from src.llm.routing import Route, RoutePoint, RouteStep
         points = tuple(
             RoutePoint(lat=39.0 + i * 0.4, lon=-76.0 + i * 0.6) for i in range(41)
         )
         steps = tuple(
             RouteStep(
-                distance_m=24140.0, duration_s=900.0, ref="I 95", name=f"seg{i}",
+                distance_m=24140.0, duration_s=hours * 3600.0 / 40, ref="I 95", name=f"seg{i}",
                 lat=39.0 + i * 0.1, lon=-76.0 + i * 0.15,
             )
             for i in range(40)
         )
         return Route(
             points=points, steps=steps,
-            total_distance_m=24140.0 * 40, total_duration_s=900.0 * 40,
+            total_distance_m=24140.0 * 40, total_duration_s=hours * 3600.0,
             fetched_at="x", provider="osrm",
         ).with_offsets(points, steps)
 
@@ -1228,6 +1228,23 @@ class TestRoadTripPlannerPlanWiring:
         data = self._plan()["data"]
         total = sum(d["driving_hours"] for d in data["days"])
         assert total == pytest.approx(data["total_driving_hours"], abs=0.06)
+
+    def test_measured_route_rejects_infeasible_day_limit_before_llm(self):
+        skill = self._skill(route=self._long_route(hours=55.95))
+        result = skill.execute(
+            action="plan",
+            origin="Whitby",
+            destination="Kissimmee",
+            travel_date="2026-11-05",
+            max_drive_hours_per_day=11,
+            max_driving_days=3,
+        )
+
+        assert result["success"] is False
+        assert "at least 6 driving days" in result["output"]
+        assert "cannot fit within 3" in result["output"]
+        assert result["data"] is None
+        assert skill._current_trip_plan is None
 
     def test_per_day_miles_sum_to_the_total(self):
         # The regression this wiring exists to prevent: a summary that reads
@@ -1592,6 +1609,7 @@ class TestVacationPlannerPhase4:
 
     def test_road_trip_intent(self, prep_planner):
         """'Plan the drive' should trigger road trip flow."""
+        prep_planner._trip.model_extra["origin"] = "Baltimore, Maryland"
         road_trip_skill = MockSkill("road_trip_planner", result={
             "success": True,
             "output": "Road trip planned: Home → Caribbean (500 miles, 8h)",
@@ -1613,6 +1631,117 @@ class TestVacationPlannerPhase4:
         )
 
         assert "Road trip" in response.message or "drive" in response.message.lower()
+
+    def test_direct_road_trip_request_resumes_after_date_clarification(self, store):
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+
+        planner = VacationPlannerOrchestrator(trip_store=store)
+        road_trip_skill = MockSkill("road_trip_planner", result={
+            "success": False,
+            "output": "The measured route needs at least 6 driving days, so it cannot fit within 3.",
+            "data": None,
+        })
+        registry = MockSkillRegistry({"road_trip_planner": road_trip_skill})
+        llm_systems = []
+
+        def mock_llm(prompt, system=""):
+            llm_systems.append(system)
+            if system.startswith("Extract structured trip data"):
+                if "November 5, 2026" in prompt:
+                    return json.dumps({
+                        "start_date": "2026-11-05",
+                        "additional_info": {"start_time": "8:00 AM"},
+                    })
+                return json.dumps({
+                    "name": "Whitby to Kissimmee Road Trip",
+                    "trip_type": "road_trip",
+                    "destination": "Kissimmee, Florida",
+                    "transport_mode": "drive",
+                    "additional_info": {
+                        "start_location": "Whitby, Ontario",
+                        "daily_driving_limit": "11 hours",
+                        "total_driving_limit": "3 days",
+                    },
+                })
+            return "When would you like to leave?"
+
+        first = planner.handle_message(
+            "Plan a road trip from Whitby, Ontario to Kissimmee, Florida. "
+            "Complete it in no more than 3 driving days, with at most 11 "
+            "driving hours per day, and show the day-by-day schedule.",
+            [],
+            llm_call=mock_llm,
+            rag_search=lambda query: [],
+            skill_registry=registry,
+            now_iso="2026-10-18T12:00:00",
+        )
+        assert first.needs_input is True
+        assert "when" in first.message.lower()
+
+        second = planner.handle_message(
+            "I can leave at 08:00 on November 5, 2026.",
+            [],
+            llm_call=mock_llm,
+            rag_search=lambda query: [],
+            skill_registry=registry,
+            now_iso="2026-10-18T12:00:00",
+        )
+
+        assert "at least 6 driving days" in second.message
+        plan_call = road_trip_skill.calls[0][0]
+        assert plan_call["origin"] == "Whitby, Ontario"
+        assert plan_call["destination"] == "Kissimmee, Florida"
+        assert plan_call["travel_date"] == "2026-11-05"
+        assert plan_call["max_drive_hours_per_day"] == 11
+        assert plan_call["max_driving_days"] == 3
+        assert plan_call["start_at"] == "08:00"
+        assert "Plan a road trip. JSON only." not in llm_systems
+
+    def test_home_origin_uses_memory_user_location(self, store, tmp_path):
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+        from src.stores.memory_store import MemoryStore
+
+        memory_store = MemoryStore(tmp_path / "memory.json", tmp_path / "memory.md")
+        memory_store.set("user_location", {
+            "text": "Whitby, Ontario",
+            "city": "Whitby",
+            "latitude": 43.87982,
+            "longitude": -78.9421751,
+        })
+        planner = VacationPlannerOrchestrator(
+            trip_store=store,
+            memory_store=memory_store,
+        )
+        planner._trip = Trip(
+            trip_id="home-trip",
+            name="Home to Kissimmee",
+            destination="Kissimmee, Florida",
+            model_extra={"origin": "Home"},
+        )
+
+        assert planner._resolve_road_trip_origin() == "Whitby, Ontario"
+
+    def test_home_origin_without_saved_location_asks_instead_of_geocoding(self, store):
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+
+        planner = VacationPlannerOrchestrator(trip_store=store)
+        planner._trip = Trip(
+            trip_id="home-trip",
+            name="Home to Kissimmee",
+            destination="Kissimmee, Florida",
+            model_extra={"origin": "Home"},
+        )
+
+        response = planner._handle_road_trip(
+            "Plan the drive",
+            llm_call=lambda prompt, **kwargs: "{}",
+            rag_search=lambda query: [],
+            skill_registry=MockSkillRegistry(),
+            now_iso="2026-10-18T12:00:00",
+        )
+
+        assert response.needs_input is True
+        assert "don't have a saved home location" in response.message
 
     def test_final_checklist_intent(self, prep_planner):
         """'What's left to do' should trigger checklist flow."""
@@ -1669,6 +1798,296 @@ class TestVacationPlannerPhase4:
         assert "Road trip" in response.message
         assert "Checklist" in response.message
         assert "Documents" in response.message
+
+
+# ---------------------------------------------------------------------------
+# Personal place and ETA resolution
+# ---------------------------------------------------------------------------
+
+class TestPersonalRouteAndEta:
+    def test_visit_statement_does_not_start_route_resolution(self, tmp_path):
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+
+        store = TripStore(tmp_path / "trips.db")
+        route_skill = MockSkill("road_trip_planner")
+        rag_queries = []
+        planner = VacationPlannerOrchestrator(trip_store=store)
+
+        def llm_call(prompt, **kwargs):
+            assert "Resolve the user's travel request" not in prompt
+            if "Analyze this message and extract vacation/trip details" in prompt:
+                return '{"destination":"Karen\'s boat"}'
+            return "When are you planning to go?"
+
+        response = planner.handle_message(
+            "I'm visiting Karen's boat today.",
+            [],
+            llm_call=llm_call,
+            rag_search=lambda query: rag_queries.append(query) or [],
+            skill_registry=MockSkillRegistry({"road_trip_planner": route_skill}),
+            now_iso="2026-10-18T12:00:00",
+        )
+
+        assert response.needs_input is True
+        assert route_skill.calls == []
+        assert rag_queries == []
+
+    def test_saved_route_duration_calculates_leave_time_without_creating_trip(
+        self, tmp_path
+    ):
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+        from src.stores.memory_store import MemoryStore
+
+        store = TripStore(tmp_path / "trips.db")
+        memory = MemoryStore(tmp_path / "memory.json", tmp_path / "memory.md")
+        memory.set("user_location", {"text": "Whitby, Ontario"})
+        message = (
+            "I need to pick up Joe at the airport on November 5, 2026 at 3:15, "
+            "what time should I leave from my house?"
+        )
+        route_fact = "Getting to the airport takes about 45 minutes from my house."
+        eta_skill = MockSkill("road_trip_planner")
+        planner = VacationPlannerOrchestrator(
+            trip_store=store, memory_store=memory
+        )
+
+        def llm_call(prompt, **kwargs):
+            assert "Resolve the user's travel request" in prompt
+            return json.dumps({
+                "intent": "eta",
+                "origin": "Whitby, Ontario",
+                "origin_evidence": {
+                    "source_id": "memory:user_location",
+                    "quote": "Whitby, Ontario",
+                },
+                "destination": "airport",
+                "destination_evidence": {
+                    "source_id": "current_message",
+                    "quote": message,
+                },
+                "duration_evidence": {
+                    "source_id": "rag:route-note",
+                    "quote": route_fact,
+                    "origin_reference": "my house",
+                    "destination_reference": "airport",
+                },
+                "time_reference": {
+                    "kind": "arrival_deadline",
+                    "answer_kind": "leave_by",
+                    "source_id": "current_message",
+                    "quote": message,
+                },
+            })
+
+        response = planner.handle_message(
+            message,
+            [],
+            llm_call=llm_call,
+            rag_search=lambda query: [{
+                "content": route_fact,
+                "evidence_id": "route-note",
+            }],
+            skill_registry=MockSkillRegistry({"road_trip_planner": eta_skill}),
+            now_iso="2026-10-18T12:00:00",
+        )
+
+        assert "saved estimate of about 45 minutes" in response.message
+        assert "leave by 2:30" in response.message
+        assert "live traffic" in response.message
+        assert eta_skill.calls == []
+        assert store.list_trips() == []
+
+    def test_measured_eta_adds_relative_departure_time(self, tmp_path):
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+
+        store = TripStore(tmp_path / "trips.db")
+        message = "What time will she get to the party here if she leaves in one hour?"
+        boat_fact = "Karen's boat is at Port Perry Marina."
+        party_fact = "The party is at Parkview Hall."
+        eta_skill = MockSkill(
+            "road_trip_planner",
+            {
+                "success": True,
+                "output": "measured",
+                "data": {
+                    "origin": "Port Perry Marina",
+                    "destination": "Parkview Hall",
+                    "duration_minutes": 45,
+                },
+            },
+        )
+        planner = VacationPlannerOrchestrator(trip_store=store)
+
+        def llm_call(prompt, **kwargs):
+            assert "Resolve the user's travel request" in prompt
+            return json.dumps({
+                "intent": "eta",
+                "origin": "Port Perry Marina",
+                "origin_evidence": {
+                    "source_id": "rag:boat-note",
+                    "quote": boat_fact,
+                },
+                "destination": "Parkview Hall",
+                "destination_evidence": {
+                    "source_id": "rag:party-note",
+                    "quote": party_fact,
+                },
+                "duration_evidence": None,
+                "time_reference": {
+                    "kind": "departure_offset",
+                    "answer_kind": "arrival_at",
+                    "source_id": "current_message",
+                    "quote": message,
+                },
+            })
+
+        response = planner.handle_message(
+            message,
+            [
+                {"role": "user", "content": "I'm visiting Karen's boat today."},
+                {"role": "assistant", "content": "Hope you have a nice visit."},
+            ],
+            llm_call=llm_call,
+            rag_search=lambda query: [
+                {"content": boat_fact, "evidence_id": "boat-note"},
+                {"content": party_fact, "evidence_id": "party-note"},
+            ],
+            skill_registry=MockSkillRegistry({"road_trip_planner": eta_skill}),
+            now_iso="2026-10-18T12:00:00",
+        )
+
+        assert "arrive around 1:45 PM" in response.message
+        assert eta_skill.calls[0][0] == {
+            "action": "estimate_eta",
+            "origin": "Port Perry Marina",
+            "destination": "Parkview Hall",
+        }
+        assert store.list_trips() == []
+
+    def test_unverified_place_prompts_instead_of_routing(self, tmp_path):
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+
+        store = TripStore(tmp_path / "trips.db")
+        message = "How long from here to the airport?"
+        eta_skill = MockSkill("road_trip_planner")
+        planner = VacationPlannerOrchestrator(trip_store=store)
+
+        def llm_call(prompt, **kwargs):
+            return json.dumps({
+                "intent": "eta",
+                "origin": "Home, Washington",
+                "origin_evidence": {
+                    "source_id": "missing-source",
+                    "quote": "Home, Washington",
+                },
+                "destination": "airport",
+                "destination_evidence": {
+                    "source_id": "current_message",
+                    "quote": message,
+                },
+            })
+
+        response = planner.handle_message(
+            message,
+            [],
+            llm_call=llm_call,
+            rag_search=lambda query: [],
+            skill_registry=MockSkillRegistry({"road_trip_planner": eta_skill}),
+            now_iso="2026-10-18T12:00:00",
+        )
+
+        assert "couldn't verify both places" in response.message
+        assert eta_skill.calls == []
+        assert store.list_trips() == []
+
+    def test_rag_is_available_after_date_clarification(self, tmp_path):
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+        from src.stores.memory_store import MemoryStore
+
+        store = TripStore(tmp_path / "trips.db")
+        memory = MemoryStore(tmp_path / "memory.json", tmp_path / "memory.md")
+        memory.set("user_location", {"text": "Whitby, Ontario"})
+        first_message = "Plan a drive from my house to Karen's cottage."
+        rag_queries = []
+        extraction_calls = 0
+        road_skill = MockSkill(
+            "road_trip_planner",
+            {"success": True, "output": "Measured plan", "data": {"days": []}},
+        )
+        planner = VacationPlannerOrchestrator(
+            trip_store=store, memory_store=memory
+        )
+
+        def rag_search(query):
+            rag_queries.append(query)
+            return [{
+                "content": "Karen's cottage is in Port Perry.",
+                "evidence_id": "cottage-note",
+            }]
+
+        def llm_call(prompt, **kwargs):
+            nonlocal extraction_calls
+            if "Resolve the user's travel request" in prompt:
+                destination_source = (
+                    "rag:cottage-note"
+                    if "rag:cottage-note" in prompt
+                    else "active_trip"
+                )
+                destination_quote = (
+                    "Karen's cottage is in Port Perry."
+                    if destination_source.startswith("rag:")
+                    else "Origin: Whitby, Ontario; destination: Port Perry"
+                )
+                return json.dumps({
+                    "intent": "plan",
+                    "origin": "Whitby, Ontario",
+                    "origin_evidence": {
+                        "source_id": "memory:user_location",
+                        "quote": "Whitby, Ontario",
+                    },
+                    "destination": "Port Perry",
+                    "destination_evidence": {
+                        "source_id": destination_source,
+                        "quote": destination_quote,
+                    },
+                })
+            if "Analyze this message and extract vacation/trip details" in prompt:
+                extraction_calls += 1
+                return (
+                    '{"trip_type":"road_trip"}'
+                    if extraction_calls == 1
+                    else '{"start_date":"2026-11-05"}'
+                )
+            return "When are you traveling?"
+
+        registry = MockSkillRegistry({"road_trip_planner": road_skill})
+        first = planner.handle_message(
+            first_message,
+            [],
+            llm_call=llm_call,
+            rag_search=rag_search,
+            skill_registry=registry,
+            now_iso="2026-10-18T12:00:00",
+        )
+        assert first.needs_input is True
+
+        second = planner.handle_message(
+            "November 5, 2026",
+            [
+                {"role": "user", "content": first_message},
+                {"role": "assistant", "content": first.message},
+            ],
+            llm_call=llm_call,
+            rag_search=rag_search,
+            skill_registry=registry,
+            now_iso="2026-10-18T12:01:00",
+        )
+
+        assert len(rag_queries) == 1
+        assert road_skill.calls[0][0]["action"] == "plan"
+        assert road_skill.calls[0][0]["origin"] == "Whitby, Ontario"
+        assert road_skill.calls[0][0]["destination"] == "Port Perry"
+        assert "Measured plan" in second.message
 
 
 # ---------------------------------------------------------------------------

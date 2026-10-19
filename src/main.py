@@ -850,7 +850,10 @@ class PersonalAssistant:
             llm_call=self._orchestrator_llm_call,
             calendar_store=self.calendar_store,
             todo_store=self.todo_store,
-            extras={"trip_store": self.trip_store},
+            extras={
+                "trip_store": self.trip_store,
+                "memory_store": self.memory_store,
+            },
         )
         self.plugin_host = PluginHost(plugin_deps)
         for _pname, _factory in CAPABILITY_FACTORIES:

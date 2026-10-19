@@ -20,6 +20,7 @@ a parameter the model cannot fill.
 from __future__ import annotations
 
 import inspect
+from types import SimpleNamespace
 
 import pytest
 
@@ -74,7 +75,7 @@ class TestActionsMatchTheDispatchTable:
         skill = _skill()
         declared = _declared_actions(skill)
         for action in ("suggest_stay", "choose_stay", "choose_scope",
-                       "active_plan", "load_plan"):
+                       "active_plan", "load_plan", "estimate_eta"):
             assert action in declared, (
                 f"{action} works when routed by keyword but the model cannot "
                 "see it"
@@ -85,6 +86,36 @@ class TestTheNewActionsAreDispatchable:
 
     def test_choose_scope_is_dispatchable(self):
         assert "choose_scope" in _skill()._action_handlers()
+
+    def test_estimate_eta_measures_without_persisting_a_plan(self):
+        class RoutingStub:
+            def __init__(self):
+                self.calls = []
+
+            def route(self, origin, destination):
+                self.calls.append((origin, destination))
+                return SimpleNamespace(total_duration_s=2700)
+
+        routing = RoutingStub()
+        skill = RoadTripPlannerSkill(
+            routing_service=routing,
+            geocoding_service=object(),
+        )
+        skill._resolve_endpoint = lambda name: SimpleNamespace(
+            lat=43.0 if name == "Whitby" else 44.0,
+            lon=-79.0,
+            display_name=name,
+        )
+
+        result = skill.execute(
+            action="estimate_eta", origin="Whitby", destination="airport"
+        )
+
+        assert result["success"] is True
+        assert result["data"]["duration_minutes"] == 45
+        assert routing.calls == [((43.0, -79.0), (44.0, -79.0))]
+        assert skill._current_plan == {}
+        assert skill._current_trip_plan is None
 
     def test_remove_stop_accepts_a_reason(self):
         # The reason is what lets a stated closure be inferred, so a stated
@@ -114,6 +145,11 @@ class TestTheSchemaParamsReachTheHandlers:
         schema = _skill().get_tool_schema().parameters["properties"]
         assert schema["via_points"]["type"] == "array"
         assert schema["via_points"]["items"]["type"] == "string"
+
+    def test_max_driving_days_is_declared(self):
+        schema = _skill().get_tool_schema().parameters["properties"]
+        assert schema["max_driving_days"]["type"] == "integer"
+        assert schema["max_driving_days"]["minimum"] == 1
 
     def test_the_scope_enum_matches_the_ids_the_picker_sends(self):
         # The picker sends "scope:day|trip|all"; the schema says "day|trip|all".

@@ -144,7 +144,11 @@ def create_vacation_planner(deps: PluginDeps, cfg: PluginConfig) -> Any:
     if trip_store is None:
         trip_store = TripStore(Path(deps.app.data_root) / "trips.db")
         deps.extras["trip_store"] = trip_store
-    return VacationPlannerOrchestrator(trip_store=trip_store, config=typed)
+    return VacationPlannerOrchestrator(
+        trip_store=trip_store,
+        config=typed,
+        memory_store=deps.extras.get("memory_store"),
+    )
 
 
 def create_shopping_coordinator(deps: PluginDeps, cfg: PluginConfig) -> Any:

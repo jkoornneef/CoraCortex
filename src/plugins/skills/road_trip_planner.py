@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import uuid
 from typing import Any, Callable
@@ -316,6 +317,11 @@ def _trip_id_for(origin: str, destination: str) -> str:
 #: by the view path or the first-message path, never by follow-up extraction,
 #: so they are not eligible and are filtered out of the follow-up prompt.
 ACTION_CATALOG: tuple[ActionCatalogEntry, ...] = (
+    ActionCatalogEntry(
+        "estimate_eta",
+        "measure driving time between two locations without creating or changing a trip plan",
+        examples=("how long is the drive from home to the airport",),
+    ),
     ActionCatalogEntry(
         "plan",
         "create a new full road trip plan, or re-cut the active plan with "
@@ -1110,6 +1116,11 @@ class RoadTripPlannerSkill(SkillPlugin):
                             f"(default: {self._config.max_drive_hours_per_day:g})"
                         ),
                     },
+                    "max_driving_days": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Maximum number of driving days for the measured route",
+                    },
                     "hotel_type": {
                         "type": "string",
                         "enum": ["budget", "mid-range", "luxury"],
@@ -1220,6 +1231,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         either side gains an action the other lacks.
         """
         return {
+            "estimate_eta": self._estimate_eta,
             "plan": self._plan_trip,
             "add_stop": self._add_stop,
             "remove_stop": self._remove_stop,
@@ -1264,6 +1276,50 @@ class RoadTripPlannerSkill(SkillPlugin):
 
     # -- Actions -----------------------------------------------------------
 
+    def _estimate_eta(
+        self,
+        origin: str = "",
+        destination: str = "",
+        **_: Any,
+    ) -> dict[str, Any]:
+        """Measure one route without creating or persisting a trip plan."""
+        if not origin or not destination:
+            return {
+                "success": False,
+                "output": "Both origin and destination are required.",
+                "data": None,
+            }
+
+        start_place = self._resolve_endpoint(origin)
+        end_place = self._resolve_endpoint(destination)
+        route = self._routing().route(
+            (start_place.lat, start_place.lon),
+            (end_place.lat, end_place.lon),
+        )
+        duration_minutes = max(1, round(float(route.total_duration_s) / 60))
+        hours, minutes = divmod(duration_minutes, 60)
+        duration_text = (
+            f"{hours} hour{'s' if hours != 1 else ''} "
+            f"and {minutes} minute{'s' if minutes != 1 else ''}"
+            if hours
+            else f"{minutes} minute{'s' if minutes != 1 else ''}"
+        )
+        start_label = str(getattr(start_place, "display_name", origin))
+        end_label = str(getattr(end_place, "display_name", destination))
+        return {
+            "success": True,
+            "output": (
+                f"The measured drive from {start_label} to {end_label} is "
+                f"about {duration_text}. This estimate does not include live traffic."
+            ),
+            "data": {
+                "origin": start_label,
+                "destination": end_label,
+                "duration_minutes": duration_minutes,
+                "source": "measured_route",
+            },
+        }
+
     def _plan_trip(
         self,
         origin: str = "",
@@ -1272,6 +1328,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         return_date: str = "",
         start_at: str = "",
         max_drive_hours_per_day: float | None = None,
+        max_driving_days: int | None = None,
         via_points: list[str] | None = None,
         hotel_type: str | None = None,
         food_preferences: str = "",
@@ -1302,8 +1359,15 @@ class RoadTripPlannerSkill(SkillPlugin):
         # configured default applies.  A real value always wins — including 0,
         # which is a (bad but deliberate) choice the caller should be able to
         # make.  Hence the sentinel rather than a bare ``or``.
+        daily_cap_explicit = max_drive_hours_per_day is not None
         if max_drive_hours_per_day is None:
             max_drive_hours_per_day = self._config.max_drive_hours_per_day
+        if max_driving_days is not None and max_driving_days < 1:
+            return {
+                "success": False,
+                "output": "The maximum number of driving days must be at least 1.",
+                "data": None,
+            }
         if not hotel_type:
             hotel_type = self._config.default_hotel_type
         if not local_currency:
@@ -1316,7 +1380,26 @@ class RoadTripPlannerSkill(SkillPlugin):
             origin, destination, travel_date, max_drive_hours_per_day,
             start_at=start_at,
             via_points=via_points,
+            max_driving_days=max_driving_days,
+            daily_cap_explicit=daily_cap_explicit,
         )
+
+        if computed and computed.get("constraint_error"):
+            return {
+                "success": False,
+                "output": str(computed["constraint_error"]),
+                "data": None,
+            }
+
+        if max_driving_days is not None and computed is None:
+            return {
+                "success": False,
+                "output": (
+                    "I could not verify the route, so I cannot confirm that it "
+                    f"fits within {max_driving_days} driving days."
+                ),
+                "data": None,
+            }
 
         if via_points and not computed:
             return {
@@ -3623,6 +3706,8 @@ class RoadTripPlannerSkill(SkillPlugin):
         max_hours: float,
         start_at: str = "",
         via_points: list[str] | None = None,
+        max_driving_days: int | None = None,
+        daily_cap_explicit: bool = False,
     ) -> dict[str, Any] | None:
         """Build a plan whose distances and times are measured, not invented.
 
@@ -3705,6 +3790,8 @@ class RoadTripPlannerSkill(SkillPlugin):
             max_hours=max_hours,
             start_at=start_at,
             via_points=via_points or [],
+            max_driving_days=max_driving_days,
+            daily_cap_explicit=daily_cap_explicit,
             # ⚠️ CODE decides this, not the LLM.  "The destination is a hotel"
             # and "the destination is Disneyland" are both answerable from the
             # geocoder's own OSM tag (``Place.is_lodging``), so the question
@@ -3727,6 +3814,8 @@ class RoadTripPlannerSkill(SkillPlugin):
         destination_is_lodging: bool = False,
         start_at: str = "",
         via_points: list[str] | None = None,
+        max_driving_days: int | None = None,
+        daily_cap_explicit: bool = False,
     ) -> dict[str, Any]:
         """Cut a route into days at the driving cap, measuring each one.
 
@@ -3750,9 +3839,41 @@ class RoadTripPlannerSkill(SkillPlugin):
         from src.llm.routing import format_hours
         from src.llm.trip_plan import PlanDay, TripPlan
 
-        cap_s = max(0.5, float(max_hours)) * 3600.0
         total_s = float(route.total_duration_s)
         total_m = float(route.total_distance_m)
+        cap_hours = min(
+            max(0.5, float(max_hours)),
+            max(0.5, float(self._config.drive_hours_hard_max)),
+        )
+
+        if max_driving_days is not None:
+            hard_cap_hours = max(0.5, float(self._config.drive_hours_hard_max))
+            required_hours = total_s / 3600.0 / max_driving_days
+            if required_hours > hard_cap_hours:
+                minimum_days = math.ceil(total_s / (hard_cap_hours * 3600.0))
+                return {
+                    "constraint_error": (
+                        f"The measured route requires about {total_s / 3600.0:.1f} "
+                        f"hours of driving. Even at the {hard_cap_hours:g}-hour "
+                        f"daily ceiling, it needs at least {minimum_days} driving "
+                        f"days, so it cannot fit within {max_driving_days}. "
+                        f"Would you like a plan for at least {minimum_days} days?"
+                    ),
+                }
+            if daily_cap_explicit and required_hours > cap_hours:
+                minimum_days = math.ceil(total_s / (cap_hours * 3600.0))
+                return {
+                    "constraint_error": (
+                        f"At your {cap_hours:g}-hour daily limit, the measured "
+                        f"route needs at least {minimum_days} driving days, so it "
+                        f"cannot fit within {max_driving_days}. Would you like "
+                        f"a plan for at least {minimum_days} days?"
+                    ),
+                }
+            if not daily_cap_explicit:
+                cap_hours = max(cap_hours, required_hours)
+
+        cap_s = cap_hours * 3600.0
 
         # Build the windows first — the same partition the table will render.
         days: list[PlanDay] = []

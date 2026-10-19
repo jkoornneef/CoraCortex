@@ -19,6 +19,7 @@ See ``docs/ORCHESTRATOR-DESIGN.md`` for the full architecture.
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
@@ -53,6 +54,7 @@ from src.plugins.orchestrators.vacation.prompts import (
     generate_packing_list,
     road_trip_plan,
     final_preparation_checklist,
+    resolve_route_references,
 )
 from src.plugins.orchestrators.vacation.store import TripStore
 from src.plugins.orchestrators.config import VacationConfig
@@ -77,11 +79,13 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         self,
         trip_store: TripStore,
         config: "VacationConfig | None" = None,
+        memory_store: Any = None,
     ) -> None:
         self._store = trip_store
         self._extractor = TripExtractor()
         self._trip: Trip | None = None
         self._config = config or VacationConfig()
+        self._memory_store = memory_store
         #: The overnight question currently awaiting an answer, or ``None``.
         #:
         #: ⚠️ Deliberately **per-orchestrator, not per-turn**. A pending choice
@@ -666,6 +670,24 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         if calendar_reply is not None:
             return calendar_reply
 
+        pending_route_clarification = bool(
+            self._trip
+            and self._trip.model_extra.get("direct_road_trip_request")
+            and not self._trip.model_extra.get("road_trip_plan")
+        )
+        route_resolution = None
+        if (
+            not pending_route_clarification
+            and self._should_resolve_route_request(message, history)
+        ):
+            route_resolution = self._resolve_route_request(
+                message, history, llm_call, rag_search, now_iso
+            )
+            if route_resolution and route_resolution.get("intent") == "eta":
+                return self._answer_eta(
+                    message, route_resolution, skill_registry, now_iso
+                )
+
         # Determine current phase
         phase = self._determine_phase()
 
@@ -695,7 +717,8 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         # Dispatch to phase handler
         if phase == VacationPhase.INITIAL_PLANNING:
             return self._handle_initial_planning(
-                message, llm_call, skill_registry, now_iso
+                message, history, llm_call, rag_search, skill_registry,
+                now_iso, route_resolution,
             )
         elif phase == VacationPhase.ITINERARY_BUILDING:
             return self._handle_itinerary_building(
@@ -943,18 +966,520 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
 
     # -- Phase: Initial Planning -------------------------------------------
 
+    @staticmethod
+    def _should_resolve_route_request(
+        message: str, history: list[dict[str, str]]
+    ) -> bool:
+        context = " ".join(
+            [message]
+            + [
+                str(item.get("content") or item.get("message") or "")
+                for item in history[-8:]
+                if isinstance(item, dict)
+            ]
+        ).casefold()
+        eta_signal = re.search(
+            r"\b(?:eta|what time|when should i leave|how long|pick ?up|"
+            r"pickup|arrive|arrival|leave|leaving)\b",
+            context,
+        )
+        personal_reference = re.search(
+            r"\b(?:home|house|cottage|sister|brother|mom|mother|dad|father|"
+            r"boat|party|here|there|my)\b",
+            context,
+        )
+        route_signal = re.search(
+            r"\b(?:from|to|drive|driving|route|road trip|travel|airport|"
+            r"get to|leave|arrive|pick ?up|pickup)\b",
+            context,
+        )
+        plan_signal = re.search(r"\b(?:plan|schedule|map out)\b", message, re.I)
+        return bool(
+            route_signal
+            and (
+                eta_signal
+                or personal_reference
+                or plan_signal
+            )
+        )
+
+    def _resolve_route_request(
+        self,
+        message: str,
+        history: list[dict[str, str]],
+        llm_call: Callable[..., str],
+        rag_search: Callable[..., Any],
+        now_iso: str,
+    ) -> dict[str, Any] | None:
+        sources: dict[str, str] = {"current_message": message}
+        evidence: list[dict[str, str]] = [
+            {"source_id": "current_message", "kind": "user message", "content": message}
+        ]
+        history_context: list[dict[str, str]] = []
+        for index, item in enumerate(history[-8:]):
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role") or "user")
+            content = str(item.get("content") or item.get("message") or "").strip()
+            if not content:
+                continue
+            history_context.append({"role": role, "content": content})
+            if role.casefold() == "user":
+                source_id = f"conversation:{index}"
+                sources[source_id] = content
+                evidence.append({
+                    "source_id": source_id,
+                    "kind": "prior user message",
+                    "content": content,
+                })
+
+        if self._memory_store is not None:
+            try:
+                saved_location = self._memory_store.get("user_location")
+            except Exception as exc:
+                logger.debug("Could not read saved user location: %s", exc)
+                saved_location = None
+            if isinstance(saved_location, dict):
+                location_text = str(
+                    saved_location.get("text") or saved_location.get("city") or ""
+                ).strip()
+            else:
+                location_text = str(saved_location or "").strip()
+            if location_text:
+                sources["memory:user_location"] = location_text
+                evidence.append({
+                    "source_id": "memory:user_location",
+                    "kind": "saved user location",
+                    "content": location_text,
+                })
+            try:
+                freeform = str(self._memory_store.freeform() or "")[:8000]
+            except Exception as exc:
+                logger.debug("Could not read freeform memory: %s", exc)
+                freeform = ""
+            if freeform.strip():
+                sources["memory.md"] = freeform
+                evidence.append({
+                    "source_id": "memory.md",
+                    "kind": "freeform memory",
+                    "content": freeform,
+                })
+
+        if self._trip is not None:
+            trip_origin = (
+                self._trip.model_extra.get("road_trip_origin")
+                or self._trip.model_extra.get("origin")
+                or self._trip.model_extra.get("start_location")
+            )
+            trip_destination = (
+                self._trip.destination
+                or self._trip.model_extra.get("destination")
+            )
+            if trip_origin or trip_destination:
+                trip_context = (
+                    f"Origin: {trip_origin or 'unknown'}; "
+                    f"destination: {trip_destination or 'unknown'}"
+                )
+                sources["active_trip"] = trip_context
+                evidence.append({
+                    "source_id": "active_trip",
+                    "kind": "active trip state",
+                    "content": trip_context,
+                })
+
+        query = " ".join(
+            [message]
+            + [
+                item["content"]
+                for item in history_context
+                if item["role"].casefold() == "user"
+            ][-4:]
+        )[:800]
+        try:
+            results = rag_search(query) or []
+        except Exception as exc:
+            logger.debug("RAG route lookup failed: %s", exc)
+            results = []
+        for index, result in enumerate(results[:6]):
+            if isinstance(result, dict):
+                content = str(result.get("content") or "").strip()
+                source_id = str(
+                    result.get("evidence_id") or result.get("doc_id")
+                    or result.get("source_path") or f"result-{index}"
+                )
+            else:
+                content = str(getattr(result, "content", "") or "").strip()
+                source_id = str(
+                    getattr(result, "evidence_id", None)
+                    or getattr(result, "doc_id", None)
+                    or f"result-{index}"
+                )
+            if not content:
+                continue
+            source_id = f"rag:{source_id}"
+            if source_id in sources:
+                continue
+            content = content[:2000]
+            sources[source_id] = content
+            evidence.append({
+                "source_id": source_id,
+                "kind": "RAG result",
+                "content": content,
+            })
+
+        prompt = resolve_route_references(
+            message, evidence, history_context, now_iso
+        )
+        try:
+            resolution = TripExtractor._parse_json(
+                llm_call(
+                    prompt,
+                    system=(
+                        "Resolve travel references using only the supplied "
+                        "evidence. Return JSON only."
+                    ),
+                )
+            )
+        except Exception as exc:
+            logger.debug("Route reference resolution failed: %s", exc)
+            return None
+        if resolution.get("intent") not in {"eta", "plan"}:
+            return None
+        resolution["_sources"] = sources
+        resolution["_request_context"] = " ".join(
+            [message]
+            + [
+                item["content"]
+                for item in history_context
+                if item["role"].casefold() == "user"
+            ][-4:]
+        )
+        return resolution
+
+    @staticmethod
+    def _normalized_evidence(text: str) -> str:
+        return re.sub(r"\s+", " ", str(text or "")).strip().casefold()
+
+    @classmethod
+    def _verified_quote(
+        cls, citation: Any, sources: dict[str, str]
+    ) -> tuple[str, str] | None:
+        if not isinstance(citation, dict):
+            return None
+        source_id = str(citation.get("source_id") or "")
+        quote = str(citation.get("quote") or "").strip()
+        source = sources.get(source_id)
+        if not source or not quote:
+            return None
+        if cls._normalized_evidence(quote) not in cls._normalized_evidence(source):
+            return None
+        return source_id, quote
+
+    @classmethod
+    def _verified_place(
+        cls, place: Any, citation: Any, sources: dict[str, str]
+    ) -> str | None:
+        value = str(place or "").strip()
+        verified = cls._verified_quote(citation, sources)
+        if (
+            not value
+            or verified is None
+            or cls._normalized_evidence(value)
+            not in cls._normalized_evidence(verified[1])
+        ):
+            return None
+        return value
+
+    def _answer_eta(
+        self,
+        message: str,
+        resolution: dict[str, Any],
+        skill_registry: Any,
+        now_iso: str,
+    ) -> OrchestratorResponse:
+        if resolution.get("clarification_needed"):
+            return OrchestratorResponse(
+                message=(
+                    "I found more than one possible place in the available "
+                    "notes. Which starting point and destination did you mean?"
+                ),
+                needs_input=True,
+            )
+        sources = resolution.get("_sources", {})
+        origin = self._verified_place(
+            resolution.get("origin"), resolution.get("origin_evidence"), sources
+        )
+        destination = self._verified_place(
+            resolution.get("destination"),
+            resolution.get("destination_evidence"),
+            sources,
+        )
+        if not origin or not destination:
+            return OrchestratorResponse(
+                message=(
+                    "What starting point and destination should I use? I "
+                    "couldn't verify both places from the conversation or saved notes."
+                ),
+                needs_input=True,
+            )
+
+        duration = self._saved_route_duration(
+            resolution, sources, message
+        )
+        basis = "saved estimate"
+        if duration is None:
+            skill = skill_registry.get("road_trip_planner") if skill_registry else None
+            if skill is None:
+                return OrchestratorResponse(
+                    message=(
+                        "I found the places, but I can't measure the route right "
+                        "now. No trip plan was created."
+                    ),
+                    needs_input=True,
+                )
+            result = skill.execute(
+                action="estimate_eta", origin=origin, destination=destination
+            )
+            data = result.get("data") if isinstance(result, dict) else None
+            if not isinstance(data, dict):
+                return OrchestratorResponse(
+                    message=(
+                        "I couldn't measure a driving route between those places. "
+                        "No trip plan was created."
+                    ),
+                    needs_input=True,
+                )
+            try:
+                duration = int(data.get("duration_minutes"))
+            except (TypeError, ValueError):
+                duration = 0
+            if not result.get("success") or duration <= 0:
+                return OrchestratorResponse(
+                    message=(
+                        "I couldn't measure a driving route between those places. "
+                        "No trip plan was created."
+                    ),
+                    needs_input=True,
+                )
+            basis = "measured route"
+
+        duration_text = self._format_duration(duration)
+        time_reference = resolution.get("time_reference")
+        verified_time = self._verified_quote(
+            time_reference, sources
+        ) if isinstance(time_reference, dict) else None
+        answer_kind = (
+            str(time_reference.get("answer_kind") or "duration")
+            if verified_time and isinstance(time_reference, dict)
+            else "duration"
+        )
+        time_kind = (
+            str(time_reference.get("kind") or "none")
+            if verified_time and isinstance(time_reference, dict)
+            else "none"
+        )
+        time_text = None
+        if answer_kind != "duration" and verified_time:
+            quote = verified_time[1]
+            use_meridiem = bool(re.search(r"\b(?:am|pm|a\.m\.|p\.m\.)\b", quote, re.I))
+            if time_kind == "arrival_deadline":
+                clock = self._clock_minutes(quote)
+                if clock is not None:
+                    time_text = self._format_clock(clock - duration, use_meridiem)
+                    result_text = f"leave by {time_text}"
+                else:
+                    result_text = ""
+            elif time_kind == "departure_clock":
+                clock = self._clock_minutes(quote)
+                if clock is not None:
+                    time_text = self._format_clock(clock + duration, use_meridiem)
+                    result_text = f"arrive around {time_text}"
+                else:
+                    result_text = ""
+            elif time_kind == "departure_offset":
+                offset = self._parse_duration_minutes(quote)
+                try:
+                    current = datetime.fromisoformat(now_iso.replace("Z", "+00:00"))
+                except ValueError:
+                    current = None
+                if offset is not None and current is not None:
+                    arrival = current + timedelta(minutes=offset + duration)
+                    clock = arrival.hour * 60 + arrival.minute
+                    time_text = self._format_clock(clock, True)
+                    result_text = f"arrive around {time_text}"
+                else:
+                    result_text = ""
+            else:
+                result_text = ""
+            if time_text:
+                return OrchestratorResponse(
+                    message=(
+                        f"Using the {basis} of about {duration_text} from "
+                        f"{origin} to {destination}, you should {result_text}. "
+                        "This does not include live traffic. No trip plan was created."
+                    )
+                )
+
+        return OrchestratorResponse(
+            message=(
+                f"The {basis} from {origin} to {destination} is about "
+                f"{duration_text}. This does not include live traffic. "
+                "No trip plan was created."
+            )
+        )
+
+    @classmethod
+    def _saved_route_duration(
+        cls,
+        resolution: dict[str, Any],
+        sources: dict[str, str],
+        message: str,
+    ) -> int | None:
+        citation = resolution.get("duration_evidence")
+        verified = cls._verified_quote(citation, sources)
+        if verified is None or not isinstance(citation, dict):
+            return None
+        quote = verified[1]
+        origin_ref = str(citation.get("origin_reference") or "").strip()
+        destination_ref = str(citation.get("destination_reference") or "").strip()
+        if (
+            not origin_ref
+            or not destination_ref
+            or cls._normalized_evidence(origin_ref) not in cls._normalized_evidence(quote)
+            or cls._normalized_evidence(destination_ref) not in cls._normalized_evidence(quote)
+        ):
+            return None
+        combined = cls._normalized_evidence(
+            resolution.get("_request_context") or message
+        )
+        if cls._normalized_evidence(destination_ref) not in combined:
+            return None
+        origin_in_request = cls._normalized_evidence(origin_ref) in combined
+        home_alias = bool(re.search(r"\b(?:home|house)\b", combined))
+        home_reference = bool(re.search(r"\b(?:home|house)\b", origin_ref, re.I))
+        if not origin_in_request and not (home_alias and home_reference):
+            return None
+        return cls._parse_duration_minutes(quote)
+
+    @staticmethod
+    def _parse_duration_minutes(text: str) -> int | None:
+        value = str(text or "").casefold()
+        numbers = {"a": 1, "an": 1, "one": 1, "half": 0.5}
+
+        def amount(raw: str) -> float:
+            return numbers[raw] if raw in numbers else float(raw)
+
+        hours = re.search(
+            r"\b(a|an|one|half|\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)\b", value
+        )
+        minutes = re.search(
+            r"\b(a|an|one|\d+(?:\.\d+)?)\s*-?\s*(?:minutes?|mins?|min|m)\b",
+            value,
+        )
+        total = 0.0
+        if hours:
+            total += amount(hours.group(1)) * 60
+        if minutes:
+            total += amount(minutes.group(1))
+        return round(total) if total > 0 else None
+
+    @staticmethod
+    def _clock_minutes(text: str) -> int | None:
+        value = str(text or "")
+        match = re.search(
+            r"\b(?:at|by|around|before)\s+(\d{1,2})(?::(\d{2}))?\s*"
+            r"(a\.m\.|p\.m\.|am|pm)?\b",
+            value,
+            re.I,
+        )
+        if not match:
+            match = re.search(
+                r"\b(\d{1,2}):(\d{2})\s*(a\.m\.|p\.m\.|am|pm)?\b",
+                value,
+                re.I,
+            )
+        if not match:
+            return None
+        hour = int(match.group(1))
+        minute = int(match.group(2) or 0)
+        meridiem = (match.group(3) or "").replace(".", "").casefold()
+        if hour > 23 or minute > 59 or (meridiem and not 1 <= hour <= 12):
+            return None
+        if meridiem == "pm" and hour != 12:
+            hour += 12
+        elif meridiem == "am" and hour == 12:
+            hour = 0
+        return hour * 60 + minute
+
+    @staticmethod
+    def _format_clock(total_minutes: int, use_meridiem: bool) -> str:
+        hour, minute = divmod(total_minutes % (24 * 60), 60)
+        if use_meridiem:
+            suffix = "AM" if hour < 12 else "PM"
+            display_hour = hour % 12 or 12
+            return f"{display_hour}:{minute:02d} {suffix}"
+        return f"{hour % 12 or 12}:{minute:02d}"
+
+    @staticmethod
+    def _format_duration(total_minutes: int) -> str:
+        hours, minutes = divmod(total_minutes, 60)
+        if hours and minutes:
+            return f"{hours} hours {minutes} minutes"
+        if hours:
+            return f"{hours} hour{'s' if hours != 1 else ''}"
+        return f"{minutes} minutes"
+
     def _handle_initial_planning(
         self,
         message: str,
+        history: list[dict[str, str]],
         llm_call: Callable[..., str],
+        rag_search: Callable[..., Any],
         skill_registry: Any,
         now_iso: str,
+        route_resolution: dict[str, Any] | None = None,
     ) -> OrchestratorResponse:
         """Gather basic trip info: destination, dates, type, party."""
         actions_taken: list[str] = []
 
+        if route_resolution and route_resolution.get("intent") == "plan":
+            if route_resolution.get("clarification_needed"):
+                return OrchestratorResponse(
+                    message=(
+                        "I found more than one possible place in the available "
+                        "notes. Which starting point and destination did you mean?"
+                    ),
+                    needs_input=True,
+                )
+            route_origin = self._verified_place(
+                route_resolution.get("origin"),
+                route_resolution.get("origin_evidence"),
+                route_resolution.get("_sources", {}),
+            )
+            route_destination = self._verified_place(
+                route_resolution.get("destination"),
+                route_resolution.get("destination_evidence"),
+                route_resolution.get("_sources", {}),
+            )
+            if not route_origin or not route_destination:
+                return OrchestratorResponse(
+                    message=(
+                        "I couldn't ground both places from the available "
+                        "conversation or saved notes. What are the starting "
+                        "point and destination?"
+                    ),
+                    needs_input=True,
+                )
+
         # 1. Extract trip details from the user's message
         extraction = self._extractor.extract(message, self._trip, llm_call)
+        if route_resolution and route_resolution.get("intent") == "plan":
+            extraction["destination"] = route_destination
+            additional = extraction.get("additional_info")
+            if not isinstance(additional, dict):
+                additional = {}
+            additional["origin"] = route_origin
+            extraction["additional_info"] = additional
 
         # 2. Create or merge into trip
         if self._trip is None:
@@ -967,12 +1492,46 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             )
         self._trip = TripExtractor.merge_into_trip(self._trip, extraction)
 
+        if self._is_direct_road_trip_request(message):
+            self._trip.model_extra["direct_road_trip_request"] = message
+        if route_resolution and route_resolution.get("intent") == "plan":
+            self._trip.model_extra["direct_road_trip_request"] = message
+            self._trip.model_extra["origin"] = route_origin
+            self._trip.destination = route_destination
+
+        direct_road_trip_request = self._trip.model_extra.get(
+            "direct_road_trip_request"
+        )
+        if direct_road_trip_request:
+            direct_details = self._parse_direct_road_trip_request(
+                direct_road_trip_request
+            )
+            if self._trip.model_extra.get("route_endpoints_verified"):
+                direct_details.pop("origin", None)
+                direct_details.pop("destination", None)
+            self._trip.model_extra.update(direct_details)
+            if direct_details.get("destination"):
+                self._trip.destination = direct_details["destination"]
+        if route_resolution and route_resolution.get("intent") == "plan":
+            self._trip.model_extra["origin"] = route_origin
+            self._trip.destination = route_destination
+            self._trip.model_extra["route_endpoints_verified"] = True
+
         # 3. Determine phase after merge
         self._trip.phase = self._determine_phase().value
         self._store.save_trip(self._trip)
 
         # 4. Check what's still missing
         missing = get_missing_fields(self._trip)
+
+        if direct_road_trip_request and not missing:
+            return self._handle_road_trip(
+                f"{direct_road_trip_request}\n{message}",
+                llm_call,
+                rag_search,
+                skill_registry,
+                now_iso,
+            )
 
         # 5. If we have enough for initial setup, create calendar + todos
         # These write to the user's real calendar and todo store without
@@ -1003,6 +1562,47 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
                 message=response_text,
                 actions_taken=actions_taken,
             )
+
+    @staticmethod
+    def _is_direct_road_trip_request(message: str) -> bool:
+        lowered = message.lower()
+        return "road trip" in lowered and any(
+            term in lowered for term in ("plan", "schedule", "itinerary")
+        )
+
+    @staticmethod
+    def _parse_direct_road_trip_request(message: str) -> dict[str, Any]:
+        details: dict[str, Any] = {}
+        endpoints = re.search(
+            r"\bfrom\s+(?P<origin>.+?)\s+to\s+(?P<destination>.+?)"
+            r"(?=\s+(?:i need|i want|do not|don't|show|depart|leave|"
+            r"no more than|at most)|[.!?;]|$)",
+            message,
+            re.IGNORECASE,
+        )
+        if endpoints:
+            details["origin"] = endpoints.group("origin").strip(" ,")
+            details["destination"] = endpoints.group("destination").strip(" ,")
+
+        hours = re.search(
+            r"(?:no more than|at most|maximum(?: of)?|up to|more than)\s*"
+            r"(?P<value>\d+(?:\.\d+)?)\s*(?:driving\s+)?hours?\b",
+            message,
+            re.IGNORECASE,
+        )
+        if hours:
+            details["max_daily_driving_hours"] = float(hours.group("value"))
+
+        days = re.search(
+            r"(?:no more than|at most|maximum(?: of)?|up to|more than)\s*"
+            r"(?P<value>\d+)\s*(?:driving\s+)?days?\b",
+            message,
+            re.IGNORECASE,
+        )
+        if days:
+            details["max_driving_days"] = int(days.group("value"))
+
+        return details
 
     # -- Phase: Itinerary Building ------------------------------------------
 
@@ -1763,6 +2363,15 @@ Respond with JSON only: {{"intent": "..."}}
         """Plan the drive to the cruise port / destination."""
         actions_taken: list[str] = []
         trip = self._trip
+        origin = self._resolve_road_trip_origin()
+        if not origin:
+            return OrchestratorResponse(
+                message=(
+                    "I don't have a saved home location. What city or address "
+                    "should I use as the starting point?"
+                ),
+                needs_input=True,
+            )
 
         # 1. Check if RoadTripPlanner skill is available
         road_trip_skill = skill_registry.get("road_trip_planner") if skill_registry else None
@@ -1773,8 +2382,6 @@ Respond with JSON only: {{"intent": "..."}}
             # ``capabilities_plugins.road_trip_planner`` in
             # config/capabilities_plugins.yaml.  Hardcoding them here
             # silently overrode that configuration.
-            origin = trip.model_extra.get("home_city", "Home")
-
             # NOTE: the pending-overnight check lives in
             # ``_handle_preparation``, *before* the keyword dispatch, because
             # this handler is only reached for messages containing
@@ -1795,6 +2402,10 @@ Respond with JSON only: {{"intent": "..."}}
                 destination=trip.destination or "TBD",
                 travel_date=trip.start_date or "TBD",
                 start_at=stated_start_at(message),
+                max_drive_hours_per_day=trip.model_extra.get(
+                    "max_daily_driving_hours"
+                ),
+                max_driving_days=trip.model_extra.get("max_driving_days"),
                 food_preferences="family-friendly" if trip.travel_party == TravelParty.FAMILY else "",
             )
 
@@ -1832,8 +2443,13 @@ Respond with JSON only: {{"intent": "..."}}
                     needs_choice=dict(request) if request else None,
                 )
 
+            return OrchestratorResponse(
+                message=str(result.get("output") or "I could not verify this road-trip plan."),
+                actions_taken=actions_taken,
+                needs_input=True,
+            )
+
         # 2. Fallback: use LLM directly
-        origin = trip.model_extra.get("home_city", "Home")
         prompt = road_trip_plan(
             origin=origin,
             destination=trip.destination or "TBD",
@@ -1858,6 +2474,34 @@ Respond with JSON only: {{"intent": "..."}}
             actions_taken=actions_taken,
             needs_input=True,
         )
+
+    def _resolve_road_trip_origin(self) -> str | None:
+        trip = self._trip
+        model_extra = trip.model_extra if trip is not None else {}
+        origin = (
+            model_extra.get("origin")
+            or model_extra.get("start_location")
+            or model_extra.get("home_city")
+        )
+        if origin and str(origin).strip().casefold() not in {
+            "home", "my home", "home city"
+        }:
+            return str(origin).strip()
+
+        if self._memory_store is None:
+            return None
+        try:
+            saved = self._memory_store.get("user_location")
+        except Exception as exc:
+            logger.warning("Could not read saved home location: %s", exc)
+            return None
+
+        if isinstance(saved, str):
+            return saved.strip() or None
+        if isinstance(saved, dict):
+            location = str(saved.get("text") or saved.get("city") or "").strip()
+            return location or None
+        return None
 
     def _handle_final_checklist(
         self,
