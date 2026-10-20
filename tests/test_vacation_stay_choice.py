@@ -185,6 +185,11 @@ class TestTheRouteFromChatActuallyReachesThePicker:
         assert any(a == "suggest_stay" for a, _ in skill.calls), skill.calls
         assert response.needs_choice is not None
 
+    def test_hyphenated_overnight_edit_is_recognized(self):
+        assert VacationPlannerOrchestrator._is_overnight_boundary_edit(
+            "Move the fifth-overnight to Findlay, Ohio."
+        )
+
     def test_a_stay_question_is_not_eaten_by_the_default_menu(self):
         # The exact symptom: the menu text, not an offer.
         planner, _trip_, skill = _planner()
@@ -304,6 +309,47 @@ class TestTheAnswerIsRoutedToTheSkill:
         assert not any(a == "choose_stay" for a, _ in skill.calls)
         # The question survives so the traveller can still answer it.
         assert planner.pending_choice is not None
+
+    def test_ordered_day_and_overnight_edits_reach_the_active_plan(self):
+        class FollowupSkill(FakeRoadTripSkill):
+            def __init__(self):
+                super().__init__(offer=False)
+                self.followups = []
+
+            def execute_from_query(self, message):
+                self.followups.append(message)
+                return {
+                    "success": True,
+                    "output": "Updated the active route plan.",
+                    "data": {"days": [{"day": 1}, {"day": 2}]},
+                }
+
+        planner, _trip, skill = _planner(skill=FollowupSkill())
+        planner._trip.model_extra.pop("itinerary_confirmed", None)
+        planner._trip.model_extra.pop("bookings_complete", None)
+        planner._resolve_route_request = lambda *args: pytest.fail(
+            "an active schedule edit must not be reclassified from conversation history"
+        )
+
+        planner.handle_message(
+            "Reduce driving by 3 hours on November 6.",
+            [{"role": "user", "content": "I can leave at 08:00 on November 5."}],
+            llm_call=lambda *args, **kwargs: "{}",
+            rag_search=lambda *args, **kwargs: [],
+            skill_registry=_Registry(skill),
+            now_iso="2026-10-19T12:00:00",
+        )
+        response = _call(
+            planner, "Move the first night to Findlay, Ohio.", skill
+        )
+
+        assert skill.followups == [
+            "Reduce driving by 3 hours on November 6.",
+            "Move the first night to Findlay, Ohio.",
+        ]
+        assert "Updated the active route plan" in response.message
+        assert not any(action == "suggest_stay" for action, _ in skill.calls)
+        assert not any(action == "plan" for action, _ in skill.calls)
 
 
 class TestPendingChoiceOutlivesASingleTurn:

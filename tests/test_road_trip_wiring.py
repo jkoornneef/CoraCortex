@@ -1326,6 +1326,167 @@ class TestAddStopWritesThrough:
         assert "Sunoco" in second.execute(action="get_table")["output"]
 
 
+class TestScheduleEdits:
+    @staticmethod
+    def _skill(total_hours=26.5, cap_hours=11.0, max_days=3):
+        from src.llm.geocoding import Place
+        from src.llm.routing import Route, RouteStep
+        from src.llm.trip_plan import PlanDay, TripPlan
+
+        full_hours = int(total_hours)
+        durations = [3600.0] * full_hours
+        if total_hours > full_hours:
+            durations.append((total_hours - full_hours) * 3600.0)
+        steps = [
+            RouteStep(
+                distance_m=100_000.0 * duration / 3600.0,
+                duration_s=duration,
+                name="I-75",
+                ref="I 75",
+                lat=35.0 + index * 0.1,
+                lon=-84.0 + index * 0.01,
+            )
+            for index, duration in enumerate(durations)
+        ]
+        raw = Route(
+            points=(),
+            steps=tuple(steps),
+            total_distance_m=sum(step.distance_m for step in steps),
+            total_duration_s=sum(durations),
+            fetched_at="2026-10-19T00:00:00Z",
+            provider="fixture",
+        )
+        route = raw.with_offsets((), steps)
+        findlay = route.point_at(min(
+            cap_hours * 3600.0 - 1800.0,
+            total_hours * 3600.0 - 1.0,
+        ))
+
+        class _Geo:
+            def search(self, query, limit=1, **kwargs):
+                return [Place(
+                    display_name="Findlay, Ohio, United States",
+                    lat=findlay.lat,
+                    lon=findlay.lon,
+                    kind="city",
+                    importance=0.6,
+                    address={"state": "Ohio"},
+                )]
+
+        skill = _skill(geocoding_service=_Geo())
+        days = []
+        cursor_s = 0.0
+        index = 0
+        cap_s = cap_hours * 3600.0
+        while cursor_s < route.total_duration_s - 1.0:
+            end_s = min(cursor_s + cap_s, route.total_duration_s)
+            days.append(PlanDay(
+                day_index=index,
+                date=_add_days("2026-11-05", index),
+                start_offset_s=cursor_s,
+                end_offset_s=end_s,
+            ))
+            cursor_s = end_s
+            index += 1
+        trip_plan = TripPlan(
+            plan_id=f"schedule-edit-{total_hours}-{cap_hours}",
+            trip_id="schedule-edit-test",
+            name="Whitby to Kissimmee",
+            route=route,
+            route_origin="Whitby Public Library",
+            route_destination="Kissimmee, Florida",
+            days=days,
+            model_extra={
+                "via_points": ["Detroit, Michigan"],
+                "max_drive_hours_per_day": cap_hours,
+                "max_driving_days": max_days,
+            },
+        )
+        skill._current_trip_plan = trip_plan
+        skill._current_plan = skill._plan_dict_from(trip_plan)
+        skill._stay_summary_line = lambda: ""
+        return skill
+
+    def test_date_and_night_selectors_parse_without_ordinal_confusion(self):
+        skill = self._skill()
+
+        date_edit = skill._parse_schedule_edit(
+            "Please reduce driving by 3 hours on November 6."
+        )
+        first_night = skill._parse_schedule_edit(
+            "Move the first night to Findlay, Ohio."
+        )
+        second_night = skill._parse_schedule_edit(
+            "Move the second night to Macon, Georgia."
+        )
+        fifth_night = skill._parse_schedule_edit(
+            "Move the fifth night to Savannah, Georgia."
+        )
+
+        assert date_edit == {
+            "action": "reduce_day_driving",
+            "day_date": "2026-11-06",
+            "hours_less": 3.0,
+        }
+        assert first_night["night_number"] == 1
+        assert first_night["location"] == "Findlay, Ohio"
+        assert second_night["night_number"] == 2
+        assert fifth_night["night_number"] == 5
+
+    def test_ordered_edits_preserve_the_reduced_route_boundary(self):
+        skill = self._skill()
+        trip_plan = skill._current_trip_plan
+
+        reduced = skill.execute(
+            action="reduce_day_driving",
+            day_date="2026-11-06",
+            hours_less=3,
+        )
+        assert reduced["success"] is True, reduced["output"]
+        assert trip_plan.days[1].drive_s() == pytest.approx(8 * 3600)
+        chattanooga_boundary = trip_plan.days[1].end_offset_s
+        assert chattanooga_boundary == pytest.approx(19 * 3600)
+
+        moved = skill.execute(
+            action="move_overnight",
+            location="Findlay, Ohio",
+            night_number=1,
+        )
+        assert moved["success"] is True, moved["output"]
+        assert trip_plan.days[0].end_offset_s == pytest.approx(10.5 * 3600)
+        assert trip_plan.days[1].start_offset_s == pytest.approx(10.5 * 3600)
+        assert trip_plan.days[1].drive_s() == pytest.approx(8.5 * 3600)
+        assert trip_plan.days[1].end_offset_s == pytest.approx(chattanooga_boundary)
+        assert trip_plan.days[-1].end_offset_s == pytest.approx(
+            trip_plan.route.total_duration_s
+        )
+        assert sum(day.drive_s() for day in trip_plan.days) == pytest.approx(
+            trip_plan.route.total_duration_s
+        )
+        from src.llm.plan_render import render_summary_rows
+        rows = render_summary_rows(trip_plan)
+        assert rows[1][3] == "Findlay"
+        assert rows[2][2] == "Findlay"
+
+    def test_drive_reduction_reflows_a_five_day_trip_without_a_three_day_assumption(self):
+        skill = self._skill(total_hours=34.0, cap_hours=8.0, max_days=5)
+        trip_plan = skill._current_trip_plan
+
+        result = skill.execute(
+            action="reduce_day_driving",
+            day_date="2026-11-06",
+            hours_less=3,
+        )
+
+        assert result["success"] is True, result["output"]
+        assert len(trip_plan.days) == 5
+        assert [day.drive_s() / 3600 for day in trip_plan.days] == pytest.approx(
+            [8, 5, 8, 8, 5]
+        )
+        assert all(day.drive_s() <= 8 * 3600 for day in trip_plan.days)
+        assert sum(day.drive_s() for day in trip_plan.days) == pytest.approx(34 * 3600)
+
+
 class TestRemoveStopRemembers:
     """"Cici's Pizza is bankrupt" must survive, not just remove this once.
 

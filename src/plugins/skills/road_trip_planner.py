@@ -367,6 +367,18 @@ ACTION_CATALOG: tuple[ActionCatalogEntry, ...] = (
         followup_eligible=True,
     ),
     ActionCatalogEntry(
+        "reduce_day_driving",
+        "reduce driving time on one calendar date by a stated amount",
+        examples=("drive 3 hours less on November 6",),
+        followup_eligible=True,
+    ),
+    ActionCatalogEntry(
+        "move_overnight",
+        "move one overnight boundary to a named location or calendar date",
+        examples=("move the first night to Findlay, Ohio",),
+        followup_eligible=True,
+    ),
+    ActionCatalogEntry(
         "remove_stop",
         "drop a place the user no longer wants (e.g. a place that has "
         "closed) and remember not to suggest it again",
@@ -509,7 +521,7 @@ def calendar_answer(text: str, pending: dict[str, Any] | None) -> bool | None:
                 "skip", "negative"}:
         return False
     if words & {"yes", "yeah", "yep", "yup", "sure", "ok", "okay",
-                "please", "add", "do"}:
+            "add", "do"}:
         return True
     return None
 
@@ -1176,6 +1188,24 @@ class RoadTripPlannerSkill(SkillPlugin):
                         "type": "integer",
                         "description": "Day number, for add_stop / remove_stop",
                     },
+                    "day_date": {
+                        "type": "string",
+                        "description": "Calendar date of a driving day, preferably ISO format",
+                    },
+                    "hours_less": {
+                        "type": "number",
+                        "minimum": 0,
+                        "description": "Driving hours to reduce on the specified date",
+                    },
+                    "night_number": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "One-based overnight number, e.g. first night = 1",
+                    },
+                    "location": {
+                        "type": "string",
+                        "description": "Named location for an overnight boundary",
+                    },
                     "stop_type": {
                         "type": "string",
                         "description": "Stop category, e.g. food, gas, lodging",
@@ -1255,6 +1285,8 @@ class RoadTripPlannerSkill(SkillPlugin):
             "estimate_eta": self._estimate_eta,
             "plan": self._plan_trip,
             "add_stop": self._add_stop,
+            "reduce_day_driving": self._reduce_day_driving,
+            "move_overnight": self._move_overnight,
             "remove_stop": self._remove_stop,
             "get_plan": self._get_plan,
             "get_table": self._get_table,
@@ -1696,6 +1728,12 @@ class RoadTripPlannerSkill(SkillPlugin):
         if stay_line:
             parts.append(stay_line)
 
+        if float(total_hours or 0) > 5.0:
+            offer = "Would you like me to plan meal and rest stops"
+            if total_days > 1:
+                offer += " or adjust the overnight stopping points"
+            parts.append(f"{offer}?")
+
         parts.append(
             "Ask for the **details** to see every stop, with exact times, "
             "exits and distances."
@@ -1975,6 +2013,246 @@ class RoadTripPlannerSkill(SkillPlugin):
 
         # And keep the dict in step, so the two really are one plan.
         self._current_plan = self._plan_dict_from(trip_plan)
+
+    def _reduce_day_driving(
+        self,
+        day_date: str = "",
+        hours_less: float = 0.0,
+        **_: Any,
+    ) -> dict[str, Any]:
+        """Shorten one dated day and reflow the remaining route under its cap."""
+        trip_plan = self._current_trip_plan or self._restore_current_plan()
+        if trip_plan is None or trip_plan.route is None:
+            return {"success": False, "output": "There is no measured route to adjust.", "data": None}
+        matches = [
+            day for day in trip_plan.days
+            if str(day.date or "")[:10] == str(day_date or "")[:10]
+        ]
+        if len(matches) != 1:
+            return {
+                "success": False,
+                "output": f"I could not identify one driving day on {day_date or 'that date'}.",
+                "data": None,
+            }
+        try:
+            reduction_s = float(hours_less) * 3600.0
+        except (TypeError, ValueError):
+            reduction_s = 0.0
+        target = matches[0]
+        current_s = target.drive_s()
+        if reduction_s <= 0 or reduction_s >= current_s:
+            return {
+                "success": False,
+                "output": "The reduction must be positive and shorter than that day's drive.",
+                "data": None,
+            }
+
+        from src.llm.trip_plan import PlanDay, StopKind
+
+        model_extra = trip_plan.model_extra or {}
+        cap_hours = float(
+            model_extra.get("max_drive_hours_per_day")
+            or self._config.max_drive_hours_per_day
+        )
+        cap_s = min(cap_hours, float(self._config.drive_hours_hard_max)) * 3600.0
+        max_days = model_extra.get("max_driving_days")
+        target_index = target.day_index
+        route_end_s = float(trip_plan.route.total_duration_s)
+        new_target_end = target.start_offset_s + current_s - reduction_s
+        if new_target_end >= route_end_s:
+            return {
+                "success": False,
+                "output": "That date is already at the end of the route and cannot be shortened this way.",
+                "data": None,
+            }
+
+        old_days = list(trip_plan.days)
+        old_days_snapshot = [
+            (day.start_offset_s, day.end_offset_s) for day in old_days
+        ]
+        old_stops = [
+            (day.day_index, stop)
+            for day in old_days
+            for stop in day.stops
+        ]
+        target.end_offset_s = new_target_end
+        extra_s = reduction_s
+        suffix_lengths: list[float] = []
+        for day in old_days[target_index + 1:]:
+            old_length = day.drive_s()
+            extension = min(extra_s, max(0.0, cap_s - old_length))
+            suffix_lengths.append(old_length + extension)
+            extra_s -= extension
+
+        cursor_s = new_target_end
+        suffix_days = old_days[target_index + 1:]
+        for day, length_s in zip(suffix_days, suffix_lengths):
+            day.start_offset_s = cursor_s
+            day.end_offset_s = cursor_s + length_s
+            cursor_s = day.end_offset_s
+
+        while cursor_s < route_end_s - 1.0:
+            if max_days is not None and len(old_days) >= int(max_days):
+                # Restore the original windows; a failed edit must not leave a
+                # partial schedule in memory.
+                for old_day, saved in zip(old_days, old_days_snapshot):
+                    old_day.start_offset_s, old_day.end_offset_s = saved
+                return {
+                    "success": False,
+                    "output": (
+                        f"That reduction would exceed the {max_days}-day limit. "
+                        "Keep the current schedule or allow another driving day."
+                    ),
+                    "data": None,
+                }
+            length_s = min(cap_s, route_end_s - cursor_s)
+            previous_date = old_days[-1].date if old_days else ""
+            next_date = _add_days(previous_date, 1) if previous_date else ""
+            old_days.append(PlanDay(
+                day_index=len(old_days),
+                date=next_date,
+                start_offset_s=cursor_s,
+                end_offset_s=cursor_s + length_s,
+            ))
+            cursor_s += length_s
+
+        trip_plan.days = old_days
+        self._reassign_plan_stops(trip_plan, old_stops, overnight_days=True)
+        return self._finish_schedule_edit(
+            trip_plan,
+            f"Reduced driving on {day_date} by {hours_less:g} hours.",
+        )
+
+    def _move_overnight(
+        self,
+        location: str = "",
+        night_number: int | None = None,
+        day_date: str = "",
+        **_: Any,
+    ) -> dict[str, Any]:
+        """Move one overnight boundary to the nearest point on the route."""
+        trip_plan = self._current_trip_plan or self._restore_current_plan()
+        if trip_plan is None or trip_plan.route is None:
+            return {"success": False, "output": "There is no measured route to adjust.", "data": None}
+        if not location:
+            return {"success": False, "output": "Name the place for the overnight stop.", "data": None}
+
+        if night_number is not None:
+            day_index = int(night_number) - 1
+        else:
+            matches = [
+                day.day_index for day in trip_plan.days
+                if str(day.date or "")[:10] == str(day_date or "")[:10]
+            ]
+            if len(matches) != 1:
+                return {
+                    "success": False,
+                    "output": f"I could not identify one overnight for {day_date or 'that date'}.",
+                    "data": None,
+                }
+            day_index = matches[0]
+        if day_index < 0 or day_index >= len(trip_plan.days) - 1:
+            return {
+                "success": False,
+                "output": "That day has no overnight boundary to move.",
+                "data": None,
+            }
+
+        try:
+            place = self._resolve_endpoint(location)
+        except Exception as exc:  # noqa: BLE001 — never move to an unverified place
+            return {"success": False, "output": f"I could not verify {location!r}: {exc}", "data": None}
+        offset_s = trip_plan.route.offset_of(
+            place.lat, place.lon, max_detour_m=25_000.0,
+        )
+        if offset_s is None:
+            return {
+                "success": False,
+                "output": (
+                    f"{location} is not close enough to the measured route "
+                    "to place an overnight stop there."
+                ),
+                "data": None,
+            }
+
+        from src.llm.trip_plan import PlanStop, StopKind
+
+        day = trip_plan.days[day_index]
+        next_day = trip_plan.days[day_index + 1]
+        if not day.start_offset_s < offset_s < next_day.end_offset_s:
+            return {
+                "success": False,
+                "output": f"{location} would leave no driving time on one of the adjacent days.",
+                "data": None,
+            }
+
+        old_stops = [
+            (candidate.day_index, stop)
+            for candidate in trip_plan.days
+            for stop in candidate.stops
+            if not (
+                candidate.day_index == day_index
+                and stop.kind is StopKind.OVERNIGHT
+            )
+        ]
+        day.end_offset_s = float(offset_s)
+        next_day.start_offset_s = float(offset_s)
+        overnight = PlanStop(
+            stop_id=f"user-overnight-{day_index}-{int(offset_s)}",
+            kind=StopKind.OVERNIGHT,
+            offset_s=float(offset_s),
+            label=place.display_name.split(",")[0] or location,
+            lat=place.lat,
+            lon=place.lon,
+            source="user",
+        )
+        old_stops.append((day_index, overnight))
+        self._reassign_plan_stops(trip_plan, old_stops, overnight_days=False)
+        return self._finish_schedule_edit(
+            trip_plan,
+            f"Moved night {day_index + 1}'s stopping point to {overnight.label}.",
+        )
+
+
+    @staticmethod
+    def _reassign_plan_stops(trip_plan: Any, saved_stops, *, overnight_days: bool) -> None:
+        from src.llm.trip_plan import StopKind
+
+        days = trip_plan.days
+        for day in days:
+            day.stops = []
+        for old_index, stop in saved_stops:
+            if stop.kind is StopKind.OVERNIGHT and old_index < len(days) - 1:
+                stop.offset_s = days[old_index].end_offset_s
+                days[old_index].stops.append(stop)
+                continue
+            if stop.kind is StopKind.OVERNIGHT and not overnight_days:
+                continue
+            for index, day in enumerate(days):
+                if day.contains(stop.offset_s, is_last=index == len(days) - 1):
+                    day.stops.append(stop)
+                    break
+
+    def _finish_schedule_edit(self, trip_plan: Any, confirmation: str) -> dict[str, Any]:
+        from src.llm.plan_render import _first_day_date, derive_days
+
+        derive_days(
+            trip_plan,
+            config=self._config,
+            start_date=_first_day_date(trip_plan) or None,
+        )
+        self._save_current_plan(bump_revision=True)
+        self._current_plan = self._plan_dict_from(trip_plan)
+        output = self._render_reply(
+            self._current_plan,
+            trip_plan.route_origin,
+            trip_plan.route_destination,
+        )
+        return {
+            "success": True,
+            "output": f"{confirmation}\n\n{output}",
+            "data": self._current_plan,
+        }
 
     def _get_plan(self, **_: Any) -> dict[str, Any]:
         """Retrieve the current plan.
@@ -3982,7 +4260,11 @@ class RoadTripPlannerSkill(SkillPlugin):
             route_destination=destination_label,
             route_provider=str(getattr(route, "provider", "") or ""),
             days=days,
-            model_extra={"via_points": list(via_points or [])},
+            model_extra={
+                "via_points": list(via_points or []),
+                "max_drive_hours_per_day": cap_hours,
+                "max_driving_days": max_driving_days,
+            },
         )
         derive_days(
             trip_plan, config=self._config, start_date=travel_date or None,
@@ -4657,7 +4939,8 @@ class RoadTripPlannerSkill(SkillPlugin):
         if self._wants_detail(query):
             return self._view_render(query)
 
-        if not self._mentions_a_change(query):
+        extracted = self._parse_schedule_edit(query)
+        if not extracted and not self._mentions_a_change(query):
             return {
                 "success": False,
                 "output": (
@@ -4676,15 +4959,13 @@ class RoadTripPlannerSkill(SkillPlugin):
                 "data": None,
             }
 
-        extracted: dict[str, Any]
-        try:
-            extracted = self._extract_from_query(query)
-        except Exception as exc:  # noqa: BLE001 — the plan still stands
-            # ⚠️ An extractor that *raises* must not take the trip down with it.
-            # Falling back here is what keeps a dead model from turning a
-            # follow-up into a replan with invented endpoints.
-            logger.warning("%s: follow-up extraction failed: %s", self.name, exc)
-            extracted = {}
+        if not extracted:
+            try:
+                extracted = self._extract_from_query(query)
+            except Exception as exc:  # noqa: BLE001 — the plan still stands
+                # ⚠️ An extractor that raises must not take the trip down with it.
+                logger.warning("%s: follow-up extraction failed: %s", self.name, exc)
+                extracted = {}
 
         merged = dict(active)
         merged.update(extracted)
@@ -4714,6 +4995,120 @@ class RoadTripPlannerSkill(SkillPlugin):
             merged.get("action"),
         )
         return self.execute(**merged)
+
+    def _parse_schedule_edit(self, query: str) -> dict[str, Any]:
+        """Parse date/ordinal schedule edits whose values code can verify."""
+        plan = self._current_trip_plan or self._restore_current_plan()
+        if plan is None:
+            return {}
+
+        text = str(query or "").strip()
+        lowered = text.casefold()
+        day_date = self._date_in_query(text, plan)
+        if day_date and re.search(r"\b(?:less|reduce|shorter|cut)\b", lowered):
+            amount = re.search(
+                r"\b(?P<hours>\d+(?:\.\d+)?)\s*(?:driving\s*)?"
+                r"(?:hours?|hrs?)\b",
+                lowered,
+            )
+            if amount:
+                return {
+                    "action": "reduce_day_driving",
+                    "day_date": day_date,
+                    "hours_less": float(amount.group("hours")),
+                }
+
+        night_match = re.search(
+            r"\b(?P<night>first|second|third|fourth|fifth|\d+(?:st|nd|rd|th)?)"
+            r"[\s-]+(?:overnight|night)\b",
+            lowered,
+        )
+        has_move_cue = re.search(
+            r"\b(?:move|change|shift|stop|stay)\b", lowered
+        )
+        has_overnight_cue = re.search(r"\b(?:night|overnight)\b", lowered)
+        location_match = re.search(
+            r"\b(?:to|in|at|near|around)\s+(?P<location>[^.!?;]+)",
+            text,
+            re.IGNORECASE,
+        )
+        if has_move_cue and has_overnight_cue and location_match:
+            location = re.sub(
+                r"\s+(?:for|on)\s+(?:the\s+)?"
+                r"(?:first|second|third|fourth|fifth|\d+(?:st|nd|rd|th)?)"
+                r"[\s-]+(?:overnight|night)\b.*$",
+                "",
+                location_match.group("location"),
+                flags=re.IGNORECASE,
+            ).strip(" ,")
+            if location:
+                edit: dict[str, Any] = {
+                    "action": "move_overnight",
+                    "location": location,
+                }
+                if night_match:
+                    ordinal = night_match.group("night")
+                    edit["night_number"] = self._ordinal_number(ordinal)
+                elif day_date:
+                    edit["day_date"] = day_date
+                else:
+                    return {}
+                return edit
+        return {}
+
+    @staticmethod
+    def _ordinal_number(value: str) -> int:
+        words = {
+            "first": 1,
+            "second": 2,
+            "third": 3,
+            "fourth": 4,
+            "fifth": 5,
+        }
+        if value.casefold() in words:
+            return words[value.casefold()]
+        match = re.match(r"\d+", value)
+        return int(match.group()) if match else 0
+
+    @staticmethod
+    def _date_in_query(query: str, plan: Any) -> str | None:
+        """Resolve an explicit calendar date against the active plan's days."""
+        days = list(getattr(plan, "days", None) or [])
+        dates = [str(getattr(day, "date", "") or "")[:10] for day in days]
+        dates = [value for value in dates if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value)]
+        iso = re.search(r"\b(?P<date>\d{4}-\d{2}-\d{2})\b", query)
+        if iso:
+            return iso.group("date") if iso.group("date") in dates else None
+
+        months = {
+            "jan": 1, "january": 1, "feb": 2, "february": 2,
+            "mar": 3, "march": 3, "apr": 4, "april": 4,
+            "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+            "aug": 8, "august": 8, "sep": 9, "sept": 9,
+            "september": 9, "oct": 10, "october": 10,
+            "nov": 11, "november": 11, "dec": 12, "december": 12,
+        }
+        match = re.search(
+            r"\b(?P<month>jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|"
+            r"apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|"
+            r"sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|"
+            r"dec(?:ember)?)\.?\s+(?P<day>\d{1,2})"
+            r"(?:st|nd|rd|th)?(?:,?\s+(?P<year>\d{4}))?\b",
+            query,
+            re.IGNORECASE,
+        )
+        if not match:
+            return None
+        month = months[match.group("month").casefold()]
+        day_number = int(match.group("day"))
+        year = match.group("year")
+        matches = [
+            value for value in dates
+            if int(value[5:7]) == month
+            and int(value[8:10]) == day_number
+            and (not year or value[:4] == year)
+        ]
+        return matches[0] if len(matches) == 1 else None
 
     @staticmethod
     def _mentions_a_change(query: str) -> bool:

@@ -397,6 +397,16 @@ def _day_row(plan: TripPlan, day: PlanDay, *, is_last: bool,
     origin = _place_at(plan, day.start_offset_s)
     destination = _place_at(plan, day.end_offset_s)
 
+    def overnight_label(offset_s: float) -> str:
+        return next((
+            stop.label.strip()
+            for stop in day.stops
+            if stop.kind is StopKind.OVERNIGHT
+            and stop.status is not StopStatus.SKIPPED
+            and abs(stop.offset_s - offset_s) <= 60.0
+            and stop.label.strip()
+        ), "")
+
     # The trip's actual endpoints are named by the plan, which knows what the
     # traveller asked for.  The route only knows road names, so without this the
     # first From and the last To read as a street name or sit blank.
@@ -409,10 +419,23 @@ def _day_row(plan: TripPlan, day: PlanDay, *, is_last: bool,
                 or _place_name(route.destination())
                 or destination
             )
-        if not origin and day.start_offset_s > 0:
-            origin = "(onward)"
-        if not destination and not is_last:
-            destination = "(overnight)"
+        if day.start_offset_s > 0:
+            previous = next((
+                candidate for candidate in plan.days
+                if candidate.day_index == day.day_index - 1
+                and abs(candidate.end_offset_s - day.start_offset_s) <= 60.0
+            ), None)
+            previous_label = next((
+                stop.label.strip()
+                for stop in (previous.stops if previous else [])
+                if stop.kind is StopKind.OVERNIGHT
+                and stop.status is not StopStatus.SKIPPED
+                and abs(stop.offset_s - day.start_offset_s) <= 60.0
+                and stop.label.strip()
+            ), "")
+            origin = previous_label or origin or "(onward)"
+        if not is_last:
+            destination = overnight_label(day.end_offset_s) or destination or "(overnight)"
 
     drive = _format_drive(day.drive_s())
     span_m = _distance_span_m(plan, day)

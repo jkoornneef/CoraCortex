@@ -522,6 +522,51 @@ class TestRenderTable:
         assert rows[1][2:4] == ["Start", "(overnight)"]
         assert rows[2][2:4] == ["(onward)", "Finish"]
 
+    def test_user_overnight_label_names_both_sides_of_boundary(self):
+        from src.llm.trip_plan import PlanStop, StopKind
+
+        class RouteWithUnnamedBoundary:
+            total_duration_s = 7200.0
+            steps = ()
+
+            @staticmethod
+            def origin():
+                return RoutePoint(39.0, -76.0)
+
+            @staticmethod
+            def destination():
+                return RoutePoint(40.0, -75.0)
+
+            @staticmethod
+            def point_at(offset_s):
+                return RoutePoint(39.0, -76.0)
+
+        first = PlanDay(day_index=0, start_offset_s=0, end_offset_s=3600)
+        first.stops.append(PlanStop(
+            stop_id="user-findlay",
+            kind=StopKind.OVERNIGHT,
+            offset_s=3600,
+            label="Findlay",
+            source="user",
+        ))
+        plan = TripPlan(
+            plan_id="p-named-boundary",
+            trip_id="t-named-boundary",
+            name="Start to Finish",
+            route=RouteWithUnnamedBoundary(),
+            route_origin="Start",
+            route_destination="Finish",
+            days=[
+                first,
+                PlanDay(day_index=1, start_offset_s=3600, end_offset_s=7200),
+            ],
+        )
+
+        rows = render_summary_rows(plan)
+
+        assert rows[1][3] == "Findlay"
+        assert rows[2][2] == "Findlay"
+
     def test_drive_column_carries_hours_and_miles(self):
         rows = render_table(_plan(10, hours=8))
         assert "h" in rows[1][5]

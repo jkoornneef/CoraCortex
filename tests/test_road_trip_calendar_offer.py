@@ -38,12 +38,20 @@ from src.plugins.skills.road_trip_planner import (
     CAL_YES,
     CALENDAR_KIND,
     RoadTripPlannerSkill,
+    calendar_answer,
     stated_start_at,
 )
 from src.wiki import WikiStore
 from tests.test_planner_config import _StubGeo, _StubRouting
 
 QUESTION = "Do you want this added to your calendar? [Yes|No]"
+
+
+def test_polite_schedule_edit_is_not_calendar_consent():
+    assert calendar_answer(
+        "Please drive about 3 hours less on November 6.",
+        {"kind": CALENDAR_KIND},
+    ) is None
 
 
 class _StubCalendar:

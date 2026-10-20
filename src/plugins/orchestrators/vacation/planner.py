@@ -675,9 +675,18 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             and self._trip.model_extra.get("direct_road_trip_request")
             and not self._trip.model_extra.get("road_trip_plan")
         )
+        active_schedule_edit = bool(
+            self._trip
+            and self._trip.model_extra.get("road_trip_plan")
+            and (
+                self._is_overnight_boundary_edit(message)
+                or self._is_dated_drive_time_edit(message)
+            )
+        )
         route_resolution = None
         if (
             not pending_route_clarification
+            and not active_schedule_edit
             and self._should_resolve_route_request(message, history)
         ):
             route_resolution = self._resolve_route_request(
@@ -687,6 +696,11 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
                 return self._answer_eta(
                     message, route_resolution, skill_registry, now_iso
                 )
+
+        if active_schedule_edit:
+            return self._handle_road_trip(
+                message, llm_call, rag_search, skill_registry, now_iso
+            )
 
         # Determine current phase
         phase = self._determine_phase()
@@ -1571,6 +1585,35 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         )
 
     @staticmethod
+    def _is_overnight_boundary_edit(message: str) -> bool:
+        lowered = (message or "").casefold()
+        names_a_night = re.search(
+            r"\b(?:first|second|third|fourth|fifth|\d+(?:st|nd|rd|th)?)"
+            r"[\s-]+(?:over)?night\b",
+            lowered,
+        ) or re.search(r"\bnight\s+of\s+", lowered)
+        changes_location = re.search(
+            r"\b(?:move|change|shift|stop|stay)\b", lowered
+        ) and re.search(r"\b(?:to|in|at|near|around)\s+\w", lowered)
+        return bool(names_a_night and changes_location)
+
+    @staticmethod
+    def _is_dated_drive_time_edit(message: str) -> bool:
+        text = (message or "").casefold()
+        has_date = bool(
+            re.search(r"\b\d{4}-\d{2}-\d{2}\b", text)
+            or re.search(
+                r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|"
+                r"may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|"
+                r"oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+\d{1,2}\b",
+                text,
+            )
+        )
+        has_hours = bool(re.search(r"\b\d+(?:\.\d+)?\s*(?:hours?|hrs?)\b", text))
+        has_change = bool(re.search(r"\b(?:less|reduce|shorter|cut)\b", text))
+        return has_date and has_hours and has_change
+
+    @staticmethod
     def _parse_direct_road_trip_request(message: str) -> dict[str, Any]:
         details: dict[str, Any] = {}
         endpoints = re.search(
@@ -2261,6 +2304,14 @@ Respond with JSON only: {{"intent": "..."}}
             if scope_reply is not None:
                 return scope_reply
 
+            if (
+                self._trip.model_extra.get("road_trip_plan")
+                and self._is_overnight_boundary_edit(message)
+            ):
+                return self._handle_road_trip(
+                    message, llm_call, rag_search, skill_registry, now_iso
+                )
+
             stay_reply = self._maybe_handle_stay(message, road_trip_skill, trip)
             if stay_reply is not None:
                 return stay_reply
@@ -2406,19 +2457,28 @@ Respond with JSON only: {{"intent": "..."}}
             # still applies.
             from src.plugins.skills.road_trip_planner import stated_start_at
 
-            result = road_trip_skill.execute(
-                action="plan",
-                origin=origin,
-                destination=trip.destination or "TBD",
-                travel_date=trip.start_date or "TBD",
-                start_at=stated_start_at(message),
-                max_drive_hours_per_day=trip.model_extra.get(
-                    "max_daily_driving_hours"
-                ),
-                max_driving_days=trip.model_extra.get("max_driving_days"),
-                via_points=trip.model_extra.get("via_points", []),
-                food_preferences="family-friendly" if trip.travel_party == TravelParty.FAMILY else "",
+            has_active_plan = bool(trip.model_extra.get("road_trip_plan"))
+            is_follow_up = (
+                has_active_plan
+                and not self._is_direct_road_trip_request(message)
+                and callable(getattr(road_trip_skill, "execute_from_query", None))
             )
+            if is_follow_up:
+                result = road_trip_skill.execute_from_query(message)
+            else:
+                result = road_trip_skill.execute(
+                    action="plan",
+                    origin=origin,
+                    destination=trip.destination or "TBD",
+                    travel_date=trip.start_date or "TBD",
+                    start_at=stated_start_at(message),
+                    max_drive_hours_per_day=trip.model_extra.get(
+                        "max_daily_driving_hours"
+                    ),
+                    max_driving_days=trip.model_extra.get("max_driving_days"),
+                    via_points=trip.model_extra.get("via_points", []),
+                    food_preferences="family-friendly" if trip.travel_party == TravelParty.FAMILY else "",
+                )
 
             if result.get("success"):
                 plan_data = result.get("data", {})
@@ -2428,7 +2488,10 @@ Respond with JSON only: {{"intent": "..."}}
                 actions_taken.append(f"Planned road trip: {origin} → {trip.destination}")
 
                 # Create todos for hotel bookings
-                todo_result = road_trip_skill.execute(action="create_todos")
+                todo_result = (
+                    road_trip_skill.execute(action="create_todos")
+                    if not is_follow_up else {}
+                )
                 if todo_result.get("success") and todo_result.get("data"):
                     todo_skill = skill_registry.get("todo_ops") if skill_registry else None
                     if todo_skill:
