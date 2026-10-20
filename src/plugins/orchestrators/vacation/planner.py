@@ -675,12 +675,20 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             and self._trip.model_extra.get("direct_road_trip_request")
             and not self._trip.model_extra.get("road_trip_plan")
         )
+        road_trip_skill = skill_registry.get("road_trip_planner") if skill_registry else None
+        pending_drive_increase = bool(
+            road_trip_skill
+            and callable(getattr(road_trip_skill, "has_pending_drive_increase", None))
+            and road_trip_skill.has_pending_drive_increase()
+        )
         active_schedule_edit = bool(
             self._trip
             and self._trip.model_extra.get("road_trip_plan")
             and (
                 self._is_overnight_boundary_edit(message)
                 or self._is_dated_drive_time_edit(message)
+                or self._is_day_driving_increase_edit(message)
+                or pending_drive_increase
             )
         )
         route_resolution = None
@@ -1612,6 +1620,33 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         has_hours = bool(re.search(r"\b\d+(?:\.\d+)?\s*(?:hours?|hrs?)\b", text))
         has_change = bool(re.search(r"\b(?:less|reduce|shorter|cut)\b", text))
         return has_date and has_hours and has_change
+
+    @staticmethod
+    def _is_day_driving_increase_edit(message: str) -> bool:
+        text = (message or "").casefold()
+        has_selector = bool(
+            re.search(
+                r"\b(?:(?:first|second|third|fourth|fifth)\s+"
+                r"(?:driving\s+)?day|\d+(?:st|nd|rd|th)\s+"
+                r"(?:driving\s+)?day|day\s+(?:\d+|one|two|three|four|"
+                r"five|first|second|third|fourth|fifth))\b",
+                text,
+            )
+            or re.search(r"\b\d{4}-\d{2}-\d{2}\b", text)
+            or re.search(
+                r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|"
+                r"may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|"
+                r"oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+\d{1,2}\b",
+                text,
+            )
+        )
+        has_increase = bool(
+            re.search(
+                r"\b(?:longer|farther|further|more|increase|extend|another|extra)\b",
+                text,
+            )
+        )
+        return has_selector and has_increase
 
     @staticmethod
     def _parse_direct_road_trip_request(message: str) -> dict[str, Any]:

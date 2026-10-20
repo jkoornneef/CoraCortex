@@ -373,6 +373,12 @@ ACTION_CATALOG: tuple[ActionCatalogEntry, ...] = (
         followup_eligible=True,
     ),
     ActionCatalogEntry(
+        "increase_day_driving",
+        "increase driving time on one selected day (date or ordinal) by a stated amount",
+        examples=("drive 1 hour longer on the third day",),
+        followup_eligible=True,
+    ),
+    ActionCatalogEntry(
         "move_overnight",
         "move one overnight boundary to a named location or calendar date",
         examples=("move the first night to Findlay, Ohio",),
@@ -903,6 +909,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         # is read against the list they were shown rather than a freshly
         # computed one that may have scrolled to a different day.
         self._pending_choice: dict[str, Any] | None = None
+        self._pending_drive_increase: dict[str, str] | None = None
 
     def _wiki(self) -> Any:
         """Return the wiki store, or ``None`` when there is not one.
@@ -1197,6 +1204,11 @@ class RoadTripPlannerSkill(SkillPlugin):
                         "minimum": 0,
                         "description": "Driving hours to reduce on the specified date",
                     },
+                    "hours_more": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "description": "Driving hours to add to the specified date",
+                    },
                     "night_number": {
                         "type": "integer",
                         "minimum": 1,
@@ -1286,6 +1298,7 @@ class RoadTripPlannerSkill(SkillPlugin):
             "plan": self._plan_trip,
             "add_stop": self._add_stop,
             "reduce_day_driving": self._reduce_day_driving,
+            "increase_day_driving": self._increase_day_driving,
             "move_overnight": self._move_overnight,
             "remove_stop": self._remove_stop,
             "get_plan": self._get_plan,
@@ -2211,6 +2224,88 @@ class RoadTripPlannerSkill(SkillPlugin):
         return self._finish_schedule_edit(
             trip_plan,
             f"Moved night {day_index + 1}'s stopping point to {overnight.label}.",
+        )
+
+    def _increase_day_driving(
+        self,
+        day_date: str = "",
+        hours_more: float = 0.0,
+        **_: Any,
+    ) -> dict[str, Any]:
+        """Move one measured day boundary later, borrowing from the next day."""
+        trip_plan = self._current_trip_plan or self._restore_current_plan()
+        if trip_plan is None or trip_plan.route is None:
+            return {"success": False, "output": "There is no measured route to adjust.", "data": None}
+        matches = [
+            (index, day) for index, day in enumerate(trip_plan.days)
+            if str(day.date or "")[:10] == str(day_date or "")[:10]
+        ]
+        if len(matches) != 1:
+            return {
+                "success": False,
+                "output": f"I could not identify one driving day on {day_date or 'that date'}.",
+                "data": None,
+            }
+        day_index, day = matches[0]
+        if day_index >= len(trip_plan.days) - 1:
+            return {
+                "success": False,
+                "output": "That is the last driving day, so there is no following day to borrow time from.",
+                "data": None,
+            }
+        try:
+            increase_s = float(hours_more) * 3600.0
+        except (TypeError, ValueError):
+            increase_s = 0.0
+        next_day = trip_plan.days[day_index + 1]
+        current_s = day.drive_s()
+        next_s = next_day.drive_s()
+        if increase_s <= 0:
+            return {
+                "success": False,
+                "output": "The added driving time must be positive.",
+                "data": None,
+            }
+        if day.end_offset_s != next_day.start_offset_s:
+            return {
+                "success": False,
+                "output": "Those driving days are not contiguous, so I left the schedule unchanged.",
+                "data": None,
+            }
+        if increase_s >= next_s:
+            return {
+                "success": False,
+                "output": "That would leave no driving time on the following day.",
+                "data": None,
+            }
+
+        model_extra = trip_plan.model_extra or {}
+        cap_hours = float(
+            model_extra.get("max_drive_hours_per_day")
+            or self._config.max_drive_hours_per_day
+        )
+        cap_s = min(cap_hours, float(self._config.drive_hours_hard_max)) * 3600.0
+        if current_s + increase_s > cap_s + 1.0:
+            return {
+                "success": False,
+                "output": (
+                    f"That would put {day.date} over the {cap_hours:g}-hour daily driving limit."
+                ),
+                "data": None,
+            }
+
+        old_stops = [
+            (candidate.day_index, stop)
+            for candidate in trip_plan.days
+            for stop in candidate.stops
+        ]
+        day.end_offset_s += increase_s
+        next_day.start_offset_s += increase_s
+        self._reassign_plan_stops(trip_plan, old_stops, overnight_days=False)
+        self._pending_drive_increase = None
+        return self._finish_schedule_edit(
+            trip_plan,
+            f"Added {hours_more:g} hours of driving on {day_date}.",
         )
 
 
@@ -4940,6 +5035,35 @@ class RoadTripPlannerSkill(SkillPlugin):
             return self._view_render(query)
 
         extracted = self._parse_schedule_edit(query)
+        pending_amount_date = extracted.pop("_needs_drive_increase_amount", None)
+        if pending_amount_date:
+            self._pending_drive_increase = {"day_date": pending_amount_date}
+            return {
+                "success": False,
+                "output": (
+                    f"How much longer should you drive on {pending_amount_date}? "
+                    "Give an amount in hours or minutes."
+                ),
+                "data": self._current_plan,
+            }
+        if self._pending_drive_increase and not extracted:
+            if re.search(r"\b(?:cancel|never mind|nevermind|stop)\b", query, re.I):
+                self._pending_drive_increase = None
+                return {
+                    "success": True,
+                    "output": "Okay, I left the driving schedule unchanged.",
+                    "data": self._current_plan,
+                }
+            return {
+                "success": False,
+                "output": "Please give the added driving time in hours or minutes, or say 'never mind'.",
+                "data": self._current_plan,
+            }
+        if (
+            self._pending_drive_increase
+            and extracted.get("action") != "increase_day_driving"
+        ):
+            self._pending_drive_increase = None
         if not extracted and not self._mentions_a_change(query):
             return {
                 "success": False,
@@ -5004,7 +5128,29 @@ class RoadTripPlannerSkill(SkillPlugin):
 
         text = str(query or "").strip()
         lowered = text.casefold()
-        day_date = self._date_in_query(text, plan)
+        day_date = self._schedule_day_date(text, plan)
+        if day_date and re.search(
+            r"\b(?:longer|farther|further|more|increase|extend|another|extra)\b",
+            lowered,
+        ):
+            hours_more = self._parse_drive_increase_hours(lowered)
+            if hours_more is not None:
+                return {
+                    "action": "increase_day_driving",
+                    "day_date": day_date,
+                    "hours_more": hours_more,
+                }
+            return {"_needs_drive_increase_amount": day_date}
+
+        if self._pending_drive_increase:
+            hours_more = self._parse_drive_increase_hours(lowered)
+            if hours_more is not None:
+                return {
+                    "action": "increase_day_driving",
+                    "day_date": self._pending_drive_increase["day_date"],
+                    "hours_more": hours_more,
+                }
+
         if day_date and re.search(r"\b(?:less|reduce|shorter|cut)\b", lowered):
             amount = re.search(
                 r"\b(?P<hours>\d+(?:\.\d+)?)\s*(?:driving\s*)?"
@@ -5056,6 +5202,64 @@ class RoadTripPlannerSkill(SkillPlugin):
                 return edit
         return {}
 
+    def has_pending_drive_increase(self) -> bool:
+        return self._pending_drive_increase is not None
+
+    @staticmethod
+    def _parse_drive_increase_hours(query: str) -> float | None:
+        if re.search(r"\bhalf\s+(?:an\s+)?hour\b", query):
+            return 0.5
+        if re.search(r"\bquarter\s+(?:of\s+an?\s+)?hour\b", query):
+            return 0.25
+        amount = re.search(
+            r"\b(?P<amount>\d+(?:\.\d+)?|a|an|another|extra|one|two|three|four|"
+            r"five|six|seven|eight|nine|ten|eleven|twelve)\s*"
+            r"(?P<unit>hours?|hrs?|h|minutes?|mins?|m)\b",
+            query,
+        )
+        if not amount:
+            return None
+        words = {
+            "a": 1.0, "an": 1.0, "another": 1.0, "extra": 1.0, "one": 1.0,
+            "two": 2.0, "three": 3.0, "four": 4.0, "five": 5.0,
+            "six": 6.0, "seven": 7.0, "eight": 8.0, "nine": 9.0,
+            "ten": 10.0, "eleven": 11.0, "twelve": 12.0,
+        }
+        token = amount.group("amount")
+        if token in words:
+            value = words[token]
+        else:
+            try:
+                value = float(token)
+            except ValueError:
+                return None
+        if value is None:
+            return None
+        unit = amount.group("unit")
+        return value / 60.0 if unit.startswith(("m",)) else value
+
+    def _schedule_day_date(self, query: str, plan: Any) -> str | None:
+        day_date = self._date_in_query(query, plan)
+        if day_date:
+            return day_date
+        selector = re.search(
+            r"\b(?:(?P<word>first|second|third|fourth|fifth)\s+"
+            r"(?:driving\s+)?day|(?P<ordinal>\d+)(?:st|nd|rd|th)\s+"
+            r"(?:driving\s+)?day|day\s+(?P<number>\d+|one|two|three|four|"
+            r"five|first|second|third|fourth|fifth))\b",
+            query,
+            re.IGNORECASE,
+        )
+        if not selector:
+            return None
+        token = selector.group("word") or selector.group("ordinal") or selector.group("number")
+        day_number = self._ordinal_number(token)
+        days = list(getattr(plan, "days", None) or [])
+        if not 1 <= day_number <= len(days):
+            return None
+        selected_date = str(getattr(days[day_number - 1], "date", "") or "")[:10]
+        return selected_date if re.fullmatch(r"\d{4}-\d{2}-\d{2}", selected_date) else None
+
     @staticmethod
     def _ordinal_number(value: str) -> int:
         words = {
@@ -5064,6 +5268,11 @@ class RoadTripPlannerSkill(SkillPlugin):
             "third": 3,
             "fourth": 4,
             "fifth": 5,
+            "one": 1,
+            "two": 2,
+            "three": 3,
+            "four": 4,
+            "five": 5,
         }
         if value.casefold() in words:
             return words[value.casefold()]

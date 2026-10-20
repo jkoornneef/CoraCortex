@@ -1422,16 +1422,73 @@ class TestScheduleEdits:
         fifth_night = skill._parse_schedule_edit(
             "Move the fifth night to Savannah, Georgia."
         )
+        third_day_increase = skill._parse_schedule_edit(
+            "Let's drive 30 minutes farther on the third day."
+        )
 
         assert date_edit == {
             "action": "reduce_day_driving",
             "day_date": "2026-11-06",
             "hours_less": 3.0,
         }
+        assert third_day_increase == {
+            "action": "increase_day_driving",
+            "day_date": "2026-11-07",
+            "hours_more": 0.5,
+        }
         assert first_night["night_number"] == 1
         assert first_night["location"] == "Findlay, Ohio"
         assert second_night["night_number"] == 2
         assert fifth_night["night_number"] == 5
+
+    def test_increase_clarification_inherits_selected_day_and_reallocates_time(self):
+        skill = self._skill(total_hours=34.0, cap_hours=10.0, max_days=5)
+        trip_plan = skill._current_trip_plan
+        boundaries = [0.0, 8.0, 16.0, 24.0, 34.0]
+        for index, day in enumerate(trip_plan.days):
+            day.start_offset_s = boundaries[index] * 3600.0
+            day.end_offset_s = boundaries[index + 1] * 3600.0
+
+        question = skill.execute_from_query(
+            "Let's drive a little farther on the third day."
+        )
+        assert "How much longer" in question["output"]
+        assert skill.has_pending_drive_increase()
+        unclear = skill.execute_from_query("A little bit.")
+        assert "hours or minutes" in unclear["output"]
+        assert skill.has_pending_drive_increase()
+        before_total = sum(day.drive_s() for day in trip_plan.days)
+
+        result = skill.execute_from_query("another hour")
+
+        assert result["success"] is True, result["output"]
+        assert trip_plan.days[2].drive_s() == pytest.approx(9 * 3600)
+        assert trip_plan.days[3].drive_s() == pytest.approx(9 * 3600)
+        assert sum(day.drive_s() for day in trip_plan.days) == pytest.approx(before_total)
+        assert all(day.drive_s() <= 10 * 3600 for day in trip_plan.days)
+        assert not skill.has_pending_drive_increase()
+
+    def test_increase_rejects_daily_cap_and_final_day_without_mutating(self):
+        skill = self._skill(total_hours=24.0, cap_hours=10.0, max_days=3)
+        trip_plan = skill._current_trip_plan
+        before = [(day.start_offset_s, day.end_offset_s) for day in trip_plan.days]
+
+        over_cap = skill.execute(
+            action="increase_day_driving",
+            day_date="2026-11-05",
+            hours_more=0.5,
+        )
+        last_day = skill.execute(
+            action="increase_day_driving",
+            day_date="2026-11-07",
+            hours_more=0.5,
+        )
+
+        assert over_cap["success"] is False
+        assert "daily driving limit" in over_cap["output"]
+        assert last_day["success"] is False
+        assert "last driving day" in last_day["output"]
+        assert [(day.start_offset_s, day.end_offset_s) for day in trip_plan.days] == before
 
     def test_ordered_edits_preserve_the_reduced_route_boundary(self):
         skill = self._skill()

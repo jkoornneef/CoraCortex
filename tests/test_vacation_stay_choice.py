@@ -190,6 +190,35 @@ class TestTheRouteFromChatActuallyReachesThePicker:
             "Move the fifth-overnight to Findlay, Ohio."
         )
 
+    def test_day_driving_increase_requires_ordinal_or_date_selector(self):
+        assert VacationPlannerOrchestrator._is_day_driving_increase_edit(
+            "Let's drive a little farther on the third day."
+        )
+        assert VacationPlannerOrchestrator._is_day_driving_increase_edit(
+            "Let's drive farther on day three."
+        )
+        assert VacationPlannerOrchestrator._is_day_driving_increase_edit(
+            "Drive one hour longer on November 6."
+        )
+        assert not VacationPlannerOrchestrator._is_day_driving_increase_edit(
+            "Let's drive farther on Tuesday."
+        )
+
+    def test_pending_drive_amount_reaches_active_road_trip_skill(self):
+        planner, _trip_, skill = _planner()
+        skill.has_pending_drive_increase = lambda: True
+        received = []
+
+        def execute_from_query(message):
+            received.append(message)
+            return {"success": False, "output": "How much longer?", "data": None}
+
+        skill.execute_from_query = execute_from_query
+
+        _call(planner, "one hour", skill)
+
+        assert received == ["one hour"]
+
     def test_a_stay_question_is_not_eaten_by_the_default_menu(self):
         # The exact symptom: the menu text, not an offer.
         planner, _trip_, skill = _planner()

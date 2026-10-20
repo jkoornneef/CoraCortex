@@ -75,11 +75,15 @@ class TestActionsMatchTheDispatchTable:
         skill = _skill()
         declared = _declared_actions(skill)
         for action in ("suggest_stay", "choose_stay", "choose_scope",
-                       "active_plan", "load_plan", "estimate_eta"):
+                       "active_plan", "load_plan", "estimate_eta",
+                       "increase_day_driving"):
             assert action in declared, (
                 f"{action} works when routed by keyword but the model cannot "
                 "see it"
             )
+
+    def test_increase_amount_is_a_declared_tool_parameter(self):
+        assert "hours_more" in _declared_params(_skill())
 
 
 class TestTheNewActionsAreDispatchable:
