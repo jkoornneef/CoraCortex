@@ -955,6 +955,122 @@ class RoadTripPlannerSkill(SkillPlugin):
             self._geocoding_service = get_service(AppConfig.from_file().geocoding)
         return self._geocoding_service
 
+    @staticmethod
+    def _locality_label(place: Any) -> str:
+        address = getattr(place, "address", None) or {}
+        locality = next((
+            str(address.get(key) or "").strip()
+            for key in (
+                "city", "town", "village", "municipality", "township",
+                "hamlet", "suburb",
+            )
+            if address.get(key)
+        ), "")
+        if not locality:
+            return ""
+        state = str(address.get("state") or "").strip()
+        state_abbrev = _ABBREV_BY_NAME.get(state.casefold(), state)
+        if len(state_abbrev) == 2:
+            state_abbrev = state_abbrev.upper()
+        return f"{locality}, {state_abbrev}" if state_abbrev else locality
+
+    def _boundary_location_label(
+        self, route: Any, offset_s: float, *, origin: str
+    ) -> str:
+        """Describe a measured route point without changing its position."""
+        point = route.point_at(offset_s)
+        try:
+            reverse = getattr(self._geocoding(), "reverse", None)
+        except Exception as exc:  # noqa: BLE001 — labels never block a plan
+            logger.info("Boundary geocoder unavailable: %s", exc)
+            reverse = None
+        primary = None
+        if callable(reverse):
+            try:
+                primary = reverse(point.lat, point.lon)
+            except Exception as exc:  # noqa: BLE001 — labels never block a plan
+                logger.info("Boundary reverse lookup unavailable: %s", exc)
+        locality = self._locality_label(primary) if primary is not None else ""
+        if locality:
+            return locality
+
+        distance_m = float(route.distance_at(offset_s))
+        before_labels: list[str] = []
+        after_labels: list[str] = []
+        if callable(reverse):
+            total_m = float(route.total_distance_m)
+            for delta_m in (25_000.0, 50_000.0):
+                if distance_m > delta_m:
+                    nearby = route.point_at_distance(distance_m - delta_m)
+                    try:
+                        label = self._locality_label(
+                            reverse(nearby.lat, nearby.lon)
+                        )
+                        if label:
+                            before_labels.append(label)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("Nearby reverse lookup unavailable: %s", exc)
+                if distance_m + delta_m < total_m:
+                    nearby = route.point_at_distance(distance_m + delta_m)
+                    try:
+                        label = self._locality_label(
+                            reverse(nearby.lat, nearby.lon)
+                        )
+                        if label:
+                            after_labels.append(label)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("Nearby reverse lookup unavailable: %s", exc)
+                for before in before_labels:
+                    for after in after_labels:
+                        if before.casefold() != after.casefold():
+                            return f"Between {before} and {after}"
+
+        address = getattr(primary, "address", None) or {}
+        county = str(address.get("county") or address.get("city_district") or "").strip()
+        state = str(address.get("state") or "").strip()
+        state_abbrev = _ABBREV_BY_NAME.get(state.casefold(), state)
+        if len(state_abbrev) == 2:
+            state_abbrev = state_abbrev.upper()
+        region = f"{county}, {state_abbrev}" if county and state_abbrev else county or state_abbrev
+        road = str(
+            getattr(point, "snapped_name", "") or getattr(point, "name", "") or ""
+        ).strip()
+        route_miles = distance_m / 1609.344
+        if region and road:
+            return f"{region} ({road}, {route_miles:.0f} mi from {origin})"
+        if region:
+            return f"{region} ({route_miles:.0f} mi from {origin})"
+        if road:
+            return f"Near {road} ({route_miles:.0f} mi from {origin})"
+        return f"About {route_miles:.0f} mi from {origin}"
+
+    def _refresh_boundary_labels(self, trip_plan: Any) -> None:
+        """Refresh both labels for every shared internal day boundary."""
+        days = list(getattr(trip_plan, "days", None) or [])
+        route = getattr(trip_plan, "route", None)
+        for day in days:
+            day.start_label = ""
+            day.end_label = ""
+        if route is None or len(days) < 2:
+            return
+        for day, next_day in zip(days, days[1:]):
+            if abs(day.end_offset_s - next_day.start_offset_s) > 60.0:
+                continue
+            explicit = next((
+                stop.label.strip()
+                for stop in day.stops
+                if getattr(getattr(stop, "kind", None), "value", "") == "overnight"
+                and getattr(getattr(stop, "status", None), "value", "") != "skipped"
+                and stop.label.strip()
+            ), "")
+            label = explicit or self._boundary_location_label(
+                route,
+                day.end_offset_s,
+                origin=str(getattr(trip_plan, "route_origin", "") or "start"),
+            )
+            day.end_label = label
+            next_day.start_label = label
+
     def _store(self) -> Any:
         """Return the plan store, building it from config on demand.
 
@@ -1063,6 +1179,8 @@ class RoadTripPlannerSkill(SkillPlugin):
             days.append({
                 "day": int(getattr(day, "day_index", 0)) + 1,
                 "date": getattr(day, "date", "") or "",
+                "start_label": getattr(day, "start_label", "") or "",
+                "end_label": getattr(day, "end_label", "") or "",
                 "depart_at": getattr(day, "depart_at", "") or "",
                 "arrive_at": getattr(day, "arrive_at", "") or "",
                 "driving_hours": round(
@@ -2336,6 +2454,7 @@ class RoadTripPlannerSkill(SkillPlugin):
             config=self._config,
             start_date=_first_day_date(trip_plan) or None,
         )
+        self._refresh_boundary_labels(trip_plan)
         self._save_current_plan(bump_revision=True)
         self._current_plan = self._plan_dict_from(trip_plan)
         output = self._render_reply(
@@ -4361,6 +4480,7 @@ class RoadTripPlannerSkill(SkillPlugin):
                 "max_driving_days": max_driving_days,
             },
         )
+        self._refresh_boundary_labels(trip_plan)
         derive_days(
             trip_plan, config=self._config, start_date=travel_date or None,
         )
@@ -4389,12 +4509,8 @@ class RoadTripPlannerSkill(SkillPlugin):
             out_days.append({
                 "day": day.day_index + 1,
                 "date": day.date,
-                # Only the first day has a known starting town; intermediate
-                # days are "wherever the previous one ended", which is a fact
-                # about the route rather than a name we know.  The summary
-                # renders this as "(onward)" rather than leaving a bare arrow.
-                "start": origin_label if i == 0 else "(onward)",
-                "end": destination_label if is_last else "(overnight)",
+                "start": origin_label if i == 0 else day.start_label,
+                "end": destination_label if is_last else day.end_label,
                 "driving_hours": round(leg_s / 3600.0, 2),
                 "driving_time": format_hours(leg_s),
                 "distance_miles": (
@@ -4412,6 +4528,8 @@ class RoadTripPlannerSkill(SkillPlugin):
                 # rather than being a dead list of numbers.
                 "start_offset_s": round(day.start_offset_s, 1),
                 "end_offset_s": round(day.end_offset_s, 1),
+                "start_label": day.start_label,
+                "end_label": day.end_label,
             })
 
         return {

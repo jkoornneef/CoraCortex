@@ -236,6 +236,8 @@ class PlanDay:
     date: str = ""
     start_offset_s: float = 0.0
     end_offset_s: float = 0.0
+    start_label: str = ""
+    end_label: str = ""
 
     start_at: str | None = None
     end_at: str | None = None
@@ -292,6 +294,8 @@ class PlanDay:
             "date": self.date,
             "start_offset_s": self.start_offset_s,
             "end_offset_s": self.end_offset_s,
+            "start_label": self.start_label,
+            "end_label": self.end_label,
             "start_at": self.start_at,
             "end_at": self.end_at,
             "max_drive_s": self.max_drive_s,
@@ -308,6 +312,8 @@ class PlanDay:
             date=str(data.get("date") or ""),
             start_offset_s=float(data.get("start_offset_s") or 0.0),
             end_offset_s=float(data.get("end_offset_s") or 0.0),
+            start_label=str(data.get("start_label") or ""),
+            end_label=str(data.get("end_label") or ""),
             start_at=data.get("start_at"),
             end_at=data.get("end_at"),
             max_drive_s=_opt_float(data.get("max_drive_s")),

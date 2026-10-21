@@ -681,6 +681,15 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             and callable(getattr(road_trip_skill, "has_pending_drive_increase", None))
             and road_trip_skill.has_pending_drive_increase()
         )
+        direct_coordinate_road_trip = bool(
+            self._is_direct_road_trip_request(message)
+            and re.search(
+                r"\bcoordinates?\s*[:=]?\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)"
+                r"\s*,\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)",
+                message,
+                re.IGNORECASE,
+            )
+        )
         active_schedule_edit = bool(
             self._trip
             and self._trip.model_extra.get("road_trip_plan")
@@ -695,6 +704,7 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         if (
             not pending_route_clarification
             and not active_schedule_edit
+            and not direct_coordinate_road_trip
             and self._should_resolve_route_request(message, history)
         ):
             route_resolution = self._resolve_route_request(

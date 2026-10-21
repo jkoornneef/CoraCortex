@@ -96,7 +96,12 @@ class StubProvider:
         self.places = places if places is not None else [make_place()]
         self.fail = fail
         self.calls = 0
+        self.reverse_calls = 0
         self.last_limit = None
+        self.reverse_place = make_place(
+            kind="road",
+            address={"road": "I 75", "city": "Macon", "state": "Georgia"},
+        )
 
     def search(self, query, *, timeout: int, limit: int):
         self.calls += 1
@@ -104,6 +109,10 @@ class StubProvider:
         if self.fail:
             raise GeoError("stub: deliberate failure")
         return list(self.places)
+
+    def reverse(self, lat, lon, *, timeout: int):
+        self.reverse_calls += 1
+        return self.reverse_place
 
 
 def make_config(tmp_path: Path, **kw) -> GeoConfig:
@@ -231,6 +240,44 @@ class TestNominatimProvider:
         provider = NominatimProvider(base_url="https://example.invalid")
         assert "CoraCortex" in provider._user_agent
 
+    def test_reverse_parses_nominatim_address_components(self, monkeypatch):
+        import httpx
+
+        calls = []
+
+        class Response:
+            def raise_for_status(self):
+                return None
+
+            @staticmethod
+            def json():
+                return {
+                    "lat": "32.8634769",
+                    "lon": "-83.6513622",
+                    "category": "highway",
+                    "type": "motorway",
+                    "display_name": "I 75, Macon, Bibb County, Georgia, USA",
+                    "address": {
+                        "road": "I 75",
+                        "city": "Macon",
+                        "county": "Bibb County",
+                        "state": "Georgia",
+                    },
+                }
+
+        def fake_get(url, *, params, timeout, headers):
+            calls.append((url, params, timeout, headers))
+            return Response()
+
+        monkeypatch.setattr(httpx, "get", fake_get)
+        place = self._provider().reverse(32.8635, -83.6513, timeout=7)
+
+        assert place.address["city"] == "Macon"
+        assert place.address["state"] == "Georgia"
+        assert calls[0][0].endswith("/reverse")
+        assert calls[0][1]["addressdetails"] == 1
+        assert "CoraCortex" in calls[0][3]["User-Agent"]
+
 
 class TestOpenMeteoGeoProvider:
     def test_only_resolves_places_not_buildings(self):
@@ -332,6 +379,15 @@ class TestGeoService:
         service.search("Kingston")
         service.search("Kingston")
         assert stub.calls == 1
+
+    def test_reverse_is_cached_by_rounded_coordinates(self, tmp_path):
+        service, stub = make_service(tmp_path)
+
+        first = service.reverse(32.863476, -83.651362)
+        second = service.reverse(32.863477, -83.651363)
+
+        assert first.address["city"] == second.address["city"] == "Macon"
+        assert stub.reverse_calls == 1
 
     def test_force_refresh_refetches(self, tmp_path):
         service, stub = make_service(tmp_path)

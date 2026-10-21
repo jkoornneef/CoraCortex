@@ -396,6 +396,10 @@ def _day_row(plan: TripPlan, day: PlanDay, *, is_last: bool,
 
     origin = _place_at(plan, day.start_offset_s)
     destination = _place_at(plan, day.end_offset_s)
+    if day.start_offset_s > 0 and day.start_label:
+        origin = day.start_label
+    if not is_last and day.end_label:
+        destination = day.end_label
 
     def overnight_label(offset_s: float) -> str:
         return next((
@@ -433,9 +437,14 @@ def _day_row(plan: TripPlan, day: PlanDay, *, is_last: bool,
                 and abs(stop.offset_s - day.start_offset_s) <= 60.0
                 and stop.label.strip()
             ), "")
-            origin = previous_label or origin or "(onward)"
+            origin = previous_label or day.start_label or origin or "(onward)"
         if not is_last:
-            destination = overnight_label(day.end_offset_s) or destination or "(overnight)"
+            destination = (
+                overnight_label(day.end_offset_s)
+                or day.end_label
+                or destination
+                or "(overnight)"
+            )
 
     drive = _format_drive(day.drive_s())
     span_m = _distance_span_m(plan, day)

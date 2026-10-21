@@ -104,6 +104,15 @@ class TestSerialisation:
         back = TripPlan.from_envelope(blob)
         assert back.to_dict() == plan.to_dict()
 
+    def test_boundary_labels_survive_serialization(self, plan):
+        plan.days[0].end_label = "Atlanta, GA"
+        plan.days[1].start_label = "Atlanta, GA"
+
+        back = TripPlan.from_envelope(json.loads(json.dumps(plan.to_envelope())))
+
+        assert back.days[0].end_label == "Atlanta, GA"
+        assert back.days[1].start_label == "Atlanta, GA"
+
     def test_envelope_is_versioned(self, plan):
         envelope = plan.to_envelope()
         assert envelope["version"] == PLAN_VERSION

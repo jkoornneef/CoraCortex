@@ -475,6 +475,10 @@ class PlaceProvider:
         """
         raise NotImplementedError
 
+    def reverse(self, lat: float, lon: float, *, timeout: int) -> Place:
+        """Return the closest named place to a coordinate when supported."""
+        raise NotImplementedError
+
 
 class NominatimProvider(PlaceProvider):
     """Nominatim — OpenStreetMap's geocoder.  Free, no API key.
@@ -549,6 +553,38 @@ class NominatimProvider(PlaceProvider):
                 f"could not resolve {_echo(cleaned)!r} — no match"
             )
         return found
+
+    def reverse(self, lat: float, lon: float, *, timeout: int) -> Place:
+        import httpx
+
+        if not -_MAX_LAT <= lat <= _MAX_LAT or not -_MAX_LON <= lon <= _MAX_LON:
+            raise GeoError("reverse-geocode coordinates are out of range")
+        self._limiter.wait()
+        try:
+            response = httpx.get(
+                f"{self._base_url}/reverse",
+                params={
+                    "lat": lat,
+                    "lon": lon,
+                    "format": "jsonv2",
+                    "addressdetails": 1,
+                },
+                timeout=timeout,
+                headers={"User-Agent": self._user_agent},
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except httpx.HTTPError as exc:
+            raise GeoError(f"{self.name}: reverse request failed: {exc}") from exc
+        except ValueError as exc:
+            raise GeoError(f"{self.name}: malformed reverse response: {exc}") from exc
+
+        if not isinstance(payload, dict):
+            raise GeoError(f"{self.name}: reverse response was not an object")
+        place = self._to_place(payload, f"{lat:.5f}, {lon:.5f}")
+        if place is None:
+            raise GeoError(f"{self.name}: reverse response had no usable location")
+        return place
 
     @staticmethod
     def _to_place(item: dict, query: str) -> Place | None:
@@ -860,6 +896,50 @@ class GeoService:
         found = self._search_with_failover(cleaned, limit)
         self._cache.put(cleaned, found)
         return found[:limit] if limit else found
+
+    def reverse(self, lat: float, lon: float, *, force_refresh: bool = False) -> Place:
+        """Return a cached reverse lookup from a provider that supports it."""
+        if (
+            isinstance(lat, bool)
+            or isinstance(lon, bool)
+            or not isinstance(lat, (int, float))
+            or not isinstance(lon, (int, float))
+            or not -_MAX_LAT <= lat <= _MAX_LAT
+            or not -_MAX_LON <= lon <= _MAX_LON
+        ):
+            raise GeoError("reverse-geocode coordinates are out of range")
+        key = f"reverse:{_coord_key(float(lat), float(lon))}"
+        if not force_refresh:
+            cached = self._cache.get(key)
+            if cached:
+                return cached[0]
+
+        errors: list[str] = []
+        for name in getattr(self._config, "failover_order", None) or []:
+            if name in self._disabled:
+                continue
+            provider = self._providers.get(name)
+            reverse = getattr(provider, "reverse", None)
+            if provider is None or not callable(reverse):
+                continue
+            try:
+                place = reverse(
+                    float(lat),
+                    float(lon),
+                    timeout=int(getattr(self._config, "timeout", 10)),
+                )
+            except NotImplementedError:
+                continue
+            except GeoError as exc:
+                errors.append(f"{name}: {exc}")
+                continue
+            if isinstance(place, Place):
+                self._cache.put(key, [place])
+                return place
+            errors.append(f"{name}: reverse lookup returned no place")
+
+        detail = "; ".join(errors) if errors else "no reverse-capable providers available"
+        raise GeoError(f"could not reverse-resolve {key!r} — {detail}")
 
     def resolve(self, query: str, *, force_refresh: bool = False) -> Place:
         """Return the single best place matching *query*.

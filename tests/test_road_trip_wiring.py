@@ -1441,6 +1441,118 @@ class TestScheduleEdits:
         assert second_night["night_number"] == 2
         assert fifth_night["night_number"] == 5
 
+    def test_boundary_labels_use_reverse_geocoded_city_and_state(self):
+        from src.llm.geocoding import Place
+        from src.llm.plan_render import render_summary_rows
+
+        skill = self._skill(total_hours=24.0, cap_hours=10.0, max_days=3)
+
+        class Geo:
+            @staticmethod
+            def reverse(lat, lon):
+                return Place(
+                    lat=lat,
+                    lon=lon,
+                    display_name="I 75, Atlanta, Georgia",
+                    address={"road": "I 75", "city": "Atlanta", "state": "Georgia"},
+                )
+
+        skill._geocoding_service = Geo()
+        skill._refresh_boundary_labels(skill._current_trip_plan)
+        rows = render_summary_rows(skill._current_trip_plan)
+
+        assert rows[1][3] == "Atlanta, GA"
+        assert rows[2][2] == "Atlanta, GA"
+        assert rows[2][3] == "Atlanta, GA"
+        assert rows[3][2] == "Atlanta, GA"
+
+    def test_boundary_label_falls_back_to_nearby_route_localities(self):
+        from src.llm.geocoding import Place
+
+        skill = self._skill(total_hours=24.0, cap_hours=10.0, max_days=3)
+        calls = []
+        places = [
+            Place(0.0, 0.0, "Road in county", address={"county": "Bibb County", "state": "Georgia"}),
+            Place(0.0, 0.0, "Findlay", address={"city": "Findlay", "state": "Ohio"}),
+            Place(0.0, 0.0, "Lima", address={"city": "Lima", "state": "Ohio"}),
+        ]
+
+        class Geo:
+            @staticmethod
+            def reverse(lat, lon):
+                calls.append((lat, lon))
+                return places[min(len(calls) - 1, len(places) - 1)]
+
+        skill._geocoding_service = Geo()
+        route = skill._current_trip_plan.route
+        label = skill._boundary_location_label(route, 10 * 3600, origin="Whitby")
+
+        assert label == "Between Findlay, OH and Lima, OH"
+        assert len(calls) == 3
+
+    def test_boundary_label_falls_back_to_county_road_and_origin_distance(self):
+        from src.llm.geocoding import Place
+
+        skill = self._skill(total_hours=24.0, cap_hours=10.0, max_days=3)
+
+        class Geo:
+            @staticmethod
+            def reverse(lat, lon):
+                return Place(
+                    lat,
+                    lon,
+                    "I 75, Bibb County, Georgia",
+                    address={"road": "I 75", "county": "Bibb County", "state": "Georgia"},
+                )
+
+        skill._geocoding_service = Geo()
+        route = skill._current_trip_plan.route
+        label = skill._boundary_location_label(route, 10 * 3600, origin="Whitby")
+
+        assert label.startswith("Bibb County, GA (I-75, ")
+        assert "mi from Whitby)" in label
+
+    def test_boundary_label_survives_geocoder_construction_failure(self):
+        skill = self._skill(total_hours=24.0, cap_hours=10.0, max_days=3)
+        skill._geocoding = lambda: (_ for _ in ()).throw(RuntimeError("offline"))
+
+        route = skill._current_trip_plan.route
+        label = skill._boundary_location_label(route, 10 * 3600, origin="Whitby")
+
+        assert "mi from Whitby" in label
+
+    def test_user_named_overnight_label_overrides_generated_boundary_label(self):
+        from src.llm.geocoding import Place
+        from src.llm.plan_render import render_summary_rows
+        from src.llm.trip_plan import PlanStop, StopKind
+
+        skill = self._skill(total_hours=24.0, cap_hours=10.0, max_days=3)
+        first_day = skill._current_trip_plan.days[0]
+        first_day.stops.append(PlanStop(
+            stop_id="user-findlay",
+            kind=StopKind.OVERNIGHT,
+            offset_s=first_day.end_offset_s,
+            label="Findlay",
+            source="user",
+        ))
+
+        class Geo:
+            @staticmethod
+            def reverse(lat, lon):
+                return Place(
+                    lat,
+                    lon,
+                    "Atlanta",
+                    address={"city": "Atlanta", "state": "Georgia"},
+                )
+
+        skill._geocoding_service = Geo()
+        skill._refresh_boundary_labels(skill._current_trip_plan)
+        rows = render_summary_rows(skill._current_trip_plan)
+
+        assert rows[1][3] == "Findlay"
+        assert rows[2][2] == "Findlay"
+
     def test_increase_clarification_inherits_selected_day_and_reallocates_time(self):
         skill = self._skill(total_hours=34.0, cap_hours=10.0, max_days=5)
         trip_plan = skill._current_trip_plan

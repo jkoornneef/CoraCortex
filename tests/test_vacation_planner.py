@@ -1675,10 +1675,19 @@ class TestVacationPlannerPhase4:
 
         assert "Road trip" in response.message or "drive" in response.message.lower()
 
-    def test_direct_road_trip_request_resumes_after_date_clarification(self, store):
+    def test_direct_road_trip_request_resumes_after_date_clarification(
+        self, store, monkeypatch,
+    ):
         from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
 
         planner = VacationPlannerOrchestrator(trip_store=store)
+        monkeypatch.setattr(
+            planner,
+            "_resolve_route_request",
+            lambda *args, **kwargs: pytest.fail(
+                "explicit direct-road-trip coordinates must bypass route resolution"
+            ),
+        )
         road_trip_skill = MockSkill("road_trip_planner", result={
             "success": False,
             "output": "The measured route needs at least 6 driving days, so it cannot fit within 3.",
