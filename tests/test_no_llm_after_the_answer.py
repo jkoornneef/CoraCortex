@@ -1,4 +1,4 @@
-"""Nothing slow may run after the answer is already on screen.
+"""Optional wiki proposal work must not delay the answer.
 
 Measured live, 2026-10-04, Baltimore→Raleigh::
 
@@ -11,22 +11,26 @@ Sixty seconds of GPU to produce a proposal the next line threw away. The badge
 had already said **Done** at 21:19:47 and the reply was already rendered, so
 from the user's side the app simply went quiet for a minute at 90% GPU.
 
-The cause is structural: the auto-promote block sat *after* both reply paths
-with no gate, so a finished answer still paid for a summariser whose verdict
-was already known — ``travel`` pages are refused by ``should_auto_promote``.
+The auto-promote block sat *after* both reply paths, so a finished answer
+still paid for a summariser whose verdict was already known. Proposal work is
+now detached from the response path, and the cheap gate still avoids known
+no-op proposals.
 
 ## The invariant
 
-**If the response is built, the turn is over.** Anything after that is latency
-the user pays for and gets nothing for. A cheap local test decides whether a
-proposal is even possible; it must never itself be a model call.
+**If the response is built, the turn is over.** Synchronous work after that
+point is user-visible latency. A cheap local test decides whether a proposal
+is even possible; it must never itself be a model call.
 
 No network, no LLM.
 """
 
 from __future__ import annotations
 
-from src.main import proposal_is_pointless
+import threading
+from types import SimpleNamespace
+
+from src.main import PersonalAssistant, proposal_is_pointless
 
 
 # The real reply, as the code rendered it on 2026-10-04.
@@ -70,6 +74,79 @@ class TestAPerEventRecordIsNotWorthSummarising:
             "a durable preference worth recording somewhere permanent."
         )
         assert proposal_is_pointless("where does the user live", reply) is False
+
+
+class TestAsyncWikiPromotion:
+    def test_proposal_work_does_not_block_its_caller(self):
+        assistant = object.__new__(PersonalAssistant)
+        started = threading.Event()
+        finish = threading.Event()
+
+        def propose(*args):
+            started.set()
+            assert finish.wait(timeout=2)
+            raise ValueError("no durable conclusion")
+
+        assistant.response_generator = SimpleNamespace(propose_wiki_write=propose)
+        assistant._should_auto_promote = lambda proposal: False
+
+        worker = assistant._schedule_auto_wiki_promotion(
+            "question", "answer", [{"evidence_id": "source-1"}]
+        )
+
+        try:
+            assert worker is not None
+            assert worker.daemon
+            assert started.wait(timeout=1)
+            assert worker.is_alive()
+        finally:
+            finish.set()
+            if worker is not None:
+                worker.join(timeout=2)
+
+        assert not worker.is_alive()
+
+    def test_worker_exceptions_are_logged_and_contained(self, caplog):
+        assistant = object.__new__(PersonalAssistant)
+
+        def fail(*args):
+            raise RuntimeError("proposal backend unavailable")
+
+        assistant.response_generator = SimpleNamespace(propose_wiki_write=fail)
+        assistant._should_auto_promote = lambda proposal: False
+
+        worker = assistant._schedule_auto_wiki_promotion("q", "a", [{"evidence_id": "s"}])
+
+        assert worker is not None
+        worker.join(timeout=2)
+        assert not worker.is_alive()
+        assert "Automatic wiki promotion failed" in caplog.text
+
+    def test_gradio_turn_claims_and_clears_user_priority(self):
+        assistant = object.__new__(PersonalAssistant)
+        events = []
+
+        class Lock:
+            def claim_user_priority(self, task_id):
+                events.append(("claim", task_id))
+
+            def clear_user_priority(self):
+                events.append(("clear",))
+
+        class Service:
+            def handle_message(self, **kwargs):
+                events.append(("handle", kwargs["channel"]))
+                return {"answer": "done"}
+
+        assistant.llm_lock = Lock()
+        assistant.conversation_service = Service()
+
+        assert assistant.chat("hello", []) == "done"
+        assert events == [
+            ("claim", "chat:gradio"),
+            ("handle", "gradio"),
+            ("clear",),
+        ]
 
 
 class TestDurableFactsStillPropose:

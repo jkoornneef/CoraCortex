@@ -197,6 +197,17 @@ class TestActionClassifier:
         assert plan.search_type == "document_search"
         assert plan.relevant_skills == ()
 
+    def test_fenced_json_response_is_parsed(self):
+        fake = FakeModel(
+            '```json\n{"intent":"question","search_type":"web_search",'
+            '"relevant_skills":[],"context_sources":[]}\n```'
+        )
+        classifier = ActionClassifier(_router_with_fake(fake))
+        plan = classifier.classify("where is yyz located", [])
+
+        assert plan.intent == IntentType.QUESTION
+        assert plan.search_type == "web_search"
+
     def test_invalid_intent_fallback(self):
         classifier, fake = self._make_classifier({
             "intent": "banana",

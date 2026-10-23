@@ -222,24 +222,29 @@ class TestOrchestratorRouting:
         plan = clf.classify("I need to buy a new graphics card under $600", caps)
         assert plan.activate_orchestrator == "shopping_coordinator"
 
-    def test_null_orchestrator_is_honoured(self, tmp_path):
-        from tests.test_phase_b_integration import (  # noqa: PLC0415
-            FakeModel, _router_with_fake,
-        )
-        from src.core.contracts import SkillCapability  # noqa: PLC0415
-
-        registry = _FakeRegistry(["shopping_coordinator"])
-        fake = FakeModel(json.dumps({
+    @pytest.mark.parametrize("response", [
+        json.dumps({
             "intent": "question",
             "search_type": "document_search",
             "relevant_skills": [],
             "context_sources": [],
             "activate_orchestrator": None,
-            "reasoning": "plain question",
-        }))
+            "reasoning": "historical question",
+        }),
+        "not valid JSON",
+    ])
+    def test_historical_trip_question_does_not_auto_match_orchestrator(self, response):
+        from tests.test_phase_b_integration import (  # noqa: PLC0415
+            FakeModel, _router_with_fake,
+        )
+
+        registry = _FakeRegistry(["vacation_planner"])
+        fake = FakeModel(response)
         clf = ActionClassifier(_router_with_fake(fake),
                               orchestrator_registry=registry)
         plan = clf.classify("When did we visit Aruba?", [])
+
+        assert plan.search_type == "document_search"
         assert plan.activate_orchestrator is None
 
     def test_unknown_orchestrator_is_rejected(self):
@@ -332,7 +337,7 @@ class _FakeOrchestrator:
         if self.name == "vacation_planner":
             return any(marker in text for marker in (
                 "trip", "vacation", "travel", "road trip", "cruise",
-                "itinerary", "hotel", "destination",
+                "itinerary", "hotel", "destination", "visit",
             ))
         return False
 

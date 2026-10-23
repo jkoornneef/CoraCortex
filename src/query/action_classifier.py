@@ -118,6 +118,12 @@ not a workflow:
   workflow
 - "when did we visit Aruba?", "what should I pack for Aruba?" -> do NOT
   activate; these are questions answered from the knowledge base
+- "When did we visit Aruba in 1999?", "What did we do in St Kitts?" ->
+    document_search; these ask about past events
+- "I'd like to visit Aruba" -> activate the trip workflow
+- "What can we do in St Kitts?" -> general web_search unless a relevant
+    active trip already owns this turn; do not start a new planner from this
+    ambiguous question alone
 
 Do NOT activate for a simple lookup ("what time is the sunset", "what's 2+2").
 
@@ -129,7 +135,7 @@ research; pre-searching documents only injects unrelated context.
         prompt = f"""
 You are an intent classifier for a personal AI assistant with a knowledge base of personal documents.
 
-CRITICAL RULE: If the user mentions ANY destination, city, country, or place they have visited or plan to visit, ALWAYS use document_search. The user's personal travel documents, notes, and plans are stored in the knowledge base. The web does NOT have this information.
+CRITICAL RULE: Questions about past visits and personal trip history use document_search. A destination mention alone does not mean the user wants to start planning. Activate vacation_planner only for clear planning intent or when continuing a relevant active trip.
 
 Available skills:
 {skill_catalogue}
@@ -175,15 +181,16 @@ SEARCH TYPE RULES — RAG-first approach:
 2. ONLY use web_search for questions about REAL-TIME or FACTUAL public data that cannot be in personal documents:
    - Current weather, stock prices, live scores, breaking news
    - General encyclopedia facts NOT related to the user's personal life
-3. NEVER use web_search for questions about places, trips, experiences, or personal topics — these are in the knowledge base.
+3. NEVER use web_search for the user's personal history or details about their own trips. General public information about a destination can use web_search when no relevant active trip is being continued.
 4. suggest_web_search: true when web results could SUPPLEMENT personal info (e.g., weather for a trip you already have plans for).
 
-PERSONAL QUESTIONS (ALWAYS document_search — NEVER web_search):
-- ANY question mentioning Aruba, travel, vacation, trip, destination
-- "What are the key attractions in Aruba?" → document_search (personal travel doc)
+PERSONAL QUESTIONS (document_search):
+- Questions about the user's past visits, travel experiences, or recorded trip details
+- "What are the key attractions in Aruba?" → web_search unless related to an active personal trip
 - "What should I pack for Aruba?" → document_search (personal trip info)
 - "When did we visit Aruba?" → document_search
 - "What did we do in Aruba?" → document_search
+- "What can we do in St Kitts?" → web_search unless a relevant active trip is being continued
 - "What did I buy at Costco?" → document_search
 - "What's in my notes about the kitchen renovation?" → document_search
 - "Summarize our meeting with Bob" → document_search
@@ -248,9 +255,19 @@ TIER 1 SKILLS — extract structured params directly (code executes them):
 """
         response = self._call_llm(prompt, mode=mode, modality=modality, route=route)
 
+        response_text = response.strip() if isinstance(response, str) else response
+        if (
+            isinstance(response_text, str)
+            and response_text.startswith("```")
+            and response_text.endswith("```")
+        ):
+            response_text = response_text[3:-3].strip()
+            if response_text[:4].lower() == "json" and response_text[4:5].isspace():
+                response_text = response_text[4:].strip()
+
         parsed_result = True
         try:
-            result = json.loads(response)
+            result = json.loads(response_text)
         except (TypeError, ValueError, json.JSONDecodeError):
             logger.warning("ActionClassifier JSON parse failed, defaulting to question/document_search")
             parsed_result = False
@@ -261,6 +278,7 @@ TIER 1 SKILLS — extract structured params directly (code executes them):
                 "context_sources": [],
                 "reasoning": "default fallback",
                 "keywords_to_search": [query],
+                "activate_orchestrator": None,
             }
 
         # Handle non-dict JSON (e.g. LLM returns a bare string)
@@ -274,6 +292,7 @@ TIER 1 SKILLS — extract structured params directly (code executes them):
                 "context_sources": [],
                 "reasoning": "default fallback",
                 "keywords_to_search": [query],
+                "activate_orchestrator": None,
             }
 
         # Normalise intent
@@ -343,6 +362,7 @@ TIER 1 SKILLS — extract structured params directly (code executes them):
         # Validate activate_orchestrator.  An explicitly hallucinated name is not
         # a cue to auto-route to any matching orchestrator; it must be treated as
         # a rejected suggestion and left unset.
+        explicit_orch_present = "activate_orchestrator" in result
         explicit_orch = result.get("activate_orchestrator")
         invalid_orchestrator = False
         if explicit_orch and self._orchestrator_registry:
@@ -365,7 +385,10 @@ TIER 1 SKILLS — extract structured params directly (code executes them):
         activate_orch = self._resolve_orchestrator_activation(
             query,
             activate_orch,
-            allow_auto_match=not invalid_orchestrator,
+            allow_auto_match=(
+                not invalid_orchestrator
+                and not (explicit_orch_present and explicit_orch is None)
+            ),
         )
 
         # Prefer an orchestrator named in the skills list ONLY when the

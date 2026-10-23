@@ -146,9 +146,20 @@ offloaded model as fully GPU-resident evidence by itself.
 
 ## Trace Files
 
+Set `CORA_TRACE_LLM=1` to print each `llm_call` prompt and reply to the
+console. Prompt and system blocks are clipped to 4,000 characters each,
+keeping their beginning and end; replies are clipped to 1,200 characters.
+Set `CORA_TRACE_LABEL` to an optional route substring (for example,
+`analysis` or `synthesis`) to limit console output to matching calls. These
+settings are read at startup, so restart the app after changing them.
+
 Set `CORA_TRACE_FILE` to a JSONL path to retain call metadata for trace replay
-and optimizer context-floor estimates. `CORA_TRACE_PROMPTS=1` enables prompt
-capture, and `CORA_TRACE_ANALYSIS_PROMPTS=1` opts in to retaining analysis
-prompt and system bodies. Prompt logs can contain personal information; keep
-them local and protect them accordingly. The default trace path, when enabled
-without an explicit file, is `data/llm_traces.jsonl`.
+and optimizer context-floor estimates. `CORA_TRACE_PROMPTS=1` enables full
+prompt and system-body capture in that file, and
+`CORA_TRACE_ANALYSIS_PROMPTS=1` opts in to retaining analysis prompt and
+system bodies. The default trace path, when enabled without an explicit file,
+is `data/llm_traces.jsonl`.
+
+Console traces and prompt-capture files can contain personal or sensitive
+information. Keep them local and protected; leave `CORA_TRACE_PROMPTS` unset
+unless persistent full-prompt capture is specifically needed.

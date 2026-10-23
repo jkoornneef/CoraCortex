@@ -1,0 +1,1 @@
+cmd /d /c "set CORA_TRACE_LLM=1&&run_windows.bat"

@@ -94,6 +94,116 @@ class TestVacationPhase:
         assert VacationPhase.POST_TRIP.value == "post_trip"
 
 
+class TestVacationRouting:
+    @pytest.mark.parametrize("query", [
+        "When did we visit Aruba in 1999?",
+        "What did we do in St Kitts?",
+    ])
+    def test_past_trip_questions_do_not_match_orchestrator(self, tmp_path, query):
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+
+        planner = VacationPlannerOrchestrator(TripStore(tmp_path / "trips.db"))
+        planner._trip = Trip(
+            trip_id="trip-1", name="St Kitts", destination="St Kitts",
+        )
+
+        assert not planner.can_handle(query, [])
+        assert not planner.matches_query(query)
+
+    def test_explicit_future_visit_matches_orchestrator(self, tmp_path):
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+
+        planner = VacationPlannerOrchestrator(TripStore(tmp_path / "trips.db"))
+
+        assert planner.matches_query("I'd like to visit Aruba")
+
+    def test_ambiguous_activity_question_uses_matching_active_trip(self, tmp_path):
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+
+        store = TripStore(tmp_path / "trips.db")
+        store.save_trip(Trip(
+            trip_id="trip-1", name="Caribbean cruise", destination="Caribbean",
+            ports_of_call=["St Kitts"],
+        ))
+        planner = VacationPlannerOrchestrator(store)
+
+        assert planner.can_handle("What can we do in St Kitts?", [])
+
+    def test_ambiguous_activity_question_declines_nonmatching_trip(self, tmp_path):
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+
+        planner = VacationPlannerOrchestrator(TripStore(tmp_path / "trips.db"))
+        planner._trip = Trip(
+            trip_id="trip-1", name="Aruba", destination="Aruba",
+        )
+
+        assert not planner.can_handle("What can we do in St Kitts?", [])
+
+    def test_ambiguous_activity_question_declines_without_active_trip(self, tmp_path):
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+
+        planner = VacationPlannerOrchestrator(TripStore(tmp_path / "trips.db"))
+
+        assert not planner.can_handle("What can we do in St Kitts?", [])
+
+    def test_dispatcher_sends_historical_question_past_active_planner(self, tmp_path):
+        from src.main import PersonalAssistant
+        from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrator
+
+        class ReachedClassifier(Exception):
+            pass
+
+        class Classifier:
+            def classify(self, query, capabilities):
+                raise ReachedClassifier
+
+        class ActiveVacation:
+            name = "vacation_planner"
+            phase = "itinerary_building"
+
+            def __init__(self, planner):
+                self.planner = planner
+
+            def can_handle(self, message, history):
+                return self.planner.can_handle(message, history)
+
+        class OrchestratorRegistry:
+            def __init__(self, orchestrator):
+                self.orchestrator = orchestrator
+
+            def get_active(self):
+                return self.orchestrator
+
+        class SkillRegistry:
+            @staticmethod
+            def all_capabilities():
+                return []
+
+        class Assistant:
+            _answer_impl = PersonalAssistant._answer_impl
+            _publish_orchestrator_mode = PersonalAssistant._publish_orchestrator_mode
+
+            def __init__(self, orchestrator):
+                self.registry = type("Registry", (), {
+                    "orchestrator_registry": OrchestratorRegistry(orchestrator),
+                    "skill_registry": SkillRegistry(),
+                })()
+                self.action_classifier = Classifier()
+                self._resolve_subject_question = lambda conversation, query: None
+                self._plugin_mode_turn = lambda query, conversation: None
+                self._orchestrator_llm_call = lambda *args, **kwargs: ""
+
+        planner = VacationPlannerOrchestrator(TripStore(tmp_path / "trips.db"))
+        planner._trip = Trip(
+            trip_id="trip-1", name="Caribbean cruise", destination="Caribbean",
+            ports_of_call=["St Kitts"],
+        )
+        assistant = Assistant(ActiveVacation(planner))
+
+        with pytest.raises(ReachedClassifier):
+            assistant._answer_impl("When did we visit Aruba in 1999?")
+
+
 # ---------------------------------------------------------------------------
 # TripStore
 # ---------------------------------------------------------------------------

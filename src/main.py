@@ -1107,12 +1107,16 @@ class PersonalAssistant:
         """
         if not str(query or "").strip():
             return ""
-        result = self.conversation_service.handle_message(
-            profile_id="owner",
-            channel="gradio",
-            channel_conversation_id="gradio-main",
-            content=str(query),
-        )
+        self.llm_lock.claim_user_priority(task_id="chat:gradio")
+        try:
+            result = self.conversation_service.handle_message(
+                profile_id="owner",
+                channel="gradio",
+                channel_conversation_id="gradio-main",
+                content=str(query),
+            )
+        finally:
+            self.llm_lock.clear_user_priority()
         # History is owned by ConversationService (persisted per
         # conversation); there is no app-level copy.  A ``self.chat_history``
         # list used to be appended to here and never read.
@@ -2936,21 +2940,8 @@ class PersonalAssistant:
             "evidence": search_results,
         }
 
-        # --- Automatic wiki promotion ---
-        #
-        # ⚠️ This block sits AFTER the reply is built.  Measured live
-        # 2026-10-04: the badge said **Done**, the itinerary was on screen, and
-        # then 60 seconds of GPU produced a proposal that the very next line
-        # threw away (``travel`` pages are refused by
-        # :func:`should_auto_promote`).  So the answer already existed and the
-        # user still paid a minute for a guaranteed no.
-        #
-        # Two gates now run before the summariser is called, not after:
-        #   * ``proposal_is_pointless`` — a free local check.  If the reply is an
-        #     event record, the verdict is already known, so asking the model
-        #     would be paying 60s to be told no.
-        #   * the mode-holding skill may already have returned a verbatim reply,
-        #     in which case there is nothing here worth summarising at all.
+        # Run the cheap gates before creating background work. The proposal
+        # itself must not add latency after the answer has been built.
         worth_calling = (
             not self._proposal_is_pointless(query, response)
             and not self._plugin_mode_turn_just_answered()
@@ -2960,27 +2951,52 @@ class PersonalAssistant:
             or self.config.wiki_auto_promote.enabled
         )
         if should_auto_promote and search_results and worth_calling:
-            try:
-                proposal = self.response_generator.propose_wiki_write(
-                    query, response, search_results
-                )
-                if self._should_auto_promote(proposal):
-                    self.response_generator.persist_wiki_proposal(
-                        self.wiki_store, proposal
-                    )
-                    print(
-                        f"Wiki auto-promoted: {proposal.page_type}/{proposal.slug} "
-                        f"(confidence={proposal.confidence:.2f})"
-                    )
-                else:
-                    logger.info(
-                        "Wiki proposal skipped (below threshold): %s/%s (confidence=%.2f)",
-                        proposal.page_type, proposal.slug, proposal.confidence,
-                    )
-            except (ValueError, TypeError, json.JSONDecodeError) as exc:
-                logger.info("Automatic wiki write skipped: %s", exc)
+            self._schedule_auto_wiki_promotion(query, response, search_results)
 
         return response
+
+    def _schedule_auto_wiki_promotion(
+        self, query: str, response: str, search_results: list[dict]
+    ) -> threading.Thread | None:
+        """Start best-effort wiki promotion without delaying the answer."""
+        worker = threading.Thread(
+            target=self._auto_promote_wiki,
+            args=(query, response, list(search_results)),
+            name="wiki-auto-promote",
+            daemon=True,
+        )
+        try:
+            worker.start()
+        except Exception:
+            logger.exception("Could not start automatic wiki promotion")
+            return None
+        return worker
+
+    def _auto_promote_wiki(
+        self, query: str, response: str, search_results: list[dict]
+    ) -> None:
+        """Generate and persist an optional wiki proposal off the reply path."""
+        try:
+            proposal = self.response_generator.propose_wiki_write(
+                query, response, search_results
+            )
+            if self._should_auto_promote(proposal):
+                self.response_generator.persist_wiki_proposal(
+                    self.wiki_store, proposal
+                )
+                print(
+                    f"Wiki auto-promoted: {proposal.page_type}/{proposal.slug} "
+                    f"(confidence={proposal.confidence:.2f})"
+                )
+            else:
+                logger.info(
+                    "Wiki proposal skipped (below threshold): %s/%s (confidence=%.2f)",
+                    proposal.page_type, proposal.slug, proposal.confidence,
+                )
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            logger.info("Automatic wiki write skipped: %s", exc)
+        except Exception:
+            logger.exception("Automatic wiki promotion failed")
 
     def _proposal_is_pointless(self, query: str, response: str) -> bool:
         """Wrapper around :func:`proposal_is_pointless` that never raises.

@@ -620,8 +620,56 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         return (
             "trip", "vacation", "travel", "road trip", "drive",
             "itinerary", "hotel", "flight", "destination", "cruise",
-            "pack for", "stay in", "visit", "journey", "route",
+            "pack for", "stay in", "would like to visit", "want to visit",
+            "like to visit", "plan to visit", "journey", "route",
         )
+
+    @staticmethod
+    def _is_past_trip_lookup(message: str) -> bool:
+        text = " ".join(str(message or "").lower().split())
+        return bool(
+            re.search(
+                r"\b(?:when|where)\s+did\s+(?:we|i|you)\s+"
+                r"(?:visit|go|travel|stay|fly|drive|arrive|leave)\b|"
+                r"\bwhat\s+did\s+(?:we|i|you)\s+"
+                r"(?:do|see|visit|eat|stay|take|experience)\b",
+                text,
+            )
+        )
+
+    @staticmethod
+    def _normalise_place_text(value: str) -> str:
+        return " ".join(re.findall(r"[a-z0-9]+", str(value or "").casefold()))
+
+    def _active_trip_matches_query(self, query: str) -> bool:
+        trip = self._trip or self._store.get_active_trip()
+        if trip is None:
+            return False
+        self._trip = trip
+
+        normalized_query = f" {self._normalise_place_text(query)} "
+        places = [trip.destination, *trip.ports_of_call]
+        return any(
+            place
+            and f" {self._normalise_place_text(place)} " in normalized_query
+            for place in places
+        )
+
+    def matches_query(self, query: str) -> bool:
+        if self._is_past_trip_lookup(query):
+            return False
+        return super().matches_query(query)
+
+    def can_handle(self, message: str, history: list[dict[str, str]]) -> bool:
+        if self._is_past_trip_lookup(message):
+            return False
+        if not super().can_handle(message, history):
+            return False
+
+        normalized_message = " ".join(str(message or "").lower().split())
+        if re.search(r"\bwhat\s+(?:can|could)\s+(?:we|i)\s+do\b", normalized_message):
+            return self._active_trip_matches_query(message)
+        return True
 
     @property
     def phase(self) -> str:
