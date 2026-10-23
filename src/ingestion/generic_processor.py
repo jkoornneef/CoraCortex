@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from typing import Optional
+import os
 import hashlib
 import logging
 from datetime import datetime
@@ -311,23 +312,29 @@ class GenericDocumentProcessor:
         result = {"new": [], "changed": [], "unchanged": [], "deleted": [], "skipped": []}
         discovered: set[str] = set()
         source_dir_str = str(source_dir.resolve())
-        for file_path in source_dir.rglob("*"):
-            if is_shutdown_requested():
-                # Stop at the current file boundary.  Bail before the
-                # deletion sweep too — never remove index rows mid-shutdown.
-                logger.info(
-                    "Shutdown requested — directory sync stopped for %s "
-                    "after %d processed file(s)",
-                    source_dir, len(discovered),
-                )
-                return result
-            if file_path.is_file() and self._should_process(file_path):
-                discovered.add(str(file_path))
-                status = self.process_file(file_path, source_type, force_refresh, source_dir=source_dir_str)
-                if status in result:
-                    result[status].append(str(file_path))
-                else:
-                    result["skipped"].append(str(file_path))
+        for current_dir, directory_names, file_names in os.walk(source_dir):
+            directory_names[:] = [
+                name for name in directory_names
+                if name.casefold() != ".obsidian"
+            ]
+            for file_name in file_names:
+                file_path = Path(current_dir) / file_name
+                if is_shutdown_requested():
+                    # Stop at the current file boundary.  Bail before the
+                    # deletion sweep too — never remove index rows mid-shutdown.
+                    logger.info(
+                        "Shutdown requested — directory sync stopped for %s "
+                        "after %d processed file(s)",
+                        source_dir, len(discovered),
+                    )
+                    return result
+                if file_path.is_file() and self._should_process(file_path):
+                    discovered.add(str(file_path))
+                    status = self.process_file(file_path, source_type, force_refresh, source_dir=source_dir_str)
+                    if status in result:
+                        result[status].append(str(file_path))
+                    else:
+                        result["skipped"].append(str(file_path))
 
         for document in self.doc_db.list_documents_under(str(source_dir)):
             if document["file_path"] not in discovered:
