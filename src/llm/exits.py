@@ -89,14 +89,39 @@ class ExitDataError(ValueError):
 # ---------------------------------------------------------------------------
 
 #: Canonical category keys, mapped from the headings the site uses.
+#:
+#: The pit-stop entries are source headings; the lower-cased OpenInterstate
+#: entries are raw CSV values (``park``, ``restArea``, ``evCharging``,
+#: ``dogPark``) mapped to their canonical camelCase keys — see
+#: ``notes/openinterstate_migration_plan.md`` §7 (D1: restArea is
+#: planner-facing, park is children-only, attraction never comes from
+#: OpenInterstate at all).
 CATEGORIES: dict[str, str] = {
     "gas": "gas",
     "food & restaurants": "food",
     "hotels & stays": "lodging",
     "things to see": "attraction",
+    # OpenInterstate raw values (normalise_category lowercases first):
+    "park": "park",
+    "dogpark": "dogPark",
+    "restarea": "restArea",
+    "evcharging": "evCharging",
+    "food": "food",
+    "lodging": "lodging",
+    "attraction": "attraction",
 }
 
 _CATEGORY_ORDER = ("gas", "food", "lodging", "attraction")
+
+#: Combined attribution surfaced wherever exit/place data is credited
+#: (stay offers, plan footer — plan §2/D2). geoBoundaries is CC-BY-4.0;
+#: OpenInterstate and pit-stop are ODbL (OpenStreetMap).
+ATTRIBUTION_TEXT = (
+    "Exit, place and route data © OpenStreetMap contributors, Open Database "
+    "License (ODbL), via OpenInterstate. State/province boundaries from "
+    "geoBoundaries (wmgeolab.org), CC-BY-4.0. Some exit guides enriched "
+    "from pit-stop-app.com (ODbL)."
+)
 
 
 def normalise_category(raw: str) -> str:
@@ -227,69 +252,6 @@ def corridors_for_route(steps: Iterable[Any]) -> list[str]:
     return sorted(counts, key=lambda k: (-counts[k], k))
 
 
-# ---------------------------------------------------------------------------
-# Storage
-# ---------------------------------------------------------------------------
-
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS exits (
-    highway       TEXT NOT NULL,
-    state         TEXT NOT NULL DEFAULT '',
-    exit_number   TEXT NOT NULL,
-    exit_key      TEXT NOT NULL,      -- "<highway>|<state>|<exit_number>"
-    milepost      REAL,
-    url           TEXT NOT NULL,
-    slug          TEXT NOT NULL DEFAULT '',
-    cross_streets TEXT NOT NULL DEFAULT '',
-    imported_at   TEXT NOT NULL,
-    PRIMARY KEY (exit_key)
-);
-
-CREATE TABLE IF NOT EXISTS places (
-    -- A surrogate key, deliberately.  There is no natural one: I-95 exit 2 in
-    -- New York lists two separate "76" gas stations at the same distance with
-    -- the same subtype, and they are only distinguishable by phone number,
-    -- which is not stored.  An earlier schema keyed on
-    -- (highway, state, exit_number, name) and could not hold real data.
-    --
-    -- Uniqueness is instead guaranteed by the writer: add_exit() deletes the
-    -- exit's rows before inserting, so re-importing a page replaces it rather
-    -- than accumulating.  That is what the constraint would have protected.
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    highway     TEXT NOT NULL,
-    state       TEXT NOT NULL DEFAULT '',
-    exit_number TEXT NOT NULL,
-    exit_key    TEXT NOT NULL,
-    name        TEXT NOT NULL,
-    category    TEXT NOT NULL DEFAULT 'other',
-    raw_category TEXT NOT NULL DEFAULT '',
-    subtype     TEXT NOT NULL DEFAULT '',
-    distance_mi REAL,
-    at_exit     INTEGER NOT NULL DEFAULT 0,
-    editorial   INTEGER NOT NULL DEFAULT 0,   -- the "worth the stop" heart
-    has_phone   INTEGER NOT NULL DEFAULT 0,
-    osm_id      TEXT NOT NULL DEFAULT '',
-    url         TEXT NOT NULL DEFAULT ''
-);
-
--- The planner's actual query: exits on a corridor within a mile range.
-CREATE INDEX IF NOT EXISTS idx_exits_hwy_mile ON exits (highway, milepost);
-CREATE INDEX IF NOT EXISTS idx_places_exit ON places (highway, state, exit_number);
-CREATE INDEX IF NOT EXISTS idx_places_category ON places (category, highway);
-
--- Which corridors are present, and whether a fetch is still in flight.
-CREATE TABLE IF NOT EXISTS corpus (
-    highway        TEXT PRIMARY KEY,
-    exit_count     INTEGER NOT NULL DEFAULT 0,
-    place_count    INTEGER NOT NULL DEFAULT 0,
-    pages_expected INTEGER NOT NULL DEFAULT 0,
-    pages_done     INTEGER NOT NULL DEFAULT 0,
-    status         TEXT NOT NULL DEFAULT 'pending',
-    updated_at     TEXT NOT NULL
-);
-"""
-
-
 @dataclass(frozen=True)
 class ExitPlace:
     """One place at one exit."""
@@ -316,6 +278,25 @@ class ExitPlace:
     #: that caveat attached instead of being presented as current.
     imported_at: str = ""
 
+    # -- OpenInterstate-sourced fields (plan §3) ----------------------------
+    # All optional; pit-stop rows leave them empty. Adding them with defaults
+    # keeps every existing ExitPlace(...) keyword constructor valid.
+
+    #: Where this place is, when the source publishes coordinates
+    #: (OpenInterstate always does; pit-stop never does).
+    lat: float | None = None
+    lon: float | None = None
+    #: Straight-line metres from the linked exit (OpenInterstate link table).
+    distance_m: float | None = None
+    #: Proximity rank at this exit, 1 = nearest (OpenInterstate link table).
+    rank: int | None = None
+    #: Which corpus produced the row: 'openinterstate' | 'pitstop'.
+    source: str = ""
+    #: Precomputed OSRM drive time from the exit to this place, in seconds,
+    #: when the reachability release scored the pair. ``None`` = unscored —
+    #: never treat it as 0 (plan §5: None means "not costed", not "on the way").
+    reachability_s: int | None = None
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
@@ -328,6 +309,12 @@ class ExitPlace:
             "osm_id": self.osm_id,
             "url": self.url,
             "imported_at": self.imported_at,
+            "lat": self.lat,
+            "lon": self.lon,
+            "distance_m": self.distance_m,
+            "rank": self.rank,
+            "source": self.source,
+            "reachability_s": self.reachability_s,
         }
 
 
@@ -346,13 +333,35 @@ class Exit:
     #: ISO timestamp of the import that last confirmed this exit.
     #:
     #: ⚠️ Set when the row is *read back*, not when it is written:
-    #: :meth:`ExitStore.add_exit` stamps ``datetime.now()`` itself so a re-import
+    #: The importer stamps ``datetime.now()`` itself so a re-import
     #: refreshes the row rather than duplicating it. Carrying the value on the
     #: dataclass is what lets a caller say how old the data actually is.
     imported_at: str = ""
 
+    # -- OpenInterstate-sourced fields (plan §3) ----------------------------
+    # All optional with defaults; pit-stop rows leave them empty.
+
+    #: OSM-derived identity ('node/338162665') — present on every
+    #: OpenInterstate row, empty on pit-stop rows.
+    exit_id: str = ""
+    #: Which carriageway this ramp serves ('north'|'south'|'east'|'west').
+    #: The same exit number exists on both directions; direction is part of
+    #: identity in the interstate store.
+    direction_code: str = ""
+    #: The directional corridor this row was read from (0 = unknown). One
+    #: node can be a member of several corridors; each membership is its
+    #: own row with its own sequence and synthetic milepost.
+    corridor_id: int = 0
+    lat: float | None = None
+    lon: float | None = None
+
     @property
     def key(self) -> str:
+        # OpenInterstate rows identify by OSM id (direction-safe, stable);
+        # pit-stop rows keep the legacy composite key. The crawl-era writer
+        # builds its PK from this, so the two stores never collide.
+        if self.exit_id:
+            return self.exit_id
         return exit_key(self.highway, self.state, self.exit_number)
 
     def age_days(self, *, now: datetime | None = None) -> int | None:
@@ -393,6 +402,11 @@ class Exit:
             "label": self.label(),
             "cross_streets": self.cross_streets,
             "places": [p.to_dict() for p in self.places],
+            "exit_id": self.exit_id,
+            "direction_code": self.direction_code,
+            "corridor_id": self.corridor_id,
+            "lat": self.lat,
+            "lon": self.lon,
         }
 
 
@@ -414,16 +428,250 @@ def exit_key(highway: str, state: str, exit_number: str) -> str:
     return f"{canonical}|{(state or '').strip().lower()}|{normalise_exit_number(exit_number)}"
 
 
-class ExitStore:
-    """SQLite-backed local store for exits and their places.
+def _escape_like(text: str) -> str:
+    """Escape LIKE wildcards so a brand name containing ``%`` is literal."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
-    Reads never raise on missing data — an absent corridor returns an empty
-    list, because "we do not have I-88 imported" is a normal state, not an
-    error.  Writes go through a transaction and update the ``corpus`` counters
-    so a partially-imported corridor is visibly partial.
 
-    Thread-safe: a single connection guarded by a lock, matching the cache
-    pattern used elsewhere in this codebase.
+@dataclass(frozen=True)
+class ProjectedExit:
+    """One imported exit placed on a concrete route (plan §3/§4).
+
+    Carries both halves the planner needs: the corpus row (places, state,
+    coordinates) and where along *this* route the ramp sits, so a day
+    boundary or meal window can be answered without re-projecting.
+    """
+
+    exit: "Exit"
+    #: Seconds from the route origin at which the ramp is passed.
+    offset_s: float
+    #: Lateral metres from the exit node to the route polyline. Larger
+    #: values are expected on chord-cut rural steps; see
+    #: :meth:`InterstateStore.exits_along_route`.
+    detour_m: float
+
+    @property
+    def label(self) -> str:
+        return self.exit.label()
+
+
+def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Great-circle metres between two WGS84 points (projection helpers)."""
+    import math
+
+    r = 6_371_000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
+
+
+def _bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Initial bearing 1→2 in degrees (0 = north, clockwise)."""
+    import math
+
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dl = math.radians(lon2 - lon1)
+    y = math.sin(dl) * math.cos(p2)
+    x = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
+
+
+#: Corridor direction -> acceptable route-bearing arc (±45°).
+_DIRECTION_ARCS: dict[str, tuple[float, float]] = {
+    "north": (315.0, 45.0),   # wraps through 0
+    "east": (45.0, 135.0),
+    "south": (135.0, 225.0),
+    "west": (225.0, 315.0),
+}
+
+
+def _direction_matches(bearing_deg: float, direction_code: str) -> bool:
+    arc = _DIRECTION_ARCS.get(str(direction_code or "").strip().lower())
+    if arc is None:
+        return True  # unknown direction: cannot disagree
+    lo, hi = arc
+    if lo > hi:
+        return bearing_deg >= lo or bearing_deg <= hi
+    return lo <= bearing_deg <= hi
+
+
+def _project_onto_route(
+    route: Any, lat: float, lon: float
+) -> tuple[float, float] | None:
+    """(offset_s, detour_m) for a coordinate on *route*, or ``None``.
+
+    Prefers the routing module's shared projection primitive
+    (``Route._project_onto_route`` — the same maths ``offset_of`` uses, so
+    this join cannot disagree with place matching). Falls back to plain
+    ``offset_of`` for duck-typed stub routes that only provide that.
+    """
+    primitive = getattr(route, "_project_onto_route", None)
+    if callable(primitive):
+        try:
+            match = primitive(lat, lon)
+        except Exception:  # noqa: BLE001 — projection failure = no match
+            return None
+        if match is None:
+            return None
+        return float(match[0]), float(match[2])
+    try:
+        offset = route.offset_of(lat, lon)
+    except Exception:  # noqa: BLE001
+        return None
+    if offset is None:
+        return None
+    return float(offset), 0.0
+
+
+def _heading_allows(route: Any, offset_s: float, direction_code: str) -> bool:
+    """Does the route's travel heading at *offset_s* agree with the corridor?
+
+    Sampled around the exit so a single interchange's loop ramp cannot flip
+    the verdict. The window widens (±90 s, then ±600 s) when the first pair
+    lands on the same position (clamped route ends, step vertices), and
+    still-degenerate pairs say nothing, so they allow — never drop an exit
+    for want of evidence.
+    """
+    direction = str(direction_code or "").strip().lower()
+    if direction not in _DIRECTION_ARCS:
+        return True
+    for window in (90.0, 600.0):
+        try:
+            before = route.point_at(max(0.0, float(offset_s) - window))
+            after = route.point_at(float(offset_s) + window)
+        except Exception:  # noqa: BLE001 — no positions: allow
+            return True
+        if before is None or after is None:
+            return True
+        if _haversine_m(before.lat, before.lon, after.lat, after.lon) < 50.0:
+            continue  # degenerate pair: try a wider window, then allow
+        bearing = _bearing_deg(before.lat, before.lon, after.lat, after.lon)
+        return _direction_matches(bearing, direction)
+    return True
+
+
+# ===========================================================================
+# InterstateStore — the OpenInterstate-backed corpus (plan §1, §3)
+# ===========================================================================
+#
+# Why this is a second class, not a mutation: during the migration the
+# planner switched over in one step (rollout step 3, plan §15) and the
+# crawl-era store was deleted at cutover (step 7, §19). This class owns the
+# schema guard above, so a stale file from either era fails loudly with an
+# actionable message instead of dying later on a missing column.
+
+_INTERSTATE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS exits (
+    -- Identity is (exit_id, corridor_id): a physical ramp node legitimately
+    -- belongs to several corridors (I-10/I-405 concurrencies, ramps serving
+    -- both carriageways). The release carries 95,422 such membership rows
+    -- over 42,797 unique nodes — exit_id alone cannot be the primary key.
+    exit_id         TEXT NOT NULL,       -- OSM id, e.g. 'node/338162665'
+    corridor_id     INTEGER NOT NULL,    -- directional corridor this row belongs to
+    highway         TEXT NOT NULL,       -- canonical 'i-95'
+    direction_code  TEXT NOT NULL,       -- 'north'|'south'|'east'|'west'
+    sequence_index  INTEGER NOT NULL,
+    exit_number     TEXT NOT NULL DEFAULT '',
+    exit_name       TEXT NOT NULL DEFAULT '',
+    lat             REAL NOT NULL,
+    lon             REAL NOT NULL,
+    state           TEXT NOT NULL DEFAULT '',
+    -- Synthetic milepost: cumulative metres along the directional corridor
+    -- from its first exit, in miles. NOT an official state milepost — it
+    -- exists so exits_between_mileposts() and the planner's range queries
+    -- keep working (plan §2). Monotonic per corridor, which is the property
+    -- the queries actually rely on.
+    milepost        REAL,
+    imported_at     TEXT NOT NULL,
+    PRIMARY KEY (exit_id, corridor_id)
+);
+-- Node-level lookups (places join, enrichment keys) need the bare exit_id.
+CREATE INDEX IF NOT EXISTS idx_exits_node     ON exits (exit_id);
+CREATE INDEX IF NOT EXISTS idx_exits_hwy_mp   ON exits (highway, milepost);
+CREATE INDEX IF NOT EXISTS idx_exits_hwy_num  ON exits (highway, exit_number);
+CREATE INDEX IF NOT EXISTS idx_exits_state    ON exits (highway, state);
+
+CREATE TABLE IF NOT EXISTS places (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    exit_id       TEXT NOT NULL,
+    place_id      TEXT NOT NULL DEFAULT '',  -- OSM id; '' for pit-stop rows
+    source        TEXT NOT NULL DEFAULT 'openinterstate',
+    name          TEXT NOT NULL,
+    category      TEXT NOT NULL DEFAULT 'other',
+    raw_category  TEXT NOT NULL DEFAULT '',
+    subtype       TEXT NOT NULL DEFAULT '',
+    brand         TEXT NOT NULL DEFAULT '',
+    lat           REAL,
+    lon           REAL,
+    distance_m    REAL,
+    rank          INTEGER,
+    at_exit       INTEGER NOT NULL DEFAULT 0,
+    editorial     INTEGER NOT NULL DEFAULT 0,
+    has_phone     INTEGER NOT NULL DEFAULT 0,
+    osm_id        TEXT NOT NULL DEFAULT '',
+    url           TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_places_exit ON places (exit_id);
+CREATE INDEX IF NOT EXISTS idx_places_cat  ON places (category, exit_id);
+
+CREATE TABLE IF NOT EXISTS reachability (
+    exit_id           TEXT NOT NULL,
+    place_id          TEXT NOT NULL,
+    route_distance_m  INTEGER,
+    route_duration_s  INTEGER,
+    reachable         INTEGER NOT NULL DEFAULT 1,
+    score             REAL,
+    confidence        REAL,
+    PRIMARY KEY (exit_id, place_id)
+);
+
+CREATE TABLE IF NOT EXISTS corpus (
+    highway     TEXT PRIMARY KEY,
+    status      TEXT NOT NULL DEFAULT 'pending',  -- pending|complete|failed
+    corridors   INTEGER NOT NULL DEFAULT 0,
+    exits       INTEGER NOT NULL DEFAULT 0,
+    places      INTEGER NOT NULL DEFAULT 0,
+    release_id  TEXT NOT NULL DEFAULT '',
+    score_id    TEXT NOT NULL DEFAULT '',
+    updated_at  TEXT NOT NULL
+);
+
+-- Pit-stop lazy enrichment state (plan §6); written by the enrichment
+-- fetcher, which lands in rollout step 5. Table exists from step 1 so the
+-- schema is one shape. Keyed (exit_id, highway): one ramp node can carry
+-- two pit-stop pages when it serves two interstates (I-10/I-405), and each
+-- page is fetched separately.
+CREATE TABLE IF NOT EXISTS enrichment (
+    exit_id     TEXT NOT NULL,
+    highway     TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'pending',  -- pending|fetched|absent|failed
+    fetched_at  TEXT,
+    page_url    TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (exit_id, highway)
+);
+"""
+
+
+class InterstateStore:
+    """SQLite-backed store for the OpenInterstate corpus.
+
+    Same discipline as the original store: reads never raise on missing data
+    (an absent corridor is an empty list, not an error), writes go through a
+    transaction, thread-safe behind one lock.  Differences:
+
+    * Identity is ``exit_id`` (OSM node), not ``highway|state|number`` — the
+      same exit number exists on both carriageways, so rows also carry
+      ``direction_code``.
+    * Every exit and every OpenInterstate place has coordinates, which is
+      what makes projection-based matching possible at all.
+    * ``reachability`` rides alongside: precomputed OSRM drive times per
+      (exit, place) pair, attached to places on read when scored.
+
+    Opening a pit-stop crawl database (or vice versa) raises
+    :class:`ExitDataError` with a pointer at the right class rather than
+    failing later on a missing column.
     """
 
     def __init__(self, path: str | Path) -> None:
@@ -432,14 +680,51 @@ class ExitStore:
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(self._path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        self._conn.executescript(_SCHEMA)
+        self._assert_compatible()
+        self._conn.executescript(_INTERSTATE_SCHEMA)
         self._conn.commit()
+
+    def _assert_compatible(self) -> None:
+        """Refuse a database that belongs to the other schema — or an older
+        build of this one.
+
+        Checked *before* CREATE TABLE IF NOT EXISTS runs: both the crawl
+        schema and a previous iteration of this schema also have an ``exits``
+        table, so IF NOT EXISTS would silently keep the wrong columns (or
+        the wrong primary key) and every query would fail later on a missing
+        column or a surprise UNIQUE violation — the worst failure mode,
+        because it looks like data corruption rather than a mix-up.
+        """
+        rows = self._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='exits'"
+        ).fetchone()
+        if rows is None:
+            return  # fresh file
+        info = list(self._conn.execute("PRAGMA table_info(exits)"))
+        cols = {r[1] for r in info}
+        if "exit_id" not in cols:
+            raise ExitDataError(
+                f"{self._path} holds the pit-stop crawl schema (no exit_id "
+                "column). That file predates the OpenInterstate cutover and "
+                "is no longer read — delete it, then run "
+                "scripts/import_openinterstate.py to build the corpus."
+            )
+        # Membership identity: PRIMARY KEY (exit_id, corridor_id). A file
+        # from an older build (PK on exit_id alone) would keep that shape
+        # forever under CREATE TABLE IF NOT EXISTS.
+        pk = {r[1]: r[5] for r in info}  # column -> pk ordinal (0 = not in PK)
+        if pk.get("exit_id", 0) != 1 or pk.get("corridor_id", 0) != 2:
+            raise ExitDataError(
+                f"{self._path} has a stale interstate schema (exits PK is not "
+                "(exit_id, corridor_id)). It is a build artifact — delete the "
+                "file and re-run scripts/import_openinterstate.py."
+            )
 
     def close(self) -> None:
         with self._lock:
             self._conn.close()
 
-    def __enter__(self) -> "ExitStore":
+    def __enter__(self) -> "InterstateStore":
         return self
 
     def __exit__(self, *exc: Any) -> None:
@@ -448,18 +733,13 @@ class ExitStore:
     # -- corpus bookkeeping -------------------------------------------------
 
     def corpus_status(self) -> dict[str, dict[str, Any]]:
-        """State of every known corridor."""
+        """State of every imported interstate."""
         with self._lock:
             rows = self._conn.execute("SELECT * FROM corpus").fetchall()
         return {row["highway"]: dict(row) for row in rows}
 
     def have_corridor(self, highway: str) -> bool:
-        """Is this corridor fully imported?
-
-        ``pending`` and ``in_progress`` both answer False, so a caller that
-        asks mid-import is told "not yet" rather than given a partial answer
-        that looks complete.
-        """
+        """Is this interstate fully imported (both directions)?"""
         canonical = normalise_highway(highway) or highway
         with self._lock:
             row = self._conn.execute(
@@ -471,116 +751,82 @@ class ExitStore:
         """Which of *highways* are not fully imported yet."""
         return [h for h in highways if not self.have_corridor(h)]
 
-    # -- writes ------------------------------------------------------------
-
     def record_status(
         self,
         highway: str,
         *,
         status: str,
-        pages_expected: int = 0,
-        pages_done: int = 0,
+        corridors: int = 0,
+        exits: int = 0,
+        places: int = 0,
+        release_id: str = "",
+        score_id: str = "",
     ) -> None:
-        """Note a corridor's import state, so a resume knows where to start."""
-        from datetime import datetime, timezone
-
+        """Record one interstate's import state (release-traceable)."""
         canonical = normalise_highway(highway) or highway
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO corpus (highway, pages_expected, pages_done,
-                                    status, updated_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO corpus (highway, status, corridors, exits, places,
+                                    release_id, score_id, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(highway) DO UPDATE SET
-                    pages_expected = excluded.pages_expected,
-                    pages_done = excluded.pages_done,
                     status = excluded.status,
+                    corridors = excluded.corridors,
+                    exits = excluded.exits,
+                    places = excluded.places,
+                    release_id = excluded.release_id,
+                    score_id = excluded.score_id,
                     updated_at = excluded.updated_at
                 """,
                 (
-                    canonical,
-                    int(pages_expected),
-                    int(pages_done),
-                    status,
+                    canonical, status, int(corridors), int(exits), int(places),
+                    release_id, score_id,
                     datetime.now(timezone.utc).isoformat(),
                 ),
             )
             self._conn.commit()
 
-    def add_exit(self, exit: Exit) -> None:
-        """Insert or replace one exit and its places, atomically.
+    # -- reads --------------------------------------------------------------
 
-        Replace rather than merge: a place that closed since the last import
-        must disappear, and accumulating rows across imports would report a
-        restaurant that no longer exists as still being there.
+    #: One shared projection for every "attach this exit's places" read.
+    #: reachability LEFT JOINs on (exit_id, place_id): unscored pairs arrive
+    #: as NULL reachability_s, which the dataclass already documents as
+    #: "not costed" rather than "free".
+    _PLACES_SELECT = """
+        SELECT p.*, r.route_duration_s AS reach_s
+        FROM places p
+        LEFT JOIN reachability r
+          ON r.exit_id = p.exit_id AND r.place_id = p.place_id
+        WHERE p.exit_id = ?
+        ORDER BY p.editorial DESC,
+                 (p.rank IS NULL), p.rank,
+                 (p.distance_m IS NULL), p.distance_m,
+                 p.name
+    """
+
+    def find_corridor(
+        self, highway: str, *, direction_code: str = ""
+    ) -> list[Exit]:
+        """Every imported exit on one interstate, by synthetic milepost.
+
+        ``direction_code`` narrows to one carriageway ('north' etc.); empty
+        returns both directions, which is what a human asking "what's on
+        I-95" means and what a route join avoids by passing the heading.
         """
-        key = exit.key
-
-        with self._lock:
-            try:
-                self._conn.execute(
-                    """
-                    INSERT INTO exits (highway, state, exit_number, exit_key,
-                                       milepost, url, slug, cross_streets,
-                                       imported_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(exit_key) DO UPDATE SET
-                        milepost = excluded.milepost,
-                        url = excluded.url,
-                        slug = excluded.slug,
-                        cross_streets = excluded.cross_streets,
-                        imported_at = excluded.imported_at
-                    """,
-                    (
-                        exit.highway, exit.state, exit.exit_number, key,
-                        exit.milepost, exit.url, exit.slug,
-                        exit.cross_streets,
-                        datetime.now(timezone.utc).isoformat(),
-                    ),
-                )
-                self._conn.execute(
-                    "DELETE FROM places WHERE exit_key = ?", (key,)
-                )
-                for place in exit.places:
-                    self._conn.execute(
-                        """
-                        INSERT INTO places (highway, state, exit_number, exit_key,
-                                            name, category, raw_category, subtype,
-                                            distance_mi, at_exit, editorial,
-                                            has_phone, osm_id, url)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            exit.highway, exit.state, exit.exit_number, key,
-                            place.name, place.category, place.raw_category,
-                            place.subtype, place.distance_mi,
-                            int(place.at_exit), int(place.editorial),
-                            int(place.has_phone), place.osm_id, place.url,
-                        ),
-                    )
-                self._conn.commit()
-            except sqlite3.Error as exc:
-                self._conn.rollback()
-                raise ExitDataError(f"could not store exit {key}: {exc}") from exc
-
-    def recount_corridor(self, highway: str) -> tuple[int, int]:
-        """Recompute and store the (exit, place) counts for one corridor."""
         canonical = normalise_highway(highway) or highway
+        # WHERE clauses must be assembled before ORDER BY — appending a
+        # filter afterwards would parse as an ORDER BY expression and
+        # silently not filter.
+        sql = "SELECT * FROM exits WHERE highway = ?"
+        params: list[Any] = [canonical]
+        if direction_code:
+            sql += " AND direction_code = ?"
+            params.append(direction_code)
+        sql += " ORDER BY (milepost IS NULL), milepost, sequence_index"
         with self._lock:
-            exits = self._conn.execute(
-                "SELECT COUNT(*) FROM exits WHERE highway = ?", (canonical,)
-            ).fetchone()[0]
-            places = self._conn.execute(
-                "SELECT COUNT(*) FROM places WHERE highway = ?", (canonical,)
-            ).fetchone()[0]
-            self._conn.execute(
-                "UPDATE corpus SET exit_count = ?, place_count = ? WHERE highway = ?",
-                (exits, places, canonical),
-            )
-            self._conn.commit()
-        return exits, places
-
-    # -- reads -------------------------------------------------------------
+            rows = self._conn.execute(sql, params).fetchall()
+            return [self._exit_from_row(row) for row in rows]
 
     def exits_between_mileposts(
         self,
@@ -588,71 +834,130 @@ class ExitStore:
         low_mi: float,
         high_mi: float,
         *,
+        direction_code: str = "",
         state: str = "",
     ) -> list[Exit]:
-        """Exits on *highway* between two mileposts.
+        """Exits on *highway* between two **synthetic** mileposts.
 
-        This is the planner's core query: given a route position, find the
-        exits around it.  Milepost range is preferred over exit-number range
-        because exit numbers are not monotonic along a road (``1B-C`` then
-        ``84A`` then a service exit), whereas mileposts always increase.
+        Same contract the planner was built against (the original
+        core query): milepost ranges are monotonic where exit numbers are
+        not. The mileposts are corridor-relative distances computed at import
+        — see the column comment — so they order the road correctly but do
+        not match posted mile markers.
         """
         canonical = normalise_highway(highway) or highway
         sql = "SELECT * FROM exits WHERE highway = ? AND milepost IS NOT NULL"
         params: list[Any] = [canonical]
+        if direction_code:
+            sql += " AND direction_code = ?"
+            params.append(direction_code)
         if state:
-            # Compare case-insensitively.  The stored value is title-cased
-            # ("New York"), while the caller may pass any casing; a plain
-            # ``state = ?`` after lowercasing only the *query* silently matched
-            # nothing.
             sql += " AND LOWER(state) = ?"
             params.append(state.strip().lower())
         sql += " AND milepost BETWEEN ? AND ? ORDER BY milepost"
         params.extend((float(low_mi), float(high_mi)))
-
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
-            return [self._exit_from_row(row, with_places=True) for row in rows]
+            return [self._exit_from_row(row) for row in rows]
 
     def exits_by_number(
         self,
         highway: str,
         exit_numbers: Sequence[str],
         *,
+        direction_code: str = "",
         state: str = "",
     ) -> list[Exit]:
-        """Fetch specific exits by number — used when a route names one."""
+        """Specific exits by posted number. Numbers repeat across states and
+        directions — callers that care pass ``state`` and/or
+        ``direction_code``; callers that don't get every match on purpose."""
         canonical = normalise_highway(highway) or highway
         wanted = [normalise_exit_number(n) for n in exit_numbers if str(n).strip()]
         if not wanted:
             return []
         placeholders = ",".join("?" * len(wanted))
         sql = (
-            f"SELECT * FROM exits WHERE highway = ? AND exit_number IN ({placeholders})"
+            f"SELECT * FROM exits WHERE highway = ? "
+            f"AND exit_number IN ({placeholders})"
         )
         params: list[Any] = [canonical, *wanted]
+        if direction_code:
+            sql += " AND direction_code = ?"
+            params.append(direction_code)
         if state:
-            # Case-insensitive, for the same reason as
-            # exits_between_mileposts: the stored value is title-cased.
             sql += " AND LOWER(state) = ?"
             params.append(state.strip().lower())
-
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
-            return [self._exit_from_row(row, with_places=True) for row in rows]
+            return [self._exit_from_row(row) for row in rows]
 
-    def find_corridor(self, highway: str) -> list[Exit]:
-        """Every exit imported for one corridor, ordered by milepost."""
-        canonical = normalise_highway(highway) or highway
+    def places_for_exit(
+        self,
+        exit_: Exit | str,
+        *,
+        category: str = "",
+        sources: Sequence[str] = ("openinterstate",),
+        limit: int = 0,
+    ) -> list[ExitPlace]:
+        """Merged places at one exit, closest/most-useful first.
+
+        ``sources`` selects corpora — defaults to OpenInterstate only;
+        rollout step 5 adds ``("openinterstate", "pitstop")`` once the lazy
+        enrichment exists. ``category`` matches the canonical key.
+        The drive-distance filter from plan §6 is applied by the enrichment
+        layer when pit-stop rows arrive; OpenInterstate rows are already
+        spatially linked within metres of the ramp.
+        """
+        exit_id = exit_ if isinstance(exit_, str) else exit_.exit_id
+        if not exit_id:
+            return []
+        sql = self._PLACES_SELECT
+        params: list[Any] = [exit_id]
+        if sources:
+            srcs = tuple(sources)
+            sql = sql.replace(
+                "WHERE p.exit_id = ?",
+                f"WHERE p.exit_id = ? AND p.source IN "
+                f"({','.join('?' * len(srcs))})",
+            )
+            params.extend(srcs)
+        if category:
+            sql = sql.replace(
+                "ORDER BY", "AND p.category = ? ORDER BY"
+            )
+            params.append(category)
+        if limit:
+            sql = sql.rstrip() + " LIMIT ?"
+            params.append(max(1, int(limit)))
         with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT * FROM exits WHERE highway = ?
-                ORDER BY (milepost IS NULL), milepost, exit_number
-                """,
-                (canonical,),
-            ).fetchall()
-            return [self._exit_from_row(row, with_places=True) for row in rows]
+            rows = self._conn.execute(sql, params).fetchall()
+        return [self._place_from_row(row) for row in rows]
+
+    def detour_s_for(self, exit_id: str, place_id: str) -> dict[str, Any] | None:
+        """Reachability facts for one (exit, place) pair.
+
+        ``None`` = the pair was never scored (coverage is partial: 285k of
+        708k links). A returned dict may still carry
+        ``reachable=False`` / ``route_duration_s=None`` — that is a measured
+        "no route", which is different from unscored. Callers must keep
+        those two apart (plan §5).
+        """
+        if not exit_id or not place_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM reachability WHERE exit_id = ? AND place_id = ?",
+                (exit_id, place_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "route_distance_m": row["route_distance_m"],
+            "route_duration_s": row["route_duration_s"],
+            "reachable": bool(row["reachable"]),
+            "score": row["score"],
+            "confidence": row["confidence"],
+        }
 
     def search_places(
         self,
@@ -662,124 +967,308 @@ class ExitStore:
         category: str = "",
         limit: int = 50,
     ) -> list[tuple[str, ExitPlace]]:
-        """Find places by name — the "do we like anywhere here?" query.
+        """Find places by name — the query the planner has always issued,
 
-        Name matching rather than proximity, because the source publishes a
-        place's *distance from the exit*, not coordinates.  So the shortlist
-        has to be chosen by name/category first, and only the handful actually
-        shown get geocoded for a detour figure.
+        Returns ``(label, place)`` pairs; the label is the exit the place
+        sits at (``"I-95 exit 27"``), built from the row so it names the
+        carriageway's exit rather than a fuzzy match.
         """
-        sql = "SELECT * FROM places WHERE name LIKE ? ESCAPE '\\'"
+        sql = (
+            "SELECT p.*, e.highway AS e_hwy, e.exit_number AS e_num, "
+            "e.direction_code AS e_dir "
+            "FROM places p JOIN exits e ON e.exit_id = p.exit_id "
+            "WHERE p.name LIKE ? ESCAPE '\\'"
+        )
         params: list[Any] = [f"%{_escape_like(name_contains)}%"]
         canonical = normalise_highway(highway) if highway else ""
         if canonical:
-            sql += " AND highway = ?"
+            sql += " AND e.highway = ?"
             params.append(canonical)
         if category:
-            sql += " AND category = ?"
+            sql += " AND p.category = ?"
             params.append(category)
-        sql += " ORDER BY editorial DESC, at_exit DESC, distance_mi LIMIT ?"
+        sql += " ORDER BY p.editorial DESC, (p.rank IS NULL), p.rank, p.name LIMIT ?"
         params.append(max(1, int(limit)))
-
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
-        return [
-            (f"{r['highway'].upper()} exit {r['exit_number']}", self._place_from_row(r))
-            for r in rows
-        ]
+        out: list[tuple[str, ExitPlace]] = []
+        for r in rows:
+            label = (
+                f"{str(r['e_hwy']).upper()} exit {r['e_num']}"
+                f" ({r['e_dir']})"
+            )
+            out.append((label, self._place_from_row(r)))
+        return out
 
-    def _place_from_row(self, row: sqlite3.Row, *,
-                     imported_at: str = "") -> ExitPlace:
+    # -- projection ---------------------------------------------------------
+
+    def exits_along_route(
+        self,
+        route: Any,
+        *,
+        corridors: Sequence[str] = (),
+        max_detour_m: float = 2500.0,
+    ) -> list["ProjectedExit"]:
+        """Exits the route actually passes, projected onto its timeline.
+
+        The replacement for exit-number matching (plan §4): every imported
+        exit on *corridors* is projected onto the route polyline; the ones
+        that miss by more than *max_detour_m* are dropped, as are ramps
+        whose corridor direction disagrees with the route's heading at that
+        point (opposite carriageways sit within a few hundred metres of
+        each other, so radius alone cannot separate them).
+
+        *max_detour_m* is deliberately generous: the route polyline is the
+        step timeline, and a long mainline step between interchanges is a
+        chord across the real road's curves — a correct exit can measure
+        several hundred metres off the chord.  The direction check is what
+        keeps that generosity honest.
+
+        Returns ``ProjectedExit`` rows sorted by route offset (seconds from
+        the origin).  Empty list when no corridors match, the route carries
+        no positions, or nothing projects cleanly — a missing corpus is a
+        normal state, never an error.
+        """
+        wanted: list[str] = []
+        for raw in corridors or ():
+            canonical = normalise_highway(raw) or str(raw or "").strip().lower()
+            if canonical and canonical not in wanted:
+                wanted.append(canonical)
+        if not wanted:
+            return []
+        placeholders = ",".join("?" * len(wanted))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM exits WHERE highway IN ({placeholders})",
+                wanted,
+            ).fetchall()
+        out: list[ProjectedExit] = []
+        for row in rows:
+            match = _project_onto_route(route, row["lat"], row["lon"])
+            if match is None:
+                continue
+            offset_s, detour_m = match
+            if detour_m > float(max_detour_m):
+                continue
+            if not _heading_allows(route, offset_s, row["direction_code"]):
+                continue
+            out.append(
+                ProjectedExit(
+                    exit=self._exit_from_row(row),
+                    offset_s=offset_s,
+                    detour_m=detour_m,
+                )
+            )
+        out.sort(key=lambda p: p.offset_s)
+        return out
+
+    # -- enrichment (plan §6, rollout step 5) -------------------------------
+
+    def enrichment_status(self, exit_id: str) -> str:
+        """``''`` | 'pending' | 'fetched' | 'absent' | 'failed' for one node."""
+        if not exit_id:
+            return ""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT status FROM enrichment WHERE exit_id = ?",
+                (exit_id,),
+            ).fetchone()
+        return str(row["status"]) if row else ""
+
+    def _highway_for(self, exit_id: str) -> str:
+        """Highway of this node's first membership — enrichment keys on
+        (exit_id, highway) because one ramp can serve two interstates with
+        two different pit-stop pages."""
+        row = self._conn.execute(
+            "SELECT highway FROM exits WHERE exit_id = ? LIMIT 1",
+            (exit_id,),
+        ).fetchone()
+        return str(row["highway"]) if row else ""
+
+    def record_enrichment(
+        self, exit_ids: Sequence[str], *, status: str, page_url: str = ""
+    ) -> None:
+        """Upsert enrichment state for each node (fetched/absent/failed)."""
+        if not exit_ids:
+            return
+        stamp = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            for exit_id in exit_ids:
+                self._conn.execute(
+                    """
+                    INSERT INTO enrichment (exit_id, highway, status,
+                                            fetched_at, page_url)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(exit_id, highway) DO UPDATE SET
+                        status = excluded.status,
+                        fetched_at = excluded.fetched_at,
+                        page_url = excluded.page_url
+                    """,
+                    (exit_id, self._highway_for(exit_id), status, stamp,
+                     page_url),
+                )
+            self._conn.commit()
+
+    def replace_enrichment_places(
+        self,
+        exit_ids: Sequence[str],
+        places: Sequence[ExitPlace],
+        *,
+        page_url: str = "",
+        status: str = "fetched",
+    ) -> int:
+        """Replace the pit-stop rows for *exit_ids* atomically.
+
+        Replace-not-merge, same rule as the crawl's ``add_exit``: a venue
+        that closed since the last fetch must disappear. ``places`` is
+        expected to be **pre-filtered** (``exit_enrichment.filter_pit_places``
+        — plan §6's distance rule runs before this call, so only vetted
+        rows ever land). Returns rows written.
+        """
+        if not exit_ids:
+            return 0
+        stamp = datetime.now(timezone.utc).isoformat()
+        written = 0
+        with self._lock:
+            try:
+                for exit_id in exit_ids:
+                    self._conn.execute(
+                        "DELETE FROM places WHERE exit_id = ? AND source = 'pitstop'",
+                        (exit_id,),
+                    )
+                    for place in places:
+                        metres = (
+                            float(place.distance_mi) * 1609.344
+                            if place.distance_mi is not None else None
+                        )
+                        self._conn.execute(
+                            """
+                            INSERT INTO places (exit_id, place_id, source, name,
+                                category, raw_category, subtype, brand, lat, lon,
+                                distance_m, rank, at_exit, editorial, has_phone,
+                                osm_id, url)
+                            VALUES (?, '', 'pitstop', ?, ?, ?, ?, '', NULL, NULL,
+                                    ?, NULL, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                exit_id,
+                                place.name,
+                                place.category,
+                                place.raw_category or place.category,
+                                place.subtype,
+                                metres,
+                                int(place.at_exit),
+                                int(place.editorial),
+                                int(place.has_phone),
+                                place.osm_id,
+                                place.url,
+                            ),
+                        )
+                        written += 1
+                    self._conn.execute(
+                        """
+                        INSERT INTO enrichment (exit_id, highway, status,
+                                                fetched_at, page_url)
+                        VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(exit_id, highway) DO UPDATE SET
+                            status = excluded.status,
+                            fetched_at = excluded.fetched_at,
+                            page_url = excluded.page_url
+                        """,
+                        (exit_id, self._highway_for(exit_id), status, stamp,
+                         page_url),
+                    )
+                self._conn.commit()
+            except sqlite3.Error as exc:
+                self._conn.rollback()
+                raise ExitDataError(
+                    f"could not store enrichment for {exit_ids}: {exc}"
+                ) from exc
+        return written
+
+    # -- row builders -------------------------------------------------------
+
+    def _place_from_row(self, row: sqlite3.Row) -> ExitPlace:
         return ExitPlace(
             name=row["name"],
             category=row["category"],
             raw_category=row["raw_category"],
             subtype=row["subtype"],
-            distance_mi=row["distance_mi"],
+            distance_mi=(
+                (row["distance_m"] / 1609.344)
+                if row["distance_m"] is not None else None
+            ),
             at_exit=bool(row["at_exit"]),
             editorial=bool(row["editorial"]),
             has_phone=bool(row["has_phone"]),
-            osm_id=row["osm_id"],
+            osm_id=row["place_id"] or row["osm_id"],
             url=row["url"],
-            # Supplied by the caller from the parent exit's row: the ``places``
-            # table has no timestamp column of its own, and the exit page is
-            # fetched as a unit, so the exit's stamp is the place's stamp.
-            imported_at=(imported_at
-                         or (row["imported_at"]
-                             if "imported_at" in row.keys() else "")),
+            lat=row["lat"],
+            lon=row["lon"],
+            distance_m=row["distance_m"],
+            rank=row["rank"],
+            source=row["source"],
+            reachability_s=(
+                row["reach_s"] if "reach_s" in row.keys() else None
+            ),
         )
 
-    def _exit_from_row(self, row: sqlite3.Row, *, with_places: bool) -> Exit:
-        places: tuple[ExitPlace, ...] = ()
-        # The exit's own timestamp, read first: it is the only place staleness
-        # lives, because ``places`` has no ``imported_at`` column.  Deriving it
-        # here rather than inferring it later at render time keeps "how old is
-        # this venue" a fact read off a column, not a guess.
-        stamp = row["imported_at"] if "imported_at" in row.keys() else ""
-        if with_places:
-            with self._lock:
-                prows = self._conn.execute(
-                    """
-                    -- Most-useful first, in this order:
-                    --   editorial ("worth the stop" -- the strongest signal the
-                    --     source publishes, and the whole point of importing it)
-                    --   at the exit (distance_mi IS NULL marks "at the exit")
-                    --   nearest
-                    --   name, for a stable order on ties
-                    SELECT * FROM places WHERE exit_key = ?
-                    ORDER BY editorial DESC,
-                             at_exit DESC,
-                             (distance_mi IS NULL),
-                             distance_mi,
-                             name
-                    """,
-                    (row["exit_key"],),
-                ).fetchall()
-            places = tuple(
-                self._place_from_row(r, imported_at=stamp) for r in prows
-            )
+    def _exit_from_row(self, row: sqlite3.Row) -> Exit:
+        with self._lock:
+            prows = self._conn.execute(
+                self._PLACES_SELECT, (row["exit_id"],)
+            ).fetchall()
         return Exit(
             highway=row["highway"],
             state=row["state"],
             exit_number=row["exit_number"],
             milepost=row["milepost"],
-            url=row["url"],
-            slug=row["slug"],
-            cross_streets=row["cross_streets"],
-            places=places,
-            imported_at=stamp,
+            url="",
+            slug="",
+            cross_streets=row["exit_name"],
+            places=tuple(self._place_from_row(p) for p in prows),
+            imported_at=row["imported_at"],
+            exit_id=row["exit_id"],
+            direction_code=row["direction_code"],
+            corridor_id=row["corridor_id"],
+            lat=row["lat"],
+            lon=row["lon"],
         )
 
 
-def _escape_like(text: str) -> str:
-    """Escape LIKE wildcards so a brand name containing ``%`` is literal."""
-    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+_INTERSTATE_STORE: InterstateStore | None = None
+_INTERSTATE_STORE_LOCK = threading.Lock()
 
 
-_STORE: ExitStore | None = None
-_STORE_LOCK = threading.Lock()
+def get_interstate_store(path: str | Path | None = None) -> InterstateStore:
+    """Process-wide :class:`InterstateStore` (same singleton pattern used elsewhere).
 
-
-def get_store(path: str | Path | None = None) -> ExitStore:
-    """Return the process-wide :class:`ExitStore`, creating it on first use.
-
-    Mirrors :func:`src.llm.routing.get_service` and the other module-level
-    accessors in this codebase.  The caveat recorded there applies equally: a
-    value cached on this function is not invalidated by a later ``set_store``.
+    Resolution order: explicit ``path`` argument → ``CORA_INTERSTATE_DB``
+    env var → ``exits.data_file`` from config. The env var is
+    the test-suite hermeticity switch (``tests/conftest.py`` points it at
+    an empty file): without it every planning test would read the real
+    machine's corpus and schedule meal stops the author never wrote —
+    the same class of coupling ``CORA_CONFIG`` exists to prevent. The
+    caveat recorded on :func:`get_store` applies here too: a value cached
+    on this function is not invalidated by a later ``set_interstate_store``.
     """
-    global _STORE
-    with _STORE_LOCK:
-        if _STORE is None or path is not None:
+    global _INTERSTATE_STORE
+    with _INTERSTATE_STORE_LOCK:
+        if _INTERSTATE_STORE is None or path is not None:
+            if path is None:
+                import os
+
+                path = os.environ.get("CORA_INTERSTATE_DB") or None
             if path is None:
                 from src.config import AppConfig
 
-                path = AppConfig.from_file().exits_db_path()
-            _STORE = ExitStore(path)
-        return _STORE
+                path = str(AppConfig.from_file().exits.data_file)
+            _INTERSTATE_STORE = InterstateStore(path)
+        return _INTERSTATE_STORE
 
 
-def set_store(store: ExitStore | None) -> None:
-    """Replace the process-wide store.  Provided for tests."""
-    global _STORE
-    with _STORE_LOCK:
-        _STORE = store
+def set_interstate_store(store: InterstateStore | None) -> None:
+    """Replace the process-wide interstate store.  Provided for tests."""
+    global _INTERSTATE_STORE
+    with _INTERSTATE_STORE_LOCK:
+        _INTERSTATE_STORE = store

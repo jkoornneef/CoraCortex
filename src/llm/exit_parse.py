@@ -1,6 +1,6 @@
 """Parse a pit-stop-app.com exit page into :class:`Exit` records.
 
-Separated from the importer (:mod:`scripts.import_exits`) so parsing can be
+Separated from the fetcher (:mod:`src.llm.exit_enrichment`) so parsing can be
 tested against saved HTML with no network at all — the only way to know a
 markup change broke something before a long crawl discovers it.
 

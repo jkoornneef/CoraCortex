@@ -65,9 +65,14 @@ from src.llm.place_ranking import (
 
 logger = logging.getLogger(__name__)
 
-#: Corpus categories, in the order a traveller tends to want them.  ``lodging``
-#: is last because it is the only one that is sometimes irrelevant.
-CATEGORIES: tuple[str, ...] = ("food", "attraction", "lodging")
+#: Corpus categories, in the order a traveller tends to want them.
+#: Plan D1 (step 6): ``restArea`` joins the anchor flow (bathroom breaks
+#: are the most common real request); ``lodging`` stays last because it is
+#: the only one that is sometimes irrelevant. ``attraction`` and ``park``
+#: are deliberately absent — attractions are on-request only (they wreck
+#: timing in a default shortlist), parks only when children are in the
+#: trip (no restrooms at most playgrounds).
+CATEGORIES: tuple[str, ...] = ("food", "restArea", "lodging")
 
 #: Where in the day each category is wanted, as a fraction of the driving day
 #: that has elapsed when you would arrive there.
@@ -118,6 +123,9 @@ class CategoryOptions:
             "food": "Places to eat",
             "attraction": "Worth a stop",
             "lodging": "Places to stay",
+            "restArea": "Rest areas",
+            "gas": "Fuel stops",
+            "park": "Parks",
         }.get(self.category, "Places")
 
 
@@ -220,7 +228,10 @@ def rank(
         # No model available. Offering the corpus order unranked is honest —
         # these are real places at this exit — and better than refusing.
         return CategoryOptions(
-            category, [dict(p, source="corpus") for p in keep], anchor,
+            category,
+            [dict(p, source="corpus", detour_s=estimate_detour_s(p))
+             for p in keep],
+            anchor,
             at_destination,
         )
 
@@ -257,7 +268,63 @@ def rank(
 
     return CategoryOptions(
         category,
-        [dict(p, source="ranked") for p in chosen],
+        [dict(p, source="ranked", detour_s=estimate_detour_s(p, route=None))
+         for p in chosen],
         anchor,
         at_destination,
     )
+
+
+# ---------------------------------------------------------------------------
+# Detour costing — the plan §5 cost ladder (rollout step 4)
+# ---------------------------------------------------------------------------
+
+#: Surface speed for off-ramp estimates: ~50 km/h. Only used by ladder rungs
+#: that have no OSRM answer; rung 1 never approximates.
+_SURFACE_SPEED_M_S = 13.9
+
+
+def estimate_detour_s(place: Any, *, route: Any = None) -> int | None:
+    """How much time reaching *place* costs, or ``None`` when not costed.
+
+    The cost ladder (plan §5), cheapest evidence first:
+
+    1. **Reachability** — the precomputed OSRM ramp→place duration shipped
+       with the score release (``ExitPlace.reachability_s``, attached by the
+       store's LEFT JOIN). Treated as *the* detour cost, as the plan says:
+       it is a real drive time from this ramp, not a guess.
+    2. **Route projection** — when *route* and the place's coordinates are
+       available, the lateral detour metres ×2 (off and back) at
+       :data:`_SURFACE_SPEED_M_S`.
+    3. **Exit distance** — the place's distance from its exit
+       (``distance_m`` / ``distance_mi``) ×2 at the same surface speed.
+
+    ``None`` means **not costed** — never 0. On ``PlanStop.detour_s``,
+    ``None`` = unknown and ``0`` = measurably on the way are different
+    answers (``trip_plan.py``), and collapsing them would claim every
+    unscored venue is free.
+    """
+    scored = getattr(place, "reachability_s", None)
+    if scored is not None:
+        return int(scored)
+
+    lat = getattr(place, "lat", None)
+    lon = getattr(place, "lon", None)
+    if route is not None and lat is not None and lon is not None:
+        primitive = getattr(route, "_project_onto_route", None)
+        try:
+            match = primitive(lat, lon) if callable(primitive) else None
+        except Exception:  # noqa: BLE001 — projection failure = next rung
+            match = None
+        if match is not None:
+            detour_m = float(match[2])
+            return int(round(detour_m * 2.0 / _SURFACE_SPEED_M_S))
+
+    distance_m = getattr(place, "distance_m", None)
+    if distance_m is not None:
+        return int(round(float(distance_m) * 2.0 / _SURFACE_SPEED_M_S))
+    distance_mi = getattr(place, "distance_mi", None)
+    if distance_mi is not None:
+        metres = float(distance_mi) * 1609.344
+        return int(round(metres * 2.0 / _SURFACE_SPEED_M_S))
+    return None

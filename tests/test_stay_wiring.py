@@ -16,6 +16,7 @@ come back:
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 from typing import Any
 
@@ -113,6 +114,46 @@ class FakeExitStore:
 
     def find_corridor(self, highway):
         return [e for (hw, _), e in self.table.items() if hw == highway]
+
+    def exits_along_route(self, route, *, corridors=None, **__):
+        """Duck-typed projection join for the planner (plan §4, step 3).
+
+        The fake carries no coordinates, so it mirrors the *old* number-based
+        join: one ProjectedExit per published route exit the table answers.
+        The planner's plumbing (window, ordering, memoisation) is what these
+        tests exercise — projection itself is covered by
+        tests/test_exit_projection.py against the real store."""
+        from src.llm.exits import ProjectedExit
+
+        out = []
+        try:
+            steps = list(route.exits() or [])
+        except Exception:  # noqa: BLE001 — stub routes may not publish exits
+            steps = []
+        seen = set()
+        for step in steps:
+            at_s = float(getattr(step, "cum_duration_s", 0.0) or 0.0)
+            raw = getattr(step, "exits", None)
+            labels = (
+                [str(x) for x in raw]
+                if isinstance(raw, (list, tuple))
+                else re.split(r"[;,]", str(raw or ""))
+            )
+            for label in labels:
+                number = label.strip()
+                if not number:
+                    continue
+                for highway in (corridors or [EXIT_HIGHWAY]):
+                    for exit_ in self.exits_by_number(highway, [number]):
+                        key = (id(exit_), at_s)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        out.append(
+                            ProjectedExit(exit=exit_, offset_s=at_s, detour_m=0.0)
+                        )
+        out.sort(key=lambda p: p.offset_s)
+        return out
 
 
 def _store():

@@ -513,12 +513,27 @@ class ExitConfig:
         only decides what is ready before the first drive.  Listing I-90 here
         does not prevent I-80 from being imported when you route down it.
     data_file:
-        SQLite file holding exits and places.  Written once by the importer,
-        then read-only at trip time.
+        SQLite file holding the interstate corpus (OpenInterstate + cached
+        pit-stop enrichment).  Written by ``scripts/import_openinterstate.py``
+        and the enrichment fetcher, read-only at trip time.  Formerly the
+        pit-stop crawl file (``./data/exits.db``) — deleted at cutover.
+    openinterstate_home:
+        Drop folder the first-run bootstrap watches for a downloaded
+        OpenInterstate release (tarball or extracted ``release-*/`` dir).
+        Relative paths resolve against the project root (plan §8.1 / D6).
+    stale_after_days:
+        Age past which the bootstrap prompts to freshen the release —
+        manifest release date older than this triggers a warning and a
+        one-line advisory on the next road-trip interaction (D6).
+    enrich_enabled:
+        Master switch for lazy pit-stop enrichment (plan §6/D4): per-exit
+        venue fetches for itinerary exits only, 1 req/s, cached in
+        ``data_file``. False = OpenInterstate-only corpus.
     min_interval_s:
-        Minimum seconds between requests **to the source**, enforced in the
-        importer.  The source's robots.txt documents a crawler that walked
-        1,400 URLs overnight and cost the site a Google demotion, so one per
+        Minimum seconds between requests **to the source**, enforced by the
+        enrichment fetcher.  The source's robots.txt documents a crawler that
+        walked 1,400 URLs overnight and cost the site a Google demotion, so
+        one per
         second is a floor rather than a default to tune upward.
     timeout:
         Per-request timeout in seconds, for the importer.
@@ -535,7 +550,10 @@ class ExitConfig:
 
     enabled: bool = True
     corridors: list = None
-    data_file: str = "./data/exits.db"
+    data_file: str = "./data/interstates.db"
+    openinterstate_home: str = "./InterstateData"
+    stale_after_days: int = 365
+    enrich_enabled: bool = True
     min_interval_s: float = 1.0
     timeout: int = 20
     max_places_per_exit: int = 120
@@ -1723,7 +1741,16 @@ class AppConfig:
             exits=ExitConfig(
                 enabled=bool(exits_data.get("enabled", True)),
                 corridors=exits_data.get("corridors"),
-                data_file=str(exits_data.get("data_file", "./data/exits.db")),
+                data_file=str(exits_data.get("data_file", "./data/interstates.db")),
+                openinterstate_home=str(
+                    exits_data.get("openinterstate_home", "./InterstateData")
+                ),
+                stale_after_days=int(
+                    exits_data.get("stale_after_days", 365)
+                ),
+                enrich_enabled=bool(
+                    exits_data.get("enrich_enabled", True)
+                ),
                 min_interval_s=float(exits_data.get("min_interval_s", 1.0)),
                 timeout=int(exits_data.get("timeout", 20)),
                 max_places_per_exit=int(
@@ -1980,23 +2007,12 @@ class AppConfig:
     def trip_plans_db_path(self) -> Path:
         """Absolute path to the trip-plan SQLite database.
 
-        Resolved against ``data_root`` for the same reason as
-        :meth:`exits_db_path` — the database belongs beside the other state,
-        not wherever the process happened to start.
+        Resolved against ``data_root`` for the same reason — the database
+        belongs beside the other state, not wherever the process happened
+        to start.
         """
         return self.data_root / "trip_plans.db"
 
-    def exits_db_path(self) -> Path:
-        """Absolute path to the exits SQLite database.
-
-        Resolved against ``data_root`` rather than the process working
-        directory, so the database lands beside the other caches instead of
-        wherever the app happened to be launched from.
-        """
-        configured = Path(self.exits.data_file)
-        if configured.is_absolute():
-            return configured
-        return self.data_root / configured.name
 
     def ensure_directories(self):
         """Create necessary directories"""

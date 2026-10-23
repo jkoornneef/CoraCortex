@@ -114,6 +114,10 @@ class ProposedStop:
     slide_s: float = 0.0
     #: Why there is no place, when there isn't one.  Never guessed.
     no_place_reason: str = ""
+    #: Cost of reaching the venue, seconds — the plan §5 ladder via
+    #: :func:`src.llm.route_places.estimate_detour_s`, as carried on the
+    #: venue finder's dict. ``None`` = not costed, never 0.
+    detour_s: int | None = None
 
     @property
     def found(self) -> bool:
@@ -277,6 +281,10 @@ def plan_day(
             exit_ref=str(found.get("exit_ref") or ""),
             exit_url=str(found.get("exit_url") or ""),
             slide_s=float(found.get("slide_s", 0.0) or 0.0),
+            detour_s=(
+                int(found["detour_s"])
+                if found.get("detour_s") is not None else None
+            ),
         ))
 
     anchors.sort(key=lambda p: p.offset_s)

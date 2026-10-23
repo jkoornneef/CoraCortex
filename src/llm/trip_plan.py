@@ -692,7 +692,7 @@ class TripPlanStore:
     migration.
 
     Thread-safe via a single connection guarded by a lock, matching
-    :class:`~src.llm.exits.ExitStore`.
+    :class:`~src.llm.exits.InterstateStore`.
     """
 
     def __init__(self, path: str | Path) -> None:

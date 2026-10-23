@@ -35,6 +35,11 @@ CATEGORY_LABELS = {
     "lodging": "Ranking hotels",
     "attraction": "Ranking attractions",
     "food": "Ranking restaurants",
+    # Plan D1 (step 6): rest areas are a first-class planner category;
+    # gas/park appear only in on-request views.
+    "restArea": "Ranking rest areas",
+    "gas": "Ranking fuel stops",
+    "park": "Ranking parks",
 }
 
 #: Never send more than this to the model. A long list invites a long answer,
@@ -182,7 +187,16 @@ def candidates_for(
     if static_filter and category == "attraction":
         usable = apply_static_filter(usable)
     usable = apply_exclusions(usable, exclude)
-    usable.sort(key=lambda p: (p.distance_mi is None, p.distance_mi or 0.0))
+    # Nearest first (established UX), then plan §7: the precomputed
+    # reachability score breaks distance ties — same-distance candidates,
+    # the cheaper drive wins. Unscored sorts last within a tie.
+    usable.sort(
+        key=lambda p: (
+            p.distance_mi is None,
+            p.distance_mi or 0.0,
+            -(getattr(p, "reachability_s", None) or 0),
+        )
+    )
     return usable[:limit]
 
 

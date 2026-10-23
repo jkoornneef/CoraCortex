@@ -41,6 +41,23 @@ _TEST_CONFIG = ROOT / "config" / "test.yaml"
 if _TEST_CONFIG.exists():
     os.environ.setdefault("CORA_CONFIG", str(_TEST_CONFIG))
 
+# OpenInterstate bootstrap (src/llm/openinterstate_bootstrap.py) must never
+# block a ``plan`` action or extract/import anything during the suite —
+# on a machine without data/interstates.db every road-trip plan test would
+# otherwise return setup instructions instead of running. Set at import time
+# for the same reason as CORA_CONFIG: module-level code during collection
+# can reach the gate. ``setdefault`` keeps an explicit override winning.
+os.environ.setdefault("CORA_SKIP_OPENINTERSTATE_BOOTSTRAP", "1")
+
+# Hermetic exit corpus: without this every planning test would read the real
+# machine's data/interstates.db (219 interstates after step 3) and schedule
+# meal venues the test never wrote — the failure mode that proved this switch
+# necessary (test_road_trip_calendar_offer replan touching the calendar).
+# An empty file means "no corpus", which is exactly what the suite assumed
+# when the only corpus was the I-95 crawl. Explicit exit_store= injections
+# and the import/store/bootstrap tests bypass this via direct paths.
+os.environ.setdefault("CORA_INTERSTATE_DB", str(ROOT / "data" / "test_interstates.db"))
+
 
 # ---------------------------------------------------------------------------
 # Order-dependent test pollution — RESOLVED 2026-10-02

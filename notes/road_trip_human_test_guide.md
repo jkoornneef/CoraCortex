@@ -212,44 +212,41 @@ came back on the next plan, because the rejection was never recorded.
 
 ---
 
-## Stage 5 — the exits (optional, uses the internet)
+## Stage 5 — the exits (optional, no network)
 
-**The exits are already imported** (2026-10-03): **883 exits / 41,213 places**
-for I-95 — about 47 venues per exit. Check:
-
-```powershell
-.\.venv\Scripts\python.exe -c "from src.llm.exits import get_store; s=get_store(); print(len(s.find_corridor('i-95')), 'exits')"
-```
-
-You should see **883**. If you see 0, run the importer (below).
-
-To re-import (only if needed — it hits a third-party site):
+**The corpus is already built** (2026-10-23, OpenInterstate cutover):
+**219 interstates, 95,422 exit rows, 291k places, 285k reachability
+rows** in `data/interstates.db`. Check:
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\import_exits.py --dry-run i-95   # no network
-.\.venv\Scripts\python.exe scripts\import_exits.py i-95            # ~15 min, 1 req/sec
+.\.venv\Scripts\python.exe -c "from src.llm.exits import get_interstate_store as g; s=g(); print(sum(1 for r in s.corpus_status().values() if r['status']=='complete'), 'interstates complete'); print(len(s.find_corridor('i-95')), 'I-95 exit rows')"
 ```
 
-⚠️ **This hits `pit-stop-app.com`**, a small third-party site run by one person.
-They've documented being penalised by an over-eager crawler before, so the
-importer is deliberately slow and resumable. **Run it once, then stop.**
+You should see **219** and roughly **2,485**. If the file is missing, the
+road-trip planner tells you on first use (setup instructions) and the app
+extracts/imports a downloaded release automatically — see
+`notes/openinterstate_migration_plan.md` §8.1.
 
-**Re-importing is safe and does not duplicate.** `add_exit` upserts on the exit
-key: a re-run refreshes that exit's timestamp and replaces its places in place.
-So a venue confirmed this year never creates a second row, and a place that has
-since closed disappears rather than lingering.
+Re-import from the local release (no network — files are already under
+`./InterstateData`):
 
-**What's still honest about this:** the exit data is real and imported, and the
-matching pipeline is tested, but the planner **does not yet offer venues** to
-stops. That's the remaining part of step 7 — see the note below.
+```powershell
+.\.venv\Scripts\python.exe scripts\import_openinterstate.py   # ~1-2 min, checksum-verified
+```
 
-⚠️ **Why it's not done, in one paragraph.** OSRM returns very few exit steps
-per route: a 618-mile drive yields 4, and only 1 carries both an exit number
-and a usable highway ref. That's an upstream data limit, not something a config
-change fixes — verified with a raw routing call. So the exits we *do* know about
-have to be found another way, by walking the corridor between two known exits
-(the data is ideal for that: exit order matches milepost order in all 15 I-95
-states, with no duplicates). That part isn't built yet.
+**What enrichment adds** (optional, DOES hit pit-stop-app.com at 1 req/s):
+itinerary exits get their curated layer lazily in the background — editorial
+markers, phone numbers, source URLs — with the plan §6 distance filter
+(attractions dropped outright; anything >3 mi dropped). Flip
+`exits.enrich_enabled: false` to stay OpenInterstate-only.
+
+**What's honest about this now:** exits are matched to routes by
+**projection** (coordinates, direction-of-travel), not by guessing states
+from exit numbers; every meal/overnight candidate carries a `detour_s`
+when scored; stay labels show "N min off the highway". The day-budget
+*charging* of detour time (leave-earlier arithmetic) is the one piece of
+§5 still open — the data is on every stop, the schedule math doesn't
+spend it yet.
 
 ---
 
@@ -259,8 +256,7 @@ So you don't go looking for it:
 
 | Missing | Why it matters |
 |---|---|
-| **"What's at exit 27?"** | The exits are imported (883) and matching is tested, but the planner doesn't yet offer venues to stops. Blocked on sparse OSRM exit data, not on the store. |
-| **Detour cost** | `geocoding.detour()` exists and is tested but nothing calls it, so we know *what* is near an exit but not *how far off* the highway. |
+| **Day-budget detour charging** | `PlanStop.detour_s` is populated and rendered on labels, but the schedule math doesn't yet charge a stop its detour time against `min_slack_hours` (plan §18 follow-up). |
 | **Stop ordering** | Days are cut at a fixed hour cap. It won't reorder your stops to save driving. |
 | **Mid-trip updates** | "We lost 3 hours to traffic" — the machinery exists and is tested, but no UI reaches it. |
 | **Maps** | No polyline on a map, just the table. |

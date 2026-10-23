@@ -685,6 +685,11 @@ class RoadTripPlannerSkill(SkillPlugin):
         # "experiential" do not open any unrelated question a person would
         # send while a trip is open.
         "experience", "experiences", "experiential",
+        # Plan D1 (step 6): rest-area and fuel view requests must hold the
+        # mode open, same reasoning as "hotel" above.
+        "restroom", "restrooms", "bathroom", "bathrooms", "toilet", "toilets",
+        "rest area", "rest areas", "rest stop", "rest stops",
+        "gas", "fuel", "refuel",
     })
 
     #: Verbs that *edit* the trip.  A view request carrying one of these is a
@@ -703,6 +708,12 @@ class RoadTripPlannerSkill(SkillPlugin):
         "find a hotel", "find a motel", "find hotels", "find lodging",
         "book a hotel", "book a room", "hotel near", "hotels near",
     })
+
+    #: What the DEFAULT overnight shortlist may suggest (plan D1, step 6):
+    #: food and lodging only. Attractions are on-request (view path) — they
+    #: clutter route timing when auto-suggested — and rest areas are an
+    #: anchor/on-request category, not an overnight one.
+    _OVERNIGHT_SUGGEST_CATEGORIES: tuple[str, ...] = ("food", "lodging")
 
     #: What a view request is *about*, mapped to the vocabulary the corpus and
     #: the renderer actually use.  ``None`` means "not a category question" —
@@ -731,6 +742,17 @@ class RoadTripPlannerSkill(SkillPlugin):
         # "stops" is the umbrella word for every stop on the plan, which is
         # what the table's Notes column already renders.
         ("stops", frozenset({"stop", "stops", "stopping", "break", "breaks"})),
+        # Plan D1 (step 6): rest areas and fuel are on-request first-class
+        # categories — asked for explicitly, never auto-suggested.
+        ("restArea", frozenset({
+            "rest area", "rest areas", "rest stop", "rest stops",
+            "restroom", "restrooms", "bathroom", "bathrooms", "toilet",
+            "toilets", "loo",
+        })),
+        ("gas", frozenset({
+            "gas", "fuel", "petrol", "gas station", "gas stations",
+            "fill up", "fuel up", "refuel", "refuelling", "refueling",
+        })),
     )
 
     #: Replies to a question the trip itself asked.  These must stay with the
@@ -1095,9 +1117,17 @@ class RoadTripPlannerSkill(SkillPlugin):
         refuse to plan a trip because an optional dataset happens to be absent.
         """
         if self._exit_store is None:
-            from src.llm.exits import get_store as get_exit_store
+            # The OpenInterstate corpus (plan step 3 cutover). The legacy
+            # legacy crawl store is no longer read by the planner; any
+            # failure here degrades to "no corpus" exactly as a missing
+            # import always has.
+            try:
+                from src.llm.exits import get_interstate_store as get_exit_store
 
-            self._exit_store = get_exit_store()
+                self._exit_store = get_exit_store()
+            except Exception as exc:  # noqa: BLE001 — corpus is optional detail
+                logger.info("Interstate exit store unavailable: %s", exc)
+                self._exit_store = None
         return self._exit_store
 
     def _save_current_plan(self, *, bump_revision: bool = False) -> Any:
@@ -1434,7 +1464,25 @@ class RoadTripPlannerSkill(SkillPlugin):
         }
 
     def execute(self, action: str, **kwargs: Any) -> dict[str, Any]:
-        """Execute a road trip planning action."""
+        """Execute a road trip planning action.
+
+        Before dispatch: the OpenInterstate bootstrap gate (plan §8.1/D6).
+        When the corpus is missing (or still importing for the first time),
+        ``plan`` returns the setup instructions verbatim instead of a
+        fake-empty plan; ``estimate_eta`` and the persisted-plan actions are
+        deliberately NOT gated — they never needed the corpus. A stale-data
+        advisory, when due, is prepended to the first successful output of
+        the session, once.
+        """
+        try:
+            from src.llm.openinterstate_bootstrap import execute_gate
+
+            blocker, advisory = execute_gate(action)
+        except Exception:  # noqa: BLE001 — gate is never load-bearing
+            logger.exception("OpenInterstate bootstrap gate failed")
+            blocker, advisory = None, None
+        if blocker:
+            return {"success": False, "output": blocker, "data": None}
         dispatch = self._action_handlers()
         handler = dispatch.get(action)
         if handler is None:
@@ -1444,7 +1492,7 @@ class RoadTripPlannerSkill(SkillPlugin):
                 "data": None,
             }
         try:
-            return handler(**kwargs)
+            result = handler(**kwargs)
         except Exception as exc:
             # ⚠️ Logged at ERROR with the traceback.  This catch returns
             # ``success: False`` rather than raising, so an exception here is
@@ -1457,6 +1505,17 @@ class RoadTripPlannerSkill(SkillPlugin):
                 {k: v for k, v in kwargs.items() if not callable(v)},
             )
             return {"success": False, "output": str(exc), "data": None}
+        if (
+            advisory
+            and isinstance(result, dict)
+            and result.get("success")
+            and result.get("output")
+        ):
+            result = {
+                **result,
+                "output": f"{advisory}\n\n{result['output']}",
+            }
+        return result
 
     # -- Actions -----------------------------------------------------------
 
@@ -1649,7 +1708,7 @@ class RoadTripPlannerSkill(SkillPlugin):
 
         # ── Advice from the exit corpus ───────────────────────────────
         # Three narrow ranking calls, each with its own progress label. Every
-        # name they return already exists in ``data/exits.db``, so the model
+        # name they return already exists in ``data/interstates.db``, so the model
         # can only reorder — see ``_rank_places_near_day``.
         #
         # ⚠️ Never let advice failures break the plan. The schedule is already
@@ -2767,84 +2826,77 @@ class RoadTripPlannerSkill(SkillPlugin):
             logger.info("Could not derive corridors for route: %s", exc)
             return []
 
+    def _projected_exits(self, trip_plan: Any) -> list[Any]:
+        """Every imported exit the route actually passes, projected once.
+
+        Plan §4: the store projects corpus coordinates onto the route
+        polyline (``InterstateStore.exits_along_route``) and filters by
+        direction-of-travel, so the join no longer depends on OSRM's
+        often-empty ``exits`` annotations or on inferring states from
+        exit numbers. Memoised on the plan object — the meal walk and the
+        overnight proposals both walk this list repeatedly, and
+        projection is the expensive step.
+        """
+        route = getattr(trip_plan, "route", None)
+        store = self._exits()
+        if store is None or route is None:
+            return []
+        corridors = tuple(self._corridors(trip_plan))
+        key = (id(route), corridors)
+        cached = getattr(trip_plan, "_projected_exits_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        try:
+            projected = list(store.exits_along_route(route, corridors=corridors))
+        except Exception as exc:  # noqa: BLE001 — a missing corpus is normal
+            logger.info("Exit projection unavailable: %s", exc)
+            projected = []
+        if projected:
+            # Plan §6 itinerary batch: enrich pit-stop rows for this trip's
+            # exits in the BACKGROUND (1 req/s, cached, bounded) — the plan
+            # never waits on it; later renders see the fetched rows.
+            try:
+                from src.llm.exit_enrichment import start_background_batch
+
+                start_background_batch(store, [p.exit for p in projected])
+            except Exception as exc:  # noqa: BLE001 — enrichment optional
+                logger.info("Background enrichment not started: %s", exc)
+        try:
+            trip_plan._projected_exits_cache = (key, projected)
+        except AttributeError:  # slotted/frozen stand-in: just don't memoise
+            pass
+        return projected
+
     def _exit_near(self, offset_s: float, *, within_s: float = 5400.0) -> Any:
         """The imported exit closest to *offset_s* along the route, or ``None``.
 
-        ⚠️ **Neither side of this join has coordinates.** The exit corpus stores
-        ``highway, state, exit_number, milepost, url, slug, cross_streets,
-        imported_at`` — no lat/lon, because the source publishes *distance from
-        the ramp* rather than a position. An earlier version measured haversine
-        distance to every exit and therefore returned ``None`` on **every**
-        call, silently: the itinerary still worked, so nothing looked broken.
+        ⭐ Replaced at step 3 (plan §4). The old join had to run on OSRM's
+        exit *numbers* because pit-stop published no coordinates — and
+        numbers are only unique per state, which is why 36% of I-95 numbers
+        were ambiguous and an earlier haversine attempt silently returned
+        None everywhere. The OpenInterstate corpus carries a lat/lon per
+        ramp and a direction per carriageway, so the join is now geometric:
+        project every corridor exit onto the route (memoised in
+        :meth:`_projected_exits`) and take the nearest in time.
 
-        What *is* available on both sides is the exit **number**, and the route
-        publishes its exits **in time order** (``Route.exits()`` yields steps
-        carrying ``cum_duration_s`` and an ``exits`` label like ``"84A"``). So
-        the join is: take the exit the route passes nearest the boundary, then
-        look that number up on each corridor the route drives.
-
-        The alternative — labelling a boundary from the nearest *named road
-        step* — was tried and produced a confidently wrong answer, because
-        OSRM's step geometry has multi-hour gaps. The exit list is exact.
-
-        ``within_s`` bounds it: an exit ninety minutes either side of the
-        boundary is "where the day ends"; one three hours away is not, and
-        offering it would be a fabricated location.
+        ``within_s`` still bounds it: an exit ninety minutes either side of
+        the boundary is "where the day ends"; one three hours away is not,
+        and offering it would be a fabricated location.
         """
         trip_plan = self._current_trip_plan
-        store = self._exits()
-        if store is None or trip_plan is None:
+        if trip_plan is None:
             return None
-
-        route = getattr(trip_plan, "route", None)
-        if route is None:
+        projected = self._projected_exits(trip_plan)
+        if not projected:
             return None
-
-        try:
-            steps = list(route.exits() or [])
-        except Exception as exc:  # noqa: BLE001
-            logger.info("Route published no exit list: %s", exc)
-            return None
-        if not steps:
-            return None
-
-        # Expand each step's label into individual exit numbers: OSRM writes
-        # "2C; 2A" when two ramps share a junction.
-        numbered: list[tuple[float, str]] = []
-        for step in steps:
-            at_s = float(getattr(step, "cum_duration_s", 0.0) or 0.0)
-            raw = getattr(step, "exits", None)
-            if isinstance(raw, (list, tuple)):
-                labels = [str(x) for x in raw]
-            else:
-                labels = re.split(r"[;,]", str(raw or ""))
-            for label in labels:
-                label = label.strip()
-                if label:
-                    numbered.append((at_s, label))
-        if not numbered:
-            return None
-
-        at_s, number = min(numbered, key=lambda pair: abs(pair[0] - offset_s))
-        if abs(at_s - offset_s) > float(within_s):
+        best = min(projected, key=lambda p: abs(p.offset_s - offset_s))
+        if abs(best.offset_s - offset_s) > float(within_s):
             logger.info(
                 "No exit within %.0f min of the day boundary (nearest is %.1f h)",
-                within_s / 60.0, abs(at_s - offset_s) / 3600.0,
+                within_s / 60.0, abs(best.offset_s - offset_s) / 3600.0,
             )
             return None
-
-        # An exit number is only unique within (highway, state). The route's
-        # corridors give the candidates; the state is resolved by whichever
-        # corridor actually has that number.
-        for corridor in self._corridors(trip_plan):
-            try:
-                found = store.exits_by_number(corridor, [number])
-            except Exception as exc:  # noqa: BLE001
-                logger.info("corridor %s lookup failed: %s", corridor, exc)
-                continue
-            if found:
-                return found[0]
-        return None
+        return best.exit
 
     def _exits_forward_from(
         self, offset_s: float, *, window_s: float
@@ -2866,54 +2918,22 @@ class RoadTripPlannerSkill(SkillPlugin):
         Bounded by *window_s* from *offset_s* in **either** direction.  A meal
         is allowed to slide (:data:`~src.llm.stop_lattice.MEAL_SLIDE_S`) but not
         to teleport; an exit ninety minutes past a lunch window is dinner.
+
+        Since step 3 the list comes from the projection join
+        (plan §4) — same contract, geometric source.
         """
         trip_plan = self._current_trip_plan
-        store = self._exits()
-        if store is None or trip_plan is None:
+        if trip_plan is None:
             return []
-        route = getattr(trip_plan, "route", None)
-        if route is None:
-            return []
-
-        try:
-            steps = list(route.exits() or [])
-        except Exception as exc:  # noqa: BLE001
-            logger.info("Route published no exit list: %s", exc)
-            return []
-        if not steps:
-            return []
-
-        # Same expansion as ``_exit_near``: one route step can carry several
-        # ramp numbers ("2C; 2A") at the same point on the road.
-        numbered: list[tuple[float, str]] = []
-        for step in steps:
-            at_s = float(getattr(step, "cum_duration_s", 0.0) or 0.0)
-            raw = getattr(step, "exits", None)
-            labels = [str(x) for x in raw] if isinstance(raw, (list, tuple)) \
-                else re.split(r"[;,]", str(raw or ""))
-            for label in labels:
-                label = label.strip()
-                if label:
-                    numbered.append((at_s, label))
-
         window = float(window_s)
-        near = [pair for pair in numbered if abs(pair[0] - offset_s) <= window]
+        near = [
+            p for p in self._projected_exits(trip_plan)
+            if abs(p.offset_s - offset_s) <= window
+        ]
         # Forward-first: the traveller would rather eat a little late than turn
         # around, so ties and near-ties resolve in the direction of travel.
-        near.sort(key=lambda pair: (pair[0] < offset_s, abs(pair[0] - offset_s)))
-
-        out: list[tuple[float, Any]] = []
-        for at_s, number in near:
-            for corridor in self._corridors(trip_plan):
-                try:
-                    found = store.exits_by_number(corridor, [number])
-                except Exception as exc:  # noqa: BLE001
-                    logger.info("corridor %s lookup failed: %s", corridor, exc)
-                    continue
-                if found:
-                    out.append((at_s, found[0]))
-                    break
-        return out
+        near.sort(key=lambda p: (p.offset_s < offset_s, abs(p.offset_s - offset_s)))
+        return [(p.offset_s, p.exit) for p in near]
 
     def _find_venue_for_meal(self, request: Any) -> "dict[str, Any] | None":
         """Walk forward from the meal window looking for somewhere to eat.
@@ -2964,12 +2984,20 @@ class RoadTripPlannerSkill(SkillPlugin):
             name = str(getattr(best, "name", "") or "").strip()
             if not name:
                 continue
+            from src.llm.route_places import estimate_detour_s
+
             return {
                 "name": name,
                 "offset_s": at_s,
                 "exit_ref": str(getattr(exit_, "exit_number", "") or ""),
                 "exit_url": str(getattr(exit_, "url", "") or ""),
                 "slide_s": abs(at_s - ideal),
+                # Plan §5 ladder: reachability row when scored, else the
+                # route projection, else the place's distance from the exit.
+                "detour_s": estimate_detour_s(
+                    best,
+                    route=getattr(self._current_trip_plan, "route", None),
+                ),
             }
         return None
 
@@ -3077,7 +3105,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         excluded = self._rejected_names()
         guidance = self._preference_guidance()
 
-        for category in ("attraction", "food", "lodging"):
+        for category in self._OVERNIGHT_SUGGEST_CATEGORIES:
             day_index, exit_ = targets[-1]  # the last overnight is the one being chosen
             # The corpus names are needed to tell a preference that names a
             # real venue (filterable) from prose like "no fish" (guidance only).
@@ -3123,8 +3151,13 @@ class RoadTripPlannerSkill(SkillPlugin):
             if not chosen:
                 continue
             existing = days[day_index].get("suggested_places") or []
+            route = getattr(self._current_trip_plan, "route", None)
+            from src.llm.route_places import estimate_detour_s
+
             days[day_index]["suggested_places"] = list(existing) + [
-                dict(p, source="ranked") for p in chosen
+                dict(p, source="ranked",
+                     detour_s=estimate_detour_s(p, route=route))
+                for p in chosen
             ]
 
     @staticmethod
@@ -3158,6 +3191,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         exit_ = self._exit_near(boundary_s)
         if exit_ is None:
             return None
+        exit_ = self._maybe_enrich_category(exit_, "lodging")
 
         try:
             from src.llm.stay_proposals import propose_overnight
@@ -3170,6 +3204,39 @@ class RoadTripPlannerSkill(SkillPlugin):
             # Which day this offer is about, so the answer goes to the same day.
             request["day_index"] = day_index
         return request
+
+    def _maybe_enrich_category(self, exit_: Any, category: str) -> Any:
+        """D4 gap-fill: fetch pit-stop when OpenInterstate has nothing in
+        *category* for this exit (overnight lodging, an on-request view —
+        attractions included, still distance-filtered on arrival).
+
+        Only when the local corpus is silent *and* enrichment has not
+        already tried — the wait is bounded to ~3 s, and on any miss the
+        original exit is returned so the caller answers from OpenInterstate
+        data exactly as before. When OpenI already has content the
+        background batch (see ``_projected_exits``) supplies the curated
+        layer later, off the hot path.
+        """
+        try:
+            if exit_ is None or exit_.places_in(category):
+                return exit_
+            from src.llm.exit_enrichment import enrich_on_demand
+
+            store = self._exits()
+            if store is None:
+                return exit_
+            if enrich_on_demand(store, exit_) != "fetched":
+                return exit_
+            fresh = store.exits_by_number(
+                exit_.highway, [exit_.exit_number], state=exit_.state,
+            )
+            for row in fresh:
+                if row.exit_id == exit_.exit_id:
+                    return row
+            return fresh[0] if fresh else exit_
+        except Exception as exc:  # noqa: BLE001 — an offer never fails on fetch
+            logger.info("Exit enrichment unavailable for %s: %s", category, exc)
+            return exit_
 
     def _suggest_stay(
         self,
@@ -4695,6 +4762,11 @@ class RoadTripPlannerSkill(SkillPlugin):
                 where = proposal.name
                 if proposal.exit_ref:
                     where += f" — exit {proposal.exit_ref}"
+                # Plan §5 render (step 6): surface the detour when costed —
+                # sub-minute figures are noise and stay hidden.
+                detour_s = getattr(proposal, "detour_s", None)
+                if detour_s is not None and int(detour_s) >= 60:
+                    where += f" ({int(detour_s) // 60} min off highway)"
                 label += f" — {where}"
             stops.append(PlanStop(
                 stop_id=f"{proposal.kind}-{start_s:.0f}-{index}",
@@ -4705,6 +4777,9 @@ class RoadTripPlannerSkill(SkillPlugin):
                 exit_url=proposal.exit_url,
                 dwell_s=int(proposal.dwell_s),
                 meal=proposal.meal,
+                # Plan §5: the dormant field goes live — None stays "not
+                # costed", a number is real seconds (reachability or ladder).
+                detour_s=proposal.detour_s,
                 # ``derived``: computed from the route and the corpus, never
                 # chosen by the traveller.
                 source="derived",
@@ -4840,7 +4915,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         list of suggested places are code-owned: a place the model names never
         enters ``stops``, never enters ``suggested_places``, and never shifts a
         time. Only ``_rank_places_near_day`` — whose every candidate comes from
-        ``data/exits.db`` — may add a suggestion.
+        ``data/interstates.db`` — may add a suggestion.
 
         This reverses a deliberate decision. The earlier version quarantined the
         model's stops into ``suggested_places`` on the reasoning that "the
@@ -4919,7 +4994,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         #
         # Nothing here ever checked the name was *near the route*, and the one
         # component that would have — ``_rank_places_near_day``, whose every
-        # candidate comes from ``data/exits.db`` — returns early when
+        # candidate comes from ``data/interstates.db`` — returns early when
         # ``len(days) < 2``. So on every single-day drive the ungrounded
         # narrative was the only source of suggestions.
         #
@@ -5626,6 +5701,9 @@ class RoadTripPlannerSkill(SkillPlugin):
         exit_ = self._exit_near(offset, within_s=route_places.ANCHOR_TOLERANCE_S)
         if exit_ is None:
             return None
+        # On-request gap-fill (D4): an attraction/rest-area/gas view with an
+        # empty OpenI exit fetches pit-stop once (≤3 s, filtered, cached).
+        exit_ = self._maybe_enrich_category(exit_, category)
 
         result = route_places.rank(
             category=category,

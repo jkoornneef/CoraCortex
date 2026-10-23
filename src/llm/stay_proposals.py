@@ -123,9 +123,17 @@ def _option_from(place: Any, ref: str, exit_: Any) -> dict[str, Any]:
         getattr(exit_, "url", ""), 300
     )
 
+    from src.llm.route_places import estimate_detour_s
+
+    detour_s = estimate_detour_s(place)
+    label = _label_for(place)
+    if detour_s is not None and detour_s >= 60:
+        # Plan §5 render: sub-minute detours are noise, not information.
+        label = f"{label} — {detour_s // 60} min off the highway"
+
     return {
         "ref": ref,
-        "label": _label_for(place),
+        "label": label,
         "name": _clean(getattr(place, "name", ""), 70),
         "exit_ref": exit_ref,
         "exit_number": exit_number,
@@ -137,6 +145,10 @@ def _option_from(place: Any, ref: str, exit_: Any) -> dict[str, Any]:
         "imported_at": _clean(getattr(place, "imported_at", ""), 40),
         "has_phone": bool(getattr(place, "has_phone", False)),
         "editorial": bool(getattr(place, "editorial", False)),
+        # Plan §5: how far off the highway this room is, in seconds —
+        # reachability when scored, distance ladder otherwise, None when
+        # not costed (never a guessed 0).
+        "detour_s": estimate_detour_s(place),
     }
 
 

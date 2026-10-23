@@ -99,6 +99,16 @@ def create_road_trip_planner(deps: PluginDeps, cfg: PluginConfig) -> Any:
         )
     if not typed.enabled:
         return None
+    # First-run bootstrap for the OpenInterstate corpus (plan §8.1 / D6):
+    # runs only when the road trip planner is enabled; observes/extracts/
+    # kicks a background import; never blocks boot. Test suites skip via
+    # CORA_SKIP_OPENINTERSTATE_BOOTSTRAP.
+    try:
+        from src.llm.openinterstate_bootstrap import boot_check
+
+        boot_check()
+    except Exception:  # noqa: BLE001 — boot hook must not break plugin load
+        logger.exception("OpenInterstate bootstrap boot_check failed")
     store = deps.calendar_store
     if store is None:
         from src.stores.calendar_store import CalendarStore
