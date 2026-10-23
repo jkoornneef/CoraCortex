@@ -99,6 +99,45 @@ def test_gate_is_noop_under_skip_env(tmp_path):
     assert boot.boot_check() is None
 
 
+# -- state-boundary (geojson) notification ---------------------------------
+
+def test_setup_message_includes_geojson_links_when_states_missing(
+        enabled, tmp_path, monkeypatch):
+    # Point the geo probe at a path that cannot exist so the block renders
+    # even though this machine has the bundled files; seed an EMPTY corpus
+    # so the gate reports missing rather than reading the real database.
+    monkeypatch.setattr(
+        boot, "_geo_path",
+        lambda: tmp_path / "no-geo" / "geoBoundaries-USA-ADM1_simplified.geojson",
+    )
+    _seed_config(enabled, tmp_path / "home", tmp_path / "no.db")
+    blocker, _ = boot.execute_gate("plan")
+    assert blocker is not None
+    assert boot.GEO_USA_URL in blocker
+    assert boot.GEO_CAN_URL in blocker
+    assert "geoBoundaries-USA-ADM1_simplified.geojson" in blocker
+    assert "ATTRIBUTION" in blocker
+
+
+def test_import_not_started_without_states_and_plan_blocked_with_links(
+        enabled, tmp_path, monkeypatch):
+    root = tmp_path / "home"
+    paths = build_release(root)             # release present, no db
+    monkeypatch.setattr(
+        boot, "_geo_path",
+        lambda: tmp_path / "no-geo" / "geoBoundaries-USA-ADM1_simplified.geojson",
+    )
+    _seed_config(enabled, root, root / "interstates.db")
+    blocker, _ = boot.execute_gate("plan")
+    assert blocker is not None and boot.GEO_USA_URL in blocker
+    assert boot.import_in_progress() is False   # no doomed import thread
+    status = boot.check_status(
+        home=root, db_path=root / "interstates.db"
+    )
+    assert status.state == boot.IMPORTING
+    assert status.detail == "state boundary files missing"
+
+
 # -- extraction ------------------------------------------------------------
 
 def test_tarball_is_extracted_and_gpx_skipped(tmp_path):

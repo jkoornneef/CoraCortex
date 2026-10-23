@@ -1015,6 +1015,19 @@ Plan §7 executed, plus step 4's deferred render surfacing:
   crawl/exit_match — deliberately left (they are dated records; the
   status header above points here for current truth).
 - Plan status header: **IMPLEMENTED, all steps 1–8.**
+- **Post-8 fix (user-found gap, same day):** the state-boundary geojson
+  had NO user notification — D2 said "bundle", step 1 downloaded it into
+  `data/geo/`, but `/data/` is gitignored so a fresh machine got the
+  importer's raw "no usable features" error and no link. Bootstrap now
+  has `GEO_USA_URL`/`GEO_CAN_URL` constants (commit-pinned geoBoundaries
+  links), `geo_missing_message()` (curl lines + exact target paths +
+  CC-BY-4.0/ATTRIBUTION pointer), appended to `setup_message()` when the
+  file is absent, and the `needs_import` path now refuses to start a
+  doomed import thread — `plan` is blocked with the download links
+  instead (`status.detail="state boundary files missing"`). The
+  OpenInterstate notification the user expected was already live
+  (`CORE_URL`/`SCORE_URL` in `setup_message`; boot warning + plan
+  blocker). Two new tests cover both geo paths (41/41 bootstrap batch).
 
 ## Appendix — field verification log (2026-10-20)
 

@@ -71,6 +71,19 @@ SCORE_URL = (
     "score-20260715-1351876/reachability.csv"
 )
 
+#: geoBoundaries ADM1 files (plan D2) — needed ONCE, at import time, for
+#: state assignment. Commit-pinned URLs; licence CC-BY-4.0 (data/geo/ATTRIBUTION.md).
+GEO_USA_URL = (
+    "https://media.githubusercontent.com/media/wmgeolab/geoBoundaries/"
+    "9469f09592ced973a3448cf66b6100b741b64c0d/releaseData/gbOpen/USA/ADM1/"
+    "geoBoundaries-USA-ADM1_simplified.geojson"
+)
+GEO_CAN_URL = (
+    "https://media.githubusercontent.com/media/wmgeolab/geoBoundaries/"
+    "41af8f1e141eb6826ab9877e306df6f848b9ff0b/releaseData/gbOpen/CAN/ADM1/"
+    "geoBoundaries-CAN-ADM1_simplified.geojson"
+)
+
 _ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -168,9 +181,35 @@ def _db_state(db_path: Path) -> tuple[bool, str]:
     return row is not None, (row[0] if row else "")
 
 
+def geo_missing_message() -> str:
+    """Download instructions for the state-boundary files (plan D2).
+
+    They are needed once — at import, for state assignment — and live in
+    ``data/geo/`` (gitignored with the rest of ``data/``), so a fresh
+    machine must be told where to get them. Without this message the
+    importer's "no usable features" error was the only signal.
+    """
+    usa = _geo_path()
+    can = usa.parent / "geoBoundaries-CAN-ADM1_simplified.geojson"
+    return (
+        "State/province boundary files aren't set up yet (needed once, when "
+        "importing the interstate data):\n"
+        f"  curl -LO {GEO_USA_URL}\n"
+        f"  curl -LO {GEO_CAN_URL}\n"
+        "Save them as:\n"
+        f"  {usa}\n"
+        f"  {can}\n"
+        "Licence: CC-BY-4.0 — keep data/geo/ATTRIBUTION.md with them."
+    )
+
+
+def states_ready() -> bool:
+    return _geo_path().is_file()
+
+
 def setup_message(home: Path) -> str:
     """The verbatim setup instructions a blocked ``plan`` action returns."""
-    return (
+    parts = [
         "I can't build a road trip plan yet: the interstate exit dataset "
         "isn't set up on this machine.\n\n"
         "Download these two files (any release from "
@@ -181,7 +220,10 @@ def setup_message(home: Path) -> str:
         "I'll extract, verify and import them automatically on the next "
         "launch or the next road-trip request — first import takes a "
         "couple of minutes. Once done, ask me to plan again."
-    )
+    ]
+    if not states_ready():
+        parts.append(geo_missing_message())
+    return "\n\n".join(parts)
 
 
 def stale_advisory(release_date: str, age_days: int, limit: int) -> str:
@@ -326,6 +368,19 @@ def check_status(
     )
 
     if needs_import:
+        if kick_import and not states_ready():
+            # Pre-empt the guaranteed import failure: the state files are
+            # part of setup, and the importer's raw error is no substitute
+            # for the download link (user-found gap, step 8 follow-up).
+            return BootstrapStatus(
+                state=IMPORTING,
+                home=home,
+                release_dir=release_dir,
+                release_date=release_date,
+                age_days=age,
+                message=geo_missing_message(),
+                detail="state boundary files missing",
+            )
         if kick_import:
             start_import(
                 release_dir, db_path, _discover_reachability(home), _geo_path()
@@ -424,6 +479,8 @@ def boot_check() -> BootstrapStatus | None:
         )
     elif status.state == IMPORTING:
         logger.info("OpenInterstate corpus importing (%s)", status.release_dir)
+        if not states_ready():
+            logger.warning(geo_missing_message())
     elif status.state == STALE:
         logger.warning(status.message)
     # ready: silent (plan §8.1 state 4)
@@ -462,7 +519,9 @@ def execute_gate(action: str) -> tuple[str | None, str | None]:
         if status.state == MISSING:
             blocker = status.message or setup_message(home)
         elif status.state == IMPORTING:
-            blocker = importing_message()
+            # Specific instructions (e.g. missing state files) beat the
+            # generic "still importing" line.
+            blocker = status.message or importing_message()
 
     advisory: str | None = None
     if status.state == STALE and not _advisory_shown:
