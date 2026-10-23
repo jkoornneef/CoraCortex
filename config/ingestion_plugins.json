@@ -1,5 +1,7 @@
 {
     "onenote_default": {
+        "comment":"Enable to ingest notes from OneNote.",
+        "comment2":"Formatted using OneNote Markdown Exporter (https://github.com/alxnbl/onenote-md-exporter).",        
         "plugin_type": "onenote",
         "enabled": false,
         "config": {
@@ -17,6 +19,7 @@
         }
     },
     "music_collection": {
+        "comment":"Enable to ingest music from the selected directory.",
         "plugin_type": "music_collection",
         "enabled": true,
         "config": {
@@ -32,6 +35,7 @@
         }
     },
     "photo_album": {
+        "comment":"Enable to ingest photos from the selected directory.",
         "plugin_type": "photo_album",
         "enabled": true,
         "config": {
@@ -49,6 +53,7 @@
         }
     },
     "email": {
+        "comment":"Enable to ingest loose *.eml files in the selected directory.",
         "plugin_type": "email",
         "enabled": true,
         "config": {
@@ -66,6 +71,7 @@
         }
     },
     "google_gmail": {
+        "comment":"Enable to ingest email from Gmail files in the selected directory.",
         "plugin_type": "gmail",
         "enabled": true,
         "config": {
@@ -84,6 +90,7 @@
         }
     },
     "google_drive": {
+        "comment":"Enable to ingest files from Google Drive.",
         "plugin_type": "google_drive",
         "enabled": true,
         "config": {
@@ -99,6 +106,7 @@
         }
     },
     "outlook_mail": {
+        "comment":"Enable to ingest email from Outlook.",
         "plugin_type": "outlook_mail",
         "enabled": true,
         "config": {
@@ -117,6 +125,7 @@
         }
     },
     "onedrive": {
+        "comment":"Enable to ingest files from OneDrive.",
         "plugin_type": "onedrive",
         "enabled": true,
         "config": {
