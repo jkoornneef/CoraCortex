@@ -502,11 +502,13 @@ class TestShortDriveCannotGrowAnAttraction:
         """
         result = self._plan(self._mall_llm())
         summary = result["output"]
+        day = result["data"]["days"][0]
+        expected_arrival = datetime.fromisoformat(day["arrive_at"]).strftime("%H:%M")
         # It's a table, not a paragraph.
         assert "| Date | Leave |" in summary, summary
         assert "| Date | Leave | From | To | Drive | Arrive |" in summary, summary
         # The times are in the reply itself, not left to be inferred.
-        assert "08:00" in summary and "12:59" in summary, summary
+        assert "08:00" in summary and expected_arrival in summary, summary
         # And the detail view is one question away.
         assert "details" in summary.lower(), summary
 
@@ -652,11 +654,252 @@ class TestStopsAreAttachedBeforeTheClock:
         arrive = datetime.fromisoformat(day["arrive_at"])
         elapsed_min = (arrive - depart).total_seconds() / 60.0
         drive_min = float(day["driving_hours"]) * 60.0
-        # The arrival must cover the driving time AND the stop time.
-        assert elapsed_min == pytest.approx(drive_min + dwell, abs=1.0), (
+        # Meal-window placement can add waiting beyond the listed dwell.
+        assert elapsed_min >= drive_min + dwell - 1.0, (
             f"arrival {elapsed_min:.0f}m does not account for "
             f"{drive_min:.0f}m driving + {dwell}m of stops"
         )
+
+    def test_meal_venue_lookup_uses_in_progress_plan_without_active_plan(
+        self, monkeypatch,
+    ):
+        from types import SimpleNamespace
+
+        from src.llm.trip_plan import PlanDay, StopKind, TripPlan
+        import src.llm.place_ranking as place_ranking
+        import src.llm.route_places as route_places
+
+        skill = _skill()
+        route = _fixture_route()
+        day = PlanDay(
+            day_index=0,
+            start_offset_s=0.0,
+            end_offset_s=route.total_duration_s,
+        )
+        trip_plan = TripPlan(
+            plan_id="meal-context",
+            trip_id="meal-context",
+            name="Test trip",
+            route=route,
+            route_origin="Start",
+            route_destination="End",
+            days=[day],
+        )
+        projected_exit = SimpleNamespace(
+            offset_s=4.5 * 3600,
+            exit=SimpleNamespace(exit_number="10", url=""),
+        )
+
+        def projected_for(plan):
+            assert plan is trip_plan
+            assert plan is not skill._current_trip_plan
+            return [projected_exit]
+
+        monkeypatch.setattr(skill, "_projected_exits", projected_for)
+        monkeypatch.setattr(
+            place_ranking,
+            "candidates_for",
+            lambda exit_, category, *, exclude: [
+                SimpleNamespace(name="Test Cafe")
+            ] if category == "food" else [],
+        )
+        monkeypatch.setattr(route_places, "estimate_detour_s", lambda *a, **k: 0)
+
+        stops = skill._lattice_stops_for_leg(
+            route,
+            day,
+            day.start_offset_s,
+            day.end_offset_s,
+            trip_plan=trip_plan,
+        )
+
+        assert stops is not None
+        assert any(stop.kind is StopKind.MEAL and "Test Cafe" in stop.label for stop in stops)
+        assert any(stop.kind is StopKind.REST for stop in stops)
+        assert skill._current_trip_plan is None
+
+    def test_meal_venue_lookup_translates_day_offsets_to_route_offsets(
+        self, monkeypatch,
+    ):
+        from types import SimpleNamespace
+
+        import src.llm.place_ranking as place_ranking
+        import src.llm.route_places as route_places
+
+        skill = _skill()
+        trip_plan = SimpleNamespace(route=object())
+        route_start_s = 10.5 * 3600
+        projected_exit = SimpleNamespace(
+            offset_s=route_start_s + 4.5 * 3600,
+            exit=SimpleNamespace(exit_number="49A", url=""),
+        )
+
+        monkeypatch.setattr(skill, "_rejected_names", lambda: set())
+        monkeypatch.setattr(skill, "_preference_guidance", lambda: [])
+        monkeypatch.setattr(
+            skill,
+            "_projected_exits",
+            lambda plan: [projected_exit] if plan is trip_plan else [],
+        )
+        monkeypatch.setattr(
+            place_ranking,
+            "candidates_for",
+            lambda exit_, category, *, exclude: [SimpleNamespace(name="Day Two Cafe")],
+        )
+        monkeypatch.setattr(route_places, "estimate_detour_s", lambda *a, **k: 0)
+
+        result = skill._find_venue_for_meal(
+            SimpleNamespace(
+                meal="lunch",
+                earliest_offset_s=4 * 3600,
+                latest_offset_s=5 * 3600,
+            ),
+            trip_plan=trip_plan,
+            route_start_s=route_start_s,
+        )
+
+        assert result is not None
+        assert result["name"] == "Day Two Cafe"
+        assert result["offset_s"] == pytest.approx(4.5 * 3600)
+
+
+    def test_e2e_assertion_reads_saved_meal_and_rest_stops(self, tmp_path):
+        from automated_testing.roadtrip1.run_e2e import (
+            _assert_saved_meal_and_rest_stops,
+        )
+        from src.llm.trip_plan import (
+            PlanDay,
+            PlanStop,
+            StopKind,
+            TripPlan,
+            TripPlanStore,
+        )
+
+        database_path = tmp_path / "trip_plans.db"
+        plan = TripPlan(
+            plan_id="saved-meals",
+            trip_id="saved-meals",
+            name="Saved meal test",
+            route=None,
+            route_origin="Start",
+            route_destination="End",
+            days=[PlanDay(
+                day_index=0,
+                stops=[
+                    PlanStop(
+                        stop_id="lunch",
+                        kind=StopKind.MEAL,
+                        offset_s=4 * 3600,
+                        label="Lunch at 12:30 — Test Cafe",
+                        meal="lunch",
+                    ),
+                    PlanStop(
+                        stop_id="rest",
+                        kind=StopKind.REST,
+                        offset_s=6 * 3600,
+                        label="Break at 14:30",
+                    ),
+                ],
+            )],
+        )
+        with TripPlanStore(database_path) as store:
+            store.save_plan(plan)
+
+        _assert_saved_meal_and_rest_stops(database_path)
+
+    def test_e2e_complete_details_report_lists_and_escapes_stops(self, tmp_path):
+        from automated_testing.roadtrip1.run_e2e import (
+            _complete_details_markdown,
+            _write_complete_details,
+        )
+        from src.llm.trip_plan import (
+            PlanDay,
+            PlanStop,
+            StopKind,
+            TripPlan,
+            TripPlanStore,
+        )
+
+        plan = TripPlan(
+            plan_id="details-report",
+            trip_id="details-report",
+            name="Details report test",
+            route=None,
+            route_origin="Start",
+            route_destination="End",
+            days=[PlanDay(
+                day_index=0,
+                date="2026-11-05",
+                start_offset_s=0,
+                end_offset_s=4 * 3600,
+                depart_at="2026-11-05T08:00:00",
+                arrive_at="2026-11-05T12:45:00",
+                stops=[
+                    PlanStop(
+                        stop_id="break",
+                        kind=StopKind.REST,
+                        offset_s=2 * 3600,
+                        label="Break at 10:00",
+                        dwell_s=15 * 60,
+                    ),
+                    PlanStop(
+                        stop_id="lunch",
+                        kind=StopKind.MEAL,
+                        offset_s=3 * 3600,
+                        label="Lunch at 12:30 — Burger | King",
+                        exit_ref="I-75 exit 18",
+                        dwell_s=30 * 60,
+                        meal="lunch",
+                    ),
+                    PlanStop(
+                        stop_id="overnight",
+                        kind=StopKind.OVERNIGHT,
+                        offset_s=4 * 3600,
+                        label="Overnight in Findlay",
+                    ),
+                ],
+            )],
+        )
+        table = _complete_details_markdown(plan)
+
+        assert table.splitlines()[0] == (
+            "| Date | Leave | From | To | Drive | Arrive | Stops |"
+        )
+        assert "Meal (Lunch): Lunch at 12:30 — Burger \\| King (30m)" in table
+        assert "I-75 exit 18" in table
+        assert "Break: Break at 10:00 (15m)" in table
+        assert "Overnight: Overnight in Findlay" in table
+
+        database_path = tmp_path / "trip_plans.db"
+        report_path = tmp_path / "complete_details.md"
+        report_path.write_text("stale report", encoding="utf-8")
+        _write_complete_details(status="Running", path=report_path)
+        running_report = report_path.read_text(encoding="utf-8")
+        assert "stale report" not in running_report
+        assert "**Status:** Running" in running_report
+
+        with TripPlanStore(database_path) as store:
+            store.save_plan(plan)
+        _write_complete_details(
+            status="Failed",
+            database_path=database_path,
+            error="test failure",
+            path=report_path,
+        )
+        failed_report = report_path.read_text(encoding="utf-8")
+        assert "**Status:** Failed" in failed_report
+        assert "**Error:** test failure" in failed_report
+        assert "Burger \\| King" in failed_report
+
+        _write_complete_details(
+            status="Failed",
+            database_path=tmp_path / "missing.db",
+            error="setup failure",
+            path=report_path,
+        )
+        missing_plan_report = report_path.read_text(encoding="utf-8")
+        assert "No saved trip plan is available." in missing_plan_report
+        assert "stale report" not in missing_plan_report
 
     def test_every_stop_reports_a_machine_readable_duration(self):
         skill = _skill(llm_call=_hallucinating_llm())
@@ -1642,6 +1885,85 @@ class TestScheduleEdits:
         rows = render_summary_rows(trip_plan)
         assert rows[1][3] == "Findlay"
         assert rows[2][2] == "Findlay"
+
+    def test_moving_boundary_reselects_derived_meals_and_breaks(self, monkeypatch):
+        from src.llm.trip_plan import PlanStop, StopKind
+
+        skill = self._skill()
+        trip_plan = skill._current_trip_plan
+        for day in trip_plan.days:
+            day.stops.extend([
+                PlanStop(
+                    stop_id=f"old-meal-{day.day_index}",
+                    kind=StopKind.MEAL,
+                    offset_s=day.start_offset_s + 3 * 3600,
+                    label="Old lunch venue",
+                    meal="lunch",
+                    source="derived",
+                ),
+                PlanStop(
+                    stop_id=f"old-break-{day.day_index}",
+                    kind=StopKind.REST,
+                    offset_s=day.start_offset_s + 2 * 3600,
+                    label="Old break",
+                    source="derived",
+                ),
+            ])
+        calls = []
+
+        def choose_new_stops(route, day, start_s, end_s, *, trip_plan):
+            assert trip_plan is skill._current_trip_plan
+            calls.append((day.day_index, start_s, end_s))
+            return [
+                PlanStop(
+                    stop_id=f"new-meal-{day.day_index}",
+                    kind=StopKind.MEAL,
+                    offset_s=start_s + (end_s - start_s) * 0.6,
+                    label=f"New lunch venue {day.day_index}",
+                    meal="lunch",
+                    source="derived",
+                ),
+                PlanStop(
+                    stop_id=f"new-break-{day.day_index}",
+                    kind=StopKind.REST,
+                    offset_s=start_s + (end_s - start_s) * 0.3,
+                    label=f"New break {day.day_index}",
+                    source="derived",
+                ),
+            ]
+
+        monkeypatch.setattr(skill, "_lattice_stops_for_leg", choose_new_stops)
+
+        result = skill.execute(
+            action="move_overnight",
+            location="Findlay, Ohio",
+            night_number=1,
+        )
+
+        assert result["success"] is True, result["output"]
+        assert len(calls) == len(trip_plan.days)
+        for day in trip_plan.days:
+            derived_labels = [
+                stop.label for stop in day.stops if stop.source == "derived"
+            ]
+            assert f"New lunch venue {day.day_index}" in derived_labels
+            assert f"New break {day.day_index}" in derived_labels
+            assert "Old lunch venue" not in derived_labels
+            assert "Old break" not in derived_labels
+            assert all(
+                day.contains(stop.offset_s, is_last=day is trip_plan.days[-1])
+                for stop in day.stops
+                if stop.source == "derived"
+            )
+
+    def test_day_depart_seconds_reads_time_from_derived_iso_departure(self):
+        from types import SimpleNamespace
+
+        skill = self._skill()
+
+        assert skill._day_depart_seconds(
+            SimpleNamespace(depart_at="2026-11-06T08:00:00")
+        ) == 8 * 3600
 
     def test_drive_reduction_reflows_a_five_day_trip_without_a_three_day_assumption(self):
         skill = self._skill(total_hours=34.0, cap_hours=8.0, max_days=5)

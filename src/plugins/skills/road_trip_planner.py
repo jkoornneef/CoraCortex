@@ -2052,10 +2052,14 @@ class RoadTripPlannerSkill(SkillPlugin):
             parts.append(stay_line)
 
         if float(total_hours or 0) > 5.0:
-            offer = "Would you like me to plan meal and rest stops"
+            parts.append(
+                "Meal and rest stops are planned automatically when suitable "
+                "stops are available."
+            )
             if total_days > 1:
-                offer += " or adjust the overnight stopping points"
-            parts.append(f"{offer}?")
+                parts.append(
+                    "You can also ask me to adjust the overnight stopping points."
+                )
 
         parts.append(
             "Ask for the **details** to see every stop, with exact times, "
@@ -2441,6 +2445,7 @@ class RoadTripPlannerSkill(SkillPlugin):
 
         trip_plan.days = old_days
         self._reassign_plan_stops(trip_plan, old_stops, overnight_days=True)
+        self._refresh_derived_lattice_stops(trip_plan)
         return self._finish_schedule_edit(
             trip_plan,
             f"Reduced driving on {day_date} by {hours_less:g} hours.",
@@ -2531,6 +2536,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         )
         old_stops.append((day_index, overnight))
         self._reassign_plan_stops(trip_plan, old_stops, overnight_days=False)
+        self._refresh_derived_lattice_stops(trip_plan)
         return self._finish_schedule_edit(
             trip_plan,
             f"Moved night {day_index + 1}'s stopping point to {overnight.label}.",
@@ -2612,6 +2618,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         day.end_offset_s += increase_s
         next_day.start_offset_s += increase_s
         self._reassign_plan_stops(trip_plan, old_stops, overnight_days=False)
+        self._refresh_derived_lattice_stops(trip_plan)
         self._pending_drive_increase = None
         return self._finish_schedule_edit(
             trip_plan,
@@ -2637,6 +2644,45 @@ class RoadTripPlannerSkill(SkillPlugin):
                 if day.contains(stop.offset_s, is_last=index == len(days) - 1):
                     day.stops.append(stop)
                     break
+
+    def _refresh_derived_lattice_stops(self, trip_plan: Any) -> None:
+        """Re-select automatic meals and breaks for the plan's current day windows."""
+        from src.llm.trip_plan import StopKind
+
+        route = trip_plan.route
+        if route is None:
+            return
+        derived_kinds = {StopKind.MEAL, StopKind.REST}
+        for day in trip_plan.days:
+            day.stops = [
+                stop for stop in day.stops
+                if not (
+                    stop.source == "derived"
+                    and stop.kind in derived_kinds
+                )
+            ]
+
+        for day in trip_plan.days:
+            try:
+                stops = self._lattice_stops_for_leg(
+                    route,
+                    day,
+                    day.start_offset_s,
+                    day.end_offset_s,
+                    trip_plan=trip_plan,
+                )
+            except Exception as exc:  # noqa: BLE001 — schedule edits must remain usable
+                logger.warning("Could not refresh automatic stops for a day: %s", exc)
+                stops = None
+            if stops is None:
+                try:
+                    stops = self._plan_stops_for_leg(
+                        route, day.start_offset_s, day.end_offset_s
+                    )
+                except Exception as exc:  # noqa: BLE001 — breaks are optional
+                    logger.warning("Could not refresh rest breaks for a day: %s", exc)
+                    stops = []
+            day.stops.extend(stops or [])
 
     def _finish_schedule_edit(self, trip_plan: Any, confirmation: str) -> dict[str, Any]:
         from src.llm.plan_render import _first_day_date, derive_days
@@ -3089,7 +3135,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         return best.exit
 
     def _exits_forward_from(
-        self, offset_s: float, *, window_s: float
+        self, offset_s: float, *, window_s: float, trip_plan: Any | None = None
     ) -> list[tuple[float, Any]]:
         """Corpus exits from *offset_s* forward, each with its route offset.
 
@@ -3112,12 +3158,12 @@ class RoadTripPlannerSkill(SkillPlugin):
         Since step 3 the list comes from the projection join
         (plan §4) — same contract, geometric source.
         """
-        trip_plan = self._current_trip_plan
-        if trip_plan is None:
+        context = trip_plan if trip_plan is not None else self._current_trip_plan
+        if context is None:
             return []
         window = float(window_s)
         near = [
-            p for p in self._projected_exits(trip_plan)
+            p for p in self._projected_exits(context)
             if abs(p.offset_s - offset_s) <= window
         ]
         # Forward-first: the traveller would rather eat a little late than turn
@@ -3125,7 +3171,13 @@ class RoadTripPlannerSkill(SkillPlugin):
         near.sort(key=lambda p: (p.offset_s < offset_s, abs(p.offset_s - offset_s)))
         return [(p.offset_s, p.exit) for p in near]
 
-    def _find_venue_for_meal(self, request: Any) -> "dict[str, Any] | None":
+    def _find_venue_for_meal(
+        self,
+        request: Any,
+        *,
+        trip_plan: Any | None = None,
+        route_start_s: float = 0.0,
+    ) -> "dict[str, Any] | None":
         """Walk forward from the meal window looking for somewhere to eat.
 
         Backs :mod:`src.llm.stop_lattice`: the meal's offset comes from *here*,
@@ -3135,8 +3187,10 @@ class RoadTripPlannerSkill(SkillPlugin):
 
         exclude = self._rejected_names()
         guidance = self._preference_guidance()
-        ideal = max(0.0, (float(request.earliest_offset_s)
-                          + float(request.latest_offset_s)) / 2.0)
+        route_start_s = float(route_start_s)
+        earliest_s = route_start_s + float(request.earliest_offset_s)
+        latest_s = route_start_s + float(request.latest_offset_s)
+        ideal = max(0.0, (earliest_s + latest_s) / 2.0)
 
         # ⚠️ Meal -> corpus category.  ``MealRequest.meal`` is a *time* ("lunch",
         # "dinner"); the corpus files restaurants under ``food``.  Passing the
@@ -3151,12 +3205,16 @@ class RoadTripPlannerSkill(SkillPlugin):
         # standing allowance, so a late window can still reach a little further.
         slide = stop_lattice.MEAL_SLIDE_S
 
+        plan_context = (
+            trip_plan if trip_plan is not None else self._current_trip_plan
+        )
         for at_s, exit_ in self._exits_forward_from(
-            ideal, window_s=slide + (float(request.latest_offset_s)
-                                      - float(request.earliest_offset_s))
+            ideal,
+            window_s=slide + (float(request.latest_offset_s)
+                              - float(request.earliest_offset_s)),
+            trip_plan=plan_context,
         ):
-            if not (request.earliest_offset_s - slide
-                    <= at_s <= request.latest_offset_s + slide):
+            if not (earliest_s - slide <= at_s <= latest_s + slide):
                 continue
             try:
                 from src.llm.place_ranking import candidates_for
@@ -3178,7 +3236,7 @@ class RoadTripPlannerSkill(SkillPlugin):
 
             return {
                 "name": name,
-                "offset_s": at_s,
+                "offset_s": at_s - route_start_s,
                 "exit_ref": str(getattr(exit_, "exit_number", "") or ""),
                 "exit_url": str(getattr(exit_, "url", "") or ""),
                 "slide_s": abs(at_s - ideal),
@@ -3186,7 +3244,7 @@ class RoadTripPlannerSkill(SkillPlugin):
                 # route projection, else the place's distance from the exit.
                 "detour_s": estimate_detour_s(
                     best,
-                    route=getattr(self._current_trip_plan, "route", None),
+                    route=getattr(plan_context, "route", None),
                 ),
             }
         return None
@@ -4937,6 +4995,22 @@ class RoadTripPlannerSkill(SkillPlugin):
             if parsed is not None:
                 days[0].start_at = f"{parsed.hour:02d}:{parsed.minute:02d}"
 
+        trip_plan = TripPlan(
+            plan_id=uuid.uuid4().hex[:12],
+            trip_id=_trip_id_for(origin_label, destination_label),
+            name=f"{origin_label} to {destination_label}",
+            route=route,
+            route_origin=origin_label,
+            route_destination=destination_label,
+            route_provider=str(getattr(route, "provider", "") or ""),
+            days=days,
+            model_extra={
+                "via_points": list(via_points or []),
+                "max_drive_hours_per_day": cap_hours,
+                "max_driving_days": max_driving_days,
+            },
+        )
+
         # ── Attach the computed breaks BEFORE deriving the clock ────────────
         # ⚠️ Order is load-bearing.  ``derive_days`` computes each day's finish
         # from ``depart_at + wheel + stops``.  If the stops are attached
@@ -4959,7 +5033,12 @@ class RoadTripPlannerSkill(SkillPlugin):
             lattice = None
             try:
                 lattice = self._lattice_stops_for_leg(
-                    route, day, day.start_offset_s, day.end_offset_s)
+                    route,
+                    day,
+                    day.start_offset_s,
+                    day.end_offset_s,
+                    trip_plan=trip_plan,
+                )
             except Exception as exc:  # noqa: BLE001 — a stop is never load-bearing
                 logger.warning("Stop lattice failed for a day leg: %s", exc)
                 lattice = None
@@ -4971,21 +5050,6 @@ class RoadTripPlannerSkill(SkillPlugin):
                 )
             )
 
-        trip_plan = TripPlan(
-            plan_id=uuid.uuid4().hex[:12],
-            trip_id=_trip_id_for(origin_label, destination_label),
-            name=f"{origin_label} to {destination_label}",
-            route=route,
-            route_origin=origin_label,
-            route_destination=destination_label,
-            route_provider=str(getattr(route, "provider", "") or ""),
-            days=days,
-            model_extra={
-                "via_points": list(via_points or []),
-                "max_drive_hours_per_day": cap_hours,
-                "max_driving_days": max_driving_days,
-            },
-        )
         self._refresh_boundary_labels(trip_plan)
         derive_days(
             trip_plan, config=self._config, start_date=travel_date or None,
@@ -5142,7 +5206,13 @@ class RoadTripPlannerSkill(SkillPlugin):
         return stops
 
     def _lattice_stops_for_leg(
-        self, route: Any, day: Any, start_s: float, end_s: float
+        self,
+        route: Any,
+        day: Any,
+        start_s: float,
+        end_s: float,
+        *,
+        trip_plan: Any | None = None,
     ) -> list[Any] | None:
         """Clock-anchored meal and break stops for one day, or ``None``.
 
@@ -5165,7 +5235,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         empty list — when the day produced nothing, so the caller can fall back
         to the interval lattice rather than shipping a day with no stops at all.
 
-        Not wired into the default path yet; see the note at the call site.
+        Wired into plan construction before arrival times are derived.
         """
         from src.llm import stop_lattice
         from src.llm.trip_plan import PlanStop, StopKind
@@ -5181,7 +5251,11 @@ class RoadTripPlannerSkill(SkillPlugin):
             interval_s=self._break_interval_s(),
             break_dwell_s=self._break_duration_s(),
             meal_dwell=self._meal_dwell_seconds(),
-            find_venue=self._find_venue_for_meal,
+            find_venue=lambda request: self._find_venue_for_meal(
+                request,
+                trip_plan=trip_plan,
+                route_start_s=start_s,
+            ),
         )
         if not proposals:
             return None
@@ -5238,7 +5312,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         if isinstance(raw, str) and raw.strip():
             from src.llm.day_window import parse_hhmm
 
-            parsed = parse_hhmm(raw.strip())
+            parsed = parse_hhmm(raw.strip().rsplit("T", 1)[-1])
             if parsed is not None:
                 return float(parsed.hour * 3600 + parsed.minute * 60)
         return float(self._config_day_depart_hour()) * 3600.0
