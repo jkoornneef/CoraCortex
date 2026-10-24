@@ -1028,6 +1028,9 @@ Plan §7 executed, plus step 4's deferred render surfacing:
   OpenInterstate notification the user expected was already live
   (`CORE_URL`/`SCORE_URL` in `setup_message`; boot warning + plan
   blocker). Two new tests cover both geo paths (41/41 bootstrap batch).
+  **User decision, same day: do NOT redistribute the geojson — no
+  git-LFS, no committing `data/geo/`; user download via the
+  notification is the permanent design.**
 
 ## Appendix — field verification log (2026-10-20)
 

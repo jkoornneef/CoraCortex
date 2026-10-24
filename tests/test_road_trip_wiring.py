@@ -56,8 +56,9 @@ def _skill(**kwargs):
     synthesis context, which is exactly the contamination the trip pages were
     meant to avoid. A test must never reach a real service; the wiki is one.
 
-    ``_tmp_wiki()`` keeps one throwaway store per session, like
-    ``_tmp_store()``.
+    ``_tmp_wiki()`` keeps one throwaway WikiStore per session; ``_tmp_store()``
+    is per-skill, because a store that outlives the test would now be *read*
+    as well as written (the planner offers a saved plan for a repeated route).
     """
     kwargs.setdefault("routing_service", _StubRouting())
     kwargs.setdefault("geocoding_service", _StubGeo())
@@ -66,7 +67,6 @@ def _skill(**kwargs):
     return RoadTripPlannerSkill(**kwargs)
 
 
-_TMP_STORES: list[Any] = []
 _TMP_WIKIS: list[Any] = []
 
 
@@ -88,16 +88,22 @@ def _tmp_wiki():
 
 
 def _tmp_store():
-    """A throwaway plan store, created once and shared by every wiring test.
+    """A throwaway plan store, one per skill.
 
     ``:memory:`` rather than a temp file so nothing survives the session and
     nothing collides between runs.
-    """
-    if not _TMP_STORES:
-        from src.llm.trip_plan import TripPlanStore
 
-        _TMP_STORES.append(TripPlanStore(":memory:"))
-    return _TMP_STORES[0]
+    ⚠️ **One per call, not one per session.** This used to be a single shared
+    store, which was safe only while planning never looked at what was already
+    saved. The planner now offers a saved plan for the same route before
+    building a new one, so a shared store meant the second ``_plan()`` of a
+    run was answered with a question instead of a plan — correct behaviour,
+    wrong fixture. Tests that genuinely need two skills to see the same
+    history already pass ``plan_store=`` explicitly.
+    """
+    from src.llm.trip_plan import TripPlanStore
+
+    return TripPlanStore(":memory:")
 
 
 def _plan(skill, **overrides):

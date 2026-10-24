@@ -486,6 +486,14 @@ CALENDAR_KIND = "calendar_add"
 CAL_YES = "cal:yes"
 CAL_NO = "cal:no"
 
+#: Picker ``kind`` for "you already have a plan for this route", and the ids
+#: its two buttons send back. Same contract as the calendar ids: the host
+#: sends an id, and a button's meaning must not be re-derived from its
+#: position — "Load saved plan" and "Plan fresh" are not interchangeable.
+PRIOR_PLAN_KIND = "prior_plan"
+PRIOR_LOAD = "prior:load"
+PRIOR_FRESH = "prior:fresh"
+
 #: Keys the calendar link lives under in ``TripPlan.model_extra``.
 #:
 #: On the plan rather than on the skill, because a plan is what survives a
@@ -532,6 +540,41 @@ def calendar_answer(text: str, pending: dict[str, Any] | None) -> bool | None:
     return None
 
 
+def prior_plan_answer(text: str, pending: dict[str, Any] | None) -> str | None:
+    """Map an answer to the saved-plan question to an id, or ``None``.
+
+    Same three shapes as :func:`calendar_answer` — the id a click sends, the
+    label the button showed, and the words the traveller typed — resolved the
+    same way so the mouse and the keyboard cannot disagree.
+
+    ⚠️ **Refusal first.** "no, load it anyway" and "don't start over" must not
+    be read as assent to the option they reject, so the fresh/negation words
+    are tested before the load words, exactly as the calendar question tests
+    "no" before "yes".
+    """
+    from src.ui.choice_picker import label_to_ref
+
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    ref = label_to_ref(pending or {}, raw)
+    if ref in (PRIOR_LOAD, PRIOR_FRESH):
+        return ref
+    if raw in (PRIOR_LOAD, PRIOR_FRESH):
+        return raw
+
+    words = set(re.findall(r"[a-z']+", raw.casefold()))
+    if not words:
+        return None
+    if words & {"fresh", "new", "no", "nope", "nah", "not", "never",
+                "skip", "start", "over", "rebuild", "neither"}:
+        return PRIOR_FRESH
+    if words & {"load", "restore", "reload", "yes", "yeah", "yep", "yup",
+                "sure", "ok", "okay", "saved", "existing", "old", "use"}:
+        return PRIOR_LOAD
+    return None
+
+
 #: A *departure* cue followed by a clock time: "leave at 9:30", "depart at
 #: 07:00", "start at 9:30". The cue is required on purpose — an unconstrained
 #: scan would read "arrive by 17:00" as a departure and move the whole day
@@ -566,6 +609,44 @@ def stated_start_at(query: str) -> str:
     if parsed is None:
         return ""
     return f"{parsed.hour:02d}:{parsed.minute:02d}"
+
+
+def _iso_date(value: Any) -> str:
+    """*value* as ``YYYY-MM-DD``, or ``""`` when it is not a date.
+
+    Dates reach the planner from an extraction model and from the traveller's
+    own words, so both ``"next week"`` and ``"2026-13-45"`` have to arrive as
+    *"no date given"* rather than as a plan dated nothing. Used wherever a
+    date is about to be **applied** to a plan, so the offer's promise and the
+    load's behaviour cannot disagree.
+    """
+    from datetime import date as _date
+
+    candidate = str(value or "").strip()[:10]
+    if not candidate:
+        return ""
+    try:
+        _date.fromisoformat(candidate)
+    except ValueError:
+        return ""
+    return candidate
+
+
+#: Phrases that ask to **start** a trip rather than edit the one on screen.
+#:
+#: Read by :meth:`RoadTripPlannerSkill._starts_a_trip`. Kept separate from
+#: ``_mentions_a_change``'s cues because the two answer opposite questions —
+#: a message can be neither (a view, a hesitation) or, awkwardly, both
+#: ("plan a trip from Baltimore to Savannah", where ``"Balti**more to**"``
+#: trips the ``"more "`` change cue). Creation phrasing only: *"plan the
+#: trip"* is absent on purpose, because "plan the trip again" asks for a
+#: re-cut, which is an edit.
+_NEW_TRIP_CUES: tuple[str, ...] = (
+    "plan a trip", "plan a road trip", "plan a route", "plan a drive",
+    "plan a vacation", "plan a holiday", "plan a getaway",
+    "plan us a", "plan me a", "plan us the", "plan me the",
+    "new trip", "fresh trip", "another trip", "start a trip",
+)
 
 
 class RoadTripPlannerSkill(SkillPlugin):
@@ -932,6 +1013,13 @@ class RoadTripPlannerSkill(SkillPlugin):
         # computed one that may have scrolled to a different day.
         self._pending_choice: dict[str, Any] | None = None
         self._pending_drive_increase: dict[str, str] | None = None
+        # The plan this session *deliberately* took on — created by ``plan`` or
+        # chosen with ``load_plan``.  Deliberately distinct from
+        # ``_current_trip_plan``, which a restart silently restores: a restored
+        # plan has not been shown to anyone yet, so offering it back is still a
+        # question worth asking.  A plan the traveller just built or just picked
+        # is not.
+        self._session_plan_id: str | None = None
 
     def _wiki(self) -> Any:
         """Return the wiki store, or ``None`` when there is not one.
@@ -1577,9 +1665,17 @@ class RoadTripPlannerSkill(SkillPlugin):
         food_preferences: str = "",
         preferences: dict | None = None,
         local_currency: str = "",
+        _allow_prior_offer: bool = True,
         **_: Any,
     ) -> dict[str, Any]:
-        """Create a full road trip plan."""
+        """Create a full road trip plan.
+
+        ``_allow_prior_offer`` is set by :meth:`execute_from_query`, never by
+        the extractor — it is not in the tool schema, so a model cannot emit
+        it.  ``False`` means "this message is editing the trip already on
+        screen", which is the one case where asking *would you rather load
+        your saved plan?* is an interruption rather than a courtesy.
+        """
         if not origin or not destination:
             return {
                 "success": False,
@@ -1593,6 +1689,38 @@ class RoadTripPlannerSkill(SkillPlugin):
             point.strip() for point in (via_points or [])
             if isinstance(point, str) and point.strip()
         ]
+
+        # ── A plan for this route may already exist ────────────────────────
+        # Checked before anything expensive: the routing call and the ranking
+        # calls are wasted work if the traveller was going to load last
+        # year's plan anyway.  Offered, never auto-loaded — silently
+        # substituting a saved itinerary for the one they asked for would
+        # take the decision out of their hands, and a stale plan is exactly
+        # the thing they may be trying to get away from.
+        if _allow_prior_offer:
+            offer = self._offer_prior_plan(
+                origin,
+                destination,
+                plan_params={
+                    "origin": origin,
+                    "destination": destination,
+                    "travel_date": travel_date,
+                    "return_date": return_date,
+                    "start_at": start_at,
+                    "max_drive_hours_per_day": max_drive_hours_per_day,
+                    "max_driving_days": max_driving_days,
+                    "via_points": list(via_points),
+                    "hotel_type": hotel_type,
+                    "food_preferences": food_preferences,
+                    "preferences": preferences,
+                    "local_currency": local_currency,
+                },
+            )
+            if offer is not None:
+                return offer
+        # Not offered — so a question left over from an earlier attempt must
+        # not survive into a plan that is actually being built.
+        self._drop_prior_plan_offer()
 
         current_set(
             ProgressStage.ROUTING, detail=f"{origin} → {destination}"
@@ -1769,6 +1897,11 @@ class RoadTripPlannerSkill(SkillPlugin):
         # reply as well as offered as buttons, because a chat channel cannot
         # draw a picker and must still be able to answer.
         question = self._offer_calendar()
+        # The plan in front of the traveller is now one they asked for, so it
+        # stops being a candidate to offer back to them.
+        self._session_plan_id = str(
+            getattr(self._current_trip_plan, "plan_id", "") or ""
+        ) or None
         result: dict[str, Any] = {
             "success": True,
             "output": f"{reply}\n\n{question}" if question else reply,
@@ -2694,7 +2827,48 @@ class RoadTripPlannerSkill(SkillPlugin):
             },
         }
 
-    def _load_plan(self, plan_id: str = "", **_: Any) -> dict[str, Any]:
+    def _apply_travel_date(self, trip_plan: Any, travel_date: Any) -> bool:
+        """Move *trip_plan* onto *travel_date*, keeping its route and stops.
+
+        Returns ``True`` only when the dates actually changed.
+
+        A saved plan carries the calendar it was built on, so loading one
+        verbatim would answer *"plan a trip from A to B starting next week"*
+        with an itinerary dated two years ago. What is worth reusing is the
+        **stops**, not the dates.
+
+        Dates are cleared and re-derived rather than patched, so a loaded plan
+        is dated by exactly the code that dates a fresh one (``derive_days`` →
+        ``_place_dates``) — which is also what keeps "Load" and "Plan fresh"
+        agreeing on the calendar for the same request. The clear comes first
+        because ``derive_days`` only fills days that have *no* date: it is a
+        fill-in-the-blanks step, not a re-dater.
+
+        Refuses rather than guesses: an unvalidated date would clear every
+        day and then leave them blank, and a plan with no route has no
+        day windows to re-derive against.
+        """
+        from src.llm.plan_render import derive_days
+
+        wanted = _iso_date(travel_date)
+        if not wanted or trip_plan is None:
+            return False
+        days = list(getattr(trip_plan, "days", None) or [])
+        if not days or getattr(trip_plan, "route", None) is None:
+            return False
+        if all(day.date == wanted for day in days):
+            return False
+
+        for day in days:
+            day.date = ""
+            day.depart_at = None
+            day.arrive_at = None
+        derive_days(trip_plan, config=self._config, start_date=wanted)
+        return True
+
+    def _load_plan(
+        self, plan_id: str = "", travel_date: Any = "", **_: Any
+    ) -> dict[str, Any]:
         """Make a saved plan the current one — i.e. switch which trip we work on.
 
         This is the "make that one active" operation. Planning a second trip
@@ -2702,6 +2876,9 @@ class RoadTripPlannerSkill(SkillPlugin):
         is one call — so the reply says so explicitly, because the user's
         mental model after "plan me a trip for next month" is usually that the
         first trip is still there somewhere and still theirs.
+
+        ``travel_date`` moves the plan onto a new calendar without touching its
+        route or stops — see :meth:`_apply_travel_date`.
         """
         if not plan_id:
             return {
@@ -2723,8 +2900,21 @@ class RoadTripPlannerSkill(SkillPlugin):
                 "data": None,
             }
         self._current_trip_plan = trip_plan
+        re_dated = self._apply_travel_date(trip_plan, travel_date)
+        if re_dated:
+            self._save_current_plan(bump_revision=True)
         self._current_plan = self._plan_dict_from(trip_plan)
+        # Chosen, not merely restored — so the saved-plan question stops
+        # offering this document back to the person who just picked it.
+        self._session_plan_id = str(getattr(trip_plan, "plan_id", "") or plan_id)
         message = f"Loaded plan {plan_id}: {trip_plan.name}. This is now the active plan."
+        if re_dated:
+            from src.llm.plan_render import _first_day_date
+
+            message += (
+                f" Dated from {_first_day_date(trip_plan)} — the route and "
+                "stops are the ones that trip recorded."
+            )
         if previous and previous != plan_id:
             message += f" (Switched from {previous}.)"
         return {
@@ -3357,12 +3547,23 @@ class RoadTripPlannerSkill(SkillPlugin):
         # (empty) list, and the answer "2" was then taken as a hotel name —
         # adding a stop called "2". The user answered a question about one
         # list; the answer must be read against that list.
-        request = self._pending_choice or self._propose_overnight(
+        #
+        # ⚠️ Only a *stay* request, though. ``_pending_choice`` is one slot
+        # shared by every question this skill asks, and a saved-plan offer
+        # that happens to be the one on screen has no ``day_index`` — reading
+        # one off it would answer the wrong question and clear a live one.
+        pending = self._pending_choice
+        if pending and not (
+            pending.get("kind") == "overnight" or "day_index" in pending
+        ):
+            pending = None
+        request = pending or self._propose_overnight(
             max(0, int(day) - 1) if day is not None else 0
         )
         index = int((request or {}).get("day_index") or 0)
         # The offer has now been answered, whatever the outcome.
-        self._pending_choice = None
+        if pending is not None:
+            self._pending_choice = None
 
         if index >= len(days) - 1:
             return {
@@ -4107,6 +4308,244 @@ class RoadTripPlannerSkill(SkillPlugin):
                 "end_time": end,
             },
         }
+
+    # -- The saved-plan question --------------------------------------------
+
+    def _offer_prior_plan(
+        self,
+        origin: str,
+        destination: str,
+        *,
+        plan_params: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Offer the saved plan for this route, or ``None`` to plan normally.
+
+        The whole point of ``trip_id``: ``_trip_id_for`` hashes the normalised
+        endpoints so that "Baltimore, MD" and " baltimore  md " are one trip,
+        and ``latest_for_trip`` can then find the earlier document for it.
+        That API was written for exactly this question and had no caller —
+        ``"the trip we took in June 2025"`` was not answerable.
+
+        Returns a question, never a plan. Loading is the traveller's call: a
+        saved itinerary may be a year old, may be for different dates, and
+        may be the thing they are trying to get away from.
+
+        The offer quotes the trip's own wiki page (see
+        :meth:`_recorded_trip_digest`) so *"load it?"* is asked about a trip
+        they can see, rather than about a name and a date.
+        """
+        trip_id = _trip_id_for(origin, destination)
+
+        try:
+            prior = self._store().latest_for_trip(trip_id)
+        except Exception as exc:  # noqa: BLE001 — a lookup miss is not an error
+            logger.info("Could not look up a saved plan for %s: %s", trip_id, exc)
+            return None
+        if prior is None:
+            return None
+        # The plan this session deliberately took on is already theirs —
+        # offering it back would be asking them to load what is on screen.
+        # It is also the most recently saved document for its trip, so it is
+        # what ``latest_for_trip`` just returned.
+        if self._session_plan_id and str(prior.plan_id) == self._session_plan_id:
+            return None
+
+        updated = str(getattr(prior, "updated_at", "") or "")[:10]
+        revision = int(getattr(prior, "revision", 1) or 1)
+        name = (
+            str(getattr(prior, "name", "") or "").strip()
+            or f"{origin} to {destination}"
+        )
+        detail = f"Saved plan for {origin} → {destination}: **{name}**"
+        if updated:
+            detail += f" (last updated {updated}"
+            detail += f", revision {revision})" if revision > 1 else ")"
+        elif revision > 1:
+            detail += f" (revision {revision})"
+
+        # What loading will do to the calendar, stated before they choose. The
+        # stops are the thing worth reusing; the dates are not — so "starting
+        # next week" must never look like it will come back two years old, and
+        # a request that named no date must not quietly imply one.
+        from src.llm.plan_render import _first_day_date
+
+        wanted = _iso_date(plan_params.get("travel_date"))
+        booked = _first_day_date(prior) or ""
+        if wanted and wanted != booked:
+            detail += f"\nLoading it re-dates the stops to {wanted}."
+        elif not wanted and booked:
+            detail += f"\nLoading keeps its dates from {booked}."
+
+        from src.ui.choice_picker import build_picker
+
+        question = (
+            "Load your saved plan, or plan fresh? [Load saved plan|Plan fresh]"
+        )
+        request = build_picker(
+            kind=PRIOR_PLAN_KIND,
+            question=question,
+            options=[
+                {"id": PRIOR_LOAD, "label": "Load saved plan"},
+                {"id": PRIOR_FRESH, "label": "Plan fresh"},
+            ],
+            # Exactly two answers: a Yes/No is not a question whose answer
+            # improves with prose, and a third button would have nothing
+            # behind it.
+            allow_free_text=False,
+            plan_id=str(getattr(prior, "plan_id", "") or ""),
+            trip_id=trip_id,
+            origin=origin,
+            destination=destination,
+            plan_params=plan_params,
+        )
+        self._pending_choice = request
+        return self._prior_plan_offer_result(
+            request,
+            detail=detail,
+            digest=self._recorded_trip_digest(
+                str(getattr(prior, "plan_id", "") or "")
+            ),
+        )
+
+    def _recorded_trip_digest(
+        self, plan_id: str, *, max_lines: int = 14
+    ) -> str:
+        """The trip page recorded for *plan_id*, trimmed to a readable excerpt.
+
+        Read **by id**, never through ``wiki_store.search``. Two reasons, and
+        both are load-bearing:
+
+        * while a trip is active, ``search_with_wiki`` scopes the wiki half to
+          *that* trip (``tests/test_trip_evidence_scoping.py``) precisely so
+          one trip's page cannot be cited as another's — so a search could not
+          find the page being offered even if it wanted to;
+        * with no active plan the search is unscoped and returns whichever page
+          ranks highest, which is not a promise about *this* ``plan_id``.
+
+        The page is a **record, not the source of truth**. Route, dates and the
+        revision number in the offer all come from the store; what the page has
+        that the store does not is the detail written when the trip was
+        planned — the hotel the narrative picked and the places ranking put
+        forward, neither of which live on ``TripPlan``. Best-effort: a wiki
+        that is missing or unreadable yields ``""`` and the offer stands.
+        """
+        from src.plugins.skills.trip_memory import read_trip_page
+
+        if not plan_id:
+            return ""
+        wiki = self._wiki()
+        if wiki is None:
+            return ""
+        body = read_trip_page(wiki, plan_id)
+        if not body or not body.strip():
+            return ""
+        lines = [
+            line.rstrip()
+            for line in body.splitlines()
+            # The page's H1 restates the route the offer has already named.
+            # "## Day 1" is kept: ``startswith("# ")`` bounds the match to H1.
+            if line.strip() and not line.startswith("# ")
+        ]
+        if not lines:
+            return ""
+        if len(lines) > max_lines:
+            hidden = len(lines) - max_lines
+            lines = lines[:max_lines] + [f"… ({hidden} more lines)"]
+        return "\n".join(lines)
+
+    @staticmethod
+    def _prior_plan_offer_result(
+        request: dict[str, Any], detail: str, digest: str = ""
+    ) -> dict[str, Any]:
+        """Render the offer as a reply.
+
+        ``success: True`` on purpose — a declined-looking result would send
+        this through synthesis, and a synthesis pass around a code-rendered
+        question is how the two button labels stop matching the two ids.
+        """
+        parts: list[str] = []
+        if detail:
+            parts.append(detail)
+        if digest:
+            parts.append(
+                "What that trip recorded:\n"
+                + "\n".join(f"> {line}" for line in digest.splitlines())
+            )
+        parts.append(str(request.get("question") or ""))
+        return {
+            "success": True,
+            "output": "\n\n".join(parts),
+            "data": request,
+            "needs_choice": request,
+        }
+
+    def _drop_prior_plan_offer(self) -> None:
+        """Forget an unanswered saved-plan question.
+
+        Called whenever planning actually proceeds: the question has been
+        superseded by the plan it was asking about, and leaving it pending
+        would put stale buttons under a fresh itinerary.
+        """
+        if (
+            self._pending_choice
+            and self._pending_choice.get("kind") == PRIOR_PLAN_KIND
+        ):
+            self._pending_choice = None
+
+    def _is_pending_prior_plan_answer(self, query: str) -> bool:
+        """Is *query* an answer to the saved-plan question that is on screen?
+
+        Same reasoning as :meth:`_is_pending_calendar_answer`: a bare "load
+        it" carries no trip vocabulary, so the change detector would answer
+        *"I could not tell what to change"* to a question with two buttons
+        under it. Checked ahead of everything that reads the message as a
+        trip instruction. Only one of the two questions can be pending —
+        ``_pending_choice`` is a single slot — so the order between them is
+        immaterial.
+        """
+        pending = self._pending_choice
+        if not pending or pending.get("kind") != PRIOR_PLAN_KIND:
+            return False
+        return prior_plan_answer(query, pending) is not None
+
+    def _choose_prior_plan(self, choice: str = "", **_: Any) -> dict[str, Any]:
+        """Load the saved plan, or build a fresh one — whichever they chose."""
+        pending = self._pending_choice
+        if not pending or pending.get("kind") != PRIOR_PLAN_KIND:
+            return {
+                "success": False,
+                "output": "There is no saved-plan question to answer.",
+                "data": None,
+            }
+
+        answer = prior_plan_answer(choice, pending)
+        if answer is None:
+            # Keep the question. Clearing it would leave buttons on screen for
+            # something that can no longer be replied to.
+            return {
+                "success": False,
+                "output": "Please choose \"Load saved plan\" or \"Plan fresh\".",
+                "data": None,
+                "needs_choice": pending,
+            }
+
+        plan_id = str(pending.get("plan_id") or "")
+        plan_params = dict(pending.get("plan_params") or {})
+        # Answered, whatever comes next.
+        self._pending_choice = None
+
+        if answer == PRIOR_LOAD:
+            # The date this request asked for travels with the choice. Without
+            # it the load would restore the calendar the trip was originally
+            # built on, and "starting next week" would come back two years old.
+            return self._load_plan(
+                plan_id=plan_id,
+                travel_date=plan_params.get("travel_date"),
+            )
+
+        # Already asked — planning fresh must not re-offer the plan they just
+        # declined, which is exactly what the default would do.
+        return self._plan_trip(**plan_params, _allow_prior_offer=False)
 
     def _remember_forever(self, names: list[str]) -> bool:
         """Add *names* to the durable all-trips preferences page.
@@ -5180,6 +5619,11 @@ class RoadTripPlannerSkill(SkillPlugin):
         # nothing the extractor could act on.
         if self._is_pending_calendar_answer(query):
             return self._choose_calendar(choice=query)
+        # Ahead of everything that reads the message as a trip instruction: a
+        # bare "load it" names no change the extractor could act on. See
+        # ``_is_pending_prior_plan_answer`` for why the order is immaterial.
+        if self._is_pending_prior_plan_answer(query):
+            return self._choose_prior_plan(choice=query)
 
         active = self._active_plan_context()
         if not active:
@@ -5257,7 +5701,9 @@ class RoadTripPlannerSkill(SkillPlugin):
             and extracted.get("action") != "increase_day_driving"
         ):
             self._pending_drive_increase = None
-        if not extracted and not self._mentions_a_change(query):
+        if not extracted and not (
+            self._mentions_a_change(query) or self._starts_a_trip(query)
+        ):
             return {
                 "success": False,
                 "output": (
@@ -5283,6 +5729,25 @@ class RoadTripPlannerSkill(SkillPlugin):
                 # ⚠️ An extractor that raises must not take the trip down with it.
                 logger.warning("%s: follow-up extraction failed: %s", self.name, exc)
                 extracted = {}
+            if (
+                not extracted
+                and self._starts_a_trip(query)
+                and not self._mentions_a_change(query)
+            ):
+                # Asked to *start* a trip and extraction found no route to
+                # build it from. Falling through would re-cut the trip already
+                # on screen with values the traveller never gave — a confident
+                # answer to a question they did not ask, which is the exact
+                # failure the guard above exists to prevent.
+                return {
+                    "success": False,
+                    "output": (
+                        "I could not tell where that trip should start and "
+                        "end. Give me both — for example *\"plan a trip from "
+                        "Scranton to Philadelphia\"*."
+                    ),
+                    "data": None,
+                }
 
         merged = dict(active)
         merged.update(extracted)
@@ -5298,6 +5763,21 @@ class RoadTripPlannerSkill(SkillPlugin):
         # at…", "remove the…") is honoured instead.
         action = str(extracted.get("action") or "").strip()
         merged["action"] = action if action in _FOLLOWUP_ACTIONS else "plan"
+        # Is this message *starting* a trip rather than editing the one on
+        # screen? Two signals, because either alone is fooled:
+        #
+        # * endpoints re-stated in the message → a route was named, so a
+        #   saved plan for it is worth offering. The extractor is told to
+        #   omit anything the message does not mention, so these arrive only
+        #   when the traveller actually typed them.
+        # * no change cue at all → a message that is not an edit keeps the
+        #   offer open even when the extractor adds no endpoints of its own.
+        #
+        # "make it 3 days" has neither, and must not be interrupted with a
+        # question about a plan the traveller is already editing.
+        merged["_allow_prior_offer"] = bool(
+            extracted.get("origin") or extracted.get("destination")
+        ) or not self._mentions_a_change(query)
         # ── Diagnostic ────────────────────────────────────────────────────
         # ⚠️ Added 2026-10-04.  A live failure produced only "no verbatim reply"
         # upstream, with no way to tell a bad merge from a failed execute.  Note
@@ -5544,6 +6024,27 @@ class RoadTripPlannerSkill(SkillPlugin):
         # exists to prevent. Listed because it was tried and removed.
         return any(cue in text for cue in cues) or RoadTripPlannerSkill._has_cue(
             text, ("through", "via")
+        )
+
+    @staticmethod
+    def _starts_a_trip(query: str) -> bool:
+        """Does the message ask to *start* a trip rather than edit this one?
+
+        The missing half of :meth:`_mentions_a_change`. With a plan active —
+        which is the normal state, because ``_active_plan_context`` restores
+        the most recently saved one — the follow-up path assumed every message
+        was an edit, so *"plan a trip from Scranton to Philadelphia"* fell into
+        *"I could not tell what to change"*.
+
+        It hid behind a substring accident: *"Balti**more to**"* trips the
+        ``"more "`` change cue, so routes through Baltimore appeared to work
+        and routes through Scranton did not.
+
+        Cues are creation phrasing only, and deliberately exclude *"plan the
+        trip"* — "plan the trip again" asks for a re-cut, which is an edit.
+        """
+        return RoadTripPlannerSkill._has_cue(
+            (query or "").casefold(), _NEW_TRIP_CUES
         )
 
     def _wants_detail(self, query: str) -> bool:
@@ -5841,7 +6342,14 @@ class RoadTripPlannerSkill(SkillPlugin):
             followup_catalog = [
                 entry for entry in ACTION_CATALOG if entry.followup_eligible
             ]
+            # Today's date, or "starting next week" cannot be resolved to an
+            # ISO date — and an unresolved date is exactly how a request for
+            # next week ends up inheriting the calendar of the trip on screen.
+            from src.clock import now as _clock_now
+
+            today = _clock_now().strftime("%Y-%m-%d")
             prompt = (
+                f"Today's date is {today}.\n\n"
                 f"Extract structured parameters from this user message for the "
                 f"\"{self.name}\" skill. The user is continuing a road trip "
                 f"planning conversation; the active plan already exists.\n\n"

@@ -242,10 +242,15 @@ class CalendarOpsSkill(SkillPlugin):
         from src.clock import now as _clock_now
         today = _clock_now().strftime("%Y-%m-%d")
 
+        from src.plugins.skills.base import format_evidence_block
+
+        evidence = format_evidence_block(context)
+
         extraction_prompt = (
             f"Today's date is {today}.\n\n"
             f"Extract structured parameters from this user query for a calendar operation.\n\n"
             f"User query: \"{query}\"\n\n"
+            f"{evidence}"
             f"Respond with JSON only. Required fields:\n"
             f"- action: one of \"list\", \"search\", \"create\", \"update\", \"delete\"\n"
             f"- summary: event title extracted from the query (for create/update)\n"

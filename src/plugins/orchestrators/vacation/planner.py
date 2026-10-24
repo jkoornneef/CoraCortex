@@ -2574,7 +2574,23 @@ Respond with JSON only: {{"intent": "..."}}
                 )
 
             if result.get("success"):
-                plan_data = result.get("data", {})
+                plan_data = result.get("data") or {}
+                request = result.get("needs_choice")
+                # The skill may have asked a question *instead of* planning —
+                # most likely offering a saved plan it already holds for this
+                # route. Its ``data`` is the picker, not an itinerary: storing
+                # it would put a question where the plan belongs. A calendar
+                # question rides along on a real plan, so ``days`` is what
+                # tells the two apart.
+                if request and request.get("kind") and "days" not in plan_data:
+                    self._pending_choice = dict(request)
+                    return OrchestratorResponse(
+                        message=str(result.get("output") or ""),
+                        actions_taken=actions_taken,
+                        needs_input=True,
+                        needs_choice=dict(request),
+                    )
+
                 trip.model_extra["road_trip_plan"] = plan_data
                 trip.model_extra["road_trip_origin"] = origin
                 self._store.save_trip(trip)
@@ -2599,7 +2615,6 @@ Respond with JSON only: {{"intent": "..."}}
                 # calendar Yes/No). It is held here as well as on the skill so
                 # the host's picker finds it whichever of the two it asks, and
                 # it is cleared by both when answered.
-                request = result.get("needs_choice")
                 if request:
                     self._pending_choice = dict(request)
 

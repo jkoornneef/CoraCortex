@@ -364,6 +364,60 @@ class TestRoadTripDelegation:
         assert "hotel_type" not in skill.plan_kwargs
         assert skill.plan_kwargs["origin"] == "Toronto"
 
+    class _AskingSkill:
+        """A skill that answers with a question rather than a plan."""
+
+        name = "road_trip_planner"
+
+        def execute(self, action, **kwargs):
+            if action != "plan":
+                return {"success": True, "output": "", "data": []}
+            request = {
+                "kind": "prior_plan",
+                "question": "Load your saved plan, or plan fresh?",
+                "options": [{"id": "prior:load", "label": "Load saved plan"}],
+            }
+            return {
+                "success": True,
+                "output": (
+                    "Saved plan for Toronto → Niagara.\n\n"
+                    "Load your saved plan, or plan fresh?"
+                ),
+                "data": request,
+                "needs_choice": request,
+            }
+
+    def test_a_question_from_the_skill_is_not_stored_as_the_plan(self, store):
+        """The offer's ``data`` is a picker, not an itinerary.
+
+        Persisting it would leave ``road_trip_plan`` holding button labels,
+        and the next turn would read a question as a trip.
+        """
+        trip = Trip(
+            trip_id="t2",
+            name="Trip",
+            destination="Niagara",
+            start_date="2027-01-15",
+            created_at="2026-09-13T12:00:00",
+            model_extra={"home_city": "Toronto"},
+        )
+        store.save_trip(trip)
+        planner = VacationPlannerOrchestrator(trip_store=store)
+        planner._trip = trip
+
+        response = planner._handle_road_trip(
+            "plan the drive",
+            llm_call=lambda *a, **k: "",
+            rag_search=lambda *a, **k: [],
+            skill_registry=self._Registry(self._AskingSkill()),
+            now_iso="2026-09-13T12:00:00",
+        )
+
+        assert "road_trip_plan" not in trip.model_extra
+        assert response.needs_choice is not None
+        assert response.needs_input is True
+        assert "Load your saved plan" in response.message
+
 
 # ---------------------------------------------------------------------------
 # auto_create_artifacts

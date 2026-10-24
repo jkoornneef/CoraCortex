@@ -241,6 +241,71 @@ class TestChangeDetection:
         assert RoadTripPlannerSkill._mentions_a_change("") is False
 
 
+class TestStartingATripIsNotAnEdit:
+    """With a plan active, asking for a *different* trip must reach the planner.
+
+    ``_mentions_a_change`` answers "is this an edit?" and nothing else, so the
+    follow-up path treated every message as one. *"plan a trip from Scranton to
+    Philadelphia"* was answered with *"I could not tell what to change"* — while
+    the same sentence through Baltimore worked, because *"Balti**more to**"*
+    trips the ``"more "`` cue. The offer of a saved plan for that route could
+    never fire on a route that did not happen to contain a change cue.
+    """
+
+    @pytest.mark.parametrize("phrase", [
+        "plan a trip from Scranton to Philadelphia",
+        "plan a trip to Miami",
+        "plan us a trip to the coast",
+        "start a trip to Savannah",
+        "we need a new trip",
+    ])
+    def test_recognised_as_starting_a_trip(self, phrase):
+        assert RoadTripPlannerSkill._starts_a_trip(phrase) is True
+
+    @pytest.mark.parametrize("phrase", [
+        "hmm",
+        "what is the weather like",
+        "make it 3 days",
+        "when did we visit Aruba",
+        # A re-cut is an edit. "plan the trip" must not be read as creation.
+        "plan the trip again",
+    ])
+    def test_not_recognised_as_starting_a_trip(self, phrase):
+        assert RoadTripPlannerSkill._starts_a_trip(phrase) is False
+
+    def test_empty_input_is_not_a_new_trip(self):
+        assert RoadTripPlannerSkill._starts_a_trip("") is False
+
+    def test_a_named_route_reaches_the_planner(self):
+        skill = _skill_with_active_plan(
+            extracted={"origin": "Scranton", "destination": "Philadelphia"})
+        skill.execute_from_query("plan a trip from Scranton to Philadelphia")
+
+        assert skill.calls, "a clear trip request must reach the planner"
+
+    def test_a_route_without_a_change_cue_reaches_the_planner(self):
+        """The exact live failure: no "more " hiding in the city name."""
+        skill = _skill_with_active_plan(
+            extracted={"origin": "Scranton", "destination": "Philadelphia"})
+        skill.execute_from_query("plan a trip to Philadelphia")
+
+        assert skill.calls
+
+    def test_a_trip_we_cannot_route_asks_rather_than_recutting(self):
+        """Extraction found nothing, so there is no route to build.
+
+        Falling through would re-cut the trip already on screen with values
+        the traveller never gave — a confident answer to a question they did
+        not ask.
+        """
+        skill = _skill_with_active_plan(extracted={})
+        result = skill.execute_from_query("plan a trip to Miami")
+
+        assert result["success"] is False
+        assert "start and end" in result["output"]
+        assert not skill.calls
+
+
 class TestExtractionFailureFallsBackToThePlan:
     def test_a_broken_extractor_does_not_replan_from_defaults(self):
         """The base class falls back to ``action='list'``.
