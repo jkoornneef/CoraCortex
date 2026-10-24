@@ -699,7 +699,7 @@ class TestStopsAreAttachedBeforeTheClock:
         monkeypatch.setattr(
             place_ranking,
             "candidates_for",
-            lambda exit_, category, *, exclude: [
+            lambda exit_, category, *, exclude, **kwargs: [
                 SimpleNamespace(name="Test Cafe")
             ] if category == "food" else [],
         )
@@ -744,7 +744,7 @@ class TestStopsAreAttachedBeforeTheClock:
         monkeypatch.setattr(
             place_ranking,
             "candidates_for",
-            lambda exit_, category, *, exclude: [SimpleNamespace(name="Day Two Cafe")],
+            lambda exit_, category, *, exclude, **kwargs: [SimpleNamespace(name="Day Two Cafe")],
         )
         monkeypatch.setattr(route_places, "estimate_detour_s", lambda *a, **k: 0)
 
@@ -884,12 +884,20 @@ class TestStopsAreAttachedBeforeTheClock:
             status="Failed",
             database_path=database_path,
             error="test failure",
+            diagnostics=[{
+                "stage": "meal-alternatives",
+                "user": "What else for dinner?",
+                "outcome": "passed: plan unchanged before choice",
+                "answer": "Choose a restaurant",
+            }],
             path=report_path,
         )
         failed_report = report_path.read_text(encoding="utf-8")
         assert "**Status:** Failed" in failed_report
         assert "**Error:** test failure" in failed_report
         assert "Burger \\| King" in failed_report
+        assert "## Conversation Diagnostics" in failed_report
+        assert "passed: plan unchanged before choice" in failed_report
 
         _write_complete_details(
             status="Failed",

@@ -68,6 +68,20 @@ class TestCandidatesExclude:
                                               exclude={"cici's pizza"})]
         assert got == ["Chili's"], got
 
+    def test_snack_and_dessert_venues_are_not_dinner_candidates(self):
+        exit_ = _Exit(food=[
+            _Place("Clean Juice", subtype="juice bar"),
+            _Place("Baskin Robbins", subtype="ice cream"),
+            _Place("Burger King", subtype="quick service restaurant"),
+        ])
+
+        dinner = [p.name for p in candidates_for(exit_, "food", meal="dinner")]
+        snack = [p.name for p in candidates_for(exit_, "food", meal="snack")]
+
+        assert dinner == ["Burger King"]
+        assert "Clean Juice" in snack
+        assert "Baskin Robbins" in snack
+
     def test_the_matcher_ignores_a_leading_article(self):
         # Same tolerance normalise_name applies to model output — the record
         # and the corpus must agree on "The Cloisters" vs "Cloisters".
@@ -184,3 +198,28 @@ class TestPreferenceLinesBecomeExclusions:
         from src.plugins.skills.trip_memory import exclusions_from_preferences
 
         assert exclusions_from_preferences([], ["Cici's Pizza"]) == set()
+
+    def test_meal_scoped_preference_only_excludes_that_meal(self):
+        from src.plugins.skills.trip_memory import exclusions_from_preferences
+
+        preferences = ["Avoids Clean Juice for dinner — not suitable for dinner"]
+        candidates = ["Clean Juice", "Burger King"]
+
+        assert exclusions_from_preferences(
+            preferences, candidates, meal="dinner"
+        ) == {normalise_name("Clean Juice")}
+        assert exclusions_from_preferences(
+            preferences, candidates, meal="lunch"
+        ) == set()
+        assert exclusions_from_preferences(preferences, candidates) == set()
+
+    def test_plain_venue_rejection_remains_global(self):
+        from src.plugins.skills.trip_memory import exclusions_from_preferences
+
+        preferences = ["Avoids Clean Juice — the traveller rejected it"]
+        candidates = ["Clean Juice", "Burger King"]
+
+        for meal in (None, "lunch", "dinner", "snack"):
+            assert exclusions_from_preferences(
+                preferences, candidates, meal=meal
+            ) == {normalise_name("Clean Juice")}

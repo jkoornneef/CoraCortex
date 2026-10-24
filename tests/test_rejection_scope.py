@@ -23,6 +23,8 @@ import pytest
 from src.plugins.skills.trip_memory import (
     preferences_path,
     read_preferences,
+    read_venue_preferences,
+    remember_venue_dislike,
     write_preferences,
 )
 from src.plugins.skills.road_trip_planner import RoadTripPlannerSkill
@@ -213,6 +215,31 @@ class TestPreferencePageContract:
         wiki = WikiStore(tmp_path / "wiki")
         write_preferences(wiki, ["Avoids X", "", "   ", "Avoids Y"])
         assert read_preferences(wiki) == ["Avoids X", "Avoids Y"]
+
+    def test_meal_dislike_is_structured_and_survives_prose_rewrites(self, tmp_path):
+        wiki = WikiStore(tmp_path / "wiki")
+        assert remember_venue_dislike(wiki, "Clean Juice", meal="dinner")
+
+        assert read_preferences(wiki) == ["Avoids Clean Juice for dinner"]
+        assert read_venue_preferences(wiki) == [
+            {"name": "Clean Juice", "scope": "meal", "meal": "dinner"}
+        ]
+
+        write_preferences(wiki, read_preferences(wiki) + ["Prefers quick service"])
+        assert read_venue_preferences(wiki) == [
+            {"name": "Clean Juice", "scope": "meal", "meal": "dinner"}
+        ]
+
+    def test_global_dislike_is_not_limited_to_a_meal(self, tmp_path):
+        wiki = WikiStore(tmp_path / "wiki")
+        write_preferences(wiki, ["Avoids Clean Juice — the traveller rejected it."])
+        assert remember_venue_dislike(wiki, "Clean Juice")
+        assert read_preferences(wiki) == [
+            "Avoids Clean Juice — the traveller rejected it."
+        ]
+        assert read_venue_preferences(wiki) == [
+            {"name": "Clean Juice", "scope": "all", "meal": ""}
+        ]
 
     def test_reading_a_page_that_does_not_exist_is_empty_not_an_error(self, tmp_path):
         wiki = WikiStore(tmp_path / "wiki")

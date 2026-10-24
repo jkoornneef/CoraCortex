@@ -152,9 +152,31 @@ def apply_exclusions(places: list[Any], exclude: set[str] | None) -> list[Any]:
     ]
 
 
+_DINNER_SNACK_ONLY = re.compile(
+    r"\b(ice cream|frozen yogurt|juice|smoothie|dessert|candy|baskin\s+robbins)\b",
+    re.I,
+)
+
+
+def apply_meal_context_filter(places: list[Any], meal: str | None) -> list[Any]:
+    """Keep explicitly snack-oriented food venues out of dinner options."""
+    if str(meal or "").strip().casefold() != "dinner":
+        return list(places)
+    return [
+        place for place in places
+        if not _DINNER_SNACK_ONLY.search(
+            " ".join((
+                str(getattr(place, "name", "") or ""),
+                str(getattr(place, "subtype", "") or ""),
+            ))
+        )
+    ]
+
+
 def candidates_for(
     exit_, category: str, *, limit: int = MAX_CANDIDATES,
     static_filter: bool = True, exclude: set[str] | None = None,
+    context_exclude: set[str] | None = None, meal: str | None = None,
 ) -> list[Any]:
     """The real places of one category at one exit, nearest first.
 
@@ -186,7 +208,10 @@ def candidates_for(
     usable = [p for p in places if str(getattr(p, "name", "") or "").strip()]
     if static_filter and category == "attraction":
         usable = apply_static_filter(usable)
+    if category == "food":
+        usable = apply_meal_context_filter(usable, meal)
     usable = apply_exclusions(usable, exclude)
+    usable = apply_exclusions(usable, context_exclude)
     # Nearest first (established UX), then plan §7: the precomputed
     # reachability score breaks distance ties — same-distance candidates,
     # the cheaper drive wins. Unscored sorts last within a tie.

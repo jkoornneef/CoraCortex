@@ -405,6 +405,27 @@ ACTION_CATALOG: tuple[ActionCatalogEntry, ...] = (
     ActionCatalogEntry("archive_plan", "snapshot a plan as a revision"),
     ActionCatalogEntry("revisions", "list a plan's archived revisions"),
     ActionCatalogEntry(
+        "suggest_meal_venues",
+        "offer real restaurant alternatives for one meal in the active trip without changing the plan",
+        examples=(
+            "what else is around for dinner on the first day",
+            "suggest something else for lunch on November 7",
+        ),
+        followup_eligible=True,
+    ),
+    ActionCatalogEntry(
+        "choose_meal_venue",
+        "replace one planned meal venue with the real venue the user selected",
+        examples=("the second one", "let's do that restaurant"),
+        followup_eligible=True,
+    ),
+    ActionCatalogEntry(
+        "remember_meal_dislike",
+        "remember that a named venue is disliked globally or for one meal type across future trips",
+        examples=("I don't like Clean Juice for dinner"),
+        followup_eligible=True,
+    ),
+    ActionCatalogEntry(
         "suggest_stay",
         "offer real hotels near where a day ends and ask the user to choose "
         "one",
@@ -530,9 +551,17 @@ def calendar_answer(text: str, pending: dict[str, Any] | None) -> bool | None:
     if not words:
         return None
     # "no" first: "no thanks" and "not now" must not be read as assent
-    # because they also contain a word from the yes list.
-    if words & {"no", "nope", "nah", "not", "never", "don't", "dont",
-                "skip", "negative"}:
+    # because they also contain a word from the yes list. A generic "don't"
+    # is not a calendar answer: it can belong to an unrelated request such as
+    # "I don't like this restaurant" while the picker is still pending.
+    if words & {"no", "nope", "nah", "not", "never", "skip", "negative"}:
+        return False
+    if re.search(
+        r"\b(?:don't|dont|do not)\s+(?:add|put|save|sync|include)\b"
+        r"|\b(?:don't|dont|do not)\s+want\b.*\bcalendar\b",
+        raw,
+        re.IGNORECASE,
+    ):
         return False
     if words & {"yes", "yeah", "yep", "yup", "sure", "ok", "okay",
             "add", "do"}:
@@ -1458,6 +1487,11 @@ class RoadTripPlannerSkill(SkillPlugin):
                         "type": "string",
                         "description": "Stop category, e.g. food, gas, lodging",
                     },
+                    "meal": {
+                        "type": "string",
+                        "enum": ["breakfast", "lunch", "dinner", "snack"],
+                        "description": "Meal context for meal alternatives or a meal-scoped venue preference",
+                    },
                     "name": {
                         "type": "string",
                         "description": "Stop name, for add_stop / remove_stop",
@@ -1493,7 +1527,7 @@ class RoadTripPlannerSkill(SkillPlugin):
                         "type": "string",
                         "description": (
                             "The user's answer, for choose_stay, "
-                            "choose_scope and choose_calendar: a hotel "
+                            "choose_meal_venue, choose_scope and choose_calendar: a hotel "
                             "ref/name, one of 'scope:day', 'scope:trip', "
                             "'scope:all', or a plain yes/no. Pass what the "
                             "user said; the option ids and the plain words "
@@ -1547,6 +1581,9 @@ class RoadTripPlannerSkill(SkillPlugin):
             "revisions": self._revisions,
             "suggest_stay": self._suggest_stay,
             "choose_stay": self._choose_stay,
+            "suggest_meal_venues": self._suggest_meal_venues,
+            "choose_meal_venue": self._choose_meal_venue,
+            "remember_meal_dislike": self._remember_meal_dislike,
             "choose_scope": self._choose_scope,
             "choose_calendar": self._choose_calendar,
         }
@@ -3186,7 +3223,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         from src.llm import stop_lattice
 
         exclude = self._rejected_names()
-        guidance = self._preference_guidance()
+        preferences = self._preference_lines()
         route_start_s = float(route_start_s)
         earliest_s = route_start_s + float(request.earliest_offset_s)
         latest_s = route_start_s + float(request.latest_offset_s)
@@ -3219,7 +3256,23 @@ class RoadTripPlannerSkill(SkillPlugin):
             try:
                 from src.llm.place_ranking import candidates_for
 
-                places = candidates_for(exit_, category, exclude=exclude)
+                try:
+                    corpus_places = exit_.places_in(category)
+                except Exception:  # noqa: BLE001 — candidate lookup remains authoritative
+                    corpus_places = []
+                corpus_names = [
+                    str(getattr(place, "name", "") or "").strip()
+                    for place in corpus_places
+                    if str(getattr(place, "name", "") or "").strip()
+                ]
+                context_exclude = self._meal_preference_exclusions(
+                    preferences, corpus_names, request.meal
+                )
+                places = candidates_for(
+                    exit_, category, exclude=exclude,
+                    context_exclude=context_exclude,
+                    meal=request.meal,
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.info("venue lookup failed at exit %s: %s", at_s, exc)
                 continue
@@ -3288,7 +3341,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         return [line for line in (self._preference_lines() or []) if line]
 
     def _exclusions_from_lines(
-        self, lines: list[str], corpus_names: list[str],
+        self, lines: list[str], corpus_names: list[str], *, meal: str | None = None,
     ) -> set[str]:
         """The subset of *corpus_names* the preference lines actually rule out.
 
@@ -3298,7 +3351,27 @@ class RoadTripPlannerSkill(SkillPlugin):
         """
         from src.plugins.skills.trip_memory import exclusions_from_preferences
 
-        return exclusions_from_preferences(lines, corpus_names)
+        return exclusions_from_preferences(lines, corpus_names, meal=meal)
+
+    def _meal_preference_exclusions(
+        self, lines: list[str], corpus_names: list[str], meal: str,
+    ) -> set[str]:
+        """Return prose and structured exclusions applicable to one meal."""
+        from src.llm.place_ranking import normalise_name
+        from src.plugins.skills.trip_memory import read_venue_preferences
+
+        excluded = self._exclusions_from_lines(lines, corpus_names, meal=meal)
+        normalized_corpus = [normalise_name(name) for name in corpus_names]
+        for record in read_venue_preferences(self._wiki()):
+            if record["scope"] == "meal" and record["meal"] != meal.casefold():
+                continue
+            name = record["name"]
+            normalized_name = normalise_name(name)
+            if normalized_name and any(
+                normalized_name in corpus_name for corpus_name in normalized_corpus
+            ):
+                excluded.add(name)
+        return excluded
 
     def _rank_places_near_day(
         self, days: list[dict[str, Any]], max_per_category: int = 3,
@@ -3485,6 +3558,250 @@ class RoadTripPlannerSkill(SkillPlugin):
         except Exception as exc:  # noqa: BLE001 — an offer never fails on fetch
             logger.info("Exit enrichment unavailable for %s: %s", category, exc)
             return exit_
+
+    def _suggest_meal_venues(
+        self,
+        day: int | None = None,
+        day_date: str = "",
+        meal: str = "",
+        limit: int = 5,
+        **_: Any,
+    ) -> dict[str, Any]:
+        """Offer real alternatives at the exit of one planned meal."""
+        if not self._current_plan:
+            self._restore_current_plan()
+        trip_plan = self._current_trip_plan
+        if trip_plan is None:
+            return {"success": False, "output": "No active plan. Use 'plan' first.", "data": None}
+
+        requested_meal = str(meal or "").strip().casefold()
+        days = list(getattr(trip_plan, "days", None) or [])
+        matching_days = days
+        if day_date:
+            matching_days = [
+                item for item in days
+                if str(getattr(item, "date", "") or "")[:10]
+                == str(day_date)[:10]
+            ]
+        elif day is not None:
+            matching_days = [
+                item for item in days
+                if int(getattr(item, "day_index", -1)) + 1 == int(day)
+            ]
+
+        target_day = next((
+            item for item in matching_days
+            if any(
+                getattr(stop, "kind", None) is not None
+                and getattr(stop.kind, "value", "") == "meal"
+                and (not requested_meal or str(getattr(stop, "meal", "")).casefold() == requested_meal)
+                for stop in (getattr(item, "stops", None) or [])
+            )
+        ), None)
+        if target_day is None:
+            return {
+                "success": False,
+                "output": "I couldn't find that meal in the active plan.",
+                "data": None,
+            }
+        meal_stop = next(
+            stop for stop in target_day.stops
+            if getattr(stop, "kind", None) is not None
+            and getattr(stop.kind, "value", "") == "meal"
+            and (not requested_meal or str(getattr(stop, "meal", "")).casefold() == requested_meal)
+        )
+        requested_meal = str(getattr(meal_stop, "meal", "") or requested_meal).casefold()
+        exits = self._projected_exits(trip_plan)
+        exit_entry = next((
+            item for item in exits
+            if str(getattr(item.exit, "exit_number", "") or "")
+            == str(getattr(meal_stop, "exit_ref", "") or "")
+        ), None)
+        if exit_entry is None and exits:
+            exit_entry = min(exits, key=lambda item: abs(item.offset_s - meal_stop.offset_s))
+        if exit_entry is None:
+            return {"success": False, "output": "I couldn't locate that meal's exit in the route data.", "data": None}
+
+        from src.llm.place_ranking import candidates_for, normalise_name
+        from src.ui.choice_picker import build_picker
+
+        from src.llm import stop_lattice
+        preferences = self._preference_lines()
+        options: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        nearby_exits = self._exits_forward_from(
+            float(meal_stop.offset_s),
+            window_s=stop_lattice.MEAL_SLIDE_S,
+            trip_plan=trip_plan,
+        )
+        if not nearby_exits:
+            nearby_exits = [(float(meal_stop.offset_s), exit_entry.exit)]
+        for exit_offset_s, candidate_exit in nearby_exits:
+            try:
+                names = [
+                    str(getattr(place, "name", "") or "").strip()
+                    for place in candidate_exit.places_in("food")
+                ]
+            except Exception:  # noqa: BLE001
+                names = []
+            excluded = self._meal_preference_exclusions(
+                preferences, names, requested_meal,
+            )
+            current_name = str(getattr(meal_stop, "label", "")).split(" — ")
+            if len(current_name) > 1:
+                excluded.add(normalise_name(current_name[1].split(" — exit ", 1)[0]))
+            candidates = candidates_for(
+                candidate_exit, "food", limit=max(1, min(int(limit), 10)),
+                exclude=self._rejected_names(), context_exclude=excluded,
+                meal=requested_meal,
+            )
+            for place in candidates:
+                name = str(getattr(place, "name", "") or "").strip()
+                key = normalise_name(name)
+                if not name or not key or key in seen:
+                    continue
+                seen.add(key)
+                options.append({
+                    "id": uuid.uuid4().hex,
+                    "label": name,
+                    "name": name,
+                    "exit_ref": str(getattr(candidate_exit, "exit_number", "") or ""),
+                    "exit_url": str(getattr(candidate_exit, "url", "") or ""),
+                    "offset_s": float(exit_offset_s),
+                    "detour_s": getattr(place, "detour_s", None),
+                })
+                if len(options) >= max(1, min(int(limit), 10)):
+                    break
+            if len(options) >= max(1, min(int(limit), 10)):
+                break
+        if not options:
+            return {
+                "success": True,
+                "output": f"I found no other restaurant options at the exit for {requested_meal}.",
+                "data": None,
+            }
+
+        date_label = str(getattr(target_day, "date", "") or f"day {target_day.day_index + 1}")
+        request = build_picker(
+            kind="meal_venue",
+            question=f"Choose a different restaurant for {requested_meal} on {date_label}:",
+            options=options,
+            allow_free_text=False,
+            day_index=int(target_day.day_index),
+            stop_id=str(meal_stop.stop_id),
+            meal=requested_meal,
+        )
+        self._pending_choice = request
+        lines = [request["question"], *(f"- {item['label']}" for item in options)]
+        return {
+            "success": True,
+            "output": "\n".join(lines),
+            "data": request,
+            "needs_choice": request,
+        }
+
+    def _choose_meal_venue(self, choice: str = "", **_: Any) -> dict[str, Any]:
+        """Commit a meal alternative from the exact pending offer."""
+        pending = self._pending_choice
+        if not pending or pending.get("kind") != "meal_venue":
+            return {"success": False, "output": "There is no meal-venue question to answer.", "data": None}
+        from src.llm.place_ranking import normalise_name
+        from src.ui.choice_picker import label_to_ref
+
+        answer = str(choice or "").strip()
+        ref = label_to_ref(pending, answer) or answer
+        options = pending.get("options") or []
+        selected = next((item for item in options if str(item.get("id")) == ref), None)
+        if selected is None:
+            matches = [
+                item for item in options
+                if normalise_name(answer) in {
+                    normalise_name(str(item.get("name") or "")),
+                    normalise_name(str(item.get("label") or "")),
+                }
+            ]
+            selected = matches[0] if len(matches) == 1 else None
+        if selected is None:
+            ordinal = re.fullmatch(
+                r"(?:the\s+)?(first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|\d+)(?:\s+(?:one|option))?",
+                answer.casefold(),
+            )
+            if ordinal:
+                positions = {
+                    "first": 0, "1st": 0, "second": 1, "2nd": 1,
+                    "third": 2, "3rd": 2, "fourth": 3, "4th": 3,
+                    "fifth": 4, "5th": 4,
+                }
+                token = ordinal.group(1)
+                position = positions.get(token)
+                if position is None and token.isdigit():
+                    position = int(token) - 1
+                if position is not None and 0 <= position < len(options):
+                    selected = options[position]
+        if selected is None:
+            return {"success": False, "output": "Choose one of the restaurant options shown.", "data": None}
+
+        trip_plan = self._current_trip_plan
+        day_index = int(pending.get("day_index", -1))
+        day_stops = (
+            trip_plan.days[day_index].stops
+            if trip_plan and 0 <= day_index < len(trip_plan.days) else []
+        )
+        stop = next((
+            item for item in day_stops
+            if str(getattr(item, "stop_id", "")) == str(pending.get("stop_id") or "")
+        ), None)
+        if stop is None:
+            self._pending_choice = None
+            return {"success": False, "output": "That meal has changed since I offered the options. Please ask again.", "data": None}
+
+        prefix = str(getattr(stop, "label", "") or "").split(" — ", 1)[0]
+        venue = str(selected.get("name") or selected.get("label") or "").strip()
+        exit_ref = str(selected.get("exit_ref") or "").strip()
+        stop.label = f"{prefix} — {venue}" + (f" — exit {exit_ref}" if exit_ref else "")
+        stop.offset_s = float(selected.get("offset_s", stop.offset_s))
+        stop.exit_ref = exit_ref
+        stop.exit_url = str(selected.get("exit_url") or "")
+        stop.source = "user"
+        self._pending_choice = None
+
+        from src.llm.plan_render import _first_day_date, derive_days
+
+        derive_days(trip_plan, config=self._config, start_date=_first_day_date(trip_plan) or None)
+        self._save_current_plan(bump_revision=True)
+        self._current_plan = self._plan_dict_from(trip_plan)
+        return {
+            "success": True,
+            "output": f"Changed {pending.get('meal')} to {venue}.",
+            "data": {"name": venue, "meal": pending.get("meal"), "day_index": day_index},
+        }
+
+    def _remember_meal_dislike(
+        self, name: str = "", meal: str = "", **_: Any,
+    ) -> dict[str, Any]:
+        """Persist a global or meal-scoped venue dislike."""
+        from src.plugins.skills.trip_memory import remember_venue_dislike
+
+        meal_name = str(meal or "").strip().casefold()
+        if not str(name or "").strip() or (
+            meal_name and meal_name not in {"breakfast", "lunch", "dinner", "snack"}
+        ):
+            return {"success": False, "output": "Name the venue and meal to remember.", "data": None}
+        saved = remember_venue_dislike(
+            self._wiki(), name, meal=meal_name or None,
+        )
+        if not saved:
+            return {"success": False, "output": "I couldn't save that meal preference.", "data": None}
+        message = (
+            f"I'll avoid {name.strip()} for {meal_name} on future trips."
+            if meal_name else
+            f"I'll never suggest {name.strip()} on any trip."
+        )
+        return {
+            "success": True,
+            "output": message,
+            "data": {"name": name.strip(), "meal": meal_name or None},
+        }
 
     def _suggest_stay(
         self,
@@ -4619,33 +4936,15 @@ class RoadTripPlannerSkill(SkillPlugin):
         treat it as a filter rather than as guidance. "Cici's Pizza" alone
         would be ambiguous with a preference *for* it.
         """
-        from src.plugins.skills.trip_memory import (
-            read_preferences,
-            write_preferences,
-        )
+        from src.plugins.skills.trip_memory import remember_venue_dislike
 
         wiki = self._wiki()
         if wiki is None:
             return False
-        existing = read_preferences(wiki)
-        # ⚠️ Match on the *name being present in the line*, not on a rendered
-        # prefix. The stored line is a sentence ("Avoids X — the traveller
-        # rejected it."), so comparing "avoids x" against it never matched and
-        # re-rejecting the same place appended a duplicate every time. The
-        # check is "does any existing line already mention this name", which
-        # is stable however the sentence is phrased.
-        lowered = [line.casefold() for line in existing]
-        additions = [
-            f"Avoids {name} — the traveller rejected it."
-            for name in names
-            if name.strip()
-            and not any(name.strip().casefold() in line for line in lowered)
-        ]
-        if not additions:
-            # Already recorded. Still a success: the fact the user asked us to
-            # store is stored.
-            return True
-        return write_preferences(wiki, list(existing) + additions)
+        return all(
+            remember_venue_dislike(wiki, name)
+            for name in names if str(name or "").strip()
+        )
 
     def _remove_stop_from_trip_plan(self, labels: list[str]) -> None:
         """Remove matching stops from the positioned plan and re-derive.

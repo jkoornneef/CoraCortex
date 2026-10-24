@@ -54,6 +54,19 @@ def test_polite_schedule_edit_is_not_calendar_consent():
     ) is None
 
 
+def test_unrelated_dislike_is_not_a_calendar_answer():
+    assert calendar_answer(
+        "I don't like Clean Juice for dinner.",
+        {"kind": CALENDAR_KIND},
+    ) is None
+
+
+def test_explicit_calendar_refusal_is_a_negative_answer():
+    pending = {"kind": CALENDAR_KIND}
+    assert calendar_answer("Don't add this trip to my calendar.", pending) is False
+    assert calendar_answer("I don't want it on the calendar.", pending) is False
+
+
 class _StubCalendar:
     """In-memory stand-in for ``CalendarStore``: records, never persists."""
 

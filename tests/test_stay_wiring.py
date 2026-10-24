@@ -68,6 +68,12 @@ class FakePlace:
         self.imported_at = imported_at
 
 
+class FakeFoodPlace(FakePlace):
+    def __init__(self, name, distance_mi=0.2):
+        super().__init__(name, distance_mi=distance_mi)
+        self.category = "food"
+
+
 class FakeExit:
     def __init__(self, number="161", state="Pennsylvania", places=None,
                  highway=EXIT_HIGHWAY):
@@ -204,6 +210,124 @@ class TestTheOfferIsOnlyAQuestion:
         after = [(d.depart_at, d.arrive_at, len(d.stops))
                  for d in skill._current_trip_plan.days]
         assert before == after, "the offer edited the plan"
+
+    def test_meal_offer_is_corpus_backed_and_choice_alone_edits_plan(self, tmp_path):
+        from src.llm.trip_plan import PlanStop
+        from src.plugins.skills.trip_memory import (
+            read_preferences,
+            remember_venue_dislike,
+        )
+        from src.wiki import WikiStore
+
+        wiki = WikiStore(tmp_path / "wiki")
+        food_exit = FakeExit(
+            number=EXIT_NUMBER,
+            state=EXIT_STATE,
+            places=[
+                FakeFoodPlace("Clean Juice"),
+                FakeFoodPlace("Burger King", distance_mi=0.4),
+                FakeFoodPlace("McDonald's", distance_mi=0.7),
+                FakeFoodPlace("Subway", distance_mi=0.9),
+            ],
+        )
+        skill = _skill(wiki_store=wiki)
+        skill._exit_store = FakeExitStore({(EXIT_HIGHWAY, EXIT_NUMBER): food_exit})
+        _plan(skill)
+        plan = skill._current_trip_plan
+        day = plan.days[0]
+        day.stops = [stop for stop in day.stops if stop.kind is not StopKind.MEAL]
+        meal_stop = PlanStop(
+            stop_id="meal-test",
+            kind=StopKind.MEAL,
+            offset_s=5472.0,
+            label="Dinner at 12:00 — Clean Juice — exit 161",
+            exit_ref=EXIT_NUMBER,
+            dwell_s=2700,
+            meal="dinner",
+            source="derived",
+        )
+        day.stops.append(meal_stop)
+        skill._current_plan = skill._plan_dict_from(plan)
+        before = (meal_stop.label, meal_stop.offset_s, meal_stop.source)
+
+        offer = skill.execute(action="suggest_meal_venues", day=1, meal="dinner")
+
+        assert offer["success"] is True, offer
+        assert offer["needs_choice"]["kind"] == "meal_venue"
+        labels = [option["label"] for option in offer["needs_choice"]["options"]]
+        assert "Clean Juice" not in labels
+        assert labels == ["Burger King", "McDonald's", "Subway"]
+        assert read_preferences(wiki) == []
+        assert (meal_stop.label, meal_stop.offset_s, meal_stop.source) == before
+
+        assert remember_venue_dislike(wiki, "Burger King", meal="dinner")
+        offer = skill.execute(action="suggest_meal_venues", day=1, meal="dinner")
+        labels = [option["label"] for option in offer["needs_choice"]["options"]]
+        assert "Burger King" not in labels
+        assert "McDonald's" in labels
+
+        selected = offer["needs_choice"]["options"][1]
+        result = skill.execute(action="choose_meal_venue", choice="the second one")
+
+        assert result["success"] is True, result
+        assert selected["name"] in meal_stop.label
+        assert meal_stop.source == "user"
+        assert meal_stop.meal == "dinner"
+
+    def test_meal_alternative_can_use_a_nearby_projected_exit(self, monkeypatch):
+        from types import SimpleNamespace
+        from src.llm.trip_plan import PlanStop
+
+        current_exit = FakeExit(
+            number=EXIT_NUMBER, state=EXIT_STATE,
+            places=[FakeFoodPlace("Clean Juice")],
+        )
+        nearby_exit = FakeExit(
+            number="162", state=EXIT_STATE,
+            places=[FakeFoodPlace("Burger King")],
+        )
+        skill = _skill()
+        skill._exit_store = FakeExitStore({
+            (EXIT_HIGHWAY, EXIT_NUMBER): current_exit,
+            (EXIT_HIGHWAY, "162"): nearby_exit,
+        })
+        _plan(skill)
+        plan = skill._current_trip_plan
+        day = plan.days[0]
+        day.stops = [stop for stop in day.stops if stop.kind is not StopKind.MEAL]
+        meal_stop = PlanStop(
+            stop_id="meal-nearby-exit",
+            kind=StopKind.MEAL,
+            offset_s=5472.0,
+            label=f"Dinner at 12:00 — Clean Juice — exit {EXIT_NUMBER}",
+            exit_ref=EXIT_NUMBER,
+            dwell_s=2700,
+            meal="dinner",
+            source="derived",
+        )
+        day.stops.append(meal_stop)
+        skill._current_plan = skill._plan_dict_from(plan)
+        selected_offset = meal_stop.offset_s + 900
+        monkeypatch.setattr(
+            skill, "_projected_exits",
+            lambda _: [
+                SimpleNamespace(offset_s=meal_stop.offset_s, exit=current_exit),
+                SimpleNamespace(offset_s=selected_offset, exit=nearby_exit),
+            ],
+        )
+
+        offer = skill.execute(action="suggest_meal_venues", day=1, meal="dinner")
+        option = offer["needs_choice"]["options"][0]
+        assert option["name"] == "Burger King"
+        assert option["exit_ref"] == "162"
+        assert option["offset_s"] == selected_offset
+
+        result = skill.execute(action="choose_meal_venue", choice=option["id"])
+
+        assert result["success"] is True, result
+        assert "Burger King" in meal_stop.label
+        assert meal_stop.exit_ref == "162"
+        assert meal_stop.offset_s == selected_offset
 
     def test_it_returns_a_needs_choice_block_for_the_host(self):
         # The skill must not render widgets itself — it has to stay usable

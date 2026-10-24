@@ -1030,6 +1030,7 @@ class PersonalAssistant:
     #: gap, and booking something arbitrary is worse than saying so.
     _CHOICE_ACTIONS: dict[str, str] = {
         "overnight": "choose_stay",
+        "meal_venue": "choose_meal_venue",
         "rejection_scope": "choose_scope",
         # ⚠️ Added 2026-10-05.  "Do you want this added to your calendar?"
         # arrives as an opaque id on a click, never as chat text, so it needs

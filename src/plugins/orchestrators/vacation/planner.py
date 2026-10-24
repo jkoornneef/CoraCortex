@@ -94,6 +94,7 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         #: user could reply. The orchestrator is already per-conversation
         #: long-lived state — the same lifetime this needs.
         self._pending_choice: dict | None = None
+        self._last_rejected_venue: str = ""
 
     @property
     def pending_choice(self) -> dict | None:
@@ -132,6 +133,7 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
 
         asks_about_stay = self._asks_about_stay(text)
         skill_pending = getattr(road_trip_skill, "_pending_choice", None)
+        stay_pending = bool(skill_pending and skill_pending.get("kind") == "overnight")
 
         # 1. Answering: there is a question outstanding and this looks like a
         #    reply to it.
@@ -142,7 +144,7 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         #    contains "Inn". Testing for a question first routed every such
         #    answer back into a fresh proposal, so the choice was silently
         #    ignored and the picker never closed.
-        if skill_pending and (
+        if stay_pending and (
             not self._is_fresh_stay_question(text)
             and self._looks_like_an_answer(text)
         ):
@@ -165,7 +167,7 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
 
         # 2. Asking where to stay.  Re-offers when the traveller asks again
         #    while an offer is already out ("actually, what about night 3?").
-        if asks_about_stay and (not skill_pending or self._is_fresh_stay_question(text)):
+        if asks_about_stay and (not stay_pending or self._is_fresh_stay_question(text)):
             result = road_trip_skill.execute(action="suggest_stay")
             request = result.get("needs_choice")
             if request:
@@ -183,6 +185,106 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             )
 
         return None
+
+    @staticmethod
+    def _meal_alternative_request(
+        text: str, *, default_meal: str = "",
+    ) -> dict[str, Any] | None:
+        """Extract a meal and optional day/date from an alternatives request."""
+        import re
+
+        lowered = str(text or "").casefold()
+        meal_match = re.search(r"\b(breakfast|lunch|dinner|snack)\b", lowered)
+        asks_alternative = re.search(
+            r"\b(what else|something else|another|different|alternative|other options|more options)\b",
+            lowered,
+        )
+        if (not meal_match and not default_meal) or not asks_alternative:
+            return None
+
+        params: dict[str, Any] = {
+            "meal": meal_match.group(1) if meal_match else default_meal,
+        }
+        ordinal_days = {
+            "first": 1, "second": 2, "third": 3, "fourth": 4,
+            "fifth": 5, "sixth": 6,
+        }
+        day_match = re.search(
+            r"\b(?:day\s+|on(?:\s+the)?\s+)(first|second|third|fourth|fifth|sixth|\d+|\d+(?:st|nd|rd|th))\b",
+            lowered,
+        )
+        if day_match:
+            token = day_match.group(1)
+            if token in ordinal_days:
+                params["day"] = ordinal_days[token]
+            else:
+                params["day"] = int(re.match(r"\d+", token).group())
+
+        month_days = {
+            "jan": 1, "january": 1, "feb": 2, "february": 2,
+            "mar": 3, "march": 3, "apr": 4, "april": 4,
+            "may": 5, "jun": 6, "june": 6, "jul": 7,
+            "july": 7, "aug": 8, "august": 8, "sep": 9,
+            "sept": 9, "september": 9, "oct": 10, "october": 10,
+            "nov": 11, "november": 11, "dec": 12, "december": 12,
+        }
+        date_match = re.search(
+            r"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})\b",
+            lowered,
+        )
+        if date_match:
+            params["day_date_month_day"] = (
+                month_days[date_match.group(1)], int(date_match.group(2))
+            )
+        return params
+
+    def _maybe_handle_meal_venues(
+        self, message: str, road_trip_skill: Any,
+    ) -> OrchestratorResponse | None:
+        """Offer meal alternatives or resolve a typed answer to that offer."""
+        text = str(message or "").strip()
+        if not text:
+            return None
+        pending = getattr(road_trip_skill, "_pending_choice", None)
+        pending_meal = (
+            str(pending.get("meal") or "")
+            if pending and pending.get("kind") == "meal_venue" else ""
+        )
+        params = self._meal_alternative_request(text, default_meal=pending_meal)
+        if params is not None and pending_meal and "day" not in params:
+            params["day"] = int(pending.get("day_index", 0)) + 1
+        if pending and pending.get("kind") == "meal_venue" and not params:
+            if self._looks_like_an_answer(text):
+                result = road_trip_skill.execute(action="choose_meal_venue", choice=text)
+                if result.get("success"):
+                    self._pending_choice = None
+                return OrchestratorResponse(
+                    message=str(result.get("output") or ""),
+                    needs_input=not bool(result.get("success")),
+                    needs_choice=dict(pending) if not result.get("success") else None,
+                )
+        if params is None:
+            return None
+
+        trip_plan = getattr(road_trip_skill, "_current_trip_plan", None)
+        if trip_plan is not None and "day_date_month_day" in params:
+            month, day_of_month = params.pop("day_date_month_day")
+            matching = next((
+                day for day in (getattr(trip_plan, "days", None) or [])
+                if str(getattr(day, "date", "") or "")[5:10]
+                == f"{month:02d}-{day_of_month:02d}"
+            ), None)
+            if matching is not None:
+                params["day"] = int(matching.day_index) + 1
+        result = road_trip_skill.execute(action="suggest_meal_venues", **params)
+        request = result.get("needs_choice")
+        if request:
+            self._pending_choice = dict(request)
+        return OrchestratorResponse(
+            message=str(result.get("output") or ""),
+            needs_input=bool(request),
+            needs_choice=dict(request) if request else None,
+        )
 
     @staticmethod
     def _stop_label(road_trip_skill: Any) -> str:
@@ -368,6 +470,7 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         "instead", "rather", "maybe", "possibly", "id", "lets", "let",
         "ok", "okay", "yes", "no", "sure", "yep", "nope", "cool", "fine",
         "great", "alright", "right", "done", "understood", "s", "t",
+        "ever", "forever", "always",
         # Trailing reason clauses. ⚠️ "not cici's, it's closed" otherwise
         # yields the venue as "cici's it's closed" — harmless for the skill's
         # substring match, but it means the name handed to ``remove_stop`` is
@@ -573,15 +676,71 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             # (handled earlier) or a fresh question — do not treat it as a new
             # rejection, or "no, all trips" would re-enter the removal path.
             return None
-        if not self._looks_like_rejection(text):
-            return None
-
+        permanent = bool(re.search(r"\b(ever|forever|never|always)\b", text, re.I))
         venue = self._rejected_venue(text)
+        if not venue and permanent:
+            venue = self._last_rejected_venue
+        contextual_global = bool(permanent and venue)
+        if not self._looks_like_rejection(text) and not contextual_global:
+            return None
+        if re.search(r"\b(don't like|dont like|do not like|dislike|hate)\b", text, re.I):
+            dislike_text = re.sub(
+                r"\b(?:i|we)\s+(?:don't|dont|do not)\s+like\s+",
+                "",
+                text,
+                flags=re.I,
+            )
+            dislike_text = re.sub(
+                r"\s+for\s+(?:breakfast|lunch|dinner|snack)\b.*$",
+                "",
+                dislike_text,
+                flags=re.I,
+            )
+            venue = self._rejected_venue("not " + dislike_text.strip()) or venue
         if not venue:
             # A rejection cue with no venue in it ("no, not that night") is
             # not something we can remove. Say nothing and let normal
             # dispatch have the turn.
             return None
+
+        meal_match = re.search(r"\b(breakfast|lunch|dinner|snack)\b", text, re.I)
+        if permanent:
+            result = road_trip_skill.execute(
+                action="remember_meal_dislike", name=venue,
+            )
+            if result.get("success"):
+                self._last_rejected_venue = ""
+                road_trip_skill.execute(
+                    action="remove_stop", name=venue, remember=False,
+                )
+                return OrchestratorResponse(
+                    message=str(result.get("output") or ""),
+                    actions_taken=[f"Remembered {venue} is globally excluded"],
+                )
+        if not permanent and re.search(r"\b(don't like|dont like|dislike|hate)\b", text, re.I):
+            meal = meal_match.group(1).casefold() if meal_match else ""
+            if not meal:
+                trip_plan = getattr(road_trip_skill, "_current_trip_plan", None)
+                for plan_day in (getattr(trip_plan, "days", None) or []):
+                    for stop in (getattr(plan_day, "stops", None) or []):
+                        if (
+                            getattr(getattr(stop, "kind", None), "value", "") == "meal"
+                            and venue.casefold() in str(getattr(stop, "label", "")).casefold()
+                        ):
+                            meal = str(getattr(stop, "meal", "") or "").casefold()
+                            break
+                    if meal:
+                        break
+            if meal:
+                result = road_trip_skill.execute(
+                    action="remember_meal_dislike", name=venue, meal=meal,
+                )
+                if result.get("success"):
+                    self._last_rejected_venue = venue
+                    return OrchestratorResponse(
+                        message=str(result.get("output") or ""),
+                        actions_taken=[f"Remembered {venue} is not wanted for {meal}"],
+                    )
 
         result = road_trip_skill.execute(
             action="remove_stop", name=venue, reason=text,
@@ -590,6 +749,8 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             # Refused (e.g. nothing matched). Fall through rather than
             # reporting a failure for something we mis-read.
             return None
+
+        self._last_rejected_venue = venue
 
         request = result.get("needs_choice")
         if request:
@@ -706,6 +867,15 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         skill_registry: Any,
         now_iso: str,
     ) -> OrchestratorResponse:
+        text_lower = str(message or "").casefold()
+        nameless_global_followup = bool(
+            re.search(r"\b(ever|forever|never|always)\b", text_lower)
+            and re.search(r"\b(this|it|that)\b", text_lower)
+            and not self._rejected_venue(message)
+        )
+        if self._last_rejected_venue and not nameless_global_followup:
+            self._last_rejected_venue = ""
+
         # Load active trip if not in memory
         if self._trip is None:
             self._trip = self._store.get_active_trip()
@@ -718,12 +888,23 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         if calendar_reply is not None:
             return calendar_reply
 
+        road_trip_skill = skill_registry.get("road_trip_planner") if skill_registry else None
+        if getattr(road_trip_skill, "_current_trip_plan", None) is not None:
+            scope_reply = self._maybe_answer_scope(message, road_trip_skill)
+            if scope_reply is not None:
+                return scope_reply
+            meal_reply = self._maybe_handle_meal_venues(message, road_trip_skill)
+            if meal_reply is not None:
+                return meal_reply
+            rejection_reply = self._maybe_handle_rejection(message, road_trip_skill)
+            if rejection_reply is not None:
+                return rejection_reply
+
         pending_route_clarification = bool(
             self._trip
             and self._trip.model_extra.get("direct_road_trip_request")
             and not self._trip.model_extra.get("road_trip_plan")
         )
-        road_trip_skill = skill_registry.get("road_trip_planner") if skill_registry else None
         pending_drive_increase = bool(
             road_trip_skill
             and callable(getattr(road_trip_skill, "has_pending_drive_increase", None))
@@ -2396,6 +2577,10 @@ Respond with JSON only: {{"intent": "..."}}
             scope_reply = self._maybe_answer_scope(message, road_trip_skill)
             if scope_reply is not None:
                 return scope_reply
+
+            meal_reply = self._maybe_handle_meal_venues(message, road_trip_skill)
+            if meal_reply is not None:
+                return meal_reply
 
             if (
                 self._trip.model_extra.get("road_trip_plan")

@@ -45,6 +45,13 @@ SCOPE_REQUEST = {
     ],
 }
 
+MEAL_REQUEST = {
+    "kind": "meal_venue",
+    "question": "Choose a different restaurant for dinner:",
+    "allow_free_text": False,
+    "options": [{"id": "venue:1", "label": "Burger King"}],
+}
+
 
 class FakeRoadTripSkill:
     """Records what the orchestrator asked for and answers predictably."""
@@ -56,6 +63,9 @@ class FakeRoadTripSkill:
     def execute(self, action=None, **kwargs):
         self.calls.append((action, dict(kwargs)))
         if action == "remove_stop":
+            if kwargs.get("remember") is False:
+                self._pending_choice = None
+                return {"success": False, "output": "No matching stop.", "data": None}
             self._pending_choice = dict(SCOPE_REQUEST)
             return {
                 "success": True,
@@ -77,6 +87,17 @@ class FakeRoadTripSkill:
         if action == "choose_stay":
             self._pending_choice = None
             return {"success": True, "output": "Added.", "data": None}
+        if action == "suggest_meal_venues":
+            self._pending_choice = dict(MEAL_REQUEST)
+            return {
+                "success": True, "output": MEAL_REQUEST["question"],
+                "data": dict(MEAL_REQUEST), "needs_choice": dict(MEAL_REQUEST),
+            }
+        if action == "choose_meal_venue":
+            self._pending_choice = None
+            return {"success": True, "output": "Changed dinner to Burger King.", "data": {}}
+        if action == "remember_meal_dislike":
+            return {"success": True, "output": "I'll avoid Clean Juice for dinner on future trips.", "data": {}}
         return {"success": True, "output": "ok", "data": {}}
 
     def actions(self):
@@ -323,3 +344,89 @@ class TestTheVenueNameIsExtractedCleanly:
         assert VacationPlannerOrchestrator._rejected_venue(
             "no, not the second night, the first one is fine"
         ) == ""
+
+
+class TestMealVenueRouting:
+
+    def test_meal_dislike_is_not_swallowed_by_pending_calendar_choice(self):
+        skill = FakeRoadTripSkill(pending={"kind": "calendar_add"})
+        skill._current_trip_plan = object()
+        planner = _planner(skill)
+        planner._trip.model_extra["itinerary_confirmed"] = False
+        _call(planner, "I don't like Clean Juice for dinner", skill)
+
+        assert "remember_meal_dislike" in skill.actions()
+        assert "choose_calendar" not in skill.actions()
+        assert dict(skill.calls)["remember_meal_dislike"] == {
+            "name": "Clean Juice", "meal": "dinner",
+        }
+
+    def test_alternative_request_selects_meal_and_ordinal_day(self):
+        parsed = VacationPlannerOrchestrator._meal_alternative_request(
+            "What else is around for dinner on the first day?"
+        )
+        assert parsed == {"meal": "dinner", "day": 1}
+
+    def test_alternative_request_recognizes_month_day(self):
+        parsed = VacationPlannerOrchestrator._meal_alternative_request(
+            "Let's find something else for lunch on Nov 7."
+        )
+        assert parsed == {"meal": "lunch", "day_date_month_day": (11, 7)}
+
+    def test_alternative_request_reaches_suggest_action(self):
+        skill = FakeRoadTripSkill()
+        reply = _call(
+            _planner(skill), "What else is around for dinner on the first day?", skill
+        )
+        assert "suggest_meal_venues" in skill.actions()
+        assert dict(skill.calls)["suggest_meal_venues"] == {"meal": "dinner", "day": 1}
+        assert reply.needs_choice["kind"] == "meal_venue"
+
+    def test_typed_answer_reaches_meal_choice_action(self):
+        skill = FakeRoadTripSkill(pending=MEAL_REQUEST)
+        planner = _planner(skill)
+        planner._pending_choice = dict(MEAL_REQUEST)
+        _call(planner, "the second one", skill)
+        assert "choose_meal_venue" in skill.actions()
+
+    def test_generic_alternatives_followup_reuses_pending_meal(self):
+        skill = FakeRoadTripSkill(pending={**MEAL_REQUEST, "meal": "dinner", "day_index": 1})
+        _call(_planner(skill), "What else is around?", skill)
+        assert "suggest_meal_venues" in skill.actions()
+        assert dict(skill.calls)["suggest_meal_venues"] == {"meal": "dinner", "day": 2}
+
+    def test_meal_dislike_is_remembered_without_global_removal(self):
+        skill = FakeRoadTripSkill()
+        _call(_planner(skill), "I don't like Clean Juice for dinner", skill)
+        assert "remember_meal_dislike" in skill.actions()
+        assert "remove_stop" not in skill.actions()
+        assert dict(skill.calls)["remember_meal_dislike"] == {
+            "name": "Clean Juice", "meal": "dinner",
+        }
+
+    def test_explicit_never_again_persists_a_global_preference(self):
+        skill = FakeRoadTripSkill()
+        _call(_planner(skill), "Don't suggest Clean Juice again ever", skill)
+        assert "remember_meal_dislike" in skill.actions()
+        assert dict(skill.calls)["remember_meal_dislike"] == {"name": "Clean Juice"}
+        assert dict(skill.calls)["remove_stop"]["remember"] is False
+
+    def test_nameless_never_again_followup_uses_recent_venue(self):
+        skill = FakeRoadTripSkill()
+        planner = _planner(skill)
+        _call(planner, "I don't like Clean Juice for dinner", skill)
+        _call(planner, "Don't suggest this again ever", skill)
+
+        assert skill.calls[-2] == ("remember_meal_dislike", {"name": "Clean Juice"})
+        assert skill.calls[-1] == (
+            "remove_stop", {"name": "Clean Juice", "remember": False}
+        )
+
+    def test_unrelated_turn_expires_recent_venue_reference(self):
+        skill = FakeRoadTripSkill()
+        planner = _planner(skill)
+        _call(planner, "I don't like Clean Juice for dinner", skill)
+        _call(planner, "Okay, thanks", skill)
+        _call(planner, "Don't suggest this again ever", skill)
+
+        assert [action for action, _ in skill.calls].count("remember_meal_dislike") == 1

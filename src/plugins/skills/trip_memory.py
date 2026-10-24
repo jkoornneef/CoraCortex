@@ -113,6 +113,35 @@ def read_preferences(wiki_store: Any) -> list[str]:
             if line.strip().startswith("-")]
 
 
+def read_venue_preferences(wiki_store: Any) -> list[dict[str, str]]:
+    """Read structured all-trip venue exclusions from preference metadata."""
+    if wiki_store is None:
+        return []
+    try:
+        page = wiki_store.read_page(preferences_path())
+    except FileNotFoundError:
+        return []
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not read structured trip preferences: %s", exc)
+        return []
+
+    records = page.metadata.get("venue_preferences", [])
+    if not isinstance(records, list):
+        return []
+    valid_meals = {"breakfast", "lunch", "dinner", "snack"}
+    result: list[dict[str, str]] = []
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        name = str(record.get("name") or "").strip()
+        meal = str(record.get("meal") or "").strip().casefold()
+        scope = str(record.get("scope") or "all").strip().casefold()
+        if not name or (scope == "meal" and meal not in valid_meals):
+            continue
+        result.append({"name": name, "scope": scope, "meal": meal})
+    return result
+
+
 _PREFERENCES_HEADER = (
     "# Travel preferences\n\n"
     "Durable likes and dislikes, learned across trips. Read by the road-trip "
@@ -134,6 +163,8 @@ _NEGATION_HINTS = (
     "hate", "dislike", "refuse", "exclude", "ban", "closed", "shut down",
     "bankrupt", "under", "without",
 )
+
+_MEAL_CONTEXT = re.compile(r"\bfor\s+(breakfast|lunch|dinner|snack)\b", re.I)
 
 
 #: Words that mean "this venue is permanently gone" — a business that has shut
@@ -188,6 +219,8 @@ def infer_scope(reason: str | None) -> str | None:
 def exclusions_from_preferences(
     lines: list[str],
     corpus_names: list[str],
+    *,
+    meal: str | None = None,
 ) -> set[str]:
     """Turn preference prose into the subset of *corpus_names* it rules out.
 
@@ -217,6 +250,9 @@ def exclusions_from_preferences(
         text = " ".join(str(line or "").split()).strip()
         if not text:
             continue
+        meal_context = _MEAL_CONTEXT.search(text)
+        if meal_context and meal_context.group(1).casefold() != str(meal or "").casefold():
+            continue
         key = normalise_name(text)
         if not key:
             continue
@@ -234,7 +270,13 @@ def exclusions_from_preferences(
     return out
 
 
-def write_preferences(wiki_store: Any, lines: list[str], *, title: str = "Travel preferences") -> bool:
+def write_preferences(
+    wiki_store: Any,
+    lines: list[str],
+    *,
+    title: str = "Travel preferences",
+    venue_preferences: list[dict[str, str]] | None = None,
+) -> bool:
     """Replace the durable preferences page. Returns ``True`` if written.
 
     Best-effort like the plan store: a wiki that cannot be written must not
@@ -243,6 +285,8 @@ def write_preferences(wiki_store: Any, lines: list[str], *, title: str = "Travel
     if wiki_store is None:
         return False
     kept = [line for line in lines if line and line.strip()]
+    if venue_preferences is None:
+        venue_preferences = read_venue_preferences(wiki_store)
     if kept:
         body = "".join(f"- {line.strip()}\n" for line in kept)
         content = _PREFERENCES_HEADER + body
@@ -255,13 +299,61 @@ def write_preferences(wiki_store: Any, lines: list[str], *, title: str = "Travel
             title=title,
             content=content,
             tags=[TRIP_TAG, "preferences"],
-            metadata={"scope": "all-trips"},
+            metadata={
+                "scope": "all-trips",
+                "venue_preferences": venue_preferences,
+            },
             refresh_index=False,
         )
         return True
     except Exception as exc:  # noqa: BLE001 — persistence is not the answer
         logger.warning("Could not write trip preferences: %s", exc)
         return False
+
+
+def remember_venue_dislike(
+    wiki_store: Any, name: str, *, meal: str | None = None,
+) -> bool:
+    """Persist a venue dislike globally or for one meal context."""
+    name = " ".join(str(name or "").split()).strip()
+    meal = str(meal or "").strip().casefold()
+    if not wiki_store or not name:
+        return False
+    if meal not in {"breakfast", "lunch", "dinner", "snack"}:
+        meal = ""
+
+    from src.llm.place_ranking import normalise_name
+
+    lines = read_preferences(wiki_store)
+    records = read_venue_preferences(wiki_store)
+    scope = "meal" if meal else "all"
+    key = normalise_name(name)
+    if not any(
+        normalise_name(record["name"]) == key
+        and record["scope"] == scope
+        and record["meal"] == meal
+        for record in records
+    ):
+        records.append({"name": name, "scope": scope, "meal": meal})
+
+    line = f"Avoids {name}" + (f" for {meal}" if meal else "")
+    def contains_name(existing: str) -> bool:
+        tokens = normalise_name(existing).split()
+        wanted = key.split()
+        return any(
+            tokens[index:index + len(wanted)] == wanted
+            for index in range(len(tokens) - len(wanted) + 1)
+        )
+
+    def same_scope(existing: str) -> bool:
+        context = _MEAL_CONTEXT.search(existing)
+        if meal:
+            return bool(context and context.group(1).casefold() == meal)
+        return context is None
+
+    if not any(contains_name(existing) and same_scope(existing) for existing in lines):
+        lines.append(line)
+    return write_preferences(wiki_store, lines, venue_preferences=records)
 
 
 # ---------------------------------------------------------------------------

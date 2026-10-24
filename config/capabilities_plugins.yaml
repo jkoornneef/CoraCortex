@@ -243,11 +243,23 @@ capabilities_plugins:
     corridors:
       - i-75
       - i-81
-    data_file: "./data/exits.db"
-    # ⚠️ ONE REQUEST PER SECOND, and this is a FLOOR, not a default to tune.
+    # The interstate corpus (OpenInterstate + cached pit-stop enrichment).
+    # Built by: .\.venv\Scripts\python.exe scripts\import_openinterstate.py
+    # (release drop folder: openinterstate_home; the app extracts/imports a
+    # downloaded tarball automatically — plan §8.1).
+    data_file: "./data/interstates.db"
+    openinterstate_home: "./InterstateData"
+    # Prompt to freshen when the release on disk is older than this (D6).
+    stale_after_days: 365
+    # Lazy per-exit pit-stop enrichment: itinerary exits only, 1 req/s,
+    # distance-filtered, cached in data_file (plan §6/D4). False =
+    # OpenInterstate-only (no editorial/phone/URL layer).
+    enrich_enabled: true
+    # ── Politeness floor for enrichment fetches ────────────────────────
+    # ONE REQUEST PER SECOND, and this is a FLOOR, not a default to tune.
     # The source's robots.txt documents a crawler that walked 1,400 URLs
     # overnight and cost the site a Google demotion.  We are deliberately a
-    # smaller, slower, resumable visitor than that.
+    # smaller, slower, bounded visitor than that.
     min_interval_s: 1.0
     timeout: 20
     # A dense urban exit can list 70+ places.  Capping keeps a full import to a
