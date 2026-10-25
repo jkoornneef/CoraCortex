@@ -893,6 +893,17 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             scope_reply = self._maybe_answer_scope(message, road_trip_skill)
             if scope_reply is not None:
                 return scope_reply
+            if self._is_stop_time_edit(message):
+                return self._handle_road_trip(
+                    message, llm_call, rag_search, skill_registry, now_iso
+                )
+            if (
+                callable(getattr(road_trip_skill, "has_pending_stop_move", None))
+                and road_trip_skill.has_pending_stop_move()
+            ):
+                return self._handle_road_trip(
+                    message, llm_call, rag_search, skill_registry, now_iso
+                )
             meal_reply = self._maybe_handle_meal_venues(message, road_trip_skill)
             if meal_reply is not None:
                 return meal_reply
@@ -909,6 +920,11 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             road_trip_skill
             and callable(getattr(road_trip_skill, "has_pending_drive_increase", None))
             and road_trip_skill.has_pending_drive_increase()
+        )
+        pending_stop_move = bool(
+            road_trip_skill
+            and callable(getattr(road_trip_skill, "has_pending_stop_move", None))
+            and road_trip_skill.has_pending_stop_move()
         )
         direct_coordinate_road_trip = bool(
             self._is_direct_road_trip_request(message)
@@ -927,6 +943,8 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
                 or self._is_dated_drive_time_edit(message)
                 or self._is_day_driving_increase_edit(message)
                 or pending_drive_increase
+                or self._is_stop_time_edit(message)
+                or pending_stop_move
             )
         )
         route_resolution = None
@@ -1886,6 +1904,25 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             )
         )
         return has_selector and has_increase
+
+    @staticmethod
+    def _is_stop_time_edit(message: str) -> bool:
+        text = (message or "").casefold()
+        has_stop_subject = bool(re.search(
+            r"\b(?:breakfast|lunch|dinner|snack|break|rest stop|rest break)\b",
+            text,
+        ))
+        names_break_location = bool(re.search(
+            r"\b(?:there(?:'s| is)\s+(?:a|an|the)?\s*\w+.*?\d+(?:\.\d+)?\s+miles?\s+down|"
+            r"don't\s+want\s+to\s+stop\s+in\s+|do\s+not\s+want\s+to\s+stop\s+in\s+)",
+            text,
+        ))
+        has_time_or_move = bool(re.search(
+            r"\b(?:move|shift|earlier|later|sooner|push\s+on|stop\s+there)\b"
+            r"|\b\d+(?:\.\d+)?\s*(?:hours?|hrs?|minutes?|mins?)\b",
+            text,
+        ))
+        return bool((has_stop_subject or names_break_location) and has_time_or_move)
 
     @staticmethod
     def _parse_direct_road_trip_request(message: str) -> dict[str, Any]:

@@ -219,6 +219,38 @@ class TestTheRouteFromChatActuallyReachesThePicker:
 
         assert received == ["one hour"]
 
+    def test_break_time_request_reaches_active_plan_before_rejection_routing(self):
+        planner, _trip_, skill = _planner()
+        skill._current_trip_plan = object()
+        received = []
+        skill.execute_from_query = lambda message: received.append(message) or {
+            "success": False,
+            "output": "stop edit reached",
+            "data": None,
+        }
+
+        response = _call(
+            planner,
+            "I don't want to stop in downtown Atlanta, push on for 30 minutes.",
+            skill,
+        )
+
+        assert received == [
+            "I don't want to stop in downtown Atlanta, push on for 30 minutes."
+        ]
+        assert response.message == "stop edit reached"
+
+    def test_stop_time_edit_detector_covers_meals_and_named_breaks(self):
+        assert VacationPlannerOrchestrator._is_stop_time_edit(
+            "Move lunch 30 minutes later."
+        )
+        assert VacationPlannerOrchestrator._is_stop_time_edit(
+            "There's a Love 10 miles down the road, stop there."
+        )
+        assert not VacationPlannerOrchestrator._is_stop_time_edit(
+            "Where should I stay tonight?"
+        )
+
     def test_a_stay_question_is_not_eaten_by_the_default_menu(self):
         # The exact symptom: the menu text, not an offer.
         planner, _trip_, skill = _planner()

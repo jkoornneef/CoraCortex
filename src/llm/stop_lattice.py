@@ -315,6 +315,46 @@ def plan_day(
     return stops
 
 
+def plan_breaks_in_gaps(
+    *,
+    depart_s: float,
+    drive_s: float,
+    interval_s: float,
+    break_dwell_s: int,
+    meal_anchors: Sequence[tuple[float, float]],
+    fixed_breaks: Sequence[tuple[float, float]] = (),
+    min_drive_s: float = MIN_DRIVE_BEFORE_BREAK_S,
+) -> list[ProposedStop]:
+    """Replan automatic breaks around fixed meals and user-moved breaks.
+
+    Anchor offsets are relative to the start of this day's route window.
+    Meal anchors carry their dwell; fixed breaks are preserved by the caller
+    and included here only to partition fatigue gaps.
+    """
+    end_s = max(0.0, float(drive_s))
+    anchors = [
+        (float(offset_s), float(dwell_s))
+        for offset_s, dwell_s in (*meal_anchors, *fixed_breaks)
+    ]
+    if any(offset_s < 0 or offset_s > end_s for offset_s, _ in anchors):
+        raise ValueError("stop anchor falls outside the day's route window")
+    anchors.sort(key=lambda anchor: anchor[0])
+
+    stops: list[ProposedStop] = []
+    cursor = 0.0
+    for offset_s, dwell_s in anchors:
+        stops.extend(_fill_gap(
+            cursor, offset_s, float(depart_s), float(interval_s),
+            int(break_dwell_s), float(min_drive_s),
+        ))
+        cursor = offset_s + dwell_s
+    stops.extend(_fill_gap(
+        cursor, end_s, float(depart_s), float(interval_s),
+        int(break_dwell_s), float(min_drive_s),
+    ))
+    return stops
+
+
 def _fill_gap(
     from_s: float, to_s: float, depart_s: float, interval_s: float,
     break_dwell_s: int, min_drive_s: float,

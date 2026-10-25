@@ -385,6 +385,16 @@ ACTION_CATALOG: tuple[ActionCatalogEntry, ...] = (
         followup_eligible=True,
     ),
     ActionCatalogEntry(
+        "move_stop_time",
+        "move one existing meal or rest stop by a stated amount or to a real nearby route location",
+        examples=(
+            "move lunch 30 minutes later on November 7",
+            "move the second break on day 1 20 minutes earlier",
+            "move that break to the Love's on the route",
+        ),
+        followup_eligible=True,
+    ),
+    ActionCatalogEntry(
         "remove_stop",
         "drop a place the user no longer wants (e.g. a place that has "
         "closed) and remember not to suggest it again",
@@ -1042,6 +1052,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         # computed one that may have scrolled to a different day.
         self._pending_choice: dict[str, Any] | None = None
         self._pending_drive_increase: dict[str, str] | None = None
+        self._pending_stop_move: dict[str, Any] | None = None
         # The plan this session *deliberately* took on — created by ``plan`` or
         # chosen with ``load_plan``.  Deliberately distinct from
         # ``_current_trip_plan``, which a restart silently restores: a restored
@@ -1474,6 +1485,19 @@ class RoadTripPlannerSkill(SkillPlugin):
                         "exclusiveMinimum": 0,
                         "description": "Driving hours to add to the specified date",
                     },
+                    "shift_minutes": {
+                        "type": "number",
+                        "description": "Signed route-time shift for an existing meal or rest stop; positive is later, negative is earlier",
+                    },
+                    "stop_kind": {
+                        "type": "string",
+                        "enum": ["meal", "rest"],
+                        "description": "Kind of existing stop to move",
+                    },
+                    "stop_id": {
+                        "type": "string",
+                        "description": "Exact active-plan stop id to move when already resolved",
+                    },
                     "night_number": {
                         "type": "integer",
                         "minimum": 1,
@@ -1570,6 +1594,7 @@ class RoadTripPlannerSkill(SkillPlugin):
             "reduce_day_driving": self._reduce_day_driving,
             "increase_day_driving": self._increase_day_driving,
             "move_overnight": self._move_overnight,
+            "move_stop_time": self._move_stop_time,
             "remove_stop": self._remove_stop,
             "get_plan": self._get_plan,
             "get_table": self._get_table,
@@ -2662,6 +2687,355 @@ class RoadTripPlannerSkill(SkillPlugin):
             f"Added {hours_more:g} hours of driving on {day_date}.",
         )
 
+    def _move_stop_time(
+        self,
+        stop_id: str = "",
+        stop_kind: str = "",
+        day_date: str = "",
+        day: int | None = None,
+        meal: str = "",
+        shift_minutes: float | None = None,
+        direction: str = "",
+        location: str = "",
+        avoid_location: str = "",
+        stop_ordinal: int | None = None,
+        target_offset_s: float | None = None,
+        **_: Any,
+    ) -> dict[str, Any]:
+        """Move one meal/rest stop without changing the day's route window."""
+        trip_plan = self._current_trip_plan or self._restore_current_plan()
+        if trip_plan is None or trip_plan.route is None:
+            return {"success": False, "output": "There is no measured route to adjust.", "data": None}
+
+        from src.llm.trip_plan import StopKind, StopStatus
+
+        kind_value = "meal" if meal else str(stop_kind or "").casefold()
+        if kind_value not in {"meal", "rest"}:
+            return {"success": False, "output": "I can move a meal or a break stop.", "data": None}
+        expected_kind = StopKind.MEAL if kind_value == "meal" else StopKind.REST
+        if not meal and kind_value == "meal":
+            meal = ""
+
+        candidates: list[tuple[Any, Any]] = []
+        for plan_day in trip_plan.days:
+            if day is not None and int(plan_day.day_index) + 1 != int(day):
+                continue
+            if day_date and str(plan_day.date or "")[:10] != str(day_date)[:10]:
+                continue
+            for stop in plan_day.stops:
+                if stop.kind is not expected_kind or stop.status is StopStatus.SKIPPED:
+                    continue
+                if stop_id and str(stop.stop_id) != str(stop_id):
+                    continue
+                if meal and str(getattr(stop, "meal", "")).casefold() != str(meal).casefold():
+                    continue
+                candidates.append((plan_day, stop))
+
+        if avoid_location and kind_value == "rest":
+            from src.llm.place_ranking import normalise_name
+            normalized_avoidance = normalise_name(avoid_location)
+            matching_stops = [
+                item for item in candidates
+                if normalized_avoidance
+                and normalized_avoidance in normalise_name(item[1].label)
+            ]
+            if matching_stops:
+                candidates = matching_stops
+
+        if stop_ordinal is not None and kind_value == "rest":
+            candidates.sort(key=lambda item: float(item[1].offset_s))
+            index = int(stop_ordinal) - 1
+            candidates = [candidates[index]] if 0 <= index < len(candidates) else []
+
+        if len(candidates) > 1:
+            self._pending_stop_move = {
+                "stop_kind": kind_value,
+                "meal": meal,
+                "day_date": day_date,
+                "day": day,
+                "shift_minutes": shift_minutes,
+                "direction": direction,
+                "location": location,
+                "avoid_location": avoid_location,
+                "candidate_ids": [str(stop.stop_id) for _, stop in candidates],
+            }
+            choices = [
+                f"Day {plan_day.day_index + 1} ({plan_day.date or 'date unknown'}): {stop.label}"
+                for plan_day, stop in candidates
+            ]
+            return {
+                "success": False,
+                "needs_input": True,
+                "output": "Which stop should I move?\n" + "\n".join(
+                    f"{index}. {label}" for index, label in enumerate(choices, 1)
+                ),
+                "data": None,
+            }
+        if not candidates:
+            return {
+                "success": False,
+                "output": "I couldn't identify that meal or break in the active plan.",
+                "data": None,
+            }
+
+        plan_day, stop = candidates[0]
+        if shift_minutes is None and not location:
+            self._pending_stop_move = {
+                "stop_id": str(stop.stop_id),
+                "stop_kind": kind_value,
+                "meal": meal,
+                "day_date": str(plan_day.date or ""),
+                "day": int(plan_day.day_index) + 1,
+                "direction": direction,
+                "location": location,
+                "avoid_location": avoid_location,
+            }
+            if direction:
+                question = f"How many minutes should I move this {kind_value} {direction}?"
+            else:
+                question = f"How far, and in which direction, should I move this {kind_value}?"
+            return {"success": False, "needs_input": True, "output": question, "data": None}
+
+        if shift_minutes is not None and not direction and not location and target_offset_s is None:
+            self._pending_stop_move = {
+                "stop_id": str(stop.stop_id),
+                "stop_kind": kind_value,
+                "meal": meal,
+                "day_date": str(plan_day.date or ""),
+                "day": int(plan_day.day_index) + 1,
+                "shift_minutes": float(shift_minutes),
+                "location": "",
+            }
+            return {
+                "success": False,
+                "needs_input": True,
+                "output": "Should I move it earlier or later?",
+                "data": None,
+            }
+
+        shift_s = float(shift_minutes or 0.0) * 60.0
+        if direction.casefold() in {"earlier", "early", "sooner", "back"}:
+            shift_s = -abs(shift_s)
+        elif direction.casefold() in {"later", "late", "forward", "on"}:
+            shift_s = abs(shift_s)
+        target_s = (
+            float(target_offset_s)
+            if target_offset_s is not None else float(stop.offset_s) + shift_s
+        )
+        if kind_value == "meal":
+            lower = max(
+                (float(item.offset_s) for item in plan_day.stops
+                 if item.kind is StopKind.MEAL and item.offset_s < stop.offset_s),
+                default=float(plan_day.start_offset_s),
+            )
+            upper = min(
+                (float(item.offset_s) for item in plan_day.stops
+                 if item.kind is StopKind.MEAL and item.offset_s > stop.offset_s),
+                default=float(plan_day.end_offset_s),
+            )
+            if not lower < target_s < upper:
+                return {
+                    "success": False,
+                    "output": "That would move the meal across another meal or outside the day's route window; I left the plan unchanged.",
+                    "data": None,
+                }
+            result = self._suggest_meal_venues(
+                day=int(plan_day.day_index) + 1,
+                meal=str(stop.meal or meal),
+                target_offset_s=target_s,
+                venue_query=location,
+                from_offset_s=float(stop.offset_s),
+                move_direction=direction,
+            )
+            request = result.get("needs_choice")
+            if not request:
+                return {
+                    "success": False,
+                    "output": str(result.get("output") or "I couldn't find a real venue near that meal time; the plan is unchanged."),
+                    "data": None,
+                }
+            request["move_stop_id"] = str(stop.stop_id)
+            request["target_offset_s"] = target_s
+            return result
+
+        if location:
+            matches = self._break_venue_matches(trip_plan, plan_day, location)
+            if direction.casefold() in {"later", "late", "forward", "on"}:
+                matches = [
+                    item for item in matches
+                    if float(item["offset_s"]) > float(stop.offset_s) + 300.0
+                ]
+            elif direction.casefold() in {"earlier", "early", "sooner", "back"}:
+                matches = [
+                    item for item in matches
+                    if float(item["offset_s"]) < float(stop.offset_s) - 300.0
+                ]
+            if target_offset_s is not None:
+                matches = [
+                    item for item in matches
+                    if abs(float(item["offset_s"]) - float(target_offset_s)) < 1.0
+                ]
+            if not matches:
+                return {
+                    "success": False,
+                    "output": f"I couldn't find {location!r} in the route-stop corpus for that day; the plan is unchanged.",
+                    "data": None,
+                }
+            if len(matches) > 1:
+                self._pending_stop_move = {
+                    "stop_id": str(stop.stop_id),
+                    "stop_kind": kind_value,
+                    "meal": meal,
+                    "day": int(plan_day.day_index) + 1,
+                    "day_date": str(plan_day.date or ""),
+                    "shift_minutes": shift_minutes,
+                    "direction": direction,
+                    "location": location,
+                    "venue_candidates": [
+                        {
+                            "name": item["name"],
+                            "offset_s": item["offset_s"],
+                            "exit_ref": item["exit_ref"],
+                        }
+                        for item in matches
+                    ],
+                }
+                return {
+                    "success": False,
+                    "needs_input": True,
+                    "output": "I found multiple matching route stops:\n" + "\n".join(
+                        f"{index}. {item['name']} — {item['exit_ref']}"
+                        for index, item in enumerate(matches, 1)
+                    ) + "\nWhich one should I use?",
+                    "data": None,
+                }
+            place_match = matches[0]
+            target_s = float(place_match["offset_s"])
+        if not float(plan_day.start_offset_s) <= target_s < float(plan_day.end_offset_s):
+            return {
+                "success": False,
+                "output": "That break would cross a day boundary; I left the plan unchanged.",
+                "data": None,
+            }
+        if any(
+            other.stop_id != stop.stop_id
+            and other.status is not StopStatus.SKIPPED
+            and abs(float(other.offset_s) - target_s) < 300.0
+            for other in plan_day.stops
+        ):
+            return {
+                "success": False,
+                "output": "That would place two stops almost together; I left the plan unchanged.",
+                "data": None,
+            }
+        if location:
+            stop.label = self._break_stop_label(
+                plan_day,
+                target_s,
+                f"{place_match['name']} — exit {place_match['exit_number']}",
+            )
+            stop.exit_ref = str(place_match["exit_ref"])
+            stop.exit_url = str(place_match["exit_url"])
+            place = place_match["place"]
+            stop.lat = getattr(place, "lat", None)
+            stop.lon = getattr(place, "lon", None)
+        else:
+            stop.label = self._break_stop_label(plan_day, target_s, "")
+            try:
+                point = trip_plan.route.point_at(target_s)
+                stop.lat = getattr(point, "lat", None)
+                stop.lon = getattr(point, "lon", None)
+            except Exception:  # noqa: BLE001 — route point is optional display detail
+                pass
+            stop.exit_ref = ""
+            stop.exit_url = ""
+        stop.offset_s = target_s
+        stop.source = "user"
+        self._pending_stop_move = None
+        return self._finish_schedule_edit(
+            trip_plan,
+            f"Moved the break on {plan_day.date or f'day {plan_day.day_index + 1}'}.",
+        )
+
+    def _break_venue_matches(self, trip_plan: Any, plan_day: Any, query: str) -> list[dict[str, Any]]:
+        from src.llm.place_ranking import normalise_name
+
+        wanted = normalise_name(query)
+        matches: list[dict[str, Any]] = []
+        for projected in self._projected_exits(trip_plan):
+            if not plan_day.start_offset_s <= projected.offset_s < plan_day.end_offset_s:
+                continue
+            exit_ = projected.exit
+            for category in ("gas", "food"):
+                try:
+                    places = exit_.places_in(category)
+                except Exception:  # noqa: BLE001 — malformed corpus row is skipped
+                    places = []
+                for place in places:
+                    name = str(getattr(place, "name", "") or "").strip()
+                    normalized = normalise_name(name)
+                    if not name or not wanted or wanted not in normalized:
+                        continue
+                    matches.append({
+                        "name": name,
+                        "place": place,
+                        "offset_s": float(projected.offset_s),
+                        "exit_number": str(getattr(exit_, "exit_number", "") or ""),
+                        "exit_ref": f"{getattr(exit_, 'highway', '')} exit {getattr(exit_, 'exit_number', '')}".strip(),
+                        "exit_url": str(getattr(exit_, "url", "") or ""),
+                    })
+        return matches
+
+    def _break_stop_label(self, plan_day: Any, offset_s: float, suffix: str) -> str:
+        from src.llm.stop_lattice import _clock
+
+        depart_s = self._day_depart_seconds(plan_day)
+        clock = _clock(depart_s, float(offset_s) - float(plan_day.start_offset_s))
+        parts = str(suffix or "").split(" — ")
+        if parts and parts[0].casefold().startswith("break at "):
+            parts = parts[1:]
+        return f"Break at {clock}" + (f" — {' — '.join(parts)}" if parts else "")
+
+    def _refresh_derived_breaks_for_day(self, trip_plan: Any, day_index: int) -> None:
+        from src.llm import stop_lattice
+        from src.llm.trip_plan import PlanStop, StopKind, StopStatus
+
+        day = trip_plan.days[day_index]
+        meals = [
+            (float(stop.offset_s) - float(day.start_offset_s), float(stop.dwell_s))
+            for stop in day.stops
+            if stop.kind is StopKind.MEAL and stop.status is not StopStatus.SKIPPED
+        ]
+        fixed_breaks = [
+            (float(stop.offset_s) - float(day.start_offset_s), float(stop.dwell_s))
+            for stop in day.stops
+            if stop.kind is StopKind.REST
+            and stop.source != "derived"
+            and stop.status is not StopStatus.SKIPPED
+        ]
+        day.stops = [
+            stop for stop in day.stops
+            if not (stop.kind is StopKind.REST and stop.source == "derived")
+        ]
+        proposed = stop_lattice.plan_breaks_in_gaps(
+            depart_s=self._day_depart_seconds(day),
+            drive_s=day.drive_s(),
+            interval_s=self._break_interval_s(),
+            break_dwell_s=self._break_duration_s(),
+            meal_anchors=meals,
+            fixed_breaks=fixed_breaks,
+        )
+        for item in proposed:
+            absolute_offset = float(day.start_offset_s) + float(item.offset_s)
+            day.stops.append(PlanStop(
+                stop_id=f"rest-{day.day_index}-{uuid.uuid4().hex[:10]}",
+                kind=StopKind.REST,
+                offset_s=absolute_offset,
+                label=f"Break at {item.clock}",
+                dwell_s=int(item.dwell_s),
+                source="derived",
+            ))
+
 
     @staticmethod
     def _reassign_plan_stops(trip_plan: Any, saved_stops, *, overnight_days: bool) -> None:
@@ -3565,6 +3939,10 @@ class RoadTripPlannerSkill(SkillPlugin):
         day_date: str = "",
         meal: str = "",
         limit: int = 5,
+        target_offset_s: float | None = None,
+        venue_query: str = "",
+        from_offset_s: float | None = None,
+        move_direction: str = "",
         **_: Any,
     ) -> dict[str, Any]:
         """Offer real alternatives at the exit of one planned meal."""
@@ -3611,6 +3989,10 @@ class RoadTripPlannerSkill(SkillPlugin):
             and (not requested_meal or str(getattr(stop, "meal", "")).casefold() == requested_meal)
         )
         requested_meal = str(getattr(meal_stop, "meal", "") or requested_meal).casefold()
+        anchor_offset_s = (
+            float(target_offset_s)
+            if target_offset_s is not None else float(meal_stop.offset_s)
+        )
         exits = self._projected_exits(trip_plan)
         exit_entry = next((
             item for item in exits
@@ -3618,7 +4000,7 @@ class RoadTripPlannerSkill(SkillPlugin):
             == str(getattr(meal_stop, "exit_ref", "") or "")
         ), None)
         if exit_entry is None and exits:
-            exit_entry = min(exits, key=lambda item: abs(item.offset_s - meal_stop.offset_s))
+            exit_entry = min(exits, key=lambda item: abs(item.offset_s - anchor_offset_s))
         if exit_entry is None:
             return {"success": False, "output": "I couldn't locate that meal's exit in the route data.", "data": None}
 
@@ -3630,13 +4012,40 @@ class RoadTripPlannerSkill(SkillPlugin):
         options: list[dict[str, Any]] = []
         seen: set[str] = set()
         nearby_exits = self._exits_forward_from(
-            float(meal_stop.offset_s),
+            anchor_offset_s,
             window_s=stop_lattice.MEAL_SLIDE_S,
             trip_plan=trip_plan,
         )
         if not nearby_exits:
-            nearby_exits = [(float(meal_stop.offset_s), exit_entry.exit)]
+            nearby_exits = [(anchor_offset_s, exit_entry.exit)]
+        day_start = float(target_day.start_offset_s)
+        day_end = float(target_day.end_offset_s)
+        previous_meals = [
+            float(item.offset_s) for item in target_day.stops
+            if item.kind.value == "meal" and item.offset_s < meal_stop.offset_s
+        ]
+        next_meals = [
+            float(item.offset_s) for item in target_day.stops
+            if item.kind.value == "meal" and item.offset_s > meal_stop.offset_s
+        ]
+        lower = max(previous_meals, default=day_start)
+        upper = min(next_meals, default=day_end)
+        normalized_query = normalise_name(venue_query)
         for exit_offset_s, candidate_exit in nearby_exits:
+            if not lower < float(exit_offset_s) < upper:
+                continue
+            if from_offset_s is not None:
+                minimum_change_s = 5 * 60.0
+                if (
+                    move_direction.casefold() == "later"
+                    and float(exit_offset_s) <= float(from_offset_s) + minimum_change_s
+                ):
+                    continue
+                if (
+                    move_direction.casefold() == "earlier"
+                    and float(exit_offset_s) >= float(from_offset_s) - minimum_change_s
+                ):
+                    continue
             try:
                 names = [
                     str(getattr(place, "name", "") or "").strip()
@@ -3660,6 +4069,8 @@ class RoadTripPlannerSkill(SkillPlugin):
                 key = normalise_name(name)
                 if not name or not key or key in seen:
                     continue
+                if normalized_query and normalized_query not in key:
+                    continue
                 seen.add(key)
                 options.append({
                     "id": uuid.uuid4().hex,
@@ -3682,9 +4093,14 @@ class RoadTripPlannerSkill(SkillPlugin):
             }
 
         date_label = str(getattr(target_day, "date", "") or f"day {target_day.day_index + 1}")
+        question = (
+            f"Choose a real restaurant for {requested_meal} near the requested time on {date_label}:"
+            if target_offset_s is not None else
+            f"Choose a different restaurant for {requested_meal} on {date_label}:"
+        )
         request = build_picker(
             kind="meal_venue",
-            question=f"Choose a different restaurant for {requested_meal} on {date_label}:",
+            question=question,
             options=options,
             allow_free_text=False,
             day_index=int(target_day.day_index),
@@ -3763,6 +4179,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         stop.exit_ref = exit_ref
         stop.exit_url = str(selected.get("exit_url") or "")
         stop.source = "user"
+        self._refresh_derived_breaks_for_day(trip_plan, day_index)
         self._pending_choice = None
 
         from src.llm.plan_render import _first_day_date, derive_days
@@ -5997,6 +6414,9 @@ class RoadTripPlannerSkill(SkillPlugin):
         # ``_is_pending_prior_plan_answer`` for why the order is immaterial.
         if self._is_pending_prior_plan_answer(query):
             return self._choose_prior_plan(choice=query)
+        pending_move = self._continue_pending_stop_move(query)
+        if pending_move is not None:
+            return pending_move
 
         active = self._active_plan_context()
         if not active:
@@ -6210,6 +6630,10 @@ class RoadTripPlannerSkill(SkillPlugin):
                     "hours_less": float(amount.group("hours")),
                 }
 
+        stop_move = self._parse_stop_move_query(text, plan, day_date)
+        if stop_move is not None:
+            return stop_move
+
         night_match = re.search(
             r"\b(?P<night>first|second|third|fourth|fifth|\d+(?:st|nd|rd|th)?)"
             r"[\s-]+(?:overnight|night)\b",
@@ -6247,6 +6671,252 @@ class RoadTripPlannerSkill(SkillPlugin):
                     return {}
                 return edit
         return {}
+
+    def _parse_stop_move_query(
+        self, text: str, plan: Any, day_date: str | None,
+    ) -> dict[str, Any] | None:
+        lowered = text.casefold()
+        meal_match = re.search(r"\b(breakfast|lunch|dinner|snack)\b", lowered)
+        has_break = bool(re.search(r"\b(?:break|rest stop|rest break)\b", lowered))
+        has_push = bool(re.search(r"\bpush\s+on\b", lowered))
+        named_route_place = re.search(
+            r"\bthere(?:'s| is)\s+(?:a|an|the)?\s*"
+            r"(?P<place>[a-z][a-z0-9'&. -]*?)\s+"
+            r"\d+(?:\.\d+)?\s+miles?\s+down\b",
+            lowered,
+        )
+        avoid_place = re.search(
+            r"\b(?:don't|dont|do not)\s+want\s+to\s+stop\s+in\s+"
+            r"(?P<place>[^,.;]+)",
+            text,
+            re.IGNORECASE,
+        )
+        if not (meal_match or has_break or has_push or named_route_place or avoid_place):
+            return None
+        if not re.search(r"\b(?:move|shift|push|stop|don't|dont|do not)\b", lowered):
+            return None
+
+        kind = "meal" if meal_match else "rest"
+        direction = ""
+        if re.search(r"\b(?:earlier|sooner|forward less|back)\b", lowered):
+            direction = "earlier"
+        elif re.search(r"\b(?:later|push\s+on|further|farther)\b", lowered):
+            direction = "later"
+        amount_hours = self._parse_drive_increase_hours(lowered)
+        shift_minutes = None
+        if amount_hours is not None:
+            shift_minutes = amount_hours * 60.0
+            if direction == "earlier":
+                shift_minutes = -shift_minutes
+
+        day_match = re.search(
+            r"\bday\s+(first|second|third|fourth|fifth|sixth|\d+(?:st|nd|rd|th)?)\b",
+            lowered,
+        )
+        day_number = self._ordinal_number(day_match.group(1)) if day_match else None
+        stop_match = re.search(
+            r"\b(first|second|third|fourth|fifth|\d+(?:st|nd|rd|th)?)\s+(?:rest\s+)?break\b"
+            r"|\bbreak\s+(first|second|third|fourth|fifth|\d+(?:st|nd|rd|th)?)\b",
+            lowered,
+        )
+        ordinal = None
+        if stop_match:
+            token = stop_match.group(1) or stop_match.group(2)
+            ordinal = self._ordinal_number(token)
+
+        location = ""
+        if named_route_place:
+            location = named_route_place.group("place").strip(" .,!?;")
+            direction = direction or "later"
+        elif not avoid_place:
+            to_place = re.search(r"\b(?:to|at)\s+(?:the\s+)?([A-Z][^,.!?;]*)", text)
+            if to_place:
+                location = re.split(
+                    r"\s+(?:near\b|at\s+(?:exit|the\s+exit)\b|"
+                    r"\d+(?:\.\d+)?\s+miles?\s+down\b)",
+                    to_place.group(1),
+                    maxsplit=1,
+                    flags=re.IGNORECASE,
+                )[0].strip(" ,")
+
+        edit: dict[str, Any] = {
+            "action": "move_stop_time",
+            "stop_kind": kind,
+            "shift_minutes": shift_minutes,
+            "direction": direction,
+        }
+        if meal_match:
+            edit["meal"] = meal_match.group(1)
+        if day_date:
+            edit["day_date"] = day_date
+        if day_number is not None:
+            edit["day"] = day_number
+        if ordinal is not None:
+            edit["stop_ordinal"] = ordinal
+        if location:
+            edit["location"] = location
+        if avoid_place:
+            edit["avoid_location"] = avoid_place.group("place").strip()
+        return edit
+
+    def _continue_pending_stop_move(self, query: str) -> dict[str, Any] | None:
+        pending = self._pending_stop_move
+        if not pending:
+            return None
+        text = str(query or "").strip()
+        if re.search(r"\b(?:cancel|never mind|nevermind|stop)\b", text, re.I):
+            self._pending_stop_move = None
+            return {"success": True, "output": "Okay, I left the stops unchanged.", "data": self._current_plan}
+
+        plan = self._current_trip_plan
+        day_date = self._schedule_day_date(text, plan) if plan else None
+        parsed = self._parse_stop_move_query(text, plan, day_date) if plan else None
+        lowered = text.casefold()
+        venue_candidates = pending.get("venue_candidates") or []
+        pending_candidate_ids = pending.get("candidate_ids") or []
+        is_venue_answer = any(
+            str(item.get("name") or "").casefold() in lowered
+            or str(item.get("exit_ref") or "").casefold() in lowered
+            for item in venue_candidates
+        )
+        is_ordinal_answer = bool(re.fullmatch(
+            r"(?:the\s+)?(?:first|second|third|fourth|fifth|\d+)(?:\s+(?:one|option|break))?",
+            lowered,
+        ))
+        has_amount_answer = self._parse_drive_increase_hours(lowered) is not None
+        has_direction_answer = bool(re.search(
+            r"\b(?:earlier|sooner|back|later|push\s+on|further|farther)\b",
+            lowered,
+        ))
+        day_answer = bool(re.fullmatch(
+            r"(?:the\s+)?day\s+(?:\d+|one|two|three|four|five|first|second|third|fourth|fifth)",
+            lowered,
+        ))
+        location_answer = bool(
+            pending.get("location")
+            and not venue_candidates
+            and len(text.split()) <= 6
+            and not has_amount_answer
+        )
+        if not (
+            parsed or is_venue_answer or is_ordinal_answer or has_amount_answer
+            or has_direction_answer or day_answer or location_answer
+        ):
+            self._pending_stop_move = None
+            return None
+        merged = {
+            key: value for key, value in pending.items()
+            if key not in {"candidate_ids", "venue_candidates"}
+        }
+        if parsed:
+            merged.update({key: value for key, value in parsed.items() if value is not None})
+
+        if pending.get("venue_candidates"):
+            venue_candidates = pending["venue_candidates"]
+            selected = None
+            ordinal = re.fullmatch(r"(?:the\s+)?(first|second|third|fourth|fifth|\d+)(?:\s+one)?", lowered)
+            if ordinal:
+                index = self._ordinal_number(ordinal.group(1)) - 1
+                if 0 <= index < len(venue_candidates):
+                    selected = venue_candidates[index]
+            if selected is None:
+                selected = next((
+                    item for item in venue_candidates
+                    if str(item["name"]).casefold() in lowered
+                    or str(item["exit_ref"]).casefold() in lowered
+                ), None)
+            if selected is None:
+                return {"success": False, "needs_input": True,
+                        "output": "Please choose one of the listed route stops.", "data": None}
+            merged["location"] = selected["name"]
+            merged["target_offset_s"] = selected["offset_s"]
+
+        candidate_ids = pending.get("candidate_ids") or []
+        if candidate_ids and not merged.get("stop_id"):
+            selected_id = None
+            ordinal = merged.get("stop_ordinal")
+            if ordinal is None:
+                choice = re.fullmatch(r"(?:the\s+)?(first|second|third|fourth|fifth|\d+)(?:\s+(?:one|break))?", lowered)
+                if choice:
+                    ordinal = self._ordinal_number(choice.group(1))
+            if ordinal is not None and 0 < int(ordinal) <= len(candidate_ids):
+                selected_id = candidate_ids[int(ordinal) - 1]
+            if selected_id is None and day_answer and plan:
+                day_number_match = re.search(r"\bday\s+(\d+|one|two|three|four|five|first|second|third|fourth|fifth)\b", lowered)
+                day_number = self._ordinal_number(day_number_match.group(1)) if day_number_match else 0
+                day_candidates = [
+                    str(stop.stop_id)
+                    for trip_day in plan.days
+                    if int(trip_day.day_index) + 1 == day_number
+                    for stop in trip_day.stops
+                    if str(stop.stop_id) in candidate_ids
+                ]
+                if len(day_candidates) == 1:
+                    selected_id = day_candidates[0]
+            if selected_id is None and merged.get("day") is not None and plan:
+                day_candidates = [
+                    str(stop.stop_id)
+                    for day in plan.days
+                    if int(day.day_index) + 1 == int(merged["day"])
+                    for stop in day.stops
+                    if str(stop.stop_id) in candidate_ids
+                ]
+                if len(day_candidates) == 1:
+                    selected_id = day_candidates[0]
+            if selected_id is None:
+                return {"success": False, "needs_input": True,
+                        "output": "Please identify one of the listed stops by day and break number.", "data": None}
+            merged["stop_id"] = selected_id
+
+        if merged.get("shift_minutes") is None:
+            amount_hours = self._parse_drive_increase_hours(lowered)
+            if amount_hours is not None:
+                direction = str(merged.get("direction") or "")
+                if not direction:
+                    if re.search(r"\b(?:earlier|sooner|back)\b", lowered):
+                        direction = "earlier"
+                    elif re.search(r"\b(?:later|push\s+on|further|farther)\b", lowered):
+                        direction = "later"
+                if direction:
+                    merged["direction"] = direction
+                    merged["shift_minutes"] = amount_hours * 60.0 * (-1 if direction == "earlier" else 1)
+
+        if merged.get("shift_minutes") is not None and not merged.get("direction"):
+            if re.search(r"\b(?:earlier|sooner|back)\b", lowered):
+                merged["direction"] = "earlier"
+            elif re.search(r"\b(?:later|push\s+on|further|farther)\b", lowered):
+                merged["direction"] = "later"
+
+        if merged.get("shift_minutes") is None and not merged.get("location"):
+            self._pending_stop_move = merged | {
+                key: value for key, value in pending.items()
+                if key in {"candidate_ids", "venue_candidates"}
+            }
+            direction = str(merged.get("direction") or "")
+            question = (
+                f"How many minutes {direction} should I move it?"
+                if direction else "How far and in which direction should I move it?"
+            )
+            return {"success": False, "needs_input": True, "output": question, "data": None}
+
+        if merged.get("shift_minutes") is not None and not merged.get("direction") and not merged.get("location"):
+            self._pending_stop_move = merged | {
+                key: value for key, value in pending.items()
+                if key in {"candidate_ids", "venue_candidates"}
+            }
+            return {
+                "success": False,
+                "needs_input": True,
+                "output": "Should I move it earlier or later?",
+                "data": None,
+            }
+
+        self._pending_stop_move = None
+        merged.pop("action", None)
+        return self.execute(action="move_stop_time", **merged)
+
+    def has_pending_stop_move(self) -> bool:
+        return self._pending_stop_move is not None
 
     def has_pending_drive_increase(self) -> bool:
         return self._pending_drive_increase is not None

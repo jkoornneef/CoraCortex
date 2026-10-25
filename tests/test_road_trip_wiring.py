@@ -1837,6 +1837,348 @@ class TestScheduleEdits:
         assert all(day.drive_s() <= 10 * 3600 for day in trip_plan.days)
         assert not skill.has_pending_drive_increase()
 
+    def test_break_move_changes_only_the_selected_stop(self, monkeypatch):
+        from src.llm.trip_plan import PlanStop, StopKind
+
+        skill = self._skill()
+        trip_plan = skill._current_trip_plan
+        day = trip_plan.days[0]
+        selected = PlanStop(
+            stop_id="user-break",
+            kind=StopKind.REST,
+            offset_s=2 * 3600,
+            label="Break at 10:00",
+            dwell_s=15 * 60,
+            source="user",
+        )
+        meal = PlanStop(
+            stop_id="lunch",
+            kind=StopKind.MEAL,
+            offset_s=4 * 3600,
+            label="Lunch at 12:00 — Cafe",
+            meal="lunch",
+            source="user",
+        )
+        day.stops.extend([selected, meal])
+        boundaries = [(item.start_offset_s, item.end_offset_s) for item in trip_plan.days]
+        monkeypatch.setattr(
+            skill,
+            "_finish_schedule_edit",
+            lambda plan, message: {"success": True, "output": message, "data": None},
+        )
+
+        result = skill.execute(
+            action="move_stop_time",
+            stop_id="user-break",
+            stop_kind="rest",
+            shift_minutes=30,
+            direction="later",
+        )
+
+        assert result["success"] is True
+        assert selected.offset_s == pytest.approx(2.5 * 3600)
+        assert selected.source == "user"
+        assert meal.offset_s == pytest.approx(4 * 3600)
+        assert [(item.start_offset_s, item.end_offset_s) for item in trip_plan.days] == boundaries
+
+    def test_stop_move_parser_handles_time_and_named_break_requests(self):
+        skill = self._skill()
+
+        timed = skill._parse_schedule_edit(
+            "I don't want to stop in downtown Atlanta, push on for 30 minutes."
+        )
+        named = skill._parse_schedule_edit(
+            "There's a Love 10 miles down the road, stop there."
+        )
+        named_exit = skill._parse_schedule_edit(
+            "Move a break to the Love's near the outlet mall at Exit 35."
+        )
+
+        assert timed["action"] == "move_stop_time"
+        assert timed["stop_kind"] == "rest"
+        assert timed["direction"] == "later"
+        assert timed["shift_minutes"] == pytest.approx(30)
+        assert timed["avoid_location"] == "downtown Atlanta"
+        assert named["action"] == "move_stop_time"
+        assert named["location"] == "love"
+        assert named["direction"] == "later"
+        assert named_exit["location"] == "Love's"
+
+    def test_named_break_move_uses_only_real_fuel_or_food_stops(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from src.llm.trip_plan import PlanStop, StopKind
+
+        skill = self._skill()
+        trip_plan = skill._current_trip_plan
+        day = trip_plan.days[0]
+        break_stop = PlanStop(
+            stop_id="user-break", kind=StopKind.REST,
+            offset_s=2 * 3600, label="Break at 10:00", source="user",
+        )
+        meal = PlanStop(
+            stop_id="lunch", kind=StopKind.MEAL,
+            offset_s=5 * 3600, label="Lunch", meal="lunch", source="user",
+        )
+        day.stops.extend([break_stop, meal])
+        love = SimpleNamespace(name="Love's Travel Stop", category="gas", lat=35.1, lon=-83.9)
+        wrong_category = SimpleNamespace(name="Love Story Museum", category="attraction")
+        exit_ = SimpleNamespace(
+            exit_number="35", highway="I-75", url="https://example.invalid/35",
+            places_in=lambda category: (
+                [love] if category == "gas" else
+                [SimpleNamespace(name="Love Cafe", category="food")] if category == "food" else
+                [wrong_category]
+            ),
+        )
+        projected = SimpleNamespace(offset_s=3 * 3600, exit=exit_)
+        monkeypatch.setattr(skill, "_projected_exits", lambda plan: [projected])
+        monkeypatch.setattr(
+            skill,
+            "_finish_schedule_edit",
+            lambda plan, message: {"success": True, "output": message, "data": None},
+        )
+        boundaries = [(item.start_offset_s, item.end_offset_s) for item in trip_plan.days]
+
+        result = skill.execute(
+            action="move_stop_time",
+            stop_id="user-break",
+            stop_kind="rest",
+            location="Love's",
+        )
+
+        assert result["success"] is True
+        assert break_stop.offset_s == pytest.approx(3 * 3600)
+        assert "Love's Travel Stop" in break_stop.label
+        assert break_stop.exit_ref == "I-75 exit 35"
+        assert meal.offset_s == pytest.approx(5 * 3600)
+        assert [(item.start_offset_s, item.end_offset_s) for item in trip_plan.days] == boundaries
+
+    def test_missing_stop_shift_amount_is_clarified_and_inherited(self, monkeypatch):
+        from src.llm.trip_plan import PlanStop, StopKind
+
+        skill = self._skill()
+        day = skill._current_trip_plan.days[0]
+        day.stops.append(PlanStop(
+            stop_id="user-break",
+            kind=StopKind.REST,
+            offset_s=2 * 3600,
+            label="Break at 10:00",
+            source="user",
+        ))
+        monkeypatch.setattr(
+            skill,
+            "_finish_schedule_edit",
+            lambda plan, message: {"success": True, "output": message, "data": None},
+        )
+        question = skill.execute_from_query("Move the break later.")
+        assert "How many minutes" in question["output"]
+        assert skill.has_pending_stop_move()
+
+        calls = []
+        skill.execute = lambda action, **kwargs: calls.append((action, kwargs)) or {
+            "success": True, "output": "captured", "data": None,
+        }
+        answer = skill._continue_pending_stop_move("30 minutes")
+
+        assert answer["success"] is True
+        assert calls[0][0] == "move_stop_time"
+        assert calls[0][1]["shift_minutes"] == pytest.approx(30)
+        assert calls[0][1]["direction"] == "later"
+        assert not skill.has_pending_stop_move()
+
+    def test_missing_shift_direction_is_clarified_without_losing_amount(self, monkeypatch):
+        from src.llm.trip_plan import PlanStop, StopKind
+
+        skill = self._skill()
+        day = skill._current_trip_plan.days[0]
+        day.stops.append(PlanStop(
+            stop_id="user-break",
+            kind=StopKind.REST,
+            offset_s=2 * 3600,
+            label="Break at 10:00",
+            source="user",
+        ))
+        monkeypatch.setattr(
+            skill,
+            "_finish_schedule_edit",
+            lambda plan, message: {"success": True, "output": message, "data": None},
+        )
+        question = skill.execute_from_query("Move the break by 30 minutes.")
+        assert "earlier or later" in question["output"]
+
+        calls = []
+        skill.execute = lambda action, **kwargs: calls.append((action, kwargs)) or {
+            "success": True, "output": "captured", "data": None,
+        }
+        answer = skill._continue_pending_stop_move("later")
+        assert answer["success"] is True
+        assert calls[0][1]["shift_minutes"] == pytest.approx(30)
+        assert calls[0][1]["direction"] == "later"
+
+    def test_ambiguous_break_move_carries_selection_through_amount_answer(self):
+        from src.llm.trip_plan import PlanStop, StopKind
+
+        skill = self._skill()
+        trip_plan = skill._current_trip_plan
+        first_day = trip_plan.days[0]
+        first_break = PlanStop(
+            stop_id="break-first", kind=StopKind.REST,
+            offset_s=2 * 3600, label="Break at 10:00", source="user",
+        )
+        second_break = PlanStop(
+            stop_id="break-second", kind=StopKind.REST,
+            offset_s=5 * 3600, label="Break at 13:00", source="user",
+        )
+        first_day.stops.extend([first_break, second_break])
+
+        question = skill.execute(
+            action="move_stop_time",
+            stop_kind="rest",
+            shift_minutes=30,
+            direction="later",
+        )
+
+        assert question["needs_input"] is True
+        assert "Which stop" in question["output"]
+        calls = []
+        skill.execute = lambda action, **kwargs: calls.append((action, kwargs)) or {
+            "success": True, "output": "captured", "data": None,
+        }
+        selected = skill._continue_pending_stop_move("second break")
+
+        assert selected["success"] is True
+        assert calls[0][1]["stop_id"] == "break-second"
+        assert calls[0][1]["shift_minutes"] == pytest.approx(30)
+        assert calls[0][1]["direction"] == "later"
+
+    def test_unrelated_message_expires_pending_stop_move(self):
+        skill = self._skill()
+        skill._pending_stop_move = {"stop_id": "break-1", "shift_minutes": None}
+
+        result = skill._continue_pending_stop_move("What is the weather in Boston?")
+
+        assert result is None
+        assert not skill.has_pending_stop_move()
+
+    def test_meal_reflow_keeps_user_break_fixed_and_only_rebuilds_derived_breaks(
+        self, monkeypatch,
+    ):
+        from src.llm.trip_plan import PlanStop, StopKind
+
+        skill = self._skill()
+        trip_plan = skill._current_trip_plan
+        day = trip_plan.days[0]
+        meal = PlanStop(
+            stop_id="lunch", kind=StopKind.MEAL,
+            offset_s=3 * 3600, label="Lunch", dwell_s=1800,
+            meal="lunch", source="user",
+        )
+        fixed_break = PlanStop(
+            stop_id="fixed-break", kind=StopKind.REST,
+            offset_s=2 * 3600, label="Break at 10:00", dwell_s=900,
+            source="user",
+        )
+        old_derived = PlanStop(
+            stop_id="old-derived", kind=StopKind.REST,
+            offset_s=4 * 3600, label="Old automatic break", dwell_s=900,
+            source="derived",
+        )
+        day.stops.extend([meal, fixed_break, old_derived])
+        other_day_stops = [
+            (stop.stop_id, stop.offset_s, stop.label)
+            for stop in trip_plan.days[1].stops
+        ]
+        boundaries = [(item.start_offset_s, item.end_offset_s) for item in trip_plan.days]
+        monkeypatch.setattr(skill, "_break_interval_s", lambda: 2 * 3600)
+        monkeypatch.setattr(skill, "_break_duration_s", lambda: 900)
+
+        skill._refresh_derived_breaks_for_day(trip_plan, day.day_index)
+
+        assert meal in day.stops and meal.offset_s == pytest.approx(3 * 3600)
+        assert fixed_break in day.stops and fixed_break.offset_s == pytest.approx(2 * 3600)
+        assert old_derived not in day.stops
+        assert any(stop.source == "derived" for stop in day.stops)
+        assert [
+            (stop.stop_id, stop.offset_s, stop.label)
+            for stop in trip_plan.days[1].stops
+        ] == other_day_stops
+        assert [(item.start_offset_s, item.end_offset_s) for item in trip_plan.days] == boundaries
+
+    def test_meal_time_move_commits_only_after_corpus_venue_selection(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from src.llm.trip_plan import PlanStop, StopKind
+        import src.llm.place_ranking as place_ranking
+        import src.llm.plan_render as plan_render
+
+        skill = self._skill()
+        trip_plan = skill._current_trip_plan
+        day = trip_plan.days[0]
+        meal = PlanStop(
+            stop_id="lunch", kind=StopKind.MEAL,
+            offset_s=4 * 3600, label="Lunch — Old Cafe — exit 10",
+            dwell_s=1800, meal="lunch", source="user",
+        )
+        other_meal = PlanStop(
+            stop_id="dinner", kind=StopKind.MEAL,
+            offset_s=8 * 3600, label="Dinner — Other Cafe",
+            dwell_s=1800, meal="dinner", source="user",
+        )
+        day.stops.extend([meal, other_meal])
+        exit_ = SimpleNamespace(
+            exit_number="10",
+            url="https://example.invalid/exit/10",
+            places_in=lambda category: [SimpleNamespace(name="New Cafe")] if category == "food" else [],
+        )
+        projected = SimpleNamespace(offset_s=4.5 * 3600, exit=exit_)
+        monkeypatch.setattr(skill, "_projected_exits", lambda plan: [projected])
+        monkeypatch.setattr(
+            skill,
+            "_exits_forward_from",
+            lambda offset, **kwargs: [(projected.offset_s, exit_)],
+        )
+        monkeypatch.setattr(skill, "_preference_lines", lambda: [])
+        monkeypatch.setattr(skill, "_rejected_names", lambda: set())
+        monkeypatch.setattr(skill, "_meal_preference_exclusions", lambda *args: set())
+        monkeypatch.setattr(
+            place_ranking,
+            "candidates_for",
+            lambda *args, **kwargs: [SimpleNamespace(name="New Cafe", detour_s=0)],
+        )
+
+        offered = skill.execute(
+            action="move_stop_time",
+            stop_kind="meal",
+            meal="lunch",
+            day=1,
+            shift_minutes=30,
+            direction="later",
+        )
+
+        assert offered["needs_choice"]
+        assert meal.offset_s == pytest.approx(4 * 3600)
+        assert other_meal.offset_s == pytest.approx(8 * 3600)
+        assert offered["needs_choice"]["options"][0]["name"] == "New Cafe"
+        assert offered["needs_choice"]["options"][0]["offset_s"] == pytest.approx(4.5 * 3600)
+
+        refreshed = []
+        monkeypatch.setattr(
+            skill,
+            "_refresh_derived_breaks_for_day",
+            lambda plan, index: refreshed.append((plan, index)),
+        )
+        monkeypatch.setattr(plan_render, "derive_days", lambda *args, **kwargs: None)
+        monkeypatch.setattr(skill, "_save_current_plan", lambda **kwargs: None)
+        monkeypatch.setattr(skill, "_plan_dict_from", lambda plan: {"days": []})
+        committed = skill._choose_meal_venue("New Cafe")
+
+        assert committed["success"] is True
+        assert meal.offset_s == pytest.approx(4.5 * 3600)
+        assert "New Cafe" in meal.label
+        assert other_meal.offset_s == pytest.approx(8 * 3600)
+        assert refreshed == [(trip_plan, day.day_index)]
+
     def test_increase_rejects_daily_cap_and_final_day_without_mutating(self):
         skill = self._skill(total_hours=24.0, cap_hours=10.0, max_days=3)
         trip_plan = skill._current_trip_plan

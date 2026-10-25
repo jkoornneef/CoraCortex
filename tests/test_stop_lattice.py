@@ -52,6 +52,7 @@ from src.llm.stop_lattice import (
     MealRequest,
     _breaks_in,
     plan_day,
+    plan_breaks_in_gaps,
 )
 
 DEPART_8AM = 8 * 3600
@@ -217,6 +218,20 @@ class TestTheVenueDecidesTheBreaks:
         """"There should be some sort of venue within a hour driving time." """
         from src.llm.stop_lattice import MEAL_SLIDE_S
         assert MEAL_SLIDE_S == 3600.0
+
+    def test_break_reflow_uses_meals_and_user_breaks_as_fixed_anchors(self):
+        breaks = plan_breaks_in_gaps(
+            depart_s=DEPART_8AM,
+            drive_s=8 * 3600,
+            interval_s=INTERVAL_2H5,
+            break_dwell_s=15 * 60,
+            meal_anchors=[(3 * 3600, 45 * 60), (6 * 3600, 60 * 60)],
+            fixed_breaks=[(1 * 3600, 15 * 60)],
+        )
+
+        assert [item.offset_s for item in breaks] == pytest.approx([
+            2.125 * 3600, 4.875 * 3600,
+        ])
 
 
 # ---------------------------------------------------------------------------
