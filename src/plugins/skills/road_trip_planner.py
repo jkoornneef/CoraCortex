@@ -3596,7 +3596,7 @@ class RoadTripPlannerSkill(SkillPlugin):
         """
         from src.llm import stop_lattice
 
-        exclude = self._rejected_names()
+        exclude = self._rejected_names() | self._configured_meal_exclusions()
         preferences = self._preference_lines()
         route_start_s = float(route_start_s)
         earliest_s = route_start_s + float(request.earliest_offset_s)
@@ -3689,6 +3689,14 @@ class RoadTripPlannerSkill(SkillPlugin):
         return {
             str(name).strip()
             for name in (getattr(plan, "dislikes", None) or [])
+            if str(name or "").strip()
+        }
+
+    def _configured_meal_exclusions(self) -> set[str]:
+        """Configured chain-level exclusions for meal candidate lists only."""
+        return {
+            str(name).strip()
+            for name in (getattr(self._config, "excluded_meal_chains", None) or [])
             if str(name or "").strip()
         }
 
@@ -4061,7 +4069,8 @@ class RoadTripPlannerSkill(SkillPlugin):
                 excluded.add(normalise_name(current_name[1].split(" — exit ", 1)[0]))
             candidates = candidates_for(
                 candidate_exit, "food", limit=max(1, min(int(limit), 10)),
-                exclude=self._rejected_names(), context_exclude=excluded,
+                exclude=self._rejected_names() | self._configured_meal_exclusions(),
+                context_exclude=excluded,
                 meal=requested_meal,
             )
             for place in candidates:

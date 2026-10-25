@@ -225,6 +225,8 @@ class TestTheOfferIsOnlyAQuestion:
             state=EXIT_STATE,
             places=[
                 FakeFoodPlace("Clean Juice"),
+                FakeFoodPlace("Dunkin' Donuts"),
+                FakeFoodPlace("Starbucks Coffee"),
                 FakeFoodPlace("Burger King", distance_mi=0.4),
                 FakeFoodPlace("McDonald's", distance_mi=0.7),
                 FakeFoodPlace("Subway", distance_mi=0.9),
@@ -256,15 +258,29 @@ class TestTheOfferIsOnlyAQuestion:
         assert offer["needs_choice"]["kind"] == "meal_venue"
         labels = [option["label"] for option in offer["needs_choice"]["options"]]
         assert "Clean Juice" not in labels
+        assert "Dunkin' Donuts" not in labels
+        assert "Starbucks Coffee" not in labels
         assert labels == ["Burger King", "McDonald's", "Subway"]
         assert read_preferences(wiki) == []
         assert (meal_stop.label, meal_stop.offset_s, meal_stop.source) == before
+
+        # The same chain remains eligible when the user is choosing a break.
+        break_places = skill._break_venue_matches(plan, day, "Dunkin")
+        assert any("Dunkin' Donuts" == item["name"] for item in break_places)
 
         assert remember_venue_dislike(wiki, "Burger King", meal="dinner")
         offer = skill.execute(action="suggest_meal_venues", day=1, meal="dinner")
         labels = [option["label"] for option in offer["needs_choice"]["options"]]
         assert "Burger King" not in labels
         assert "McDonald's" in labels
+
+        # An explicit list replaces defaults, so removing Starbucks from the
+        # policy makes it eligible for a meal again.
+        skill._config.excluded_meal_chains = ["Dunkin'"]
+        offer = skill.execute(action="suggest_meal_venues", day=1, meal="dinner")
+        labels = [option["label"] for option in offer["needs_choice"]["options"]]
+        assert "Dunkin' Donuts" not in labels
+        assert "Starbucks Coffee" in labels
 
         selected = offer["needs_choice"]["options"][1]
         result = skill.execute(action="choose_meal_venue", choice="the second one")
@@ -273,6 +289,54 @@ class TestTheOfferIsOnlyAQuestion:
         assert selected["name"] in meal_stop.label
         assert meal_stop.source == "user"
         assert meal_stop.meal == "dinner"
+
+    def test_automatic_meal_lookup_skips_default_chains_but_break_lookup_does_not(
+        self, monkeypatch,
+    ):
+        from types import SimpleNamespace
+
+        import src.llm.route_places as route_places
+
+        excluded = FakeFoodPlace("Dunkin' Donuts")
+        allowed = FakeFoodPlace("Subway")
+        food_exit = FakeExit(
+            number=EXIT_NUMBER,
+            state=EXIT_STATE,
+            places=[excluded, allowed],
+        )
+        skill = _skill()
+        plan = SimpleNamespace(route=None)
+        monkeypatch.setattr(skill, "_rejected_names", lambda: set())
+        monkeypatch.setattr(skill, "_preference_lines", lambda: [])
+        monkeypatch.setattr(skill, "_meal_preference_exclusions", lambda *args: set())
+        monkeypatch.setattr(
+            skill,
+            "_exits_forward_from",
+            lambda *args, **kwargs: [(4.5 * 3600, food_exit)],
+        )
+        monkeypatch.setattr(route_places, "estimate_detour_s", lambda *args, **kwargs: 0)
+
+        result = skill._find_venue_for_meal(
+            SimpleNamespace(
+                meal="lunch",
+                earliest_offset_s=4 * 3600,
+                latest_offset_s=5 * 3600,
+            ),
+            trip_plan=plan,
+        )
+
+        assert result["name"] == "Subway"
+        monkeypatch.setattr(
+            skill,
+            "_projected_exits",
+            lambda _plan: [SimpleNamespace(offset_s=4.5 * 3600, exit=food_exit)],
+        )
+        break_matches = skill._break_venue_matches(
+            plan,
+            SimpleNamespace(start_offset_s=0, end_offset_s=8 * 3600),
+            "Dunkin",
+        )
+        assert [item["name"] for item in break_matches] == ["Dunkin' Donuts"]
 
     def test_meal_alternative_can_use_a_nearby_projected_exit(self, monkeypatch):
         from types import SimpleNamespace

@@ -626,13 +626,19 @@ _MEAL_FIELD_DEFAULTS: tuple[tuple[str, float], ...] = (
     ("dinner_fast_min", 25.0),
 )
 
+_DEFAULT_EXCLUDED_MEAL_CHAINS: tuple[str, ...] = (
+    "Dunkin'",
+    "Starbucks",
+    "Clean Juice",
+)
+
 
 @dataclass
 class RoadTripPlannerConfig:
     """Configuration for the road trip planner skill.
 
-    Configured in ``config/capabilities_plugins.yaml`` under
-    ``capabilities_plugins.road_trip_planner``.
+    Configured in ``config/road_trip_planner.yaml``; the legacy
+    ``capabilities_plugins.road_trip_planner`` block remains supported.
 
     Parameters
     ----------
@@ -732,6 +738,10 @@ class RoadTripPlannerConfig:
         window is unavailable for driving.
     meals:
         Per-meal dwell times, split by venue.  See :class:`MealTimes`.
+    excluded_meal_chains:
+        Food chains not treated as meal venues. A missing setting uses the
+        defaults; an explicit list replaces them and an empty list disables
+        these exclusions. This does not affect rest-stop choices.
     default_hotel_type:
         ``budget``, ``mid-range``, or ``luxury``.
     require_llm:
@@ -760,6 +770,9 @@ class RoadTripPlannerConfig:
     drive_time_inflation_pct: float = 100.0
     break_duration_min: float = 15.0
     meals: "MealTimes" = None
+    excluded_meal_chains: list[str] = field(
+        default_factory=lambda: list(_DEFAULT_EXCLUDED_MEAL_CHAINS)
+    )
     default_hotel_type: str = "mid-range"
     require_llm: bool = False
     default_local_currency: str = ""
@@ -769,6 +782,14 @@ class RoadTripPlannerConfig:
         # real defaults and are deliberately left alone.
         if self.meals is None:
             self.meals = MealTimes()
+        if self.excluded_meal_chains is None:
+            self.excluded_meal_chains = list(_DEFAULT_EXCLUDED_MEAL_CHAINS)
+        else:
+            self.excluded_meal_chains = [
+                value.strip()
+                for value in self.excluded_meal_chains
+                if isinstance(value, str) and value.strip()
+            ]
 
     @classmethod
     def from_mapping(cls, data: Any) -> "RoadTripPlannerConfig":
@@ -782,6 +803,15 @@ class RoadTripPlannerConfig:
                 for field_name, default in _MEAL_FIELD_DEFAULTS
             }
         ) if meals_data else MealTimes()
+        if "excluded_meal_chains" not in data:
+            excluded_meal_chains = list(_DEFAULT_EXCLUDED_MEAL_CHAINS)
+        else:
+            raw_exclusions = data.get("excluded_meal_chains")
+            excluded_meal_chains = (
+                [value for value in raw_exclusions if isinstance(value, str)]
+                if isinstance(raw_exclusions, (list, tuple))
+                else list(_DEFAULT_EXCLUDED_MEAL_CHAINS)
+            )
         return cls(
             enabled=bool(data.get("enabled", True)),
             max_drive_hours_per_day=float(
@@ -802,6 +832,7 @@ class RoadTripPlannerConfig:
             ),
             break_duration_min=float(data.get("break_duration_min", 15)),
             meals=meals,
+            excluded_meal_chains=excluded_meal_chains,
             default_hotel_type=str(
                 data.get("default_hotel_type", "mid-range")
             ),

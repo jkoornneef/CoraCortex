@@ -291,3 +291,27 @@ class TestFromMapping:
         )
         assert cfg.max_drive_hours_per_day == 6
         assert cfg.meals.lunch_fast_min == 10
+
+    def test_meal_chain_exclusions_default_and_replace(self):
+        from src.config import RoadTripPlannerConfig
+
+        defaults = RoadTripPlannerConfig.from_mapping({})
+        custom = RoadTripPlannerConfig.from_mapping({
+            "excluded_meal_chains": ["Dunkin'", "Tim Hortons"],
+        })
+        empty = RoadTripPlannerConfig.from_mapping({"excluded_meal_chains": []})
+
+        assert defaults.excluded_meal_chains == [
+            "Dunkin'", "Starbucks", "Clean Juice",
+        ]
+        assert custom.excluded_meal_chains == ["Dunkin'", "Tim Hortons"]
+        assert empty.excluded_meal_chains == []
+
+    def test_meal_chain_default_list_is_not_shared_between_configs(self):
+        from src.config import RoadTripPlannerConfig
+
+        first = RoadTripPlannerConfig()
+        second = RoadTripPlannerConfig()
+        first.excluded_meal_chains.append("Tim Hortons")
+
+        assert "Tim Hortons" not in second.excluded_meal_chains

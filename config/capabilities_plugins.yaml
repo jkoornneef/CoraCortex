@@ -334,6 +334,12 @@ capabilities_plugins:
       lunch_fast_min: 20
       dinner_sitdown_min: 60
       dinner_fast_min: 25
+    # These chains can still be used for coffee/rest breaks, but not as meals.
+    # This is the complete list: add chains here or remove one to allow it.
+    excluded_meal_chains:
+      - "Dunkin'"
+      - "Starbucks"
+      - "Clean Juice"
     default_hotel_type: "mid-range"   # budget | mid-range | luxury
     # true  = refuse to plan when the LLM is unavailable
     # false = fall back to a template plan
