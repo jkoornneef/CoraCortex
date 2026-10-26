@@ -48,14 +48,21 @@ from src.plugins.skills.road_trip_planner import (
     RoadTripPlannerSkill,
 )
 from src.plugins.skills.trip_memory import (
+    GRADUATION_DECLINED,
+    GRADUATION_GRADUATED,
+    GRADUATION_MIN_SOURCES,
+    cuisine_graduation_candidates,
     exclusions_from_preferences,
     preference_line_applies,
+    read_cuisine_graduations,
     read_cuisine_preferences,
     read_preferences,
     read_venue_preferences,
     remember_cuisine,
     remember_venue_dislike,
     remember_venue_like,
+    record_venue_observation,
+    set_cuisine_graduation_state,
     split_cuisine_preferences,
     split_venue_preferences,
     write_preferences,
@@ -509,3 +516,97 @@ class TestSynthesisRegionFilter:
         wiki = _wiki(tmp_path)
         remember_cuisine(wiki, "seafood", polarity="dislike")
         assert "Dislikes seafood" in self._context(wiki)
+
+
+# ---------------------------------------------------------------------------
+# Cuisine graduation — derived candidates (no cuisine observations exist)
+# ---------------------------------------------------------------------------
+
+class TestCuisineGraduationCandidates:
+
+    def _sightings(self, wiki, name, sources, **kw):
+        for i in range(sources):
+            record_venue_observation(
+                wiki, name=name, source=f"file:{name}-{i}.md", **kw,
+            )
+
+    def test_two_venues_with_enough_combined_sightings_qualify(self, tmp_path):
+        wiki = _wiki(tmp_path)
+        self._sightings(wiki, "Thai Palace", 2)
+        self._sightings(wiki, "Thai Basil", 1)
+        candidates = cuisine_graduation_candidates(wiki)
+        assert candidates == [
+            {"cuisine": "thai", "venues": 2,
+             "sources": GRADUATION_MIN_SOURCES},
+        ]
+
+    def test_a_single_chain_habit_graduates_the_venue_not_the_class(
+        self, tmp_path,
+    ):
+        # Four sightings of ONE taco joint is a claim about that joint — the
+        # venue graduation asks about it; offering "mexican" too would be
+        # the same evidence twice, back to back.
+        wiki = _wiki(tmp_path)
+        self._sightings(wiki, "Taco Bell", 4)
+        assert cuisine_graduation_candidates(wiki) == []
+
+    def test_two_venues_but_too_few_sightings_do_not_qualify(self, tmp_path):
+        wiki = _wiki(tmp_path)
+        self._sightings(wiki, "Thai Palace", 1)
+        self._sightings(wiki, "Thai Basil", 1)
+        assert cuisine_graduation_candidates(wiki) == []
+
+    def test_a_documented_dislike_among_the_matches_blocks_the_class(
+        self, tmp_path,
+    ):
+        # Saving a class as PREFERRED when one of its members carries a
+        # documented dislike would contradict the writer's own words.
+        wiki = _wiki(tmp_path)
+        self._sightings(wiki, "Thai Palace", 2)
+        self._sightings(wiki, "Thai Basil", 1, polarity="dislike")
+        assert cuisine_graduation_candidates(wiki) == []
+
+    def test_a_stated_cuisine_blocks_its_synonym_family(self, tmp_path):
+        # "no barbecue" is the same family as the lexicon's "bbq" —
+        # the candidate must not re-ask what was already said.
+        wiki = _wiki(tmp_path)
+        self._sightings(wiki, "Smokehouse Grill", 2)
+        self._sightings(wiki, "Big Bob BBQ", 1)
+        assert any(
+            c["cuisine"] == "bbq" for c in cuisine_graduation_candidates(wiki)
+        )
+        remember_cuisine(wiki, "barbecue", polarity="dislike")
+        assert cuisine_graduation_candidates(wiki) == []
+
+    def test_terminal_states_and_non_food_observations_are_out(self, tmp_path):
+        wiki = _wiki(tmp_path)
+        self._sightings(wiki, "Thai Palace", 2)
+        self._sightings(wiki, "Thai Basil", 1)
+        assert cuisine_graduation_candidates(wiki)
+        assert set_cuisine_graduation_state(wiki, "thai", GRADUATION_DECLINED)
+        assert cuisine_graduation_candidates(wiki) == []
+        # Graduated is terminal too…
+        assert set_cuisine_graduation_state(wiki, "thai", GRADUATION_GRADUATED)
+        assert cuisine_graduation_candidates(wiki) == []
+        # …and re-opening (a failed save's reset) brings it back.
+        assert set_cuisine_graduation_state(wiki, "thai", "")
+        assert len(cuisine_graduation_candidates(wiki)) == 1
+
+        # A place-category observation never counts toward a FOOD class.
+        other = _wiki(tmp_path / "place-only")
+        self._sightings(other, "Thai Palace", 2, category="place")
+        self._sightings(other, "Thai Basil", 1, category="place")
+        assert cuisine_graduation_candidates(other) == []
+
+    def test_state_map_survives_venue_record_rewrites(self, tmp_path):
+        # The metadata is rewritten wholesale on every venue-record write —
+        # without read-back in _write_observations, marking one VENUE
+        # graduated would silently un-ask the cuisine question.
+        wiki = _wiki(tmp_path)
+        self._sightings(wiki, "Thai Palace", 2)
+        self._sightings(wiki, "Thai Basil", 1)
+        assert set_cuisine_graduation_state(wiki, "thai", "offered")
+        assert record_venue_observation(
+            wiki, name="Chili's Grill & Bar", source="file:x.md",
+        )
+        assert read_cuisine_graduations(wiki) == {"thai": "offered"}

@@ -210,6 +210,28 @@ models:
                 "query_rag", "run_python"]
       disallowed: []
 
+  # ── Sensitive ───────────────────────────────────────────────────────────
+  # The `sensitive` profile is for handling sensitive data.  It uses a standard
+  # tier model and restricts potentially destructive tools.  This profile is
+  # intended for scenarios where data privacy and safety are paramount.
+  # It avoids granting tools that could modify or delete files, ensuring that
+  # sensitive operations are handled with caution.
+  # Caution is advised when using a cloud-based model for sensitive data.
+  # Data passed to this profile could contain sensitive information, account
+  # numbers, passwords, or other private details.
+  # Ensure that any handling of this data complies with relevant privacy and
+  # security policies.
+  sensitive:
+    provider: "ollama"
+    model: "gemma4:e4b"
+    tier: "standard"
+    tools:
+      enabled: true
+      allowed: ["calculate", "convert_units",
+                "convert_currency", "get_weather", "get_current_time"]
+      disallowed: []
+
+
   # ── Vision (CHAT) ───────────────────────────────────────────────────────
   # This route is for the CHAT path only: it is selected when a *question* is
   # about an image — the query contains "image", "photo", "picture", or

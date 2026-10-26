@@ -112,6 +112,7 @@ SLACK_MB = 512
 #: Per-profile floor defaults when no prompt logs exist (§17.2).
 DEFAULT_PROFILE_FLOORS: dict[str, int] = {
     "analysis": 6144,
+    "sensitive": 4096,
     "synthesis": 8192,
     "reasoning": 16384,
     "reasoning_strong": 16384,

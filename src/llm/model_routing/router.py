@@ -45,6 +45,7 @@ logger = logging.getLogger(__name__)
 #: two-phase loop) may pass an explicit ``step_kind``.
 DEFAULT_STEP_KIND: dict[str, str] = {
     "analysis": "decision",
+    "sensitive": "decision",
     "synthesis": "final",
     "reasoning": "decision",
     "reasoning_strong": "decision",

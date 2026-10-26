@@ -357,26 +357,41 @@ class TestToolPolicyIsDeclared:
 
     def test_a_profile_with_no_tools_declares_none_available(self):
         cfg = AppConfig.from_file(str(APP_YAML))
-        for name in ("analysis", "vision", "vision_ingest", "speech", "video",
-                     "sensitive"):
+        for name in ("analysis", "vision", "vision_ingest", "speech", "video"):
             route = cfg.model_routes[name]
             assert route.effective_tools() == (), (
                 f"{name} must resolve to zero tools, not to an open list"
             )
 
-    def test_sensitive_defaults_to_the_analysis_profile(self):
+    def test_sensitive_configs_expose_only_the_approved_safe_tools(self):
+        approved = {
+            "calculate", "convert_units", "convert_currency",
+            "get_weather", "get_current_time",
+        }
+        for path in ("config/app.yaml", "config/app.yaml.sample"):
+            route = AppConfig.from_file(path).model_routes["sensitive"]
+            assert set(route.effective_tools()) == approved
+
+    def test_sensitive_defaults_to_the_analysis_profile(self, tmp_path):
         """The whole point of the alias argument on ``route("sensitive",
         "analysis")``: with no ``sensitive:`` block, the personal-document
         lane inherits analysis's provider/model AND its tools-off policy, so
         an unconfigured install still sends statements to a local model with
         no toolset — never to a default the operator never chose."""
-        cfg = AppConfig.from_file(str(APP_YAML))
+        cfg = _load(tmp_path, """
+models:
+    analysis:
+        provider: ollama
+        model: local-analysis
+        tools:
+            enabled: false
+""")
         analysis = cfg.model_routes["analysis"]
         sensitive = cfg.model_routes["sensitive"]
         assert (sensitive.provider, sensitive.model) == (
             analysis.provider, analysis.model,
         )
-        assert sensitive.effective_tools() == ()
+        assert sensitive.tools_enabled is False
 
 
 # ---------------------------------------------------------------------------

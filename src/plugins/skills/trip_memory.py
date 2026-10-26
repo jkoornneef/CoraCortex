@@ -776,6 +776,14 @@ MAX_OBSERVATION_SOURCES = 20
 #: front of the traveller once.
 GRADUATION_MIN_SOURCES = 3
 
+#: …and for a CUISINE candidate, at least this many *distinct venues* must
+#: match before the class is offered. A single chain habit (one taco joint,
+#: four receipts) graduates that VENUE — offering the whole cuisine right
+#: after would be the same evidence asked twice in two wrappers. Two
+#: different places is what makes it a claim about a class rather than about
+#: one favourite.
+GRADUATION_MIN_VENUES = 2
+
 #: ``venue_observations[].graduation`` lifecycle. Absent/empty = eligible;
 #: ``offered`` = the question was asked (marked at OFFER, like the calendar's
 #: ``_CAL_ASKED`` — "no" and "ignored" are the same treatment, and a question
@@ -948,10 +956,22 @@ def record_venue_observation(
     return _write_observations(wiki_store, records)
 
 
-def _write_observations(wiki_store: Any, records: list[dict[str, Any]]) -> bool:
-    """Replace the observations page (content + metadata) atomically."""
+def _write_observations(
+    wiki_store: Any, records: list[dict[str, Any]],
+    cuisine_graduations: dict[str, str] | None = None,
+) -> bool:
+    """Replace the observations page (content + metadata) atomically.
+
+    ⚠️ ``cuisine_graduations`` defaults to *read-back* (the pattern
+    ``write_preferences`` established): the page's metadata is rewritten
+    wholesale on every venue-record write, so a caller updating venue state
+    must still carry the cuisine-graduation map through — otherwise marking
+    one venue graduated would silently un-ask every cuisine question.
+    """
     if wiki_store is None:
         return False
+    if cuisine_graduations is None:
+        cuisine_graduations = read_cuisine_graduations(wiki_store)
     if records:
         lines = [""]
         for record in records:
@@ -975,6 +995,7 @@ def _write_observations(wiki_store: Any, records: list[dict[str, Any]]) -> bool:
             metadata={
                 "scope": "observations",
                 "venue_observations": records,
+                "cuisine_graduations": dict(cuisine_graduations or {}),
             },
             refresh_index=False,
         )
@@ -1123,6 +1144,146 @@ def set_graduation_state(
         return False
     record["graduation"] = state
     return _write_observations(wiki_store, records)
+
+
+# -- Cuisine graduation: the class-level twin of the venue question --------
+
+
+def read_cuisine_graduations(wiki_store: Any) -> dict[str, str]:
+    """``{cuisine: state}`` from the observations page, or ``{}``.
+
+    Lives on the OBSERVATIONS page (evidence side), not the preferences
+    page — exactly where venue graduation state lives. The state says the
+    question was asked, which is a claim about evidence, not a preference.
+    """
+    if wiki_store is None:
+        return {}
+    try:
+        page = wiki_store.read_page(observations_path())
+    except FileNotFoundError:
+        return {}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not read cuisine graduations: %s", exc)
+        return {}
+    raw = page.metadata.get("cuisine_graduations", {})
+    if not isinstance(raw, dict):
+        return {}
+    valid = (GRADUATION_OFFERED, GRADUATION_DECLINED, GRADUATION_GRADUATED)
+    return {
+        str(k): str(v)
+        for k, v in raw.items()
+        if str(v) in valid
+    }
+
+
+def set_cuisine_graduation_state(
+    wiki_store: Any, cuisine: str, state: str,
+) -> bool:
+    """Transition one cuisine's graduation state. Returns if written.
+
+    Same contract as :func:`set_graduation_state` for venues, including the
+    ``""`` re-open (a graduation whose *save* failed must come back as a
+    candidate rather than dead-end behind an offer flag that was already
+    written). Keys are normalised so "BBQ" and "bbq" are the same question.
+    """
+    if state not in ("", GRADUATION_OFFERED, GRADUATION_DECLINED,
+                     GRADUATION_GRADUATED):
+        logger.warning("Ignoring unknown graduation state %r", state)
+        return False
+    if wiki_store is None:
+        return False
+    from src.llm.place_ranking import normalise_name
+
+    key = normalise_name(cuisine)
+    if not key:
+        return False
+    try:
+        records = read_venue_observations(wiki_store)
+        graduations = read_cuisine_graduations(wiki_store)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not read observations for graduation: %s", exc)
+        return False
+    if state:
+        graduations[key] = state
+    else:
+        graduations.pop(key, None)
+    return _write_observations(wiki_store, records, graduations)
+
+
+def cuisine_graduation_candidates(
+    wiki_store: Any, *,
+    min_sources: int = GRADUATION_MIN_SOURCES,
+    min_venues: int = GRADUATION_MIN_VENUES,
+) -> list[dict[str, Any]]:
+    """Cuisines frequent enough in the observations to offer once, best first.
+
+    Fully DERIVED — no cuisine observations exist to store: a class becomes
+    a candidate when the food venues already observed match it through the
+    place-ranking lexicon. The three gates, each preventing a specific bad
+    question:
+
+    * **≥ min_venues distinct venues** — one chain habit graduates the VENUE,
+      not the class (asking "save mexican?" straight after "save Taco Bell?"
+      is the same evidence twice); two different places makes it a claim
+      about a class.
+    * **≥ min_sources combined sightings** — the same frequency bar venue
+      graduation uses.
+    * **no documented dislike among the matches** (polarity, like venue
+      graduation), **no already-stated cuisine with a token-family overlap**
+      (saying "no barbecue" blocks the "bbq" candidate — synonyms resolve
+      through the lexicon, so "barbecue" and "bbq" are one family), and
+      **no terminal graduation state** (offered/declined/graduated all mean
+      the traveller has had their say).
+    """
+    if wiki_store is None:
+        return []
+    from src.llm.place_ranking import (
+        CUISINE_TOKENS,
+        cuisine_matches,
+        cuisine_tokens,
+        normalise_name,
+    )
+
+    try:
+        observations = read_venue_observations(wiki_store)
+        stated = read_cuisine_preferences(wiki_store)
+        graduations = read_cuisine_graduations(wiki_store)
+    except Exception as exc:  # noqa: BLE001 — an offer never breaks a reply
+        logger.warning("Cuisine graduation candidates unavailable: %s", exc)
+        return []
+
+    pool = [
+        o for o in observations
+        if str(o.get("category") or "").casefold() == "food"
+        and str(o.get("polarity") or "") != POLARITY_DISLIKE
+    ]
+    stated_families = [
+        set(cuisine_tokens(s["cuisine"])) for s in stated if s.get("cuisine")
+    ]
+    terminal = (GRADUATION_OFFERED, GRADUATION_DECLINED, GRADUATION_GRADUATED)
+
+    out: list[dict[str, Any]] = []
+    for cuisine in CUISINE_TOKENS:
+        if graduations.get(normalise_name(cuisine)) in terminal:
+            continue
+        family = set(cuisine_tokens(cuisine))
+        if any(family & known for known in stated_families):
+            continue
+        matching = [
+            o for o in pool if cuisine_matches(o["name"], "", {cuisine})
+        ]
+        if len(matching) < max(1, int(min_venues)):
+            continue
+        sources = sum(int(o.get("count") or 0) for o in matching)
+        if sources < max(1, int(min_sources)):
+            continue
+        out.append({
+            "cuisine": cuisine,
+            "venues": len(matching),
+            "sources": sources,
+        })
+    out.sort(key=lambda c: (-int(c["sources"]), c["cuisine"]))
+    return out
 
 
 _OBSERVATIONS_HEADER = (

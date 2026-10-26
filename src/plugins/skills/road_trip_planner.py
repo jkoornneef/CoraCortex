@@ -428,8 +428,8 @@ ACTION_CATALOG: tuple[ActionCatalogEntry, ...] = (
     ),
     ActionCatalogEntry(
         "choose_graduation",
-        "record the answer to the 'save this frequently-seen venue as a "
-        "travel preference?' question",
+        "record the answer to the 'save this frequently-seen venue OR cuisine "
+        "class as a travel preference?' question",
         examples=("yes", "no thanks", "not now"),
         followup_eligible=True,
     ),
@@ -5601,20 +5601,26 @@ class RoadTripPlannerSkill(SkillPlugin):
     # -- Graduation: "save this frequently-seen venue?" ----------------------
 
     def _offer_graduation(self) -> str:
-        """Ask once whether a frequently-seen venue should become a preference.
+        """Ask once whether something frequent should become a preference.
 
         Returns the question line to append to the reply, or ``""``.
+
+        Two candidate kinds share one question slot and one answer path:
+
+        * **venue** (first) — a frequently-observed food venue → saves via
+          ``remember_venue_like``;
+        * **cuisine** (fallback) — a lexicon class matched by ≥
+          :data:`~src.plugins.skills.trip_memory.GRADUATION_MIN_VENUES`
+          distinct observed venues with enough combined sightings → saves
+          via ``remember_cuisine``. Venue-first is deliberate: a single-chain
+          habit graduates the venue, and asking "save mexican?" straight
+          after "save Taco Bell?" is the same evidence twice.
 
         Mirrors :meth:`_offer_calendar` in every structural way that matters:
         one question at a time (any other pending choice vetoes), the flag
         records the *question* at offer time so "no" and "ignored" get the
         same never-ask-again treatment, and the question is both text and
         buttons so a chat channel that cannot draw a picker can still answer.
-
-        ⚠️ Only asked when NO other question is pending. The skill holds a
-        single ``_pending_choice`` slot — overwriting the calendar's
-        outstanding question with this one would strand buttons that can no
-        longer be replied to.
         """
         if self._pending_choice is not None:
             return ""
@@ -5624,50 +5630,84 @@ class RoadTripPlannerSkill(SkillPlugin):
 
         from src.plugins.skills.trip_memory import (
             GRADUATION_OFFERED,
+            cuisine_graduation_candidates,
             graduation_candidates,
+            set_cuisine_graduation_state,
             set_graduation_state,
         )
+        from src.ui.choice_picker import build_picker
 
         try:
             candidates = graduation_candidates(wiki)
         except Exception as exc:  # noqa: BLE001 — an offer must never break a reply
             logger.info("Graduation offer skipped: %s", exc)
             return ""
-        if not candidates:
-            return ""
-        top = candidates[0]
-        name = str(top.get("name") or "").strip()
-        count = int(top.get("count") or 0)
-        if not name:
-            return ""
 
-        from src.ui.choice_picker import build_picker
+        if candidates:
+            top = candidates[0]
+            name = str(top.get("name") or "").strip()
+            count = int(top.get("count") or 0)
+            if not name:
+                return ""
+            request = build_picker(
+                kind=GRADUATION_KIND,
+                question=(
+                    f"Save {name} as a travel preference? It appears in "
+                    f"{count} of your plans and documents. [Yes|No]"
+                ),
+                options=[
+                    {"id": GRAD_YES, "label": "Yes"},
+                    {"id": GRAD_NO, "label": "No"},
+                ],
+                # Exactly two answers, like the calendar: a Yes/No whose answer
+                # improves with prose is not this question.
+                allow_free_text=False,
+                name=name,
+                kind_record=str(top.get("kind") or "chain"),
+                count=count,
+            )
+            # Marked at OFFER, before any answer exists — the flag records that
+            # the question was asked, not what they said. A plan is re-cut many
+            # times; re-offering on every build would nag.
+            if not set_graduation_state(wiki, name, GRADUATION_OFFERED):
+                # Could not persist the ask → do not ask at all: an unpersisted
+                # offer repeats on every future plan, which is the nagging the
+                # flag exists to prevent.
+                logger.info("Graduation offer not persisted; skipping question")
+                return ""
+            self._pending_choice = request
+            return str(request["question"])
 
+        # No venue candidate → the class-level twin, same slot and answers.
+        try:
+            cuisine_candidates = cuisine_graduation_candidates(wiki)
+        except Exception as exc:  # noqa: BLE001 — an offer must never break a reply
+            logger.info("Cuisine graduation offer skipped: %s", exc)
+            return ""
+        if not cuisine_candidates:
+            return ""
+        top = cuisine_candidates[0]
+        cuisine = str(top.get("cuisine") or "").strip()
+        venues = int(top.get("venues") or 0)
+        if not cuisine:
+            return ""
         request = build_picker(
             kind=GRADUATION_KIND,
             question=(
-                f"Save {name} as a travel preference? It appears in "
-                f"{count} of your plans and documents. [Yes|No]"
+                f"Save {cuisine} cuisine as a travel preference? Seen at "
+                f"{venues} places across your documents. [Yes|No]"
             ),
             options=[
                 {"id": GRAD_YES, "label": "Yes"},
                 {"id": GRAD_NO, "label": "No"},
             ],
-            # Exactly two answers, like the calendar: a Yes/No whose answer
-            # improves with prose is not this question.
             allow_free_text=False,
-            name=name,
-            kind_record=str(top.get("kind") or "chain"),
-            count=count,
+            cuisine=cuisine,
+            venues=venues,
+            count=int(top.get("sources") or 0),
         )
-        # Marked at OFFER, before any answer exists — the flag records that
-        # the question was asked, not what they said. A plan is re-cut many
-        # times; re-offering on every build would nag.
-        if not set_graduation_state(wiki, name, GRADUATION_OFFERED):
-            # Could not persist the ask → do not ask at all: an unpersisted
-            # offer repeats on every future plan, which is the nagging the
-            # flag exists to prevent.
-            logger.info("Graduation offer not persisted; skipping question")
+        if not set_cuisine_graduation_state(wiki, cuisine, GRADUATION_OFFERED):
+            logger.info("Cuisine graduation offer not persisted; skipping question")
             return ""
         self._pending_choice = request
         return str(request["question"])
@@ -5688,11 +5728,16 @@ class RoadTripPlannerSkill(SkillPlugin):
     def _choose_graduation(self, choice: str = "", **_: Any) -> dict[str, Any]:
         """Apply the traveller's Yes/No to the outstanding graduation question.
 
-        Yes promotes the observation to a *stated* preference
-        (``remember_venue_like``) and marks it graduated; No marks it
-        declined. Either way the question is answered and the slot cleared,
-        and both states are terminal — the candidate disappears from
-        ``graduation_candidates`` regardless of which was chosen.
+        Two shapes, discriminated by what the pending request carries:
+
+        * ``cuisine`` present → Yes saves a stated cuisine preference
+          (``remember_cuisine``, polarity ``like``); No marks it declined.
+        * otherwise (venue) → Yes promotes via ``remember_venue_like``.
+
+        Yes marks the candidate ``graduated`` and No marks it ``declined`` —
+        both terminal, so the candidate disappears either way. A failed save
+        re-opens the candidate (state reset to ``""``) so the "ask me later"
+        in the failure message stays true.
         """
         pending = self._pending_choice
         if not pending or pending.get("kind") != GRADUATION_KIND:
@@ -5712,17 +5757,53 @@ class RoadTripPlannerSkill(SkillPlugin):
             }
 
         name = str(pending.get("name") or "").strip()
+        cuisine = str(pending.get("cuisine") or "").strip()
         kind = str(pending.get("kind_record") or "chain")
         self._pending_choice = None
-        if not name:
+        if not name and not cuisine:
             return {"success": False, "output": "That question expired.", "data": None}
 
         wiki = self._wiki()
         from src.plugins.skills.trip_memory import (
             GRADUATION_DECLINED,
             GRADUATION_GRADUATED,
+            set_cuisine_graduation_state,
             set_graduation_state,
         )
+
+        if cuisine:
+            if not answer:
+                set_cuisine_graduation_state(wiki, cuisine, GRADUATION_DECLINED)
+                return {
+                    "success": True,
+                    "output": f"Okay — I won't suggest {cuisine} cuisine again.",
+                    "data": {"cuisine": cuisine, "graduated": False},
+                }
+            from src.plugins.skills.trip_memory import remember_cuisine
+
+            saved = remember_cuisine(wiki, cuisine, polarity="like")
+            if not saved:
+                # Same re-open reasoning as the venue branch: the offer flag
+                # is already written, and a dead candidate behind a failed
+                # save would make "ask me later" a lie.
+                set_cuisine_graduation_state(wiki, cuisine, "")
+                return {
+                    "success": False,
+                    "output": (
+                        f"I couldn't save {cuisine} cuisine as a preference — "
+                        "the wiki page is not writable right now. You can ask "
+                        "me to remember it later."
+                    ),
+                    "data": None,
+                }
+            set_cuisine_graduation_state(wiki, cuisine, GRADUATION_GRADUATED)
+            return {
+                "success": True,
+                "output": (
+                    f"Saved — I'll favour {cuisine} cuisine on future trips."
+                ),
+                "data": {"cuisine": cuisine, "graduated": True},
+            }
 
         if not answer:
             set_graduation_state(wiki, name, GRADUATION_DECLINED)

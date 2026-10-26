@@ -43,6 +43,8 @@ from src.plugins.skills.trip_memory import (
     GRADUATION_MIN_SOURCES,
     GRADUATION_OFFERED,
     graduation_candidates,
+    read_cuisine_graduations,
+    read_cuisine_preferences,
     read_preferences,
     read_venue_observations,
     read_venue_preferences,
@@ -548,3 +550,138 @@ def test_orchestrator_without_a_pending_question_does_nothing():
     planner = _orchestrator(skill)
     assert planner._maybe_answer_graduation("yes", _Registry(skill)) is None
     assert skill.actions() == []
+
+
+# ---------------------------------------------------------------------------
+# Cuisine graduation — same slot, same answers, different store
+# ---------------------------------------------------------------------------
+
+class TestCuisineGraduationQuestion:
+    """The class-level twin: derived candidates, one shared question slot.
+
+    Each venue seeded here is individually BELOW the venue threshold —
+    that is the point: this is the branch that runs when no single venue
+    qualifies but a class does.
+    """
+
+    def _seed_cuisine_evidence(self, wiki) -> None:
+        for i in range(2):
+            record_venue_observation(
+                wiki, name="Thai Palace", source=f"file:tp{i}.md",
+            )
+        record_venue_observation(wiki, name="Thai Basil", source="file:sg.md")
+
+    def test_the_cuisine_question_is_offered_when_no_venue_qualifies(
+        self, tmp_path,
+    ):
+        skill = _skill(tmp_path)
+        self._seed_cuisine_evidence(skill._wiki())
+        question = skill._offer_graduation()
+        assert "thai cuisine" in question and "[Yes|No]" in question
+        pending = skill._pending_choice
+        assert pending["kind"] == GRADUATION_KIND
+        assert pending["cuisine"] == "thai"
+        assert "name" not in pending, "the venue fields must not leak in"
+        # Marked at OFFER, same as venues — and never asked twice.
+        assert read_cuisine_graduations(skill._wiki())["thai"] == (
+            GRADUATION_OFFERED
+        )
+        skill._pending_choice = None
+        assert skill._offer_graduation() == ""
+
+    def test_a_qualifying_venue_takes_the_single_slot_first(self, tmp_path):
+        # One question per reply: a graduation-worthy VENUE outranks the
+        # class question derived from weaker evidence.
+        skill = _skill(tmp_path)
+        self._seed_cuisine_evidence(skill._wiki())
+        _seed(skill._wiki())  # the venue helper: 3 sources of VENUE
+        question = skill._offer_graduation()
+        assert VENUE in question
+        pending = skill._pending_choice
+        assert pending.get("name") == VENUE
+        assert "cuisine" not in pending
+
+    def test_yes_saves_a_stated_cuisine_like(self, tmp_path):
+        skill = _skill(tmp_path)
+        self._seed_cuisine_evidence(skill._wiki())
+        skill._offer_graduation()
+        result = skill.execute(action="choose_graduation", choice=GRAD_YES)
+        assert result["success"] is True, result["output"]
+        assert "thai" in result["output"]
+        assert {
+            "cuisine": "thai", "polarity": "like",
+            "meal": "", "regions": [],
+        } in read_cuisine_preferences(skill._wiki())
+        assert read_cuisine_graduations(skill._wiki())["thai"] == (
+            GRADUATION_GRADUATED
+        )
+        assert skill._pending_choice is None
+
+    def test_no_declines_without_writing_a_preference(self, tmp_path):
+        skill = _skill(tmp_path)
+        self._seed_cuisine_evidence(skill._wiki())
+        skill._offer_graduation()
+        result = skill.execute(action="choose_graduation", choice=GRAD_NO)
+        assert result["success"] is True, result["output"]
+        assert "won't suggest" in result["output"]
+        assert read_cuisine_preferences(skill._wiki()) == []
+        assert read_cuisine_graduations(skill._wiki())["thai"] == (
+            GRADUATION_DECLINED
+        )
+        assert skill._pending_choice is None
+
+    def test_a_failed_save_reopens_the_candidate(self, tmp_path):
+        # The offer flag is already written; a failed save must reset it or
+        # "ask me later" in the failure message is a lie.
+        skill = _skill(tmp_path)
+        self._seed_cuisine_evidence(skill._wiki())
+        skill._offer_graduation()
+        original = trip_memory.remember_cuisine
+        trip_memory.remember_cuisine = lambda *a, **k: False
+        try:
+            result = skill.execute(action="choose_graduation", choice=GRAD_YES)
+        finally:
+            trip_memory.remember_cuisine = original
+        assert result["success"] is False
+        assert "couldn't save" in result["output"]
+        assert "thai" not in read_cuisine_graduations(skill._wiki()), (
+            "a failed save must not dead-end the candidate"
+        )
+
+    def test_a_typed_yes_is_intercepted_before_the_change_detector(
+        self, tmp_path,
+    ):
+        # "Yes" names no trip change — without the intercept the detector
+        # answers "I could not tell what to change" to a question on screen.
+        skill = _skill(tmp_path)
+        self._seed_cuisine_evidence(skill._wiki())
+        skill._offer_graduation()
+        result = skill.execute_from_query("Yes")
+        assert result["success"] is True, result["output"]
+        assert "thai" in result["output"]
+        assert read_cuisine_preferences(skill._wiki())
+        assert skill._pending_choice is None
+
+    def test_a_half_answer_keeps_the_cuisine_question_open(self, tmp_path):
+        skill = _skill(tmp_path)
+        self._seed_cuisine_evidence(skill._wiki())
+        skill._offer_graduation()
+        result = skill.execute(
+            action="choose_graduation", choice="sometime next week",
+        )
+        assert result["success"] is False
+        assert result.get("needs_choice")["kind"] == GRADUATION_KIND
+        assert skill._pending_choice is not None
+        assert skill._pending_choice["cuisine"] == "thai"
+
+    def test_the_orchestrator_routes_a_cuisine_pending_question(self):
+        # Same kind, same answer path — the orchestrator's route must work
+        # without knowing which shape it is.
+        request = dict(_graduation_request())
+        request.pop("name", None)
+        request["cuisine"] = "thai"
+        skill = _FakeRoadTripSkill(pending=request)
+        planner = _orchestrator(skill)
+        reply = planner._maybe_answer_graduation("yes", _Registry(skill))
+        assert reply is not None
+        assert dict(skill.calls)["choose_graduation"]["choice"] == "yes"

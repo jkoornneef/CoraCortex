@@ -68,6 +68,10 @@ ROUTING_DEFAULTS: dict[str, ProfileRouting] = {
         expected_out_tokens={"decision": 60},
         lend="any",
     ),
+    "sensitive": ProfileRouting(
+        expected_out_tokens={"decision": 300},
+        lend="any",
+    ),
     "synthesis": ProfileRouting(
         expected_out_tokens={"decision": 150, "final": 500},
         lend="any",

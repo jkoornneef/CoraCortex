@@ -320,6 +320,41 @@ class TestLocalBindings:
         assert bindings["analysis"].uses_tools is False   # tools disabled
         assert bindings["synthesis"].uses_tools is True   # default allow-list
 
+    def test_sensitive_is_planned_only_for_ollama_with_explicit_workload_defaults(self):
+        from src.llm.model_routing import overrides, router
+        from src.llm.model_routing.profiler import compile as compile_profile
+
+        routes = _routes()
+        routes["sensitive"] = ModelRoute(
+            provider="ollama", model="private/local",
+            routing=routing_meta("sensitive"),
+        )
+
+        bindings, all_models = local_bindings(SimpleNamespace(model_routes=routes))
+
+        sensitive = bindings["sensitive"]
+        assert all_models["sensitive"] == ("ollama", "private/local")
+        assert sensitive.expected_out == {"decision": 300}
+        assert sensitive.lend == "any"
+        assert cli_module.fit_mod.DEFAULT_PROFILE_FLOORS["sensitive"] == 4096
+        assert compile_profile.DEFAULT_PREFILL_TOKENS["sensitive"] == 2000
+        assert compile_profile.TEXT_RANK["sensitive"] == 2
+        assert router.DEFAULT_STEP_KIND["sensitive"] == "decision"
+        assert "sensitive" in overrides._KNOWN_PROFILE_NAMES
+
+    @pytest.mark.parametrize("provider", ["openrouter", "copilot", "openai", "mimo"])
+    def test_cloud_sensitive_binding_is_not_a_local_optimizer_candidate(self, provider):
+        routes = _routes()
+        routes["sensitive"] = ModelRoute(
+            provider=provider, model="private/cloud",
+            routing=routing_meta("sensitive"),
+        )
+
+        bindings, all_models = local_bindings(SimpleNamespace(model_routes=routes))
+
+        assert "sensitive" not in bindings
+        assert all_models["sensitive"] == (provider, "private/cloud")
+
 
 def test_fit_advisor_includes_percent_cap_in_shortfall():
     messages = []

@@ -226,7 +226,7 @@ def apply_overrides(
 #: profile the optimizer has not populated (e.g. a hand-written home), so
 #: "unknown" means genuinely not in the app's vocabulary.
 _KNOWN_PROFILE_NAMES = frozenset({
-    "analysis", "synthesis", "reasoning", "reasoning_strong",
+    "analysis", "sensitive", "synthesis", "reasoning", "reasoning_strong",
     "vision", "vision_ingest", "speech", "video",
 })
 

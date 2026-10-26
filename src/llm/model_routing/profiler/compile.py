@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 #: The text ladder (spec §3).  Rank IS the tier.
 TEXT_RANK: dict[str, int] = {
     "analysis": 1,
+    "sensitive": 2,
     "synthesis": 2,
     "reasoning": 3,
     "reasoning_strong": 4,
@@ -36,6 +37,7 @@ VISION_BRANCHES: dict[str, str] = {"vision": "vision", "vision_ingest": "vision_
 #: Typical prefill tokens per profile for the cost test (spec §8).
 DEFAULT_PREFILL_TOKENS: dict[str, int] = {
     "analysis": 1500,
+    "sensitive": 2000,
     "synthesis": 3000,
     "reasoning": 3000,
     "reasoning_strong": 3000,

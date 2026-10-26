@@ -3880,9 +3880,9 @@ class PersonalAssistant:
         of personal documents (receipts, statements, itineraries) — hence
         its own profile rather than the default ``analysis``: a dedicated
         lane an operator can point at a different (e.g. strictly local)
-        model in one config block, with tools off by construction both in
-        the profile and on the orchestrator-call path (``tools=[]`` there
-        short-circuits rights resolution entirely).  See
+        model in one config block. The profile has a narrow safe-tool
+        allowlist, but this extraction call offers no tools (``tools=[]``
+        short-circuits rights resolution entirely). See
         ``models.sensitive`` in config/app.yaml.sample.
 
         Never called on a request path: only the ``venue-extract`` task

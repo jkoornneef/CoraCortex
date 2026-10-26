@@ -143,6 +143,61 @@ class TestDecisionOrder:
         assert (resolution.provider, resolution.model) == ("openai", "gpt-4o")
         assert state.calls == []  # not one Ollama call (REQ-003)
 
+    @pytest.mark.parametrize(
+        ("provider", "model"),
+        [
+            ("openrouter", "openrouter/mimo"),
+            ("copilot", "copilot/model"),
+            ("openai", "gpt-model"),
+            ("mimo", "mimo/model"),
+        ],
+    )
+    def test_cloud_sensitive_binding_cannot_be_rebound_by_local_plan(
+        self, tmp_path, provider, model,
+    ):
+        plan_path = _write_plan(tmp_path)
+        plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
+        plan_data["profiles"]["sensitive"] = {
+            "home": "ollama/light",
+            "accept_resident": {"decision": [], "final": []},
+        }
+        plan_path.write_text(json.dumps(plan_data), encoding="utf-8")
+        state = FakeState(_installed("ollama/light", "ollama/heavy"))
+        router = _router(
+            tmp_path, plan_path, state,
+            bindings={"sensitive": _route(model, provider=provider)},
+        )
+
+        resolution = router.resolve("sensitive")
+
+        assert (resolution.provider, resolution.model) == (provider, model)
+        assert resolution.reason == "cloud"
+        assert state.calls == []
+
+    def test_local_sensitive_binding_stays_on_ollama_with_local_plan(self, tmp_path):
+        plan_path = _write_plan(tmp_path)
+        plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
+        plan_data["ctx"]["ollama/sensitive"] = 4096
+        plan_data["resident_set"].append("ollama/sensitive")
+        plan_data["profiles"]["sensitive"] = {
+            "home": "ollama/sensitive",
+            "accept_resident": {"decision": [], "final": []},
+        }
+        plan_path.write_text(json.dumps(plan_data), encoding="utf-8")
+        state = FakeState(
+            _installed("ollama/light", "ollama/heavy", "ollama/sensitive"),
+            resident=["ollama/sensitive"],
+        )
+        router = _router(
+            tmp_path, plan_path, state,
+            bindings={"sensitive": _route("ollama/sensitive")},
+        )
+
+        resolution = router.resolve("sensitive")
+
+        assert resolution.provider == "ollama"
+        assert resolution.model == normalize_model("ollama/sensitive")
+
     def test_no_plan_gives_legacy_binding(self, tmp_path):
         state = FakeState(_installed("ollama/light"))
         router = _router(tmp_path, tmp_path / "missing.json", state)

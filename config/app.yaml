@@ -164,6 +164,9 @@ models:
   #                                  # other profiles' steps?
   #     release: after_turn          # unload at turn end (excursions)
   #     max_seconds_per_item: 12     # benchmark budget (vision_ingest)
+
+  # provider: "openrouter"
+  # model: "microsoft/microsoft-decision-1"
   analysis:
     provider: "ollama"
     model: "neural-chat:latest"
@@ -245,6 +248,27 @@ models:
                 "convert_currency", "get_weather", "get_current_time",
                 "read_file", "list_directory", "get_file_info",
                 "query_rag", "run_python"]
+      disallowed: []
+
+  # ── Sensitive ───────────────────────────────────────────────────────────
+  # The `sensitive` profile is for handling sensitive data.  It uses a standard
+  # tier model and restricts potentially destructive tools.  This profile is
+  # intended for scenarios where data privacy and safety are paramount.
+  # It avoids granting tools that could modify or delete files, ensuring that
+  # sensitive operations are handled with caution.
+  # Caution is advised when using a cloud-based model for sensitive data.
+  # Data passed to this profile could contain sensitive information, account 
+  # numbers, passwords, or other private details.
+  # Ensure that any handling of this data complies with relevant privacy and 
+  # security policies.
+  sensitive:
+    provider: "ollama"
+    model: "gemma4:e4b"
+    tier: "standard"
+    tools:
+      enabled: true
+      allowed: ["calculate", "convert_units", 
+                "convert_currency", "get_weather", "get_current_time"]
       disallowed: []
 
   # ── Vision (CHAT) ───────────────────────────────────────────────────────
