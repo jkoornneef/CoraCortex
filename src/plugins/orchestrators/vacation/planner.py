@@ -595,6 +595,50 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             needs_choice=result.get("needs_choice"),
         )
 
+    def _maybe_answer_graduation(
+        self, message: str, skill_registry: Any,
+    ) -> OrchestratorResponse | None:
+        """Answer an outstanding "save this venue as a preference?" question.
+
+        Same shape as :meth:`_maybe_answer_calendar` — the question lives on
+        the road-trip skill (it asked, on its plan reply), so the answer is
+        routed there and the result passed back unchanged. Returns ``None``
+        when no graduation question is pending or the message is not a Yes/No
+        answer, leaving the turn to normal dispatch.
+        """
+        from src.plugins.skills.road_trip_planner import (
+            GRADUATION_KIND,
+            graduation_answer,
+        )
+
+        road_trip_skill = (
+            skill_registry.get("road_trip_planner") if skill_registry else None
+        )
+        if road_trip_skill is None:
+            return None
+        pending = getattr(road_trip_skill, "_pending_choice", None)
+        if not pending or pending.get("kind") != GRADUATION_KIND:
+            return None
+
+        text = str(message or "").strip()
+        if not text or graduation_answer(text, pending) is None:
+            return None
+
+        result = road_trip_skill.execute(action="choose_graduation", choice=text)
+        self._pending_choice = None
+        graduated = bool((result.get("data") or {}).get("graduated"))
+        actions: list[str] = []
+        if result.get("success") and graduated:
+            actions.append(
+                f"Saved {(result.get('data') or {}).get('name', 'venue')} "
+                "as a travel preference"
+            )
+        return OrchestratorResponse(
+            message=str(result.get("output") or ""),
+            actions_taken=actions,
+            needs_input=False,
+        )
+
     def _maybe_answer_scope(
         self, message: str, road_trip_skill: Any,
     ) -> OrchestratorResponse | None:
@@ -887,6 +931,11 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         calendar_reply = self._maybe_answer_calendar(message, skill_registry)
         if calendar_reply is not None:
             return calendar_reply
+        # Graduation for the identical reason, and only one of the two can be
+        # pending — the skill holds a single choice slot.
+        graduation_reply = self._maybe_answer_graduation(message, skill_registry)
+        if graduation_reply is not None:
+            return graduation_reply
 
         road_trip_skill = skill_registry.get("road_trip_planner") if skill_registry else None
         if getattr(road_trip_skill, "_current_trip_plan", None) is not None:

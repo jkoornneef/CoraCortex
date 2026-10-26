@@ -25,6 +25,17 @@ from src.core.contracts import ActionCatalogEntry, SkillSchema
 from src.core.progress import ProgressStage, current_set
 from src.config import RoadTripPlannerConfig
 from src.plugins.skills.base import SkillPlugin
+# Region table + token/scoping helpers live in llm.regions — one copy for
+# query parsing (here) and preference scoping (trip_memory). The aliases keep
+# every existing call site and the tests that import the old private names
+# working unchanged.
+from src.llm.regions import (
+    ABBREV_BY_NAME as _ABBREV_BY_NAME,
+    NOT_A_REGION_ABBREV as _NOT_A_REGION_ABBREV,
+    STATE_ABBREV as _STATE_ABBREV,
+    abbrevs_for as _abbrevs_for,
+    region_tokens as _wanted_regions,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -34,18 +45,6 @@ _COORDINATE_QUERY_RE = re.compile(
     r"(?P<lon>[+-]?(?:\d+(?:\.\d*)?|\.\d+))",
     re.IGNORECASE,
 )
-
-
-# Abbreviations Nominatim/OSM use in an address, mapped to the full word so
-# "Savannah GA" can be compared against "Georgia".
-_STATE_ABBREV = {
-    "al", "ak", "az", "ar", "ca", "co", "ct", "de", "fl", "ga", "hi", "id",
-    "il", "in", "ia", "ks", "ky", "la", "me", "md", "ma", "mi", "mn", "ms",
-    "mo", "mt", "ne", "nv", "nh", "nj", "nm", "ny", "nc", "nd", "oh", "ok",
-    "or", "pa", "ri", "sc", "sd", "tn", "tx", "ut", "vt", "va", "wa", "wv",
-    "wi", "wy", "dc", "ab", "bc", "mb", "nb", "nl", "ns", "nt", "nu",
-    "on", "pe", "qc", "sk", "yt",
-}
 
 # :attr:`Place.kind` values that are not a settlement.  These come from the
 # provider's own classification as mapped by ``NominatimProvider._classify``,
@@ -128,23 +127,6 @@ def _plausible_match(query: str, place: Any) -> bool:
     return True
 
 
-def _wanted_regions(query: str) -> set[str]:
-    """Region names/abbreviations present in *query*, lowercased."""
-    tokens = set(re.findall(r"[a-z]+", (query or "").lower()))
-    regions = {t for t in tokens if t in _STATE_ABBREV}
-    # Two-letter region codes are useful outside the US too, but street
-    # suffixes and compass directions must not be mistaken for region codes.
-    regions |= {
-        t for t in tokens
-        if len(t) == 2 and t not in _NOT_A_REGION_ABBREV
-    }
-    normalized = (query or "").lower()
-    for name, abbreviation in _ABBREV_BY_NAME.items():
-        if re.search(rf"\b{re.escape(name)}\b", normalized):
-            regions.update((name, abbreviation))
-    return regions
-
-
 def _region_of(address: dict[str, Any]) -> set[str]:
     """Region names present in a Nominatim ``address`` block."""
     out: set[str] = set()
@@ -155,40 +137,6 @@ def _region_of(address: dict[str, Any]) -> set[str]:
             # "Georgia" should also satisfy a query for "ga".
             out |= _abbrevs_for(value.strip().lower())
     return out
-
-
-_ABBREV_BY_NAME = {
-    "alabama": "al", "alaska": "ak", "arizona": "az", "arkansas": "ar",
-    "california": "ca", "colorado": "co", "connecticut": "ct", "delaware": "de",
-    "florida": "fl", "georgia": "ga", "hawaii": "hi", "idaho": "id",
-    "illinois": "il", "indiana": "in", "iowa": "ia", "kansas": "ks",
-    "kentucky": "ky", "louisiana": "la", "maine": "me", "maryland": "md",
-    "massachusetts": "ma", "michigan": "mi", "minnesota": "mn",
-    "mississippi": "ms", "missouri": "mo", "montana": "mt", "nebraska": "ne",
-    "nevada": "nv", "new hampshire": "nh", "new jersey": "nj",
-    "new mexico": "nm", "new york": "ny", "north carolina": "nc",
-    "north dakota": "nd", "ohio": "oh", "oklahoma": "ok", "oregon": "or",
-    "pennsylvania": "pa", "rhode island": "ri", "south carolina": "sc",
-    "south dakota": "sd", "tennessee": "tn", "texas": "tx", "utah": "ut",
-    "vermont": "vt", "virginia": "va", "washington": "wa",
-    "west virginia": "wv", "wisconsin": "wi", "wyoming": "wy",
-    "district of columbia": "dc", "alberta": "ab",
-    "british columbia": "bc", "manitoba": "mb",
-    "new brunswick": "nb", "newfoundland and labrador": "nl",
-    "nova scotia": "ns", "northwest territories": "nt",
-    "nunavut": "nu", "ontario": "on", "prince edward island": "pe",
-    "quebec": "qc", "saskatchewan": "sk", "yukon": "yt",
-}
-
-
-def _abbrevs_for(region: str) -> set[str]:
-    """Abbreviations for a spelled-out region name, plus the name itself."""
-    found = {region}
-    # Multi-word names are stored under their first word, so try that too.
-    for candidate in (region, region.split()[0] if region else ""):
-        if candidate in _ABBREV_BY_NAME:
-            found.add(_ABBREV_BY_NAME[candidate])
-    return found
 
 
 def _asked_for_settlement(query: str) -> bool:
@@ -204,16 +152,6 @@ def _asked_for_settlement(query: str) -> bool:
         return False
     tokens = re.findall(r"[a-z]+", text)
     return len(tokens) <= 3
-
-
-#: Tokens that are two letters and therefore *look* like a state code, but are
-#: street/place suffixes.  Stripping these would turn "123 Main St" into
-#: "123 Main" — a different address, silently.
-_NOT_A_REGION_ABBREV = {
-    "st", "rd", "ave", "av", "blvd", "dr", "ln", "ct", "pl", "sq", "way",
-    "hwy", "pkwy", "cir", "ter", "trl", "pk", "expy", "fwy", "n", "s",
-    "e", "w", "ne", "nw", "se", "sw",
-}
 
 
 def _strip_region(query: str) -> str:
@@ -432,7 +370,32 @@ ACTION_CATALOG: tuple[ActionCatalogEntry, ...] = (
     ActionCatalogEntry(
         "remember_meal_dislike",
         "remember that a named venue is disliked globally or for one meal type across future trips",
-        examples=("I don't like Clean Juice for dinner"),
+        examples=(
+            "I don't like Clean Juice for dinner",
+            "never suggest that McDonald's again",
+        ),
+        followup_eligible=True,
+    ),
+    ActionCatalogEntry(
+        "remember_meal_like",
+        "remember that a named venue is preferred, so it bubbles up future suggestions "
+        "(it is a nudge, never a guarantee — a worse detour still loses)",
+        examples=(
+            "I love Texas Roadhouse",
+            "remember we always stop at Panera for breakfast",
+        ),
+        followup_eligible=True,
+    ),
+    ActionCatalogEntry(
+        "remember_cuisine",
+        "remember that a whole CUISINE class is liked or disliked across future "
+        "trips — for a food class ('no seafood', 'we always get thai'), NOT for "
+        "a named restaurant",
+        examples=(
+            "I don't like seafood",
+            "remember we love thai food",
+            "no pizza for dinner",
+        ),
         followup_eligible=True,
     ),
     ActionCatalogEntry(
@@ -461,6 +424,13 @@ ACTION_CATALOG: tuple[ActionCatalogEntry, ...] = (
     ActionCatalogEntry(
         "choose_calendar",
         "record the answer to the 'add this trip to your calendar?' question",
+        followup_eligible=True,
+    ),
+    ActionCatalogEntry(
+        "choose_graduation",
+        "record the answer to the 'save this frequently-seen venue as a "
+        "travel preference?' question",
+        examples=("yes", "no thanks", "not now"),
         followup_eligible=True,
     ),
 )
@@ -535,6 +505,14 @@ _CAL_ASKED = "calendar_asked"
 _CAL_START = "calendar_start"
 _CAL_END = "calendar_end"
 _CAL_TZ = "calendar_tz"
+
+#: Picker ``kind`` for "save this frequently-seen venue as a preference?", and
+#: the ids its two buttons send. Same contract as the calendar ids — the
+#: question rides the plan reply as plain text *and* as buttons, because a
+#: chat channel cannot draw a picker and must still be able to answer.
+GRADUATION_KIND = "graduation"
+GRAD_YES = "grad:yes"
+GRAD_NO = "grad:no"
 
 
 def calendar_answer(text: str, pending: dict[str, Any] | None) -> bool | None:
@@ -611,6 +589,55 @@ def prior_plan_answer(text: str, pending: dict[str, Any] | None) -> str | None:
     if words & {"load", "restore", "reload", "yes", "yeah", "yep", "yup",
                 "sure", "ok", "okay", "saved", "existing", "old", "use"}:
         return PRIOR_LOAD
+    return None
+
+
+def graduation_answer(text: str, pending: dict[str, Any] | None) -> bool | None:
+    """Map an answer to the graduation question to a bool, or ``None``.
+
+    Same three shapes as :func:`calendar_answer` (button id, button label,
+    typed words), resolved the same way so mouse and keyboard cannot
+    disagree.
+
+    ⚠️ **Refusal first**, and deliberately *narrower than the calendar's*.
+    "not now" and "no thanks" are refusals of THIS question — but a bare
+    "don't" is not taken either way here: while a graduation question is on
+    screen the traveller may equally be typing "I don't like Chili's", which
+    is a *stated dislike* — a stronger, different answer the rejection path
+    should capture, not this Yes/No. So ``None`` falls through to normal
+    dispatch rather than swallowing the sentence.
+    """
+    from src.ui.choice_picker import label_to_ref
+
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    ref = label_to_ref(pending or {}, raw)
+    if ref in (GRAD_YES, GRAD_NO):
+        return ref == GRAD_YES
+    if raw in (GRAD_YES, GRAD_NO):
+        return raw == GRAD_YES
+
+    words = set(re.findall(r"[a-z']+", raw.casefold()))
+    if not words:
+        return None
+    # Refusal before assent: "no thanks" and "not now" must not be read as
+    # assent. A bare "don't" is deliberately NOT in this set — it is kept
+    # out so "I don't like Chili's" falls through as None to the rejection
+    # path, which records a stated dislike (stronger than a No). Only
+    # "don't" aimed at the *save* act itself is a refusal of this question.
+    if words & {"no", "nope", "nah", "not", "never", "skip", "later",
+                "negative"}:
+        return False
+    if re.search(
+        r"\b(?:don't|dont|do not)\s+(?:save|remember|keep|add|record)\b",
+        raw,
+        re.IGNORECASE,
+    ):
+        return False
+    if words & {"yes", "yeah", "yep", "yup", "sure", "ok", "okay",
+                "save", "remember", "keep", "do"}:
+        return True
     return None
 
 
@@ -1516,6 +1543,46 @@ class RoadTripPlannerSkill(SkillPlugin):
                         "enum": ["breakfast", "lunch", "dinner", "snack"],
                         "description": "Meal context for meal alternatives or a meal-scoped venue preference",
                     },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["chain", "venue"],
+                        "description": (
+                            "For remember_meal_dislike / remember_meal_like: "
+                            "'chain' matches every branch of a brand (the "
+                            "default, and what a whole-brand statement means: "
+                            "'no Starbucks'); 'venue' matches one specific "
+                            "location only ('that McDonald's at exit 42' must "
+                            "not blacklist every McDonald's)."
+                        ),
+                    },
+                    "cuisine": {
+                        "type": "string",
+                        "description": (
+                            "For remember_cuisine: the food class, e.g. "
+                            "'seafood', 'thai', 'bbq'. A CLASS of food, not a "
+                            "restaurant name — named venues go through "
+                            "remember_meal_like/dislike instead."
+                        ),
+                    },
+                    "polarity": {
+                        "type": "string",
+                        "enum": ["like", "dislike"],
+                        "description": (
+                            "For remember_cuisine: 'dislike' (never offer it) "
+                            "or 'like' (nudge it up). Defaults to 'dislike'."
+                        ),
+                    },
+                    "regions": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Region scope for remember_* preferences "
+                            "(e.g. [\"ON\"], [\"Ontario\"], [\"PA\"]). The "
+                            "preference then applies ONLY in those regions. "
+                            "Omit for everywhere — which is what an "
+                            "un-scoped statement means."
+                        ),
+                    },
                     "name": {
                         "type": "string",
                         "description": "Stop name, for add_stop / remove_stop",
@@ -1609,8 +1676,11 @@ class RoadTripPlannerSkill(SkillPlugin):
             "suggest_meal_venues": self._suggest_meal_venues,
             "choose_meal_venue": self._choose_meal_venue,
             "remember_meal_dislike": self._remember_meal_dislike,
+            "remember_meal_like": self._remember_meal_like,
+            "remember_cuisine": self._remember_cuisine,
             "choose_scope": self._choose_scope,
             "choose_calendar": self._choose_calendar,
+            "choose_graduation": self._choose_graduation,
         }
 
     def execute(self, action: str, **kwargs: Any) -> dict[str, Any]:
@@ -1959,6 +2029,12 @@ class RoadTripPlannerSkill(SkillPlugin):
         # reply as well as offered as buttons, because a chat channel cannot
         # draw a picker and must still be able to answer.
         question = self._offer_calendar()
+        # Graduation second: one question per reply, and only when the
+        # calendar did not take the slot. _offer_graduation also vetoes on a
+        # pending choice itself — belt and braces, because a stranded picker
+        # is unrecoverable from the traveller's side.
+        if not question:
+            question = self._offer_graduation()
         # The plan in front of the traveller is now one they asked for, so it
         # stops being a candidate to offer back to them.
         self._session_plan_id = str(
@@ -1997,6 +2073,19 @@ class RoadTripPlannerSkill(SkillPlugin):
         plan_id = str(getattr(trip_plan, "plan_id", "") or "")
         if not plan_id:
             return False
+
+        # Tier 0: the plan is a structured object already in hand, so its
+        # meal venues become observations here — zero LLM, zero regex, no
+        # queue. Idempotent (source = plan:<plan_id>), so re-saving an
+        # edited plan bumps nothing it already recorded. Best-effort: a
+        # page that cannot be written must not fail the plan that produced
+        # it, which is the standing rule for every wiki write in this file.
+        try:
+            from src.plugins.skills.trip_memory import harvest_plan_observations
+
+            harvest_plan_observations(self._wiki(), trip_plan)
+        except Exception as exc:  # noqa: BLE001 — observation is never load-bearing
+            logger.info("Plan venue harvest skipped: %s", exc)
 
         lines = [
             f"# {origin} → {destination}",
@@ -3582,17 +3671,103 @@ class RoadTripPlannerSkill(SkillPlugin):
         near.sort(key=lambda p: (p.offset_s < offset_s, abs(p.offset_s - offset_s)))
         return [(p.offset_s, p.exit) for p in near]
 
+    #: Penalty, in seconds, for repeating the venue of the meal just eaten.
+    #: Soft, never a filter: a rural exit whose only sit-down option is the
+    #: chain we had yesterday still gets it — a plan with no dinner is worse
+    #: than a plan with a familiar one.
+    REPEAT_PENALTY_ADJACENT_S: float = 1800.0
+
+    #: Penalty for a venue already used earlier in the trip (not the last
+    #: meal). Half the adjacent figure: "we had this two days ago" is a mild
+    #: "haven't we seen this before", not "we just ate there".
+    REPEAT_PENALTY_PRIOR_S: float = 900.0
+
+    #: Stand-in detour for a candidate with no cost evidence at all. Not 0 —
+    #: 0 would claim the venue is measurably on the way, which is a different
+    #: and stronger statement than "we have no idea" (see estimate_detour_s).
+    _UNKNOWN_DETOUR_S: float = 900.0
+
+    @staticmethod
+    def _venue_from_label(label: str) -> str:
+        """The venue name out of a meal stop's label, or ``""``.
+
+        Delegates to :func:`~src.plugins.skills.trip_memory.venue_from_label`
+        — the label format has one parser so the ledger, the Tier-0 harvester
+        and the alternatives picker cannot drift apart when the render
+        changes.
+        """
+        from src.plugins.skills.trip_memory import venue_from_label
+
+        return venue_from_label(label)
+
+    def _used_meal_venues(self, trip_plan: Any) -> list[str]:
+        """Normalised venue names already on *trip_plan*, in route order.
+
+        Route order matters: :meth:`_find_venue_for_meal` treats the **last**
+        entry as the meal just eaten, which carries the heavier adjacent
+        penalty. Read from the positioned plan because that is where the
+        rendered stops live — the day dicts are a serialisation of it.
+        """
+        from src.llm.place_ranking import normalise_name
+
+        out: list[str] = []
+        for day in getattr(trip_plan, "days", None) or []:
+            for stop in getattr(day, "stops", None) or []:
+                kind = getattr(stop, "kind", None)
+                if kind is None or getattr(kind, "value", "") != "meal":
+                    continue
+                name = normalise_name(self._venue_from_label(
+                    getattr(stop, "label", "")
+                ))
+                if name:
+                    out.append(name)
+        return out
+
+    @classmethod
+    def _repeat_penalty_s(cls, name_norm: str, used_norms: list[str]) -> float:
+        """Seconds to add for a venue the trip has already eaten at.
+
+        Exact normalised equality, deliberately — every name here came from
+        the same corpus, so two branches of one chain already share a
+        spelling, and a fuzzy match is how "close enough" turns one real
+        venue into a different one. Adjacent (last meal) is penalised twice
+        as hard as anything earlier.
+        """
+        if not name_norm or not used_norms:
+            return 0.0
+        if name_norm == used_norms[-1]:
+            return cls.REPEAT_PENALTY_ADJACENT_S
+        if name_norm in used_norms:
+            return cls.REPEAT_PENALTY_PRIOR_S
+        return 0.0
+
     def _find_venue_for_meal(
         self,
         request: Any,
         *,
         trip_plan: Any | None = None,
         route_start_s: float = 0.0,
+        used_venues: list[str] | None = None,
     ) -> "dict[str, Any] | None":
-        """Walk forward from the meal window looking for somewhere to eat.
+        """Pick the best reachable venue inside the meal's slide window.
 
         Backs :mod:`src.llm.stop_lattice`: the meal's offset comes from *here*,
         not from an ideal time, which is what makes the algorithm venue-first.
+
+        ⚠️ **Scores the whole window; it does not take the first exit that has
+        anything.** The earlier walk-and-grab returned the nearest venue at
+        the first non-empty exit, which meant a liked chain one exit further
+        on could never compete — the preference machinery was inert at plan
+        time. Now every (exit, venue) pair in the window is costed:
+
+        ``cost = detour + time_slip + repeat_penalty − preference_bonus``
+
+        All four terms are seconds, so they trade off honestly. ``time_slip``
+        is how far past the ideal time the exit sits — meals may slide, not
+        teleport, and the traveller would rather eat a little late than turn
+        around, so late is penalised softly and forward still wins ties. The
+        preference bonus is bounded (``preferred_meal_bonus_s``), so a liked
+        franchise wins close contests and nothing else.
         """
         from src.llm import stop_lattice
 
@@ -3619,6 +3794,49 @@ class RoadTripPlannerSkill(SkillPlugin):
         plan_context = (
             trip_plan if trip_plan is not None else self._current_trip_plan
         )
+        used_norms = self._used_meal_venues(plan_context)
+        # The caller's list carries meals planned earlier in *this* lattice
+        # pass, which are not on the positioned plan yet — the day's stops are
+        # appended as a batch after every meal has been resolved. Appended
+        # unconditionally: the *last* entry is the meal just eaten, so
+        # de-duplicating would make a repeated venue look further away than
+        # it is and under-penalise the very case this exists to catch.
+        for extra in used_venues or []:
+            key = str(extra or "").strip()
+            if key:
+                used_norms.append(key)
+
+        from src.llm.place_ranking import (
+            candidates_for,
+            normalise_name,
+            preference_bonus_s,
+        )
+        from src.llm.route_places import estimate_detour_s
+        from src.plugins.skills.trip_memory import (
+            read_cuisine_preferences,
+            read_venue_preferences,
+            split_cuisine_preferences,
+            split_venue_preferences,
+        )
+
+        # Read ONCE; split per exit. Region is a property of the exit (its
+        # state), so what varies inside the window is the FILTER, not the
+        # wiki read — re-reading the page per exit would be the cost Phase 2
+        # already flagged as worth hoisting.
+        wiki = self._wiki()
+        venue_records = read_venue_preferences(wiki)
+        cuisine_records = read_cuisine_preferences(wiki)
+        config_chains = self._configured_meal_preferences()
+        cuisine_exclude_cfg = set(
+            getattr(self._config, "excluded_cuisines", None) or []
+        )
+        cuisine_prefer_cfg = set(
+            getattr(self._config, "preferred_cuisines", None) or []
+        )
+        bonus_full_s = self._preference_bonus_s()
+        route = getattr(plan_context, "route", None)
+
+        best: tuple[float, float, bool, dict[str, Any]] | None = None
         for at_s, exit_ in self._exits_forward_from(
             ideal,
             window_s=slide + (float(request.latest_offset_s)
@@ -3628,8 +3846,6 @@ class RoadTripPlannerSkill(SkillPlugin):
             if not (earliest_s - slide <= at_s <= latest_s + slide):
                 continue
             try:
-                from src.llm.place_ranking import candidates_for
-
                 try:
                     corpus_places = exit_.places_in(category)
                 except Exception:  # noqa: BLE001 — candidate lookup remains authoritative
@@ -3639,42 +3855,83 @@ class RoadTripPlannerSkill(SkillPlugin):
                     for place in corpus_places
                     if str(getattr(place, "name", "") or "").strip()
                 ]
-                context_exclude = self._meal_preference_exclusions(
-                    preferences, corpus_names, request.meal
+                # Region = this exit's state: a preference tagged elsewhere
+                # drops out here — neither excluded nor boosted (see
+                # regions_apply for the full rule).
+                region = str(getattr(exit_, "state", "") or "") or None
+                # Wiki chain dislikes + prose exclusions for this exit's
+                # corpus, split by match mode. The configured exclusions and
+                # plan rejections are always chain-scoped (substring), so
+                # they ride in ``exclude``.
+                dislike_chains, dislike_venues = (
+                    self._meal_preference_exclusions(
+                        preferences, corpus_names, request.meal,
+                        region=region, records=venue_records,
+                    )
+                )
+                like_chains, like_venues = self._meal_preference_likes(
+                    request.meal, region=region, records=venue_records,
+                )
+                preferred_chains = config_chains | like_chains
+                preferred_venues = like_venues
+                cuisine_exclude = cuisine_exclude_cfg | split_cuisine_preferences(
+                    cuisine_records, polarity="dislike",
+                    meal=request.meal, region=region,
+                )
+                cuisine_prefer = cuisine_prefer_cfg | split_cuisine_preferences(
+                    cuisine_records, polarity="like",
+                    meal=request.meal, region=region,
                 )
                 places = candidates_for(
-                    exit_, category, exclude=exclude,
-                    context_exclude=context_exclude,
+                    exit_, category,
+                    exclude=exclude | dislike_chains,
+                    context_exclude=set(),
+                    exact_exclude=dislike_venues,
                     meal=request.meal,
+                    cuisine_exclude=cuisine_exclude,
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.info("venue lookup failed at exit %s: %s", at_s, exc)
                 continue
             if not places:
                 continue
-            # Corpus order, unranked: within a single exit's list the ordering
-            # is already curated, and a meal is a commit — asking the model to
-            # rank a one-line list costs a call and cannot improve it.
-            best = places[0]
-            name = str(getattr(best, "name", "") or "").strip()
-            if not name:
-                continue
-            from src.llm.route_places import estimate_detour_s
-
-            return {
-                "name": name,
-                "offset_s": at_s - route_start_s,
-                "exit_ref": str(getattr(exit_, "exit_number", "") or ""),
-                "exit_url": str(getattr(exit_, "url", "") or ""),
-                "slide_s": abs(at_s - ideal),
-                # Plan §5 ladder: reachability row when scored, else the
-                # route projection, else the place's distance from the exit.
-                "detour_s": estimate_detour_s(
-                    best,
-                    route=getattr(plan_context, "route", None),
-                ),
-            }
-        return None
+            time_slip_s = abs(at_s - ideal)
+            # Tie-break only: on an equal cost an exit at/after the ideal time
+            # wins, matching the forward-first rule in _exits_forward_from —
+            # the traveller would rather eat a little late than turn around.
+            behind = bool(at_s < ideal)
+            for place in places:
+                name = str(getattr(place, "name", "") or "").strip()
+                if not name:
+                    continue
+                detour_s = estimate_detour_s(place, route=route)
+                cost = (
+                    (float(detour_s) if detour_s is not None else self._UNKNOWN_DETOUR_S)
+                    + time_slip_s
+                    + self._repeat_penalty_s(normalise_name(name), used_norms)
+                    - preference_bonus_s(
+                        place, preferred_chains,
+                        exact_preferred=preferred_venues,
+                        full_bonus_s=bonus_full_s,
+                        cuisine_preferred=cuisine_prefer,
+                    )
+                )
+                entry = (
+                    cost, time_slip_s, behind,
+                    {
+                        "name": name,
+                        "offset_s": at_s - route_start_s,
+                        "exit_ref": str(getattr(exit_, "exit_number", "") or ""),
+                        "exit_url": str(getattr(exit_, "url", "") or ""),
+                        "slide_s": time_slip_s,
+                        # Plan §5 ladder: reachability row when scored, else the
+                        # route projection, else the place's distance from the exit.
+                        "detour_s": detour_s,
+                    },
+                )
+                if best is None or entry[:3] < best[:3]:
+                    best = entry
+        return best[3] if best is not None else None
 
     def _rejected_names(self) -> set[str]:
         """Every name the traveller has rejected on the current plan.
@@ -3700,6 +3957,27 @@ class RoadTripPlannerSkill(SkillPlugin):
             if str(name or "").strip()
         }
 
+    def _configured_meal_preferences(self) -> set[str]:
+        """Configured chain-level *preferences* — a nudge, never a mandate.
+
+        The positive twin of :meth:`_configured_meal_exclusions`. Read from
+        ``preferred_meal_chains``; empty by default, because the system
+        shipping with a house taste would be the planner's preferences
+        masquerading as the traveller's.
+        """
+        return {
+            str(name).strip()
+            for name in (getattr(self._config, "preferred_meal_chains", None) or [])
+            if str(name or "").strip()
+        }
+
+    def _preference_bonus_s(self) -> float:
+        """Seconds a preferred venue is worth off its detour cost."""
+        try:
+            return float(getattr(self._config, "preferred_meal_bonus_s", 600.0) or 0.0)
+        except (TypeError, ValueError):
+            return 600.0
+
     def _preference_lines(self) -> list[str]:
         """The durable, cross-trip preference lines, or ``[]``.
 
@@ -3722,38 +4000,107 @@ class RoadTripPlannerSkill(SkillPlugin):
         """
         return [line for line in (self._preference_lines() or []) if line]
 
+    def _observed_guidance(self) -> list[str]:
+        """Document-extracted venue sightings, or ``[]``. Prompt-only.
+
+        ⚠️ **Deliberately NOT merged into** :meth:`_preference_guidance`:
+        that list also feeds :meth:`_exclusions_from_lines`, and observations
+        are presence-evidence — "visited on past trips" must never reach an
+        exclusion input, no matter how the phrasing drifts. Callers join this
+        into the *prompt* text only (see ``_rank_places_near_day``); the
+        structural separation is the guarantee, phrasing is just belt-and-
+        braces.
+        """
+        from src.plugins.skills.trip_memory import venue_observation_lines
+
+        try:
+            return [line for line in venue_observation_lines(self._wiki()) if line]
+        except Exception as exc:  # noqa: BLE001 — guidance is never load-bearing
+            logger.debug("Venue observation guidance unavailable: %s", exc)
+            return []
+
     def _exclusions_from_lines(
-        self, lines: list[str], corpus_names: list[str], *, meal: str | None = None,
+        self, lines: list[str], corpus_names: list[str], *,
+        meal: str | None = None, region: str | None = None,
     ) -> set[str]:
         """The subset of *corpus_names* the preference lines actually rule out.
 
         Delegates to :func:`exclusions_from_preferences`, which requires both a
         negation ("avoids") *and* a corpus name inside the sentence. Prose
         without a name is left to the model rather than acted on as a filter.
+
+        ``region`` scopes region-suffixed lines ("Avoids X (in Ontario)") the
+        same way the structured tier is scoped — see
+        :func:`trip_memory.preference_line_applies`.
         """
         from src.plugins.skills.trip_memory import exclusions_from_preferences
 
-        return exclusions_from_preferences(lines, corpus_names, meal=meal)
+        return exclusions_from_preferences(
+            lines, corpus_names, meal=meal, region=region,
+        )
 
     def _meal_preference_exclusions(
-        self, lines: list[str], corpus_names: list[str], meal: str,
-    ) -> set[str]:
-        """Return prose and structured exclusions applicable to one meal."""
-        from src.llm.place_ranking import normalise_name
-        from src.plugins.skills.trip_memory import read_venue_preferences
+        self, lines: list[str], corpus_names: list[str], meal: str, *,
+        region: str | None = None,
+        records: list[dict[str, str]] | None = None,
+    ) -> tuple[set[str], set[str]]:
+        """Structured + prose *dislikes* for one meal, split by match mode.
 
-        excluded = self._exclusions_from_lines(lines, corpus_names, meal=meal)
-        normalized_corpus = [normalise_name(name) for name in corpus_names]
-        for record in read_venue_preferences(self._wiki()):
-            if record["scope"] == "meal" and record["meal"] != meal.casefold():
-                continue
-            name = record["name"]
-            normalized_name = normalise_name(name)
-            if normalized_name and any(
-                normalized_name in corpus_name for corpus_name in normalized_corpus
-            ):
-                excluded.add(name)
-        return excluded
+        Returns ``(chain_needles, venue_names)``:
+        ``chain_needles`` match by substring so every branch of a rejected
+        brand falls together; ``venue_names`` match whole-name so one bad
+        location does not blacklist the brand everywhere.
+
+        ⚠️ **Only ``polarity == "dislike"`` records appear here.** A recorded
+        *like* is ranking guidance, never a filter — dropping a venue the
+        traveller likes because we saw a like record would be the exact
+        inversion the storage exists to prevent.
+
+        ``region`` applies the Phase-3 scope (an Ontario-only dislike must
+        not filter a Pennsylvania exit); ``records`` lets a caller loop over
+        exits without re-reading the wiki page each time — the split is
+        per-exit, the READ is not.
+        """
+        from src.plugins.skills.trip_memory import (
+            read_venue_preferences,
+            split_venue_preferences,
+        )
+
+        if records is None:
+            records = read_venue_preferences(self._wiki())
+        # Prose lines only become exclusions when they name a real corpus
+        # venue AND carry a negation cue (see exclusions_from_preferences),
+        # so what comes back is already an exact corpus name: whole-name
+        # matching is the correct mode for them.
+        excluded_venues = self._exclusions_from_lines(
+            lines, corpus_names, meal=meal, region=region,
+        )
+        chains, venues = split_venue_preferences(
+            records, polarity="dislike", meal=meal, region=region,
+        )
+        return chains, excluded_venues | venues
+
+    def _meal_preference_likes(
+        self, meal: str, *, region: str | None = None,
+        records: list[dict[str, str]] | None = None,
+    ) -> tuple[set[str], set[str]]:
+        """Recorded *likes* for one meal, split ``(chain_needles, venues)``.
+
+        Fed to the scorer as a bounded detour bonus — see
+        :func:`~src.llm.place_ranking.preference_bonus_s`. Deliberately not a
+        filter in either direction: a like promotes, it does not promote
+        exclusively. ``region`` scopes exactly as the exclusions do.
+        """
+        from src.plugins.skills.trip_memory import (
+            read_venue_preferences,
+            split_venue_preferences,
+        )
+
+        if records is None:
+            records = read_venue_preferences(self._wiki())
+        return split_venue_preferences(
+            records, polarity="like", meal=meal, region=region,
+        )
 
     def _rank_places_near_day(
         self, days: list[dict[str, Any]], max_per_category: int = 3,
@@ -3808,6 +4155,29 @@ class RoadTripPlannerSkill(SkillPlugin):
         excluded = self._rejected_names()
         guidance = self._preference_guidance()
 
+        # Cuisine: config lists + wiki records read once; the wiki split is
+        # per-exit below because region is a property of the overnight exit.
+        # The hint lines ride the PROMPT only — the exclusion set above stays
+        # prose-guidance-driven, and a cuisine class has no single corpus
+        # name to filter on anyway (see place_ranking.CUISINE_TOKENS).
+        from src.plugins.skills.trip_memory import (
+            read_cuisine_preferences,
+            split_cuisine_preferences,
+        )
+
+        wiki = self._wiki()
+        cuisine_records = read_cuisine_preferences(wiki)
+        cuisine_exclude_cfg = set(
+            getattr(self._config, "excluded_cuisines", None) or []
+        )
+        cuisine_prefer_cfg = set(
+            getattr(self._config, "preferred_cuisines", None) or []
+        )
+        cuisine_hint_lines = [
+            *[f"Traveller avoids {c} cuisine" for c in sorted(cuisine_exclude_cfg)],
+            *[f"Traveller likes {c} cuisine" for c in sorted(cuisine_prefer_cfg)],
+        ]
+
         for category in self._OVERNIGHT_SUGGEST_CATEGORIES:
             day_index, exit_ = targets[-1]  # the last overnight is the one being chosen
             # The corpus names are needed to tell a preference that names a
@@ -3817,10 +4187,17 @@ class RoadTripPlannerSkill(SkillPlugin):
                 str(getattr(p, "name", "") or "")
                 for p in (exit_.places_in(category) or [])
             ]
+            region = str(getattr(exit_, "state", "") or "") or None
+            wiki_like_cuisines = split_cuisine_preferences(
+                cuisine_records, polarity="like", region=region,
+            )
             places = candidates_for(
                 exit_, category,
                 exclude=excluded | self._exclusions_from_lines(
-                    guidance, corpus_names
+                    guidance, corpus_names, region=region,
+                ),
+                cuisine_exclude=cuisine_exclude_cfg | split_cuisine_preferences(
+                    cuisine_records, polarity="dislike", region=region,
                 ),
             )
             if not places:
@@ -3833,7 +4210,17 @@ class RoadTripPlannerSkill(SkillPlugin):
                 response = self._llm_call(
                     build_ranking_prompt(
                         exit_, category, places,
-                        preferences=guidance,
+                        # Prompt-only join (see _observed_guidance): stated
+                        # preferences + observation lines here, while the
+                        # exclusion set above receives stated lines only.
+                        preferences=(
+                            guidance + self._observed_guidance()
+                            + cuisine_hint_lines
+                            + [
+                                f"Traveller likes {c} cuisine"
+                                for c in sorted(wiki_like_cuisines)
+                            ]
+                        ),
                         context=(
                             f"The traveller ends day {day_index + 1} here, "
                             f"having driven from "
@@ -4039,6 +4426,28 @@ class RoadTripPlannerSkill(SkillPlugin):
         lower = max(previous_meals, default=day_start)
         upper = min(next_meals, default=day_end)
         normalized_query = normalise_name(venue_query)
+
+        from src.plugins.skills.trip_memory import (
+            read_cuisine_preferences,
+            read_venue_preferences,
+            split_cuisine_preferences,
+            split_venue_preferences,
+        )
+
+        # Read once; every per-exit decision below is a split over these
+        # records (region is the exit's state — see _find_venue_for_meal).
+        wiki = self._wiki()
+        venue_records = read_venue_preferences(wiki)
+        cuisine_records = read_cuisine_preferences(wiki)
+        cuisine_exclude_cfg = set(
+            getattr(self._config, "excluded_cuisines", None) or []
+        )
+        cuisine_prefer_cfg = set(
+            getattr(self._config, "preferred_cuisines", None) or []
+        )
+        config_chains = self._configured_meal_preferences()
+        bonus_full_s = self._preference_bonus_s()
+
         for exit_offset_s, candidate_exit in nearby_exits:
             if not lower < float(exit_offset_s) < upper:
                 continue
@@ -4061,17 +4470,32 @@ class RoadTripPlannerSkill(SkillPlugin):
                 ]
             except Exception:  # noqa: BLE001
                 names = []
-            excluded = self._meal_preference_exclusions(
+            region = str(getattr(candidate_exit, "state", "") or "") or None
+            dislike_chains, dislike_venues = self._meal_preference_exclusions(
                 preferences, names, requested_meal,
+                region=region, records=venue_records,
             )
             current_name = str(getattr(meal_stop, "label", "")).split(" — ")
             if len(current_name) > 1:
-                excluded.add(normalise_name(current_name[1].split(" — exit ", 1)[0]))
+                # The venue being replaced is one specific place — whole-name
+                # only, so declining "Chili's Grill & Bar, exit 42" does not
+                # also remove every other Chili's from the alternatives.
+                dislike_venues = set(dislike_venues)
+                dislike_venues.add(
+                    normalise_name(current_name[1].split(" — exit ", 1)[0])
+                )
+            cuisine_exclude = cuisine_exclude_cfg | split_cuisine_preferences(
+                cuisine_records, polarity="dislike",
+                meal=requested_meal, region=region,
+            )
             candidates = candidates_for(
                 candidate_exit, "food", limit=max(1, min(int(limit), 10)),
-                exclude=self._rejected_names() | self._configured_meal_exclusions(),
-                context_exclude=excluded,
+                exclude=self._rejected_names()
+                | self._configured_meal_exclusions()
+                | dislike_chains,
+                exact_exclude=dislike_venues,
                 meal=requested_meal,
+                cuisine_exclude=cuisine_exclude,
             )
             for place in candidates:
                 name = str(getattr(place, "name", "") or "").strip()
@@ -4089,6 +4513,11 @@ class RoadTripPlannerSkill(SkillPlugin):
                     "exit_url": str(getattr(candidate_exit, "url", "") or ""),
                     "offset_s": float(exit_offset_s),
                     "detour_s": getattr(place, "detour_s", None),
+                    # Carried for the sort below: cuisine/like bonuses are
+                    # region-scoped per option (a multi-state window can mix
+                    # two exits' regions in one list).
+                    "brand": str(getattr(place, "brand", "") or ""),
+                    "region": region or "",
                 })
                 if len(options) >= max(1, min(int(limit), 10)):
                     break
@@ -4100,6 +4529,58 @@ class RoadTripPlannerSkill(SkillPlugin):
                 "output": f"I found no other restaurant options at the exit for {requested_meal}.",
                 "data": None,
             }
+
+        # Order the shortlist the same way the planner orders a fresh pick:
+        # detour, plus a soft repeat penalty, minus the preference bonus. The
+        # picker shows a list, so the ordering *is* the recommendation — a
+        # liked chain buried under three nearer indifferent ones would be a
+        # preference that exists in storage and nowhere the traveller can see.
+        from src.llm.place_ranking import preference_bonus_for_name
+
+        used_norms = self._used_meal_venues(trip_plan)
+
+        # Region-scoped preference sets per option region — memoised because
+        # a window holds two or three regions at most, and splitting per
+        # option would redo identical work ten times.
+        _scoped_cache: dict[str, tuple[set[str], set[str], set[str]]] = {}
+
+        def _scoped(region: str) -> tuple[set[str], set[str], set[str]]:
+            if region not in _scoped_cache:
+                like_chains, like_venues = split_venue_preferences(
+                    venue_records, polarity="like",
+                    meal=requested_meal, region=region or None,
+                )
+                _scoped_cache[region] = (
+                    config_chains | like_chains,
+                    set(like_venues),
+                    cuisine_prefer_cfg | split_cuisine_preferences(
+                        cuisine_records, polarity="like",
+                        meal=requested_meal, region=region or None,
+                    ),
+                )
+            return _scoped_cache[region]
+
+        def _option_cost(option: dict[str, Any]) -> float:
+            detour = option.get("detour_s")
+            cost = (
+                float(detour) if isinstance(detour, (int, float))
+                else self._UNKNOWN_DETOUR_S
+            )
+            key = str(option.get("name") or "")
+            cost += self._repeat_penalty_s(normalise_name(key), used_norms)
+            pref_chains, pref_venues, cuisine_pref = _scoped(
+                str(option.get("region") or "")
+            )
+            cost -= preference_bonus_for_name(
+                key, pref_chains,
+                exact_preferred=pref_venues,
+                full_bonus_s=bonus_full_s,
+                cuisine_preferred=cuisine_pref,
+                brand=str(option.get("brand") or ""),
+            )
+            return cost
+
+        options.sort(key=_option_cost)
 
         date_label = str(getattr(target_day, "date", "") or f"day {target_day.day_index + 1}")
         question = (
@@ -4203,30 +4684,153 @@ class RoadTripPlannerSkill(SkillPlugin):
         }
 
     def _remember_meal_dislike(
-        self, name: str = "", meal: str = "", **_: Any,
+        self, name: str = "", meal: str = "", kind: str = "",
+        regions: list[str] | None = None, **_: Any,
     ) -> dict[str, Any]:
-        """Persist a global or meal-scoped venue dislike."""
+        """Persist a global or meal-scoped venue dislike.
+
+        A bare *cuisine word* ("seafood", "bbq") routes to
+        :meth:`_remember_cuisine` instead — storing "seafood" as a VENUE
+        would substring-match only venues whose names contain it, while the
+        traveller meant the entire class. ``cuisine_for_term`` is
+        exact-word, so "Joe's Seafood" stays a venue.
+        """
+        from src.llm.place_ranking import cuisine_for_term
         from src.plugins.skills.trip_memory import remember_venue_dislike
 
         meal_name = str(meal or "").strip().casefold()
+        kind_name = str(kind or "").strip().casefold()
         if not str(name or "").strip() or (
             meal_name and meal_name not in {"breakfast", "lunch", "dinner", "snack"}
         ):
             return {"success": False, "output": "Name the venue and meal to remember.", "data": None}
+        cuisine_term = cuisine_for_term(name)
+        if cuisine_term:
+            return self._remember_cuisine(
+                cuisine=cuisine_term, polarity="dislike",
+                meal=meal_name, regions=regions,
+            )
         saved = remember_venue_dislike(
             self._wiki(), name, meal=meal_name or None,
+            kind=kind_name or "chain", regions=regions,
         )
         if not saved:
             return {"success": False, "output": "I couldn't save that meal preference.", "data": None}
+        scope_note = (
+            "this one location" if kind_name == "venue" else "every location"
+        )
         message = (
-            f"I'll avoid {name.strip()} for {meal_name} on future trips."
+            f"I'll avoid {name.strip()} for {meal_name} on future trips ({scope_note})."
             if meal_name else
-            f"I'll never suggest {name.strip()} on any trip."
+            f"I'll never suggest {name.strip()} on any trip ({scope_note})."
         )
         return {
             "success": True,
             "output": message,
-            "data": {"name": name.strip(), "meal": meal_name or None},
+            "data": {
+                "name": name.strip(),
+                "meal": meal_name or None,
+                "kind": kind_name or "chain",
+            },
+        }
+
+    def _remember_meal_like(
+        self, name: str = "", meal: str = "", kind: str = "",
+        regions: list[str] | None = None, **_: Any,
+    ) -> dict[str, Any]:
+        """Persist a venue the traveller *likes* — a ranking nudge, not a filter.
+
+        The positive twin of :meth:`_remember_meal_dislike`. A like never
+        removes a venue from the list and never forces a pick; it buys the
+        venue a bounded detour discount so it wins close contests. That
+        distinction is the whole point: "we like Chili's" is not "always take
+        the Chili's, even twenty minutes off route".
+        """
+        from src.llm.place_ranking import cuisine_for_term
+        from src.plugins.skills.trip_memory import remember_venue_like
+
+        meal_name = str(meal or "").strip().casefold()
+        kind_name = str(kind or "").strip().casefold()
+        if not str(name or "").strip() or (
+            meal_name and meal_name not in {"breakfast", "lunch", "dinner", "snack"}
+        ):
+            return {"success": False, "output": "Name the venue and meal to remember.", "data": None}
+        cuisine_term = cuisine_for_term(name)
+        if cuisine_term:
+            return self._remember_cuisine(
+                cuisine=cuisine_term, polarity="like",
+                meal=meal_name, regions=regions,
+            )
+        saved = remember_venue_like(
+            self._wiki(), name, meal=meal_name or None,
+            kind=kind_name or "chain", regions=regions,
+        )
+        if not saved:
+            return {"success": False, "output": "I couldn't save that meal preference.", "data": None}
+        message = (
+            f"I'll nudge {name.strip()} up the list for {meal_name} on future trips."
+            if meal_name else
+            f"I'll nudge {name.strip()} up the list on future trips."
+        )
+        return {
+            "success": True,
+            "output": message,
+            "data": {
+                "name": name.strip(),
+                "meal": meal_name or None,
+                "kind": kind_name or "chain",
+            },
+        }
+
+    def _remember_cuisine(
+        self, cuisine: str = "", polarity: str = "dislike",
+        meal: str = "", regions: list[str] | None = None, **_: Any,
+    ) -> dict[str, Any]:
+        """Persist a cuisine-class preference (structured + prose).
+
+        The CODE tier is :func:`place_ranking.candidates_for`'s
+        ``cuisine_exclude`` (a filter) and ``preference_bonus_s``'s
+        ``cuisine_preferred`` (a nudge); the prose line rides prompts as
+        guidance. Like/dislike share this one action because the thing being
+        remembered is the same in both cases — a class, not a place.
+        """
+        from src.plugins.skills.trip_memory import remember_cuisine
+
+        meal_name = str(meal or "").strip().casefold()
+        polarity_name = str(polarity or "dislike").strip().casefold()
+        cuisine_name = str(cuisine or "").strip()
+        if not cuisine_name or (
+            meal_name and meal_name not in {"breakfast", "lunch", "dinner", "snack"}
+        ):
+            return {"success": False, "output": "Name the cuisine to remember.", "data": None}
+        saved = remember_cuisine(
+            self._wiki(), cuisine_name,
+            polarity=polarity_name if polarity_name in ("like", "dislike") else "dislike",
+            meal=meal_name or None,
+            regions=regions,
+        )
+        if not saved:
+            return {"success": False, "output": "I couldn't save that preference.", "data": None}
+        if polarity_name == "like":
+            message = (
+                f"I'll favour {cuisine_name} cuisine for {meal_name} on future trips."
+                if meal_name else
+                f"I'll favour {cuisine_name} cuisine on future trips."
+            )
+        else:
+            message = (
+                f"I won't offer {cuisine_name} venues for {meal_name} on future trips."
+                if meal_name else
+                f"I won't offer {cuisine_name} venues on future trips."
+            )
+        return {
+            "success": True,
+            "output": message,
+            "data": {
+                "cuisine": cuisine_name,
+                "polarity": polarity_name,
+                "meal": meal_name or None,
+            },
         }
 
     def _suggest_stay(
@@ -4993,6 +5597,169 @@ class RoadTripPlannerSkill(SkillPlugin):
         if not pending or pending.get("kind") != CALENDAR_KIND:
             return False
         return calendar_answer(query, pending) is not None
+
+    # -- Graduation: "save this frequently-seen venue?" ----------------------
+
+    def _offer_graduation(self) -> str:
+        """Ask once whether a frequently-seen venue should become a preference.
+
+        Returns the question line to append to the reply, or ``""``.
+
+        Mirrors :meth:`_offer_calendar` in every structural way that matters:
+        one question at a time (any other pending choice vetoes), the flag
+        records the *question* at offer time so "no" and "ignored" get the
+        same never-ask-again treatment, and the question is both text and
+        buttons so a chat channel that cannot draw a picker can still answer.
+
+        ⚠️ Only asked when NO other question is pending. The skill holds a
+        single ``_pending_choice`` slot — overwriting the calendar's
+        outstanding question with this one would strand buttons that can no
+        longer be replied to.
+        """
+        if self._pending_choice is not None:
+            return ""
+        wiki = self._wiki()
+        if wiki is None:
+            return ""
+
+        from src.plugins.skills.trip_memory import (
+            GRADUATION_OFFERED,
+            graduation_candidates,
+            set_graduation_state,
+        )
+
+        try:
+            candidates = graduation_candidates(wiki)
+        except Exception as exc:  # noqa: BLE001 — an offer must never break a reply
+            logger.info("Graduation offer skipped: %s", exc)
+            return ""
+        if not candidates:
+            return ""
+        top = candidates[0]
+        name = str(top.get("name") or "").strip()
+        count = int(top.get("count") or 0)
+        if not name:
+            return ""
+
+        from src.ui.choice_picker import build_picker
+
+        request = build_picker(
+            kind=GRADUATION_KIND,
+            question=(
+                f"Save {name} as a travel preference? It appears in "
+                f"{count} of your plans and documents. [Yes|No]"
+            ),
+            options=[
+                {"id": GRAD_YES, "label": "Yes"},
+                {"id": GRAD_NO, "label": "No"},
+            ],
+            # Exactly two answers, like the calendar: a Yes/No whose answer
+            # improves with prose is not this question.
+            allow_free_text=False,
+            name=name,
+            kind_record=str(top.get("kind") or "chain"),
+            count=count,
+        )
+        # Marked at OFFER, before any answer exists — the flag records that
+        # the question was asked, not what they said. A plan is re-cut many
+        # times; re-offering on every build would nag.
+        if not set_graduation_state(wiki, name, GRADUATION_OFFERED):
+            # Could not persist the ask → do not ask at all: an unpersisted
+            # offer repeats on every future plan, which is the nagging the
+            # flag exists to prevent.
+            logger.info("Graduation offer not persisted; skipping question")
+            return ""
+        self._pending_choice = request
+        return str(request["question"])
+
+    def _is_pending_graduation_answer(self, query: str) -> bool:
+        """Is *query* an answer to the graduation question on screen?
+
+        Checked after the calendar's own check — only one question is ever
+        pending, so ordering only matters for clarity, not correctness — and
+        before anything that reads the message as a trip instruction, for the
+        same reason as the calendar's: "no" names no change.
+        """
+        pending = self._pending_choice
+        if not pending or pending.get("kind") != GRADUATION_KIND:
+            return False
+        return graduation_answer(query, pending) is not None
+
+    def _choose_graduation(self, choice: str = "", **_: Any) -> dict[str, Any]:
+        """Apply the traveller's Yes/No to the outstanding graduation question.
+
+        Yes promotes the observation to a *stated* preference
+        (``remember_venue_like``) and marks it graduated; No marks it
+        declined. Either way the question is answered and the slot cleared,
+        and both states are terminal — the candidate disappears from
+        ``graduation_candidates`` regardless of which was chosen.
+        """
+        pending = self._pending_choice
+        if not pending or pending.get("kind") != GRADUATION_KIND:
+            return {
+                "success": False,
+                "output": "There is no save-as-preference question to answer.",
+                "data": None,
+            }
+
+        answer = graduation_answer(choice, pending)
+        if answer is None:
+            return {
+                "success": False,
+                "output": "Please choose Yes or No.",
+                "data": None,
+                "needs_choice": pending,
+            }
+
+        name = str(pending.get("name") or "").strip()
+        kind = str(pending.get("kind_record") or "chain")
+        self._pending_choice = None
+        if not name:
+            return {"success": False, "output": "That question expired.", "data": None}
+
+        wiki = self._wiki()
+        from src.plugins.skills.trip_memory import (
+            GRADUATION_DECLINED,
+            GRADUATION_GRADUATED,
+            set_graduation_state,
+        )
+
+        if not answer:
+            set_graduation_state(wiki, name, GRADUATION_DECLINED)
+            return {
+                "success": True,
+                "output": f"Okay — I won't suggest saving {name} again.",
+                "data": {"name": name, "graduated": False},
+            }
+
+        from src.plugins.skills.trip_memory import remember_venue_like
+
+        saved = remember_venue_like(wiki, name, kind=kind)
+        if not saved:
+            # Re-open the candidate: the offer flag was written at question
+            # time, and leaving it would make "ask me later" in the message
+            # below a lie — the auto-offer would never come back. One reset
+            # on a failed save cannot nag (the next offer re-writes the flag
+            # before asking again), and a persistently unwritable wiki vetoes
+            # the offer entirely at offer time anyway.
+            set_graduation_state(wiki, name, "")
+            return {
+                "success": False,
+                "output": (
+                    f"I couldn't save {name} as a preference — the wiki page "
+                    "is not writable right now. You can ask me to remember "
+                    "it later."
+                ),
+                "data": None,
+            }
+        set_graduation_state(wiki, name, GRADUATION_GRADUATED)
+        return {
+            "success": True,
+            "output": (
+                f"Saved — I'll nudge {name} up the list on future suggestions."
+            ),
+            "data": {"name": name, "graduated": True},
+        }
 
     def _choose_calendar(self, choice: str = "", **_: Any) -> dict[str, Any]:
         """Apply the traveller's Yes/No to the outstanding calendar question.
@@ -5970,17 +6737,36 @@ class RoadTripPlannerSkill(SkillPlugin):
             return None
 
         depart_s = self._day_depart_seconds(day)
+
+        # Meals planned earlier in *this* lattice pass are not on the
+        # positioned plan yet — the day's stops are appended as a batch once
+        # every meal is resolved. The ledger threads them through so lunch
+        # can see what breakfast picked, without which the repeat penalty
+        # would only ever fire across day boundaries.
+        from src.llm.place_ranking import normalise_name
+
+        used_this_day: list[str] = []
+
+        def _find_venue(request: Any) -> "dict[str, Any] | None":
+            found = self._find_venue_for_meal(
+                request,
+                trip_plan=trip_plan,
+                route_start_s=start_s,
+                used_venues=used_this_day,
+            )
+            if found:
+                key = normalise_name(found.get("name", ""))
+                if key:
+                    used_this_day.append(key)
+            return found
+
         proposals = stop_lattice.plan_day(
             depart_s=depart_s,
             drive_s=drive_s,
             interval_s=self._break_interval_s(),
             break_dwell_s=self._break_duration_s(),
             meal_dwell=self._meal_dwell_seconds(),
-            find_venue=lambda request: self._find_venue_for_meal(
-                request,
-                trip_plan=trip_plan,
-                route_start_s=start_s,
-            ),
+            find_venue=_find_venue,
         )
         if not proposals:
             return None
@@ -6418,6 +7204,12 @@ class RoadTripPlannerSkill(SkillPlugin):
         # nothing the extractor could act on.
         if self._is_pending_calendar_answer(query):
             return self._choose_calendar(choice=query)
+        # Second, for the same reason: a graduation "no" likewise carries no
+        # trip vocabulary. Only one of the two can ever be pending, so the
+        # order between them is immaterial — both just run before anything
+        # that reads the message as a trip instruction.
+        if self._is_pending_graduation_answer(query):
+            return self._choose_graduation(choice=query)
         # Ahead of everything that reads the message as a trip instruction: a
         # bare "load it" names no change the extractor could act on. See
         # ``_is_pending_prior_plan_answer`` for why the order is immaterial.

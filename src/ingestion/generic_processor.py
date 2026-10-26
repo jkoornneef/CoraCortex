@@ -907,7 +907,22 @@ class GenericDocumentProcessor:
         for chunk in chunks:
             chunk["metadata"].update(self._vector_metadata(plugin_metadata))
             self._add_vector_document(chunk)
-        
+
+        # Venue-extraction shadow queue (Phase 2 Tier 1): reached only for
+        # documents this method actually stored — the callers' content-hash
+        # dedupe returned "unchanged" before arriving here, so an unchanged
+        # re-scan cannot re-enqueue. One INSERT, no embeddings, no LLM; a
+        # queue problem must cost a missed extraction, never a failed ingest
+        # (enqueue_document swallows its own errors).
+        from src.ingestion.venue_extract import enqueue_document
+
+        enqueue_document(
+            getattr(self, "extract_queue", None),
+            content=content,
+            content_hash=str(doc_metadata.get("file_hash") or ""),
+            doc_metadata=doc_metadata,
+        )
+
         print(f"✓ Processed {doc_metadata['file_name']} into {len(chunks)} chunks")
 
     def _delete_document(self, doc_id: int) -> None:

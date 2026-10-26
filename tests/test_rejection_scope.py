@@ -221,13 +221,22 @@ class TestPreferencePageContract:
         assert remember_venue_dislike(wiki, "Clean Juice", meal="dinner")
 
         assert read_preferences(wiki) == ["Avoids Clean Juice for dinner"]
+        # Polarity and kind are part of the record now: a like is ranking
+        # guidance, never an exclusion, and a chain matches by substring
+        # while a venue matches whole-name (see test_venue_preferences.py).
         assert read_venue_preferences(wiki) == [
-            {"name": "Clean Juice", "scope": "meal", "meal": "dinner"}
+            {
+                "name": "Clean Juice", "scope": "meal", "meal": "dinner",
+                "polarity": "dislike", "kind": "chain", "regions": [],
+            }
         ]
 
         write_preferences(wiki, read_preferences(wiki) + ["Prefers quick service"])
         assert read_venue_preferences(wiki) == [
-            {"name": "Clean Juice", "scope": "meal", "meal": "dinner"}
+            {
+                "name": "Clean Juice", "scope": "meal", "meal": "dinner",
+                "polarity": "dislike", "kind": "chain", "regions": [],
+            }
         ]
 
     def test_global_dislike_is_not_limited_to_a_meal(self, tmp_path):
@@ -238,7 +247,10 @@ class TestPreferencePageContract:
             "Avoids Clean Juice — the traveller rejected it."
         ]
         assert read_venue_preferences(wiki) == [
-            {"name": "Clean Juice", "scope": "all", "meal": ""}
+            {
+                "name": "Clean Juice", "scope": "all", "meal": "",
+                "polarity": "dislike", "kind": "chain", "regions": [],
+            }
         ]
 
     def test_reading_a_page_that_does_not_exist_is_empty_not_an_error(self, tmp_path):

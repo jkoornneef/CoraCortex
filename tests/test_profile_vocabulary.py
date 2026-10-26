@@ -57,6 +57,11 @@ PROFILES = {
     "vision_ingest",
     "speech",
     "video",
+    # Added 2026-10-25 (deliberate, per this tripwire): the personal-document
+    # extraction lane — venue-opinion mining over receipts/statements/
+    # itineraries. Defaults to the analysis profile's settings (local model,
+    # no tools) when no `sensitive:` block is configured.
+    "sensitive",
 }
 
 #: Legacy YAML aliases.  These are alternate spellings read only when the
@@ -352,11 +357,26 @@ class TestToolPolicyIsDeclared:
 
     def test_a_profile_with_no_tools_declares_none_available(self):
         cfg = AppConfig.from_file(str(APP_YAML))
-        for name in ("analysis", "vision", "vision_ingest", "speech", "video"):
+        for name in ("analysis", "vision", "vision_ingest", "speech", "video",
+                     "sensitive"):
             route = cfg.model_routes[name]
             assert route.effective_tools() == (), (
                 f"{name} must resolve to zero tools, not to an open list"
             )
+
+    def test_sensitive_defaults_to_the_analysis_profile(self):
+        """The whole point of the alias argument on ``route("sensitive",
+        "analysis")``: with no ``sensitive:`` block, the personal-document
+        lane inherits analysis's provider/model AND its tools-off policy, so
+        an unconfigured install still sends statements to a local model with
+        no toolset — never to a default the operator never chose."""
+        cfg = AppConfig.from_file(str(APP_YAML))
+        analysis = cfg.model_routes["analysis"]
+        sensitive = cfg.model_routes["sensitive"]
+        assert (sensitive.provider, sensitive.model) == (
+            analysis.provider, analysis.model,
+        )
+        assert sensitive.effective_tools() == ()
 
 
 # ---------------------------------------------------------------------------

@@ -223,6 +223,16 @@ capabilities_plugins:
       - "Dunkin'"
       - "Starbucks"
       - "Clean Juice"
+    # Chains the traveller likes. Bounded detour bonus — they bubble up the
+    # list, they are never forced. Empty by default (no house taste shipped).
+    preferred_meal_chains: []
+    # Seconds a preferred chain is worth off its detour cost. 600 = ten min.
+    # Preferred CUISINES earn this same bonus.
+    preferred_meal_bonus_s: 600
+    # Cuisine classes: excluded = never offered as meals (name/brand match,
+    # food only); preferred = the bonus above. Both default empty.
+    excluded_cuisines: []
+    preferred_cuisines: []
     default_hotel_type: "mid-range"
     # true = fail rather than return a degenerate template plan (0 miles,
     # 0 hours, no hotels).  Recommended for real trip planning.

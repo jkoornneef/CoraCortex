@@ -742,6 +742,29 @@ class RoadTripPlannerConfig:
         Food chains not treated as meal venues. A missing setting uses the
         defaults; an explicit list replaces them and an empty list disables
         these exclusions. This does not affect rest-stop choices.
+    preferred_meal_chains:
+        Chains the traveller likes. They are **nudged up the candidate list**,
+        never forced: a bounded detour bonus (see
+        :attr:`preferred_meal_bonus_s`) lets a preferred chain win a close
+        contest with a nearer venue, but will not drag the car twenty minutes
+        off route for a franchise. Defaults to empty — the system ships no
+        taste of its own.
+    preferred_meal_bonus_s:
+        How many seconds a preferred chain is worth off its detour cost. 600
+        is ten minutes: enough for a liked venue at the next exit to beat an
+        indifferent one here, not enough to override a real detour. The same
+        bonus applies to wiki-recorded likes *and* to preferred cuisines, so
+        this is the single dial for "how hard should a preference push".
+    excluded_cuisines:
+        Cuisine classes never offered as meals (``seafood``, ``thai``, …) —
+        matched against venue names and brands by the code lexicon in
+        ``place_ranking.CUISINE_TOKENS``, food category only. Free-form
+        words: an entry the lexicon does not know degrades to a plain name
+        match rather than being ignored. Default empty.
+    preferred_cuisines:
+        Cuisine classes that earn the same bounded bonus as preferred
+        chains (see :attr:`preferred_meal_bonus_s`). Nudge, never mandate —
+        an un-preferred cuisine is never filtered. Default empty.
     default_hotel_type:
         ``budget``, ``mid-range``, or ``luxury``.
     require_llm:
@@ -773,6 +796,10 @@ class RoadTripPlannerConfig:
     excluded_meal_chains: list[str] = field(
         default_factory=lambda: list(_DEFAULT_EXCLUDED_MEAL_CHAINS)
     )
+    preferred_meal_chains: list[str] = field(default_factory=list)
+    preferred_meal_bonus_s: float = 600.0
+    excluded_cuisines: list[str] = field(default_factory=list)
+    preferred_cuisines: list[str] = field(default_factory=list)
     default_hotel_type: str = "mid-range"
     require_llm: bool = False
     default_local_currency: str = ""
@@ -790,6 +817,19 @@ class RoadTripPlannerConfig:
                 for value in self.excluded_meal_chains
                 if isinstance(value, str) and value.strip()
             ]
+        # The three preference lists all default empty and clean the same
+        # way; only the EXCLUSIONS list has a shipped default (above).
+        for _attr in (
+            "preferred_meal_chains", "excluded_cuisines", "preferred_cuisines",
+        ):
+            _value = getattr(self, _attr)
+            if _value is None:
+                setattr(self, _attr, [])
+            else:
+                setattr(self, _attr, [
+                    v.strip() for v in _value
+                    if isinstance(v, str) and v.strip()
+                ])
 
     @classmethod
     def from_mapping(cls, data: Any) -> "RoadTripPlannerConfig":
@@ -812,6 +852,24 @@ class RoadTripPlannerConfig:
                 if isinstance(raw_exclusions, (list, tuple))
                 else list(_DEFAULT_EXCLUDED_MEAL_CHAINS)
             )
+        raw_preferred = data.get("preferred_meal_chains")
+        preferred_meal_chains = (
+            [value for value in raw_preferred if isinstance(value, str)]
+            if isinstance(raw_preferred, (list, tuple))
+            else []
+        )
+        raw_cuisine_excl = data.get("excluded_cuisines")
+        excluded_cuisines = (
+            [value for value in raw_cuisine_excl if isinstance(value, str)]
+            if isinstance(raw_cuisine_excl, (list, tuple))
+            else []
+        )
+        raw_cuisine_pref = data.get("preferred_cuisines")
+        preferred_cuisines = (
+            [value for value in raw_cuisine_pref if isinstance(value, str)]
+            if isinstance(raw_cuisine_pref, (list, tuple))
+            else []
+        )
         return cls(
             enabled=bool(data.get("enabled", True)),
             max_drive_hours_per_day=float(
@@ -833,6 +891,12 @@ class RoadTripPlannerConfig:
             break_duration_min=float(data.get("break_duration_min", 15)),
             meals=meals,
             excluded_meal_chains=excluded_meal_chains,
+            preferred_meal_chains=preferred_meal_chains,
+            preferred_meal_bonus_s=float(
+                data.get("preferred_meal_bonus_s", 600)
+            ),
+            excluded_cuisines=excluded_cuisines,
+            preferred_cuisines=preferred_cuisines,
             default_hotel_type=str(
                 data.get("default_hotel_type", "mid-range")
             ),
@@ -1366,6 +1430,9 @@ class AppConfig:
                 "vision_ingest": ModelRoute("ollama", "llama3.1", ProcessingTier.FAST, routing=routing_meta("vision_ingest")),
                 "speech": ModelRoute("ollama", "llama3.1", ProcessingTier.COMPLEX, routing=routing_meta("speech")),
                 "video": ModelRoute("ollama", "llama3.1", ProcessingTier.COMPLEX, routing=routing_meta("video")),
+                # Personal-document extraction lane (see from_file): tools
+                # off by construction here, same fast tier as analysis.
+                "sensitive": ModelRoute("ollama", "llama3.1", ProcessingTier.FAST, routing=routing_meta("sensitive")),
             }
         if self.web_search is None:
             self.web_search = WebSearchConfig()
@@ -1616,7 +1683,7 @@ class AppConfig:
         }
         _known_profiles = {
             "analysis", "synthesis", "reasoning", "reasoning_strong",
-            "vision", "vision_ingest", "speech", "video",
+            "vision", "vision_ingest", "speech", "video", "sensitive",
         }
         for _yaml_key in models:
             if _yaml_key in _known_profiles or _yaml_key in _LEGACY_ROUTE_ALIASES:
@@ -1668,6 +1735,16 @@ class AppConfig:
                 "vision_ingest": route("vision_ingest"),
                 "speech": route("speech"),
                 "video": route("video"),
+                # The personal-document extraction lane (venue-opinion mining
+                # from bank statements, receipts, itineraries): local-model
+                # default, no tools, fast tier.  The second argument makes
+                # ``analysis`` the *default source* — with no ``sensitive:``
+                # block in the YAML this resolves to exactly analysis's
+                # provider/model/tier/policy, and an operator can override it
+                # per key without touching the others.  Keep the tool policy
+                # tools-off: these prompts carry personal documents, and the
+                # job never needs to execute anything.
+                "sensitive": route("sensitive", "analysis"),
             },
             web_search=WebSearchConfig(
                 enabled=web_search_data.get("enabled", True),

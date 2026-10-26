@@ -638,7 +638,27 @@ class PersonalAssistant:
             )
 
         self.doc_processor = GenericDocumentProcessor(config)
-        
+
+        # Venue-extraction shadow queue (Phase 2 Tier 1): text-only staging
+        # filled at the ingest dedupe point, drained by the daily
+        # "venue-extract" task. Kept out of GenericDocumentProcessor.__init__
+        # so tests that build a processor without a queue behave as before
+        # (the write-side guard reads getattr(self, "extract_queue", None)).
+        try:
+            from src.stores.extract_queue import ExtractQueue
+
+            self.extract_queue = ExtractQueue(config.data_root / "extract_queue.db")
+            self.doc_processor.extract_queue = self.extract_queue
+            _depth = self.extract_queue.depth()
+            if any(_depth.values()):
+                logger.info(
+                    "Venue extract queue: %s (pending drain)",
+                    ", ".join(f"{k}={v}" for k, v in _depth.items() if v),
+                )
+        except Exception as exc:  # noqa: BLE001 — a queue must never block boot
+            logger.warning("Venue extract queue unavailable: %s", exc)
+            self.extract_queue = None
+
         # Load document plugins (photo_album, music, etc.) from ingestion_plugins.json
         plugin_config_path = Path("./config/ingestion_plugins.json")
         self.plugin_registry = PluginRegistry(plugin_config_path)
@@ -825,10 +845,12 @@ class PersonalAssistant:
         self.task_store.register_handler("rescan-directory", self._run_rescan_task)
         self.task_store.register_handler("memory-sync", self._run_memory_sync_task)
         self.task_store.register_handler("email-retention", self._run_email_retention_task)
+        self.task_store.register_handler("venue-extract", self._run_venue_extract_task)
         if config.memory.enabled:
             self._ensure_memory_sync_task()
         if config.email_max_age_days > 0:
             self._ensure_email_retention_task()
+        self._ensure_venue_extract_task()
         self.task_scheduler = TaskScheduler(self.task_store)
 
         # Calendar, todo, and goal stores (SQLite) — shared with plugins
@@ -1037,6 +1059,11 @@ class PersonalAssistant:
         # a dispatch entry of its own or the Yes/No buttons would render and
         # then do nothing when pressed.
         "calendar_add": "choose_calendar",
+        # ⚠️ Added 2026-10-25.  Graduation ("save this frequently-seen venue
+        # as a preference?") is the same shape as the calendar question: a
+        # Yes/No click arrives as an opaque id, never as chat text, so
+        # without this entry the buttons would render and then do nothing.
+        "graduation": "choose_graduation",
         # ⚠️ Added 2026-10-04.  A *click* on the subject-change question does
         # not arrive as chat text — it arrives through ``choose`` with an
         # opaque id — so it needs a dispatch entry, or the picker would render
@@ -2907,7 +2934,7 @@ class PersonalAssistant:
                     conversation=conversation,
                     web_results=web_results,
                     suggest_web_search=action_plan.suggest_web_search,
-                    memory_context=self.memory_store.context_block(),
+                    memory_context=self._synthesis_context_block(),
                     exchange=exchange,
                 )
         else:
@@ -2931,7 +2958,7 @@ class PersonalAssistant:
                 conversation=conversation,
                 web_results=web_results,
                 suggest_web_search=action_plan.suggest_web_search,
-                memory_context=self.memory_store.context_block(),
+                memory_context=self._synthesis_context_block(),
                 exchange=exchange,
             )
 
@@ -2955,6 +2982,78 @@ class PersonalAssistant:
             self._schedule_auto_wiki_promotion(query, response, search_results)
 
         return response
+
+    def _synthesis_context_block(self) -> str:
+        """Memory context plus durable venue preferences, or memory alone.
+
+        The trip-preference page is the store's durable record of venue
+        likes/dislikes, but until now it was read *only* by the road-trip
+        skill — so "I want to go out for dinner tonight", which never
+        activates a planning orchestrator, got no benefit from preferences
+        the system already knew. Appending the preference lines here puts
+        them in front of the synthesis model for every general query, where
+        they can order or filter a web-search result list.
+
+        Observation lines (venue-observations.md) are appended as a
+        **separately labelled block**: presence-evidence, framed so the model
+        weighs it as background rather than endorsement — the same
+        preference/observation split the wiki keeps structurally. They are
+        prompt text only; nothing here feeds a filter or a ranking bonus.
+
+        Region scoping (Phase 3): preference lines carrying an ``(in …)``
+        suffix are filtered against the LOCALE as the home context — a
+        preference stated for one trip region does not steer tonight's dinner
+        somewhere else. Lines without a suffix apply everywhere (the default
+        for every record written before regions existed), and a locale that
+        yields no region lets everything through rather than dropping stated
+        preferences over a missing field.
+
+        Best-effort, like every preference read: a wiki that cannot be read
+        must not take the answer down with it, so any failure degrades to the
+        plain memory block.
+        """
+        base = self.memory_store.context_block()
+        try:
+            wiki = getattr(self, "wiki_store", None)
+            if wiki is None:
+                return base
+            from src.llm.regions import locale_home_regions
+            from src.plugins.skills.trip_memory import (
+                preference_line_applies,
+                read_preferences,
+                venue_observation_lines,
+            )
+
+            locale = getattr(getattr(self, "config", None), "locale", None)
+            home = locale_home_regions(
+                getattr(locale, "province", None),
+                getattr(locale, "country", None),
+            )
+            sections: list[str] = []
+            lines = [
+                line for line in (read_preferences(wiki) or [])
+                if line and preference_line_applies(line, home)
+            ]
+            if lines:
+                listed = "\n".join(f"- {line}" for line in lines)
+                sections.append(
+                    "Known venue preferences (dishes/establishments the user has "
+                    f"stated they like or avoid — weigh them, but do not treat a "
+                    f"like as an absolute):\n{listed}"
+                )
+            observed = [line for line in venue_observation_lines(wiki) if line]
+            if observed:
+                listed = "\n".join(f"- {line}" for line in observed)
+                sections.append(
+                    "Venues appearing in the user's own documents and past plans "
+                    f"(mention only — presence, not a stated preference):\n{listed}"
+                )
+            if not sections:
+                return base
+            return f"{base}\n\n" + "\n\n".join(sections)
+        except Exception as exc:  # noqa: BLE001 — advice never fails the answer
+            logger.debug("Venue preference context unavailable: %s", exc)
+            return base
 
     def _schedule_auto_wiki_promotion(
         self, query: str, response: str, search_results: list[dict]
@@ -3698,6 +3797,100 @@ class PersonalAssistant:
 
         print("Memory sync end")
         return {"processed": processed, "updated": updated, "skipped": skipped}
+
+    def _ensure_venue_extract_task(self) -> None:
+        """Write/refresh the daily venue-extraction task from current config.
+
+        The shadow queue only exists to bound this job's input: it sees
+        documents queued since the previous run, never the corpus. Written
+        unconditionally (like the other task definitions) so enabling or
+        editing ``tasks/venue-extract.json`` is the operator's switch.
+        """
+        try:
+            self.task_store.write_task(TaskDefinition(
+                task_id="venue-extract",
+                title="Venue Observation Extraction",
+                handler="venue-extract",
+                parameters={"max_docs": 50, "max_llm_calls": 10},
+                schedule="30 4 * * *",
+                enabled=True,
+                description=(
+                    "Daily: drain the shadow queue of newly ingested documents "
+                    "into travel/venue-observations.md — Tier-1 code extraction "
+                    "always, Tier-2 opinion calls (profile 'sensitive') only for "
+                    "flagged documents within the per-run budget — and "
+                    "re-harvest stored trip plans. Observations are "
+                    "presence-evidence only; they never change a ranking."
+                ),
+            ))
+        except Exception as exc:
+            logger.warning("Failed to write venue-extract task: %s", exc)
+
+    def _run_venue_extract_task(self, parameters: dict) -> dict:
+        """Drain the shadow queue + backfill plan observations.
+
+        Handler for the ``venue-extract`` task. Two idempotent halves:
+
+        1. **Queue drain** (:func:`src.ingestion.venue_extract.drain`) — the
+           bounded, self-clearing batch of new documents: Tier-1 code
+           extraction always, Tier-2 opinion calls (``sensitive`` profile,
+           see :meth:`_venue_opinion_llm`) only for flagged documents within
+           ``max_llm_calls``.
+        2. **Plan backfill** — every stored plan re-harvested through
+           Tier 0, which needs no model at all. Cheap (structured rows, no
+           text scanning) and re-run deliberately: a plan saved *before*
+           this code existed only gets its observations on a later pass,
+           and the per-plan ``source`` key makes the repeat a no-op.
+        """
+        counts: dict = {}
+        try:
+            from src.ingestion.venue_extract import drain
+
+            counts = drain(
+                getattr(self, "extract_queue", None),
+                self.wiki_store,
+                max_docs=int(parameters.get("max_docs", 50) or 50),
+                llm=self._venue_opinion_llm,
+                llm_budget=int(parameters.get("max_llm_calls", 10) or 0),
+            )
+        except Exception as exc:
+            logger.warning("Venue queue drain failed: %s", exc)
+            counts = {
+                "claimed": 0, "extracted": 0, "observations": 0,
+                "opinions": 0, "deferred": 0, "failed": 0,
+            }
+
+        harvested = 0
+        try:
+            from src.llm.trip_plan import get_store
+            from src.plugins.skills.trip_memory import harvest_plan_observations
+
+            for plan in get_store().list_plans(limit=500):
+                harvested += harvest_plan_observations(self.wiki_store, plan)
+        except Exception as exc:
+            logger.warning("Plan venue backfill failed: %s", exc)
+
+        counts["plans_harvested"] = harvested
+        return counts
+
+    def _venue_opinion_llm(self, prompt: str, system: str = "") -> str:
+        """Tier-2 opinion extraction on the ``sensitive`` profile.
+
+        The ONLY model call in the venue pipeline, and it carries fragments
+        of personal documents (receipts, statements, itineraries) — hence
+        its own profile rather than the default ``analysis``: a dedicated
+        lane an operator can point at a different (e.g. strictly local)
+        model in one config block, with tools off by construction both in
+        the profile and on the orchestrator-call path (``tools=[]`` there
+        short-circuits rights resolution entirely).  See
+        ``models.sensitive`` in config/app.yaml.sample.
+
+        Never called on a request path: only the ``venue-extract`` task
+        runs this, bounded by its ``max_llm_calls`` budget.
+        """
+        return self._orchestrator_llm_call(
+            prompt, system=system, route_name="sensitive",
+        )
 
     def _run_skill_memory_sync(self, allow_shutdown: bool = False) -> dict:
         """Ask each skill that ran since the last pass what is worth keeping.

@@ -83,6 +83,129 @@ _CHILD_NAME_HINTS = (
 #: See :func:`apply_ranking`.
 MAX_PICKS = 5
 
+# ---------------------------------------------------------------------------
+# Cuisine matching — a code-owned lexicon over venue names and brands
+# ---------------------------------------------------------------------------
+#
+# ⚠️ The corpus's ``subtype`` column is EMPTY for every food row (measured
+# 2026-10-25: 116,013 rows, one distinct value), so the original Phase-3 plan
+# of "filter by corpus subtype, only if subtypes are rich" has no substrate.
+# Cuisine therefore matches against what the corpus *does* have: the venue's
+# ``name`` and ``brand``. The lexicon is deliberately small and code-owned —
+# an LLM is never asked "is this place italian?", because "a wrong filter
+# removes a real restaurant the traveller might want" is the failure mode
+# prose filters already document.
+#
+# User cuisines outside the lexicon are not rejected: :func:`cuisine_tokens`
+# falls back to the normalised word itself, so "ethiopian" matches any venue
+# whose name contains it, and everything the lexicon does not know stays
+# visible to the prompt tier as guidance (the standing two-tier rule).
+
+CUISINE_TOKENS: dict[str, tuple[str, ...]] = {
+    "seafood": ("seafood", "fish", "lobster", "shrimp", "crab", "oyster",
+                "clam", "salmon", "tuna"),
+    "italian": ("italian", "trattoria", "ristorante", "osteria"),
+    "pizza": ("pizza", "pizzeria"),
+    "mexican": ("mexican", "taqueria", "taco", "tacos", "cantina", "burrito"),
+    "chinese": ("chinese", "szechuan", "sichuan", "cantonese", "dim sum", "wok"),
+    "japanese": ("japanese", "sushi", "ramen", "izakaya", "teriyaki", "bento"),
+    "thai": ("thai",),
+    "indian": ("indian", "curry", "tandoori", "biryani"),
+    "greek": ("greek", "gyro", "souvlaki"),
+    "korean": ("korean",),
+    "vietnamese": ("vietnamese", "pho"),
+    "bbq": ("bbq", "barbecue", "smokehouse", "smoked"),
+    "burger": ("burger", "burgers"),
+    "chicken": ("chicken", "wing", "wings"),
+    "steak": ("steak", "steakhouse"),
+    "breakfast": ("breakfast", "pancake", "waffle", "diner"),
+    "coffee": ("coffee", "espresso", "cafe", "latte"),
+    "dessert": ("ice cream", "frozen yogurt", "donut", "doughnut", "bakery",
+                "cupcake"),
+    "sandwich": ("sandwich", "sandwiches", "sub", "subs", "deli"),
+}
+
+
+def cuisine_tokens(cuisine: str) -> tuple[str, ...]:
+    """Matching tokens for one traveller-worded cuisine.
+
+    Lexicon key first (``fish`` → the seafood token set via the synonym
+    pass), then any key the word *is a token of*, and failing both just the
+    word itself — an unknown cuisine degrades to a name match rather than
+    silently matching nothing.
+    """
+    key = normalise_name(cuisine)
+    if not key:
+        return ()
+    if key in CUISINE_TOKENS:
+        return CUISINE_TOKENS[key]
+    for tokens in CUISINE_TOKENS.values():
+        if key in tokens:
+            return tokens
+    return (key,)
+
+
+def _token_in_haystack(token: str, haystack: str) -> bool:
+    """Substring for real words; whole-word (±plural) for short ones.
+
+    Short tokens are the traps in both directions: ``pho`` mid-word inside
+    ``photo``, and ``sub`` as a PREFIX of ``suburban`` — a bare start-boundary
+    would fix the first and still commit the second. ``\b{token}s?\b`` is the
+    shape that gets both right: ``subs`` and ``pho 88`` match, ``suburban``
+    and ``photo`` do not. Four-character tokens and up go substring (``wing``
+    must reach ``wings``, ``taco`` must reach ``tacos``, and those plurals are
+    where a word-boundary would over-tighten).
+    """
+    if len(token) >= 4:
+        return token in haystack
+    return re.search(r"\b" + re.escape(token) + r"s?\b", haystack) is not None
+
+
+def cuisine_matches(name: str, brand: str, cuisines: set[str] | None) -> bool:
+    """Do *cuisines* describe the venue ``name``/``brand``?
+
+    Both fields are normalised and searched together — the corpus often puts
+    the style in ``brand`` ("Taco Bell") where the name is generic.
+    """
+    if not cuisines:
+        return False
+    haystack = f"{normalise_name(name)} {normalise_name(brand)}".strip()
+    if not haystack:
+        return False
+    for cuisine in cuisines:
+        if any(
+            _token_in_haystack(token, haystack)
+            for token in cuisine_tokens(cuisine)
+        ):
+            return True
+    return False
+
+
+def _cuisine_reverse() -> dict[str, str]:
+    """``term → canonical cuisine key`` for exact-word routing (built per
+    call — the table is tiny and call sites are rare; no cache to invalidate
+    when the lexicon is edited)."""
+    index: dict[str, str] = {}
+    for key, tokens in CUISINE_TOKENS.items():
+        index.setdefault(key, key)
+        for token in tokens:
+            index.setdefault(token, key)
+    return index
+
+
+def cuisine_for_term(term: str) -> str | None:
+    """The canonical cuisine a bare word *is*, or ``None``.
+
+    Exact-word only: "seafood" is a cuisine, "Joe's Seafood" is a venue —
+    a substring match here would route a real restaurant's name into the
+    cuisine store and quietly stop it being graduable as the place it is.
+    "dim sum" resolves (it is a lexicon token); "joe's seafood" does not.
+    """
+    key = normalise_name(term)
+    if not key:
+        return None
+    return _cuisine_reverse().get(key)
+
 
 def is_child_oriented(place: Any) -> bool:
     """True when *place* is a venue aimed at children.
@@ -116,7 +239,12 @@ def apply_static_filter(places: list[Any]) -> list[Any]:
     return [p for p in places if not is_child_oriented(p)]
 
 
-def apply_exclusions(places: list[Any], exclude: set[str] | None) -> list[Any]:
+def apply_exclusions(
+    places: list[Any],
+    exclude: set[str] | None,
+    *,
+    exact_exclude: set[str] | None = None,
+) -> list[Any]:
     """Drop places the traveller has rejected, by name.
 
     ⚠️ **This is the read side of a rejection, and it was missing.** The
@@ -129,27 +257,99 @@ def apply_exclusions(places: list[Any], exclude: set[str] | None) -> list[Any]:
     Cici's" is not enforcement; the name simply must not be in the list it is
     asked to rank, so there is nothing for it to pick.
 
-    Matching uses :func:`normalise_name` — casefold, collapsed whitespace, no
+    Two match modes, because a rejection has two scopes and conflating them is
+    a trap that fires silently and permanently:
+
+    ``exclude``
+        **Substring**, deliberately — a brand rejection ("no Knights Inn") has
+        to take every branch ("Knights Inn", "Knights Inn Suites") in one go,
+        and a brand is not a single venue. The alternative is the traveller
+        saying the same thing again for each location of a chain they have
+        excluded everywhere.
+
+    ``exact_exclude``
+        **Whole-name only** — for a rejection aimed at *one* venue ("the
+        McDonald's at exit 42 was filthy"). Substring matching would quietly
+        blacklist every McDonald's on every future trip, which is a different
+        and much larger claim than the one the traveller made.
+
+    Both use :func:`normalise_name` — casefold, collapsed whitespace, no
     leading article — because the record was written from what the traveller
-    *typed* ("cici") and the corpus spells it its own way. It stays an exact
-    comparison: no substring, no fuzzy. A name either matches a real candidate
-    or is dropped, because "close enough" is how one real venue becomes a
-    different real venue.
+    *typed* ("cici") and the corpus spells it its own way. No fuzzy matching:
+    "close enough" is how one real venue becomes a different real venue.
     """
-    if not exclude:
+    if not exclude and not exact_exclude:
         return list(places)
-    # ⚠️ Substring, deliberately — a brand rejection ("no Knights Inn") has to
-    # take every branch ("Knights Inn", "Knights Inn Suites") in one go, and a
-    # brand is not a single venue. This is the one place a loose match is
-    # right: the alternative is the traveller saying the same thing again for
-    # each location of a chain they have excluded everywhere.
-    needles = [n for n in (normalise_name(x) for x in exclude) if n]
-    if not needles:
+    needles = [n for n in (normalise_name(x) for x in exclude or ()) if n]
+    exacts = {n for n in (normalise_name(x) for x in exact_exclude or ()) if n}
+    if not needles and not exacts:
         return list(places)
     return [
         p for p in places
-        if not any(n in normalise_name(getattr(p, "name", "")) for n in needles)
+        if not _name_is_excluded(
+            normalise_name(getattr(p, "name", "")), needles, exacts
+        )
     ]
+
+
+def _name_is_excluded(key: str, needles: list[str], exacts: set[str]) -> bool:
+    """One place name against both match modes. An empty key never excludes."""
+    if not key:
+        return False
+    return key in exacts or any(n in key for n in needles)
+
+
+def preference_bonus_s(
+    place: Any,
+    preferred: set[str] | None,
+    *,
+    exact_preferred: set[str] | None = None,
+    full_bonus_s: float = 600.0,
+    cuisine_preferred: set[str] | None = None,
+) -> float:
+    """How many seconds a preferred venue is worth off its detour cost.
+
+    A *nudge*, never a mandate: the bonus is bounded, so a liked chain at the
+    next exit only wins when the detour difference is small. An unbounded
+    preference would drag the traveller twenty minutes off route for a
+    franchise they merely like, which is worse than ignoring the preference.
+
+    ``preferred`` matches by substring (a chain is every branch); the
+    optional ``exact_preferred`` matches whole names for single venues; and
+    ``cuisine_preferred`` matches the venue's name/brand against the cuisine
+    lexicon — "we like thai" nudges every thai place the same bounded amount
+    and filters none of them.
+    """
+    return preference_bonus_for_name(
+        str(getattr(place, "name", "") or ""),
+        preferred,
+        exact_preferred=exact_preferred,
+        full_bonus_s=full_bonus_s,
+        cuisine_preferred=cuisine_preferred,
+        brand=str(getattr(place, "brand", "") or ""),
+    )
+
+
+def preference_bonus_for_name(
+    name: Any,
+    preferred: set[str] | None,
+    *,
+    exact_preferred: set[str] | None = None,
+    full_bonus_s: float = 600.0,
+    cuisine_preferred: set[str] | None = None,
+    brand: str = "",
+) -> float:
+    """Name/brand-only twin of :func:`preference_bonus_s`, for dict-shaped
+    options and callers that hold no place object."""
+    if cuisine_preferred and cuisine_matches(name, brand, cuisine_preferred):
+        return float(full_bonus_s)
+    key = normalise_name(name)
+    if not key or not (preferred or exact_preferred):
+        return 0.0
+    if key in {n for n in (normalise_name(x) for x in exact_preferred or ()) if n}:
+        return float(full_bonus_s)
+    needles = [n for n in (normalise_name(x) for x in preferred or ()) if n]
+    return float(full_bonus_s) if any(n in key for n in needles) else 0.0
 
 
 _DINNER_SNACK_ONLY = re.compile(
@@ -177,6 +377,8 @@ def candidates_for(
     exit_, category: str, *, limit: int = MAX_CANDIDATES,
     static_filter: bool = True, exclude: set[str] | None = None,
     context_exclude: set[str] | None = None, meal: str | None = None,
+    exact_exclude: set[str] | None = None,
+    cuisine_exclude: set[str] | None = None,
 ) -> list[Any]:
     """The real places of one category at one exit, nearest first.
 
@@ -190,7 +392,16 @@ def candidates_for(
 
     ``exclude`` carries the traveller's recorded rejections and runs alongside
     that filter, for the same reason and with more force — see
-    :func:`apply_exclusions`.
+    :func:`apply_exclusions`. ``exact_exclude`` is the whole-name variant for
+    venue-scoped rejections.
+
+    ``cuisine_exclude`` drops venues whose ``name``/``brand`` match a stated
+    cuisine aversion (``{"seafood"}`` removes every lobster shack) — food
+    category only, because a cuisine class has no business filtering hotels,
+    and because the match runs on name/brand, the empty corpus ``subtype``
+    column notwithstanding (see :data:`CUISINE_TOKENS`).
+    ``cuisine_preferred`` is NOT a filter and is therefore not accepted here:
+    a preference buys a ranking bonus at the scorer, never a shorter list.
 
     ⚠️ **The cap is applied last**, after both filters. Filtering after the cap
     would mean telling us a good option is bad *shrinks* the list rather than
@@ -210,7 +421,16 @@ def candidates_for(
         usable = apply_static_filter(usable)
     if category == "food":
         usable = apply_meal_context_filter(usable, meal)
-    usable = apply_exclusions(usable, exclude)
+        if cuisine_exclude:
+            usable = [
+                p for p in usable
+                if not cuisine_matches(
+                    str(getattr(p, "name", "") or ""),
+                    str(getattr(p, "brand", "") or ""),
+                    cuisine_exclude,
+                )
+            ]
+    usable = apply_exclusions(usable, exclude, exact_exclude=exact_exclude)
     usable = apply_exclusions(usable, context_exclude)
     # Nearest first (established UX), then plan §7: the precomputed
     # reachability score breaks distance ties — same-distance candidates,

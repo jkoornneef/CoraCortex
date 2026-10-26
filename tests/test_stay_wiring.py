@@ -308,7 +308,7 @@ class TestTheOfferIsOnlyAQuestion:
         plan = SimpleNamespace(route=None)
         monkeypatch.setattr(skill, "_rejected_names", lambda: set())
         monkeypatch.setattr(skill, "_preference_lines", lambda: [])
-        monkeypatch.setattr(skill, "_meal_preference_exclusions", lambda *args: set())
+        monkeypatch.setattr(skill, "_meal_preference_exclusions", lambda *a, **k: (set(), set()))
         monkeypatch.setattr(
             skill,
             "_exits_forward_from",

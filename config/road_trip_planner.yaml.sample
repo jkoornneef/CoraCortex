@@ -31,6 +31,22 @@ excluded_meal_chains:
   - "Dunkin'"
   - "Starbucks"
   - "Clean Juice"
+# Chains the traveller likes. They get a bounded detour bonus and bubble up
+# the candidate list — they are never forced. Empty by default: the system
+# ships with no house taste.
+preferred_meal_chains: []
+# Seconds a preferred chain is worth off its detour cost. 600 = ten minutes:
+# enough to win a close contest with a nearer venue, not enough to drag the
+# car twenty minutes off route for a franchise. Preferred CUISINES earn this
+# same bonus.
+preferred_meal_bonus_s: 600
+# Cuisine classes never offered as meals — matched against venue names and
+# brands (the corpus subtype column is empty), food only. Free-form words;
+# unknown ones degrade to a plain name match.
+excluded_cuisines: []
+# Cuisine classes earning the preferred bonus above. A nudge — an
+# un-preferred cuisine is never filtered.
+preferred_cuisines: []
 default_hotel_type: "mid-range"
 require_llm: false
 default_local_currency: ""
