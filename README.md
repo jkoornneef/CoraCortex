@@ -192,7 +192,9 @@ copy samples\*.md kb\
 
 ### Demo flow
 
-![First knowledge-base test](notes/FirstTest.png)
+![Showing thinking state](/notes/images/thinking.png)
+![Reply displayed](/notes/images/finished.png)
+
 
 
 #### See

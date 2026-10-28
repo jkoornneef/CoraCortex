@@ -254,9 +254,12 @@ class OptimalModelRouter:
         plan = self.effective_plan
         kind = step_kind or DEFAULT_STEP_KIND.get(profile, "decision")
 
-        # 2. No plan → configured binding, untouched.
+        # 2. No plan → configured binding; only the profile's think default rides along.
+        legacy_options = (
+            {"think": route.routing.think} if route.routing.think is not None else {}
+        )
         if plan is None:
-            return Resolution(route.provider, route.model, {}, "legacy_no_plan")
+            return Resolution(route.provider, route.model, legacy_options, "legacy_no_plan")
 
         # A plan compiled against different bindings must not silently
         # rebind this profile (spec §9): treat the profile as unbound.
@@ -270,7 +273,7 @@ class OptimalModelRouter:
             )
             profile_plan = None
         if profile_plan is None:
-            return Resolution(route.provider, route.model, {}, "legacy_no_plan")
+            return Resolution(route.provider, route.model, legacy_options, "legacy_no_plan")
 
         resident_set = set(plan.resident_set)
         turn = turn if turn is not None else (current_turn() if priority != "background" else None)

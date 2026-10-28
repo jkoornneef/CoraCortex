@@ -14,6 +14,11 @@ prompt on the way in and the reply head plus elapsed time on the way out::
     === LLM #7 DONE 14:02:58 47.12s
          > {"response": "..."}
 
+Independently of that console switch, every hop is also pushed into a small
+in-memory activity ring buffer (:func:`activity_snapshot`) that the Gradio
+activity pane polls — that feed answers "is it hung or iterating?" while a
+turn runs, so it is always on and never written to disk.
+
 Why this exists
 ---------------
 When a turn routes the wrong way -- a request that should have activated an
@@ -190,6 +195,114 @@ def _clip(body: str, limit: int, *, head: bool = True) -> list[str]:
     return chunk.splitlines()
 
 
+# ── Activity ring buffer (Gradio pane) ───────────────────────────────────
+# Separate from the console trace above: the UI wants every hop (not gated
+# on CORA_TRACE_LLM), shorter clips so several hops fit on screen, and a
+# live "still waiting?" answer the 0.5s timer can poll.  In-memory only —
+# never written to disk.
+
+#: Max characters of a hop's prompt/system shown in the activity pane.
+UI_PROMPT_CHARS = 240
+#: Max characters of a hop's reply shown in the activity pane.
+UI_REPLY_CHARS = 160
+#: Bounded history. A busy shopping turn can fire a dozen calls; older hops
+#: fall off the top so the pane stays a "recent activity" view, not a log.
+UI_MAX_EVENTS = 40
+
+_activity: list[dict] = []
+_activity_lock = threading.Lock()
+
+
+def _ui_clip(body: str, limit: int, *, head: bool = True) -> str:
+    """One-line-ish clip for the activity pane. Never raises."""
+    try:
+        text = str(body or "").strip()
+        if not text:
+            return ""
+        if len(text) <= limit:
+            return text
+        marker = f" …[{len(text) - limit} chars]… "
+        if head:
+            half = max(limit // 2, 1)
+            return text[:half] + marker + text[-half:]
+        return text[:limit] + marker
+    except Exception:
+        return ""
+
+
+def activity_reset() -> None:
+    """Clear the pane (tests / explicit user clear). Never raises."""
+    try:
+        with _activity_lock:
+            _activity.clear()
+    except Exception:
+        pass
+
+
+def activity_push_start(n: int, label, model, prompt, system=None) -> None:
+    """Record an in-flight LLM hop. Always on; never raises."""
+    try:
+        # Prefer the user prompt; prepend a short system head only when
+        # there is no prompt (some plugin paths pass system only).
+        body = str(prompt or "").strip() or str(system or "").strip()
+        excerpt = _ui_clip(body, UI_PROMPT_CHARS, head=True)
+        event = {
+            "n": int(n),
+            "label": str(label or "llm"),
+            "model": str(model or ""),
+            "status": "waiting",
+            "prompt": excerpt,
+            "reply": "",
+            "started_at": time.time(),
+            "elapsed_s": 0.0,
+        }
+        with _activity_lock:
+            _activity.append(event)
+            while len(_activity) > UI_MAX_EVENTS:
+                _activity.pop(0)
+    except Exception:
+        pass
+
+
+def activity_push_done(n: int, reply, elapsed_s: float) -> None:
+    """Mark hop *n* finished with its reply head. Never raises."""
+    try:
+        with _activity_lock:
+            for event in reversed(_activity):
+                if event.get("n") == int(n):
+                    event["status"] = "done"
+                    event["reply"] = _ui_clip(str(reply or ""), UI_REPLY_CHARS, head=False)
+                    event["elapsed_s"] = float(elapsed_s or 0.0)
+                    return
+    except Exception:
+        pass
+
+
+def activity_snapshot() -> list[dict]:
+    """Copy of recent hops, oldest first, with live elapsed for waiters."""
+    try:
+        now = time.time()
+        with _activity_lock:
+            out = []
+            for event in _activity:
+                item = dict(event)
+                if item.get("status") == "waiting":
+                    item["elapsed_s"] = max(0.0, now - float(item.get("started_at") or now))
+                out.append(item)
+            return out
+    except Exception:
+        return []
+
+
+def activity_has_waiting() -> bool:
+    """True while at least one hop is still in flight."""
+    try:
+        with _activity_lock:
+            return any(e.get("status") == "waiting" for e in _activity)
+    except Exception:
+        return False
+
+
 @contextmanager
 def trace_call(label, model, prompt, system=None, tools=None):
     """Print the prompt going in, the reply head and the timing coming out.
@@ -202,6 +315,10 @@ def trace_call(label, model, prompt, system=None, tools=None):
     wanted = bool(ON) and (not LABEL_FILTER or LABEL_FILTER in (label or ""))
     n = next(_ids)
     t0 = time.monotonic()
+
+    # Activity pane sees every hop, regardless of the console gate — this
+    # is the "is it hung or iterating?" feed, not the debug dump.
+    activity_push_start(n, label, model, prompt, system)
 
     if wanted:
         _say()
@@ -222,6 +339,7 @@ def trace_call(label, model, prompt, system=None, tools=None):
         # dangling marker is the intended "was the process killed?" signal,
         # so it is deliberately not cleaned up.
         secs = time.monotonic() - t0
+        activity_push_done(n, info.get("response") or "", secs)
         # Telemetry record: written for every call when the sink is set,
         # regardless of the console gate above -- the file is data, the
         # console is decoration.

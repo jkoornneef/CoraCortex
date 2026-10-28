@@ -671,6 +671,7 @@ class ChatAgent:
         for iteration in range(self.max_iterations):
             # Retry loop for API call resilience
             last_exc: Exception | None = None
+            _t_call = time.monotonic()
             for attempt in range(self.max_retries):
                 try:
                     if self._use_native():
@@ -730,6 +731,13 @@ class ChatAgent:
             # Kept on ``self`` rather than as a local so ``run``'s
             # ``finally`` can record it no matter which exit fired.
             self._turn_usage = self._turn_usage + usage_from_response(response)
+            _u = getattr(response, "usage", None)
+            logger.info(
+                "[llm] %s/%s %.1fs sent=%s prompt_tok=%s out_tok=%s",
+                getattr(self, "provider", "?"), self.model,
+                time.monotonic() - _t_call, getattr(self, "_pinned", None) or {},
+                getattr(_u, "prompt_tokens", None), getattr(_u, "completion_tokens", None),
+            )
 
             msg = response.choices[0].message
             messages.append(msg.model_dump(exclude_unset=True))

@@ -64,9 +64,15 @@ def _build_graph(pending: dict | None):
         components["status"] = gr.Markdown("", visible=False)
 
         def chat_turn(message, history):
+            # Mirrors main.py's ``_run_turn``: history (with the assistant
+            # reply appended) + 4 picker updates — not ChatInterface's
+            # (answer, *additional) shape, since the Chat tab no longer
+            # uses ``gr.ChatInterface``.
             labels = option_labels(pending)
+            history = list(history or [])
+            history.append({"role": "assistant", "content": "ok"})
             return (
-                "ok",
+                history,
                 gr.update(value=question_text(pending), visible=bool(labels)),
                 gr.update(choices=labels, value=None, visible=bool(labels)),
                 gr.update(visible=bool(labels)),
@@ -74,13 +80,7 @@ def _build_graph(pending: dict | None):
             )
 
         handlers["chat_turn"] = chat_turn
-        gr.ChatInterface(
-            chat_turn,
-            additional_outputs=[
-                components["question"], components["options"],
-                components["other"], components["status"],
-            ],
-        )
+        gr.Chatbot(elem_id="cora_chatbot")
 
         def choose(label):
             ref = label_to_ref(pending, label)
@@ -160,7 +160,8 @@ class TestThePickerRepaintsBetweenOffers:
         pending = _request()
         _, _, handlers = _build_graph(pending)
         out = handlers["chat_turn"]("where should I stay", [])
-        assert len(out) == 5, "ChatInterface needs answer + 4 component updates"
+        assert len(out) == 5, "run_turn needs history + 4 component updates"
+        assert out[0][-1]["role"] == "assistant"
         assert out[2].get("choices") == option_labels(pending)
         assert out[2].get("visible") is True
 

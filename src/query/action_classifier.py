@@ -162,10 +162,24 @@ Respond with JSON only:
     "context_sources": ["skill_name", ...],
     "action_params": {{"skill_name": {{"param": "value", ...}}}} or null,
     "activate_orchestrator": "<orchestrator_name>" or null,
+    "utility": {{"tool": "get_current_time | convert_units | convert_currency", "args": {{...}}}} or null,
     "suggest_web_search": true | false,
     "reasoning": "brief explanation",
     "keywords_to_search": ["keyword1", ...]
 }}
+
+UTILITY LOOKUPS — the clock, unit and currency tools answer these directly.
+Set "utility" ONLY when the user asks for the time or date RIGHT NOW, or
+asks to convert a stated amount. Then use search_type="none", intent="question",
+relevant_skills=[] and activate_orchestrator=null. Otherwise utility is null.
+- "What time is it?" -> {{"tool": "get_current_time", "args": {{}}}}
+- "What time is it in England?" -> {{"tool": "get_current_time", "args": {{"timezone": "Europe/London"}}}}
+  (timezone is an IANA name you choose for the place the user named)
+- "What is 2 lb in kg?" -> {{"tool": "convert_units", "args": {{"value": 2, "from_unit": "lb", "to_unit": "kg"}}}}
+- "What is $5USD in CAD?" -> {{"tool": "convert_currency", "args": {{"amount": 5, "from_currency": "USD", "to_currency": "CAD"}}}}
+  (omit from_currency when the user does not name one)
+- "What time is my flight?" -> utility null (that is a document_search)
+- "What time is the sunset?" -> utility null (that is a web_search)
 
 ⚠️ ``activate_orchestrator`` is a real field in this response — include it.
 Set it to the orchestrator name when the query starts or continues one of the
@@ -409,6 +423,17 @@ TIER 1 SKILLS — extract structured params directly (code executes them):
             else:
                 activate_orch = candidate
 
+        utility = None
+        if parsed_result and intent != IntentType.GREETING:
+            from src.query.utility_lookup import sanitize
+
+            utility = sanitize(result.get("utility"))
+        if utility is not None:
+            search_type = "none"
+            relevant = ()
+            context = ()
+            activate_orch = None
+
         plan = ActionPlan(
             intent=intent,
             search_type=search_type,
@@ -419,6 +444,7 @@ TIER 1 SKILLS — extract structured params directly (code executes them):
             keywords_to_search=keywords,
             activate_orchestrator=activate_orch,
             action_params=result.get("action_params"),
+            utility=utility,
         )
         logger.debug("ActionPlan: %s", plan)
         return plan

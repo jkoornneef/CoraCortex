@@ -44,6 +44,8 @@ from src.ui.choice_picker import (
     question_text,
     resolve_free_text_hint,
 )
+from src.ui.chat_pane import CHAT_PANE_CSS, CHAT_PANE_JS, render_activity
+from src.llm.llm_trace import activity_has_waiting, activity_snapshot
 from src.tasks import TaskDefinition, TaskStore
 from src.wiki import WikiStore
 from src.knowledge_sources import KnowledgeSourceStore
@@ -2091,6 +2093,8 @@ class PersonalAssistant:
                 self.conversation_service.note_tool_exchange(
                     exchange.history_out, exchange.model or None,
                 )
+            text = str(answer)
+            logger.info("Reply (%d chars): %s", len(text), text[:300].replace("\n", " "))
             return answer
 
     def _plugin_mode_turn(self, query: str, conversation=None) -> str | None:
@@ -2592,8 +2596,8 @@ class PersonalAssistant:
         current_set(ProgressStage.UNDERSTANDING)
         capabilities = self.registry.skill_registry.all_capabilities()
         action_plan = self.action_classifier.classify(query, capabilities)
-        logger.info("ActionPlan: intent=%s search=%s skills=%s ctx=%s orch=%s",
-                     action_plan.intent.value, action_plan.search_type,
+        logger.info("ActionPlan: query=%r intent=%s search=%s skills=%s ctx=%s orch=%s",
+                     query[:200], action_plan.intent.value, action_plan.search_type,
                      action_plan.relevant_skills, action_plan.context_sources,
                      action_plan.activate_orchestrator)
         from src.core.contracts import IntentType
@@ -2623,6 +2627,15 @@ class PersonalAssistant:
                 memory_context=None,
                 conversation=conversation,
             )
+
+        # Clock / unit / currency lookups are answered by code, never rewritten by an LLM.
+        if action_plan.utility:
+            from src.query.utility_lookup import answer as _utility_answer
+
+            utility_reply = _utility_answer(action_plan.utility)
+            if utility_reply:
+                logger.info("Answered %s in code", action_plan.utility["tool"])
+                return utility_reply
 
         # 1b. Activate orchestrator if the classifier suggests one
         if action_plan.activate_orchestrator:
@@ -4231,88 +4244,187 @@ SOURCE_TYPE_HELP = {
 # Gradio UI
 with gr.Blocks() as demo:
     gr.Markdown("# Personal Knowledge Assistant")
-    
+
     with gr.Tabs():
         # Chat tab
         with gr.Tab("Chat"):
-            # Live progress badge.  A timer samples the shared progress
-            # tracker while a turn runs and repaints the pill only when the
-            # value actually changed, so the user sees the app's current
-            # stage (understand → remember → search → work → write) instead
-            # of an unexplained pause.  Renders empty when idle.
-            progress_badge = gr.HTML("", elem_id="cora_progress_badge")
-
-            # Plugin-mode badge.  Separate from the progress badge because it
-            # answers a different question: the progress pill says "what is the
-            # app doing right now", this one says "which plugin is mid-
-            # conversation with you".  Without it the mode is invisible, and an
-            # invisible mode cannot be reasoned about — a user does not know
-            # whether a follow-up will be understood or silently dropped.
-            mode_badge = gr.HTML("", elem_id="cora_mode_badge")
-            _last_badge_html = {"progress": "", "mode": ""}
-
-            def _tick_progress():
-                """Repaint both badges, or skip when neither changed.
-
-                Both renders are compared against the last written string so an
-                unchanged tick does not touch the DOM.  ⚠️ That is also why
-                ``render_mode_badge`` must not embed elapsed time — a live value
-                would make every tick "changed" and repaint forever.
-                """
-                update = progress_tracker.current()
-                html_out = render_badge(update)
-                mode_out = render_mode_badge(current_mode())
-                if (html_out == _last_badge_html["progress"]
-                        and mode_out == _last_badge_html["mode"]):
-                    return gr.skip(), gr.skip()
-                _last_badge_html["progress"] = html_out
-                _last_badge_html["mode"] = mode_out
-                return gr.HTML(value=html_out), gr.HTML(value=mode_out)
-
-            progress_timer = gr.Timer(0.5, active=True)
-
-            # A structured question with discrete options (the overnight
-            # hotel proposal) is rendered here as clickable buttons plus an
-            # "Other" box, rather than being flattened into prose the user
-            # would have to re-read and retype.  The ref — never the ordinal —
-            # is what gets sent back, so a reordered list can never book the
-            # wrong hotel.  Hidden whenever there is nothing to choose.
-            choice_question = gr.Markdown("", visible=False)
-            choice_options = gr.Radio(
-                choices=[],
-                label="",
-                # ⚠️ Not ``buttons=True``. In Gradio 6.28 ``buttons`` is
-                # ``list[Button] | None`` — it takes real Button components and
-                # renders the Radio *as* those buttons, which is not
-                # repaintable: ``gr.update(choices=[...])`` silently drops the
-                # new choices, so a second offer would keep showing the first
-                # offer's hotels. That is a wrong-hotel bug wearing a UI
-                # costume. A string-choices Radio repaints cleanly and has
-                # ``.select``; the stacked-button look comes from
-                # CHOICE_PICKER_CSS below.
-                interactive=True,
-                visible=False,
-                elem_id="stay_choice_picker",
+            gr.Markdown(
+                "<h2 style='text-align:center;margin-bottom:.75rem'>"
+                "Ask me anything about your personal knowledge or the web</h2>"
             )
-            choice_other = gr.Textbox(
-                # ⚠️ Generic copy on purpose. This box serves every picker, not
-                # just the overnight one, and a "Hotel name, address…" hint
-                # shown under a scope question would be nonsense. The
-                # question-specific prompt arrives as a ``placeholder`` from
-                # the request (see ``_chat_turn``).
-                label="Or give your own answer",
-                placeholder="…",
-                visible=False,
-                lines=1,
-            )
-            choice_status = gr.Markdown("", visible=False)
 
-            def _chat_turn(message, history):
-                """Run a chat turn, then repaint the picker if it offered one."""
-                answer, choice = assistant.chat_with_choice(message, history)
+            # Flex column: conversation grows/shrinks, splitter + activity
+            # sit above the composer, composer stays pinned (see CHAT_PANE_CSS).
+            with gr.Column(elem_id="cora_chat_col"):
+                # Plugin-mode badge.  Answers "which plugin is mid-conversation"
+                # — stays outside the activity pane so it remains visible while
+                # idle (a mode outlives a single turn).
+                mode_badge = gr.HTML("", elem_id="cora_mode_badge")
+                _last_tick = {"mode": "", "activity": "", "open": False}
+
+                def _tick_progress():
+                    """Repaint the activity pane + mode badge, or skip if unchanged.
+
+                    The activity pane is the "is it hung or iterating?" feed:
+                    stage chip (from the progress tracker) + recent LLM hops
+                    (from the trace ring buffer).  It opens while a turn is
+                    live and collapses when the turn finishes so the chat
+                    viewport reclaims the space.
+                    """
+                    update = progress_tracker.current()
+                    stage_html = render_badge(update)
+                    hops = activity_snapshot()
+                    has_wait = activity_has_waiting()
+                    pane_open = bool(stage_html) or has_wait
+                    # "processing | …" only while work is actually running —
+                    # not during the DONE linger, which is just the pane
+                    # holding the last frame before it collapses.
+                    busy = bool(update and update.is_busy()) or has_wait
+                    elapsed = (
+                        float(update.elapsed)
+                        if busy and update is not None
+                        else None
+                    )
+                    body = render_activity(
+                        hops, stage_html, turn_elapsed=elapsed
+                    )
+                    mode_out = render_mode_badge(current_mode())
+                    open_cls = "cora-activity-open" if pane_open else ""
+                    if (
+                        body == _last_tick["activity"]
+                        and mode_out == _last_tick["mode"]
+                        and pane_open == _last_tick["open"]
+                    ):
+                        # ⚠️ Elapsed on waiting hops changes every tick, so
+                        # `body` is only stable when nothing is in flight —
+                        # which is exactly when we want to skip the DOM write.
+                        return gr.skip(), gr.skip()
+                    _last_tick["activity"] = body
+                    _last_tick["mode"] = mode_out
+                    _last_tick["open"] = pane_open
+                    return (
+                        gr.update(
+                            value=body,
+                            elem_classes=(
+                                ["cora-activity-open"] if pane_open else []
+                            ),
+                        ),
+                        gr.update(value=mode_out),
+                    )
+
+                progress_timer = gr.Timer(0.5, active=True)
+
+                # ── Chat surface ────────────────────────────────────────
+                # Manual layout (not gr.ChatInterface) so the activity pane
+                # can sit BETWEEN the conversation and the composer —
+                # ChatInterface will not insert siblings there.  Retry /
+                # undo / examples / per-message copy all live on Chatbot.
+                # +Wiki is a custom toolbar button (top-right): the promote
+                # API always saves the last grounded answer, so one button
+                # is enough.
+                wiki_btn = gr.Button(
+                    "+Wiki",
+                    size="sm",
+                    variant="secondary",
+                    elem_id="cora_wiki_btn",
+                )
+                chatbot = gr.Chatbot(
+                    elem_id="cora_chatbot",
+                    # Height is owned by CHAT_PANE_CSS (flex column). An
+                    # explicit height="100%" here becomes the flex base size
+                    # and stops the chat viewport from yielding room when the
+                    # activity pane opens — which cropped the composer.
+                    buttons=["copy", "copy_all", wiki_btn],
+                    examples=[
+                        {"text": "When did we visit Aruba?"},
+                        {"text": "How much was the drill at Costco?"},
+                        {"text": "Tracking number for the book order?"},
+                        {"text": "What's the weather in Toronto right now?"},
+                    ],
+                    placeholder=(
+                        "Ask about your personal knowledge or the web…"
+                    ),
+                )
+
+                splitter = gr.HTML("", elem_id="cora_splitter")
+
+                # Activity pane: hops + stage chip. Height driven by CSS
+                # (0 idle / var(--cora-activity-h) open); drag is pure JS.
+                activity = gr.HTML(
+                    "",
+                    elem_id="cora_activity",
+                    elem_classes=[],
+                )
+
+                # ── Structured choice picker ─────────────────────────────
+                # A structured question with discrete options (the overnight
+                # hotel proposal) renders as clickable buttons plus an "Other"
+                # box.  Hidden whenever there is nothing to choose.  Sits
+                # just above the composer so the answer is where you type.
+                choice_question = gr.Markdown("", visible=False)
+                choice_options = gr.Radio(
+                    choices=[],
+                    label="",
+                    # ⚠️ Not ``buttons=True``. In Gradio 6.28 ``buttons`` is
+                    # ``list[Button] | None`` — it takes real Button components
+                    # and renders the Radio *as* those buttons, which is not
+                    # repaintable: ``gr.update(choices=[...])`` silently drops
+                    # the new choices. A string-choices Radio repaints cleanly.
+                    interactive=True,
+                    visible=False,
+                    elem_id="stay_choice_picker",
+                )
+                choice_other = gr.Textbox(
+                    # ⚠️ Generic copy on purpose. This box serves every picker.
+                    label="Or give your own answer",
+                    placeholder="…",
+                    visible=False,
+                    lines=1,
+                )
+                choice_status = gr.Markdown("", visible=False)
+
+                textbox = gr.Textbox(
+                    show_label=False,
+                    placeholder="Type a message…",
+                    scale=1,
+                    autofocus=True,
+                    container=False,
+                    elem_id="cora_composer",
+                )
+
+            # ── Chat event wiring (mirrors ChatInterface's submit chain) ─
+            saved_msg = gr.State("")
+
+            def _clear_and_save(message):
+                """Empty the composer and stash the text for the next steps."""
+                return "", str(message or "")
+
+            def _append_user(message, history):
+                """Show the user bubble immediately, before the LLM runs."""
+                text = str(message or "")
+                if not text.strip():
+                    return history
+                history = list(history or [])
+                history.append({"role": "user", "content": text})
+                return history
+
+            def _run_turn(message, history):
+                """Run one assistant turn and repaint any choice picker."""
+                text = str(message or "").strip()
+                if not text:
+                    return (
+                        history,
+                        gr.update(),
+                        gr.update(),
+                        gr.update(),
+                        gr.update(),
+                    )
+                history = list(history or [])
+                answer, choice = assistant.chat_with_choice(text, history)
+                history.append({"role": "assistant", "content": answer})
                 labels = option_labels(choice)
                 return (
-                    answer,
+                    history,
                     gr.update(value=question_text(choice), visible=bool(labels)),
                     gr.update(
                         choices=labels,
@@ -4327,19 +4439,124 @@ with gr.Blocks() as demo:
                     gr.update(value="", visible=False),
                 )
 
-            chatbot = gr.ChatInterface(
-                _chat_turn,
-                additional_outputs=[
-                    choice_question, choice_options, choice_other, choice_status,
-                ],
-                examples=[
-                    "When did we visit Aruba?",
-                    "How much was the drill at Costco?",
-                    "Tracking number for the book order?",
-                    "What's the weather in Toronto right now?"
-                ],
-                title="Ask me anything about your personal knowledge or the web"
+            picker_outputs = [
+                choice_question,
+                choice_options,
+                choice_other,
+                choice_status,
+            ]
+
+            # Submit: clear → append user (instant) → run turn (slow).
+            submit_clear = textbox.submit(
+                _clear_and_save,
+                [textbox],
+                [textbox, saved_msg],
+                queue=False,
+                show_progress="hidden",
             )
+            submit_append = submit_clear.then(
+                _append_user,
+                [saved_msg, chatbot],
+                [chatbot],
+                queue=False,
+                show_progress="hidden",
+            )
+            submit_append.then(
+                _run_turn,
+                [saved_msg, chatbot],
+                [chatbot, *picker_outputs],
+                concurrency_limit=1,
+            )
+
+            def _example_clicked(evt: gr.SelectData):
+                value = evt.value
+                if isinstance(value, dict):
+                    return str(value.get("text") or "")
+                return str(value or "")
+
+            example_ev = chatbot.example_select(
+                _example_clicked,
+                outputs=[saved_msg],
+                show_progress="hidden",
+            )
+            example_append = example_ev.then(
+                _append_user,
+                [saved_msg, chatbot],
+                [chatbot],
+                queue=False,
+                show_progress="hidden",
+            )
+            example_append.then(
+                _run_turn,
+                [saved_msg, chatbot],
+                [chatbot, *picker_outputs],
+                concurrency_limit=1,
+            )
+
+            def _retry_pop(history):
+                """Drop the last exchange; return the user text to re-run."""
+                history = list(history or [])
+                if not history:
+                    return history, ""
+                i = len(history) - 1
+                while i >= 0 and history[i].get("role") == "assistant":
+                    i -= 1
+                while i >= 0 and history[i].get("role") == "user":
+                    i -= 1
+                last_user = ""
+                for msg in history[i + 1 :]:
+                    if msg.get("role") == "user":
+                        content = msg.get("content")
+                        last_user = (
+                            content if isinstance(content, str) else str(content or "")
+                        )
+                return history[: i + 1], last_user
+
+            retry_pop = chatbot.retry(
+                _retry_pop,
+                [chatbot],
+                [chatbot, saved_msg],
+                queue=False,
+                show_progress="hidden",
+            )
+            retry_append = retry_pop.then(
+                _append_user,
+                [saved_msg, chatbot],
+                [chatbot],
+                queue=False,
+                show_progress="hidden",
+            )
+            retry_append.then(
+                _run_turn,
+                [saved_msg, chatbot],
+                [chatbot, *picker_outputs],
+                concurrency_limit=1,
+            )
+
+            def _undo(history, undo_data: gr.UndoData):
+                history = list(history or [])
+                idx = undo_data.index
+                if isinstance(idx, (list, tuple)):
+                    idx = idx[0]
+                try:
+                    idx = int(idx)
+                except (TypeError, ValueError):
+                    return history
+                return history[:idx]
+
+            chatbot.undo(
+                _undo,
+                [chatbot],
+                [chatbot],
+                show_progress="hidden",
+            )
+
+            def _wiki_save():
+                """Save the last grounded answer; toast the result."""
+                msg = assistant.promote_last_to_wiki()
+                gr.Info(str(msg))
+
+            wiki_btn.click(_wiki_save, outputs=[], show_progress="hidden")
 
             def _choose(label):
                 """Act on a clicked option (or a typed-in own hotel)."""
@@ -4383,25 +4600,19 @@ with gr.Blocks() as demo:
             choice_options.select(
                 _choose,
                 inputs=choice_options,
-                outputs=[choice_question, choice_options, choice_other, choice_status],
+                outputs=picker_outputs,
                 show_progress="hidden",
             )
             choice_other.submit(
                 _choose_named,
                 inputs=choice_other,
-                outputs=[choice_question, choice_options, choice_other, choice_status],
+                outputs=picker_outputs,
                 show_progress="hidden",
             )
             progress_timer.tick(
                 _tick_progress,
-                outputs=[progress_badge, mode_badge],
+                outputs=[activity, mode_badge],
                 show_progress="hidden",
-            )
-            save_wiki_btn = gr.Button("Save Last Answer to Wiki")
-            wiki_status = gr.Textbox(label="Wiki status", interactive=False)
-            save_wiki_btn.click(
-                assistant.promote_last_to_wiki,
-                outputs=wiki_status,
             )
         
         # Knowledge base management
@@ -5067,9 +5278,13 @@ if __name__ == "__main__":
     try:
         assistant.start_web_api_server()
         assistant.start_email_idle()
-        # ``css`` goes here, not on ``Blocks``: Gradio 6 moved it off the
-        # constructor and warns if it is passed there.
-        demo.launch(share=False, css=CHOICE_PICKER_CSS)
+        # ``css``/``js`` go here, not on ``Blocks``: Gradio 6 moved them off
+        # the constructor and warns if they are passed there.
+        demo.launch(
+            share=False,
+            css=CHOICE_PICKER_CSS + "\n" + CHAT_PANE_CSS,
+            js=CHAT_PANE_JS,
+        )
     except KeyboardInterrupt:
         logger.info("KeyboardInterrupt — shutting down")
     finally:
