@@ -139,7 +139,7 @@ Phase exit: unit + integration checks pass; with a minimal hand-written override
 
 Phase exit: `optimize` against `FakeOllama` produces the expected plan for the spec §14 scenarios incl. "nothing fits"; `show`/`verify` accept a real-host plan (integration).
 
-**Phase 5 status (2026-10-10): CODE COMPLETE — 426 tests green** (full routing/profiler/LLM/channel regression). TASK-040 bench, TASK-041 fit (spec-order revert), TASK-042 gates (+opt-in `CORA_TRACE_PROMPTS` capture), TASK-043 compile (canonical ids, §8.4 walk, cost test), TASK-044 CLI (`python -m src.llm.model_routing …`, driver tested against fakes), TASK-045 override reason. Remaining for the phase-exit criterion: a LIVE `optimize --yes` run on the real host (user-triggered — it unloads/benches every local model for minutes; not run autonomously) followed by `show`/`verify`. Bugs caught by tests along the way: two stale loop vars in fit, a dedupe guard eating the legacy branch, missing httpx-style import in the fake, untagged model ids needing canonicalization in compile, and an accepted-list normalization gap in the matrix.
+**Phase 5 status (2026-10-29): CODE COMPLETE; host plan generated and tested.** This supersedes the 2026-10-10 note that live acceptance was still pending. The saved `data/routing/5fbca2/plan.json` was generated on 2026-10-14 for the RTX 3060 host and records a verified one-model resident set (`gemma4:e4b`, ctx 16384) across the interactive profiles. The user confirms this mono-model plan has been tested. It does not claim multi-model co-residency; older experimental plans remain separate artifacts. TASK-040–045 remain covered by their implementation and tests. Bugs caught by tests along the way: two stale loop vars in fit, a dedupe guard eating the legacy branch, missing httpx-style import in the fake, untagged model ids needing canonicalization in compile, and an accepted-list normalization gap in the matrix.
 
 ### Implementation Phase 6 — Prewarm & release
 
@@ -147,9 +147,9 @@ Phase exit: `optimize` against `FakeOllama` produces the expected plan for the s
 
 | Task | Description | Completed | Date |
 |------|-------------|-----------|------|
-| TASK-050 | `src/llm/routing/prewarm.py`: fire-and-forget empty `/api/generate` with plan ctx/keep_alive; hooks `after:<profile>` + `after:turn`; skip when target resident, when another request is in flight (consult `ResourceLock._held_by`), or when loading would evict a `resident_set` model. | | |
-| TASK-051 | Release: `release: after_turn` → `unload` at turn end unless in resident set; resident set keep_alive default 30m (`CORA_RESIDENT_KEEP_ALIVE`), excursion safety net 60 s. | | |
-| TASK-052 | `priority='background'` triggers no prewarm, no release, does not count toward `turn.loaded`. | | |
+| TASK-050 | `src/llm/model_routing/prewarm.py`: fire-and-forget empty `/api/generate` with plan ctx/keep_alive; hooks `after:<profile>` + `after:turn`; skip when target resident, when another request is in flight (consult `ResourceLock._held_by`), or when loading would evict a `resident_set` model. | ✅ | 2026-10-29 |
+| TASK-051 | Release: `release: after_turn` → `unload` at turn end unless in resident set; resident set keep_alive default 30m (`CORA_RESIDENT_KEEP_ALIVE`), excursion safety net 60 s. | ✅ | 2026-10-29 |
+| TASK-052 | `priority='background'` triggers no prewarm, no release, does not count toward `turn.loaded`. | ✅ | 2026-10-29 |
 | TASK-053 | Spec-compliance gap 2: two-phase skill routing resolves its MODEL once per `llm_call`, so the routing probe (a DECISION step) is served by the FINAL resolution. Fix in the two-phase branch of `llm_call`: resolve the routing probe with `step_kind="decision"` and phase 2 with `step_kind="final"` so the spec §11 sentence ("agent-loop tool-calling turns are decision, and the last model call that writes the reply is final") holds inside the loop. | ✅ | 2026-10-11 |
 
 Phase exit: FakeOllama scenario "statement turn" asserts synthesis prewarm fires after analysis and the next turn finds synthesis resident.
@@ -160,11 +160,11 @@ Phase exit: FakeOllama scenario "statement turn" asserts synthesis prewarm fires
 
 | Task | Description | Completed | Date |
 |------|-------------|-----------|------|
-| TASK-060 | `src/llm/routing/simulate.py`: `FakeOllama` (VRAM budget, per-model size at ctx, LRU eviction, per-model load time, tps, `/api/ps` shape) shared by tests and `simulate --log`. | | |
-| TASK-061 | Scenario suite (one test module per cluster): cloud-never-touches; legacy fallback; overrides apply/bad entries ignored; zero swaps over 10-turn co-resident chat; trip sequence (strong model serves decisions, not final); ingest firewall both directions; analysis tools-off/think-off regardless of server; partial offload never accepted; pinned ctx never reloads; stale digest drops only affected entries; background no-prewarm; optimizer fit incl. nothing-fits. **Generality scenarios (REQ-008/009/010):** offline coverage now includes the 8 GB analysis-only compiled plan, synthesis swap warning, and FakeOllama swap; vendor-less CPU/iGPU/AMD-style empirical budget and partial-offload plan; and renamed bindings compiled and loaded with expected profile homes/accept candidates. Physical CPU/iGPU/AMD acceptance remains outstanding. Live RTX 3060 `optimize`/`show`/`verify` passed at 80% (fallback) and 90% (reduced-context neural-chat + llama3.1 co-resident); after reboot at 90%, all 30 probes completed, including qwen3.5, with the 128-token benchmark output cap. | | |
-| TASK-062 | `simulate --log PATH` replays a `CORA_TRACE_FILE` JSONL under legacy vs plan policy and prints swap counts + cumulative load time. | | |
+| TASK-060 | `src/llm/model_routing/simulator.py`: `FakeOllama` (VRAM budget, per-model size at ctx, LRU eviction, per-model load time, tps, `/api/ps` shape) shared by tests and `simulate --log`. | ✅ | 2026-10-29 |
+| TASK-061 | Scenario suite (one test module per cluster): cloud-never-touches; legacy fallback; overrides apply/bad entries ignored; zero swaps over 10-turn co-resident chat; trip sequence (strong model serves decisions, not final); ingest firewall both directions; analysis tools-off/think-off regardless of server; partial offload never accepted; pinned ctx never reloads; stale digest drops only affected entries; background no-prewarm; optimizer fit incl. nothing-fits. **Generality scenarios (REQ-008/009/010):** offline coverage includes the 8 GB analysis-only compiled plan, synthesis swap warning, and FakeOllama swap; vendor-less CPU/iGPU/AMD-style empirical budget and partial-offload plan; and renamed bindings compiled and loaded with expected profile homes/accept candidates. The user confirms the current mono-resident host plan has been tested; it does not demonstrate multi-model co-residency. Physical acceptance on separate CPU/iGPU/AMD hosts remains additional follow-up. | ✅ | 2026-10-29 |
+| TASK-062 | `simulate --log PATH` in `src/llm/model_routing/cli.py` replays a `CORA_TRACE_FILE` JSONL under legacy vs plan policy and prints swap counts + cumulative load time. | ✅ | 2026-10-29 |
 
-Phase exit: all scenarios green; simulated 10-turn chat with plan shows 0 swaps vs ≥4 without.
+**Phase 7 status (2026-10-29): COMPLETE.** The simulator, trace replay, and scenario suite are implemented and tested. The currently tested host plan is mono-resident; don't interpret its success as evidence that the earlier multi-model resident-set configuration is currently active or has the same behavior.
 
 ### Implementation Phase 8 — Docs
 

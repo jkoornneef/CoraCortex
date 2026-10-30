@@ -6,11 +6,11 @@
 
 # CoraCortex
 
-CoraCortex is a modular, local-first AI framework (Cora) for personal knowledge and automation. Using a privacy-centric RAG architecture, Cora indexes sources like Obsidian|OneNote while executing skills via a 4-family plugin system (file converters, ingestion plugins, orchestrator plugins, capability plugins). From smart document parsing to home automation, Cora transforms fragmented data into an actionable digital brain.
+CoraCortex is a modular, local-first AI framework (Cora) for personal knowledge and automation. Using a privacy-centric RAG architecture, Cora indexes sources like Obsidian and OneNote while executing skills via a four-family plugin system (file converters, ingestion plugins, orchestrator plugins, capability plugins). It supports smart document parsing and personal workflows, with home automation on the roadmap.
 
 ## What makes this framework unique
 
-Most AI assistants are LLM-first: the model orchestrates, calls tools, and hopes it picked the right ones. This flips it. Your query hits a plugin-first architecture: LLM parses intent → plugin executes deterministically → LLM synthesizes results → plugin acts and formats response. No hallucinated function calls. No tool ambiguity. Just: understand → execute → interpret → respond. Everything runs locally. Swap your LLM backend (OpenAI, Ollama, whatever) without touching your plugin logic.
+Most AI assistants are LLM-first: the model orchestrates, calls tools, and hopes it picked the right ones. This flips it. Your query hits a plugin-first architecture: LLM parses intent → plugin executes deterministically → LLM synthesizes results → plugin acts and formats response. Minimizing hallucinated function calls. No tool ambiguity. Just: understand → execute → interpret → respond. All AI processing and reasoning runs locally unless you wish to use a cloud LLM. Swap your LLM backend (OpenAI, Ollama, whatever) without touching your plugin logic.
 
 ## The Model Optimizer
 
@@ -63,7 +63,7 @@ hardware notes.
 
 ### Requirements
 
-- **Python 3.11+** (3.12 or 3.12 recommended)
+- **Python 3.11+** (3.12 recommended)
 - **Ollama** (local LLM) or an API key for OpenAI/Google
 
 ### Windows Setup
@@ -72,18 +72,17 @@ hardware notes.
 py -3.12 -m venv .venv
 .venv\Scripts\python.exe -m pip install --upgrade pip
 .venv\Scripts\python.exe -m pip install -r requirements.txt
-cd .venv\Scripts\activate.bat
-playwright install
+.venv\Scripts\python.exe -m playwright install
 ```
 
 ### Linux / macOS Setup
 
 ```bash
-python3 -3.12 -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
 pip install -r requirements.txt
-playwright install
+python -m playwright install
 ```
 
 ### Run Tests
@@ -92,28 +91,28 @@ playwright install
 # Unit tests only (fast)
 pytest tests/ -v
 
-# Include live Ollama integration tests
+# Opt-in integration tests; may use Ollama and network services
 pytest tests/ -m integration -v
 ```
 
 ### Model backend
 
-The default configuration uses Ollama for the analysis and synthesis routes.
-A generic `ResourceLock` serialises access to scarce single-instance resources (LLM, OCR, TTS).  When a user message arrives background tasks pause.  After an idle timeout, background ingestion resumes.
-Install Ollama separately, then install the configured models, for example:
+The sample configuration uses Ollama for the analysis and synthesis routes.
+Install Ollama separately, then pull the models used by the sample configuration:
 
 ```bat
 ollama pull mistral
-ollama pull neural-chat
+ollama pull qwen3.5
 ```
 
-* Note: Ollama fetch seems to be named `mistral` not `mistral-7b` in the current release. The configuration uses `mistral` for the analysis route and `neural-chat` for the synthesis route.
-
-
+The sample routes use `mistral` for analysis and `qwen3.5:latest` for synthesis.
+Your own `config/app.yaml` may specify different models. A `ResourceLock`
+serializes access to configured single-instance resources; background work
+pauses while a user request is active and resumes after an idle timeout.
 
 The application does not currently load a `.env` file automatically. Model
 overrides can be supplied as process environment variables such as
-`CORA\_MODEL\_PROVIDER`, `CORA\_MODEL`, and `OLLAMA\_MODEL`. Cloud providers require
+`CORA_MODEL_PROVIDER`, `CORA_MODEL`, and `OLLAMA_MODEL`. Cloud providers require
 their provider-specific credentials to be configured in the environment before
 use. Keep credentials out of `app.yaml` and out of source control.
 
@@ -123,16 +122,16 @@ The application creates `data/`, `kb/`, and `tasks/` automatically on first
 run. It also creates `wiki/` with `index.md` and `log.md` when the assistant
 starts. These directories contain local databases, vector indexes, imported
 knowledge-base files, task definitions, wiki pages, and logs, so they are
-intentionally excluded from Git. The configuration files under `src/config/`
-are the versioned project defaults.
+intentionally excluded from Git. Runtime configuration lives in `config/`;
+the checked-in `.sample` files are examples to copy and customize.
 
 Wiki retrieval is enabled by default. Saving the latest grounded answer through
 the **Save Last Answer to Wiki** button is explicit; automatic wiki writes are
-disabled by default and can be enabled with `auto\_wiki\_write: true` in
-`src/config/app.yaml` or `CORA\_AUTO\_WIKI\_WRITE=true`.
+disabled by default and can be enabled with `auto_wiki_write: true` in
+`config/app.yaml` or `CORA_AUTO_WIKI_WRITE=true`.
 
 **Automatic wiki promotion** can be configured with finer control under the
-`wiki.auto\_promote` section in `app.yaml`:
+`wiki.auto_promote` section in `config/app.yaml`:
 
 ```yaml
 wiki:
@@ -143,8 +142,8 @@ wiki:
     tags: []                    # empty = all tags; e.g. ["important", "verified"]
 ```
 
-When `auto\_wiki\_write: true` is set, proposals are promoted unconditionally
-(legacy behavior).  When `wiki.auto\_promote.enabled: true`, the confidence
+When `auto_wiki_write: true` is set, proposals are promoted unconditionally
+(legacy behavior). When `wiki.auto_promote.enabled: true`, the confidence
 threshold, page-type filter, and tag filter all apply.
 
 ### Launch
@@ -152,7 +151,7 @@ threshold, page-type filter, and tag filter all apply.
 After the one-time setup, run:
 
 ```bat
-run\_windows.bat
+run_windows.bat
 ```
 
 The launcher uses the repository's `.venv`, starts `src.main` from the project
@@ -165,8 +164,8 @@ With the server running, chat from the terminal — Claude/Copilot-style,
 with structured questions rendered as stacked numbered buttons:
 
 ```bat
-rem no arguments = interactive chat
- cora.bat
+rem No arguments starts interactive chat.
+cora.bat
 ```
 
 Slash commands: `/health`, `/todos`, `/today`, `/week`, `/new`, `/quit`.
@@ -190,43 +189,10 @@ To try ingestion, copy files to `kb/` and use the Knowledge Base tab:
 copy samples\*.md kb\
 ```
 
-### Demo flow
+### Interface screenshots
 
-![Showing thinking state](/notes/images/thinking.png)
-![Reply displayed](/notes/images/finished.png)
-
-
-
-#### See
-
-1. Start Ollama and confirm the configured models respond.
-2. Run `run\_windows.bat`.
-3. Open the local Gradio URL.
-4. Use the **Knowledge Base** tab to process a directory containing Markdown or
-text files. The configured `kb\_root` is `./kb` unless changed in
-`src/config/app.yaml`.
-5. Ask a question in the **Chat** tab, such as `When did we visit Aruba?`.
-6. Show the terminal output for intent analysis and retrieved result counts.
-7. Explain the architecture using the Mermaid documents in `notes/`:
-
-   * `diagram-llm-two-stage.md`
-   * `diagram-rag-wiki.md`
-   * `diagram-mode-routing.md`
-   * `diagram-system-architecture.md`
-8. Add `notes/potential agentic tool call.md` to the `/kb` folder, import it into
-the knowledge base, and ask the prompt shown in the test capture below. This
-demonstrates automated document ingestion and querying agent-generated notes.
-
-   *FirstTest.png: adding only `notes/potential agentic tool call.md` to `/kb`,
-importing it into the knowledge base, and asking that prompt.*
-
-![First trip plan test](notes/TripPlanTest1.png)
-![First shopping test](notes/ShoppingTest1.png)
-
-The current demo proves ingestion, RAG retrieval, mode-aware analysis, cited
-synthesis, durable conversation state, scheduled rescans, and email
-communication. Web search, real vision/audio/video handlers, and automatic wiki
-promotion still require additional implementation.
+![Chat thinking state](notes/images/thinking.png)
+![Chat reply](notes/images/finished.png)
 
 ### Email Architecture
 
@@ -234,52 +200,9 @@ Email works as both a communication channel and a knowledge-ingestion source.
 The multi-account flow, configuration example, module map, and design decisions
 are documented in [Email Architecture](docs/EMAIL-ARCHITECTURE.md).
 
-### LLM Tool Calling
-- Agentic tool calling can be enabled and disabled per model, and plugin.
-- Individual tools can also be allowed or disallowed per model and plugin.
-- All tools are enabled by default unless explicitly disallowed.
-- A plugin must explicitly declare which tools it supports, so the system knows which tools can be invoked for that plugin.
-- This protects the system from executing unauthorized or potentially harmful tools, ensuring that only explicitly allowed tools can be invoked.
-- Further this allows for a clearer and leaner context for the LLM, as it only needs to consider the tools that are explicitly allowed for the current plugin and model.
-- List of supported tools: 
-  - ["read_file", "write_file", "read_image", "list_directory", "get_file_info", "run_command", "run_python", "query_rag", "copy_file", "delete_file", "create_directory", "delete_directory", "get_system_info", "clipboard", "screenshot", "ocr_image"]
-  
-### MVP Progress
+## Project status
 
-###### See `plan/mvpplan.md` for detailed phase-wise progress and next steps.
-
-* \[x] Ingestion of Markdown and OneNote data.
-* \[x] RAG evidence retrieval with provenance.
-* \[x] Wiki separation and controlled persistence.
-* \[x] Cited synthesis in responses.
-* \[x] Durable web chat conversation state.
-* \[x] Scheduled rescans.
-* \[x] Operational hardening: logging, health checks, authorization, rate limits, retries, task locking, and data retention.
-* \[x] Web search integration.
-* \[x] Email communication adapter (IMAPClient IDLE + smtplib).
-* \[x] Email datasource ingestion (MIME parsing, EmailPlugin).
-* \[x] Dual-instance email architecture (separate ingest + chat accounts).
-* \[x] Email operations API (move, copy, delete, search, folders).
-* \[x] Email metadata extraction (`email_metadata.py`).
-* \[x] Email-specific thread chunking (`chunk_email_thread`).
-* \[x] Email LLM tool/skill (`EmailOpsSkill` — read/send/reply/delete/move).
-* \[x] LLM provider configuration — dynamic registry in app.yaml, env var overrides, custom providers.
-* \[x] Automatic wiki promotion — confidence gating, page-type/tag filters, env overrides.
-* \[x] Music plugin — MP3/FLAC/AAC/Ogg ingestion with path metadata and mismatch detection.
-* \[x] Photo Album plugin — image file ingestion with EXIF, path metadata, and optional LLM description.
-  * Each directory can handle a ``context.md`` or ``context.txt`` file to add LLM-friendly context for that directory's contents. (i.e. "Today's photos taken at Magens Bay, St Thomas, USVI during the vacation.")
-* \[x] **Skill plugin architecture** — action-oriented plugins with OpenAI-compatible tool schemas, context providers, and the `SkillPlugin` ABC.
-* \[x] **Plugin host** — capability + orchestrator plugins register via `src/plugins/host.py` factories and `config/<name>.yaml` (no hand-wiring in `main.py`).
-* \[x] **Action routing** — two-phase `ActionClassifier` (question/action/both) routes queries to relevant skills; tool-aware synthesis lets the LLM invoke skills during response generation.
-* \[x] **Calendar & Todo system** — `CalendarOpsSkill` and `TodoOpsSkill` with full CRUD, context providers for upcoming events/todos, and SQLite persistence.
-* \[x] **REST API & Web UI** — CRUD endpoints for todos and calendar (`/api/todos`, `/api/calendar`, `/api/dashboard`) plus a dark-themed tri-fold web SPA.
-* \[ ] Real vision/audio/video handlers.
-* \[x] External provider sync Google Workspace. 
-  * Download OAuth2 client secrets from Google Cloud Console → save as config/google_credentials.json
-  * Set google_workspace.enabled: true in app.yaml and configure which services to enable
-* \[ ] External provider sync Todoist.
-* \[x] External provider sync MS Graph API.
-  * Register the app at https://entra.microsoft.com and authenticate — see [docs/MICROSOFT-AUTH.md](docs/MICROSOFT-AUTH.md)
-  * Run `microsoft_oauth_authenticate.bat`, then set `microsoft_graph.enabled: true` + `client_id` in app.yaml and enable the services you want
-* \[ ] Workflow engine for multi-step planning (vacation planner, medication reminders).
+See the [MVP roadmap](plan/mvpplan.md) for current implementation status and
+planned work. Tool permissions and plugin behavior are covered in the
+[Plugin Guide](docs/PLUGIN-GUIDE.md).
 
