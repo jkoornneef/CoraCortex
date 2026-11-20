@@ -229,6 +229,7 @@ class ActionPlan:
     reasoning: str = ""
     keywords_to_search: tuple[str, ...] = ()
     activate_orchestrator: str | None = None  # orchestrator name to activate
+    suggest_expert: str | None = None        # registered Expert name; UI-only suggestion
     action_params: dict[str, Any] | None = None  # Tier 1: extracted params from classifier
     utility: dict[str, Any] | None = None  # {"tool", "args"} for a code-answered clock/unit/currency lookup
 

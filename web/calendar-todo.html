@@ -50,6 +50,20 @@
   .btn-primary:hover { opacity: 0.9; }
   .btn-sm { padding: 4px 10px; font-size: 12px; }
   .btn-danger { background: var(--red); color: #fff; }
+  .toolbar { display:flex; justify-content:flex-end; gap:8px; margin-bottom:12px; }
+  .card.selectable { cursor:pointer; }
+  .card.selected { border-color:var(--accent); box-shadow:0 0 0 1px var(--accent); }
+  .row-actions { display:flex; gap:8px; margin:0 0 12px; }
+  dialog { width:min(560px, calc(100vw - 32px)); border:1px solid var(--border); border-radius:10px; background:var(--surface); color:var(--text); padding:0; }
+  dialog::backdrop { background:rgba(0,0,0,.65); }
+  .modal-header { display:flex; align-items:center; justify-content:space-between; padding:16px 18px; border-bottom:1px solid var(--border); }
+  .modal-body { padding:18px; }
+  .modal-footer { display:flex; justify-content:flex-end; gap:8px; padding:12px 18px; border-top:1px solid var(--border); }
+  .modal-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .modal-grid .full { grid-column:1/-1; }
+  .modal-grid input,.modal-grid select { width:100%; }
+  .btn-secondary { background:var(--border); color:var(--text); }
+  @media (max-width:640px) { .modal-grid { grid-template-columns:1fr; } .modal-grid .full { grid-column:auto; } }
 </style>
 </head>
 <body>
@@ -75,20 +89,16 @@
   <!-- CALENDAR VIEW -->
   <div id="calendar" class="section">
     <h2>Upcoming Events (30 days)</h2>
-    <div class="add-form">
-      <h3>Add Event</h3>
-      <div class="form-row">
-        <input id="evt-summary" placeholder="Event title">
-        <input id="evt-start" type="datetime-local">
-        <input id="evt-end" type="datetime-local">
-        <input id="evt-location" placeholder="Location (optional)">
-        <select id="evt-tz"></select>
-        <button class="btn btn-primary" onclick="addEvent()">Add</button>
-      </div>
+    <div class="toolbar">
+      <button class="btn btn-primary" onclick="openEventModal()">+ Add Event</button>
     </div>
     <div class="form-row">
       <label style="font-size:12px;color:var(--muted);margin-right:6px">Display:</label>
       <select id="display-tz" style="flex:0 0 auto;width:auto"></select>
+    </div>
+    <div id="calendar-actions" class="row-actions" hidden>
+      <button class="btn btn-sm btn-secondary" onclick="editSelectedEvent()">Edit</button>
+      <button class="btn btn-sm btn-danger" onclick="deleteSelectedEvent()">Delete</button>
     </div>
     <div id="calendar-events"></div>
   </div>
@@ -96,26 +106,61 @@
   <!-- TODOS VIEW -->
   <div id="todos" class="section">
     <h2>Open Tasks</h2>
-    <div class="add-form">
-      <h3>Add Task</h3>
-      <div class="form-row">
-        <input id="todo-title" placeholder="Task title">
-        <input id="todo-due" type="date">
-        <select id="todo-priority">
-          <option value="low">Low</option>
-          <option value="medium" selected>Medium</option>
-          <option value="high">High</option>
-          <option value="urgent">Urgent</option>
-        </select>
-        <button class="btn btn-primary" onclick="addTodo()">Add</button>
-      </div>
+    <div class="toolbar">
+      <button class="btn btn-primary" onclick="openTodoModal()">+ Add Task</button>
+    </div>
+    <div id="todo-actions" class="row-actions" hidden>
+      <button class="btn btn-sm btn-secondary" onclick="editSelectedTodo()">Edit</button>
+      <button class="btn btn-sm btn-primary" onclick="completeSelectedTodo()">Complete</button>
+      <button class="btn btn-sm btn-danger" onclick="deleteSelectedTodo()">Delete</button>
     </div>
     <div id="todo-list"></div>
   </div>
 </div>
 
+<dialog id="event-modal">
+  <div class="modal-header"><h3 id="event-modal-title">Add Event</h3><button class="btn btn-sm btn-secondary" onclick="closeModal('event-modal')">×</button></div>
+  <div class="modal-body">
+    <div class="modal-grid">
+      <input class="full" id="evt-summary" placeholder="Event title">
+      <input id="evt-start" type="datetime-local">
+      <input id="evt-end" type="datetime-local">
+      <input class="full" id="evt-location" placeholder="Location (optional)">
+      <select class="full" id="evt-tz"></select>
+    </div>
+  </div>
+  <div class="modal-footer">
+    <button class="btn btn-secondary" onclick="closeModal('event-modal')">Cancel</button>
+    <button class="btn btn-primary" onclick="saveEvent()">Save</button>
+  </div>
+</dialog>
+
+<dialog id="todo-modal">
+  <div class="modal-header"><h3 id="todo-modal-title">Add Task</h3><button class="btn btn-sm btn-secondary" onclick="closeModal('todo-modal')">×</button></div>
+  <div class="modal-body">
+    <div class="modal-grid">
+      <input class="full" id="todo-title" placeholder="Task title">
+      <input id="todo-due" type="date">
+      <select id="todo-priority">
+        <option value="low">Low</option>
+        <option value="medium" selected>Medium</option>
+        <option value="high">High</option>
+        <option value="urgent">Urgent</option>
+      </select>
+    </div>
+  </div>
+  <div class="modal-footer">
+    <button class="btn btn-secondary" onclick="closeModal('todo-modal')">Cancel</button>
+    <button class="btn btn-primary" onclick="saveTodo()">Save</button>
+  </div>
+</dialog>
+
 <script>
 const API = '';
+let selectedEventId = '';
+let selectedTodoId = '';
+let editingEventId = '';
+let editingTodoId = '';
 
 // --- Timezone helpers ---
 const COMMON_TZ = [
@@ -201,13 +246,12 @@ function fmtDate(iso) {
 function renderEvents(el, events) {
   if (!events || events.length === 0) { el.innerHTML = '<div class="empty">No events</div>'; return; }
   el.innerHTML = events.map(e => `
-    <div class="card">
+    <div class="card selectable ${selectedEventId === e.event_id ? 'selected' : ''}" onclick="selectEvent('${e.event_id}')">
       <div class="time">${e.all_day ? fmtDate(e.start_time) : fmtTime(e.start_time)}</div>
       <div class="info">
         <div class="title">${esc(e.summary)}</div>
         <div class="meta">${e.location ? '📍 ' + esc(e.location) : ''} ${fmtDate(e.start_time)}${!e.all_day ? ' — ' + fmtTime(e.start_time) + '–' + fmtTime(e.end_time) : ''}</div>
       </div>
-      <button class="btn btn-sm btn-danger" onclick="deleteEvent('${e.event_id}')">×</button>
     </div>
   `).join('');
 }
@@ -215,19 +259,19 @@ function renderEvents(el, events) {
 function renderTodos(el, todos) {
   if (!todos || todos.length === 0) { el.innerHTML = '<div class="empty">No tasks</div>'; return; }
   el.innerHTML = todos.map(t => `
-    <div class="card">
+    <div class="card selectable ${selectedTodoId === t.todo_id ? 'selected' : ''}" onclick="selectTodo('${t.todo_id}')">
       <span class="badge ${t.priority}">${t.priority}</span>
       <div class="info">
         <div class="title">${esc(t.title)}</div>
         <div class="meta">${t.due_date ? 'Due ' + fmtDate(t.due_date) : 'No due date'}</div>
       </div>
-      <button class="btn btn-sm btn-primary" onclick="completeTodo('${t.todo_id}')">✓</button>
-      <button class="btn btn-sm btn-danger" onclick="deleteTodo('${t.todo_id}')">×</button>
     </div>
   `).join('');
 }
 
 function esc(s) { const d = document.createElement('div'); d.textContent = s || ''; return d.innerHTML; }
+let eventsCache = [];
+let todosCache = [];
 
 // --- Load views ---
 async function loadView(view) {
@@ -237,61 +281,109 @@ async function loadView(view) {
     renderTodos(document.getElementById('today-todos'), (dash.open_todos || []).slice(0, 10));
   } else if (view === 'calendar') {
     const data = await api('GET', '/api/calendar');
-    renderEvents(document.getElementById('calendar-events'), data.events || []);
+    eventsCache = data.events || [];
+    renderEvents(document.getElementById('calendar-events'), eventsCache);
   } else if (view === 'todos') {
     const data = await api('GET', '/api/todos');
-    renderTodos(document.getElementById('todo-list'), data.todos || []);
+    todosCache = data.todos || [];
+    renderTodos(document.getElementById('todo-list'), todosCache);
   }
 }
 
-// --- Add event ---
-async function addEvent() {
+function closeModal(id) { document.getElementById(id).close(); }
+
+function selectEvent(id) {
+  selectedEventId = id;
+  document.getElementById('calendar-actions').hidden = false;
+  renderEvents(document.getElementById('calendar-events'), eventsCache);
+}
+
+function openEventModal(event) {
+  editingEventId = event ? event.event_id : '';
+  document.getElementById('event-modal-title').textContent = event ? 'Edit Event' : 'Add Event';
+  document.getElementById('evt-summary').value = event ? event.summary : '';
+  document.getElementById('evt-location').value = event ? event.location || '' : '';
+  document.getElementById('evt-tz').value = event ? event.timezone || localTz : localTz;
+  document.getElementById('evt-start').value = event ? event.start_time.slice(0,16) : '';
+  document.getElementById('evt-end').value = event ? event.end_time.slice(0,16) : '';
+  document.getElementById('event-modal').showModal();
+}
+
+function editSelectedEvent() {
+  const event = eventsCache.find(e => e.event_id === selectedEventId);
+  if (event) openEventModal(event);
+}
+
+async function saveEvent() {
   const summary = document.getElementById('evt-summary').value.trim();
   const start = document.getElementById('evt-start').value;
   const end = document.getElementById('evt-end').value;
   const location = document.getElementById('evt-location').value.trim();
-  const evtTz = document.getElementById('evt-tz').value;
+  const timezone = document.getElementById('evt-tz').value;
   if (!summary || !start) { alert('Title and start time required'); return; }
-  // datetime-local gives "YYYY-MM-DDTHH:MM" — send as ISO with timezone
   const startIso = new Date(start).toISOString();
   const endIso = end ? new Date(end).toISOString() : new Date(new Date(start).getTime() + 3600000).toISOString();
-  await api('POST', '/api/calendar', {
-    summary,
-    start_time: startIso,
-    end_time: endIso,
-    location,
-    timezone: evtTz,
-  });
-  document.getElementById('evt-summary').value = '';
-  document.getElementById('evt-location').value = '';
-  loadView('calendar');
+  const payload = { summary, start_time: startIso, end_time: endIso, location, timezone };
+  if (editingEventId) await api('PUT', '/api/calendar/' + editingEventId, payload);
+  else await api('POST', '/api/calendar', payload);
+  closeModal('event-modal');
+  await loadView('calendar');
 }
 
-// --- Add todo ---
-async function addTodo() {
+async function deleteSelectedEvent() {
+  if (!selectedEventId || !confirm('Delete this event?')) return;
+  await api('DELETE', '/api/calendar/' + selectedEventId);
+  selectedEventId = '';
+  document.getElementById('calendar-actions').hidden = true;
+  await loadView('calendar');
+}
+
+function selectTodo(id) {
+  selectedTodoId = id;
+  document.getElementById('todo-actions').hidden = false;
+  renderTodos(document.getElementById('todo-list'), todosCache);
+}
+
+function openTodoModal(todo) {
+  editingTodoId = todo ? todo.todo_id : '';
+  document.getElementById('todo-modal-title').textContent = todo ? 'Edit Task' : 'Add Task';
+  document.getElementById('todo-title').value = todo ? todo.title : '';
+  document.getElementById('todo-due').value = todo && todo.due_date ? todo.due_date.slice(0,10) : '';
+  document.getElementById('todo-priority').value = todo ? todo.priority : 'medium';
+  document.getElementById('todo-modal').showModal();
+}
+
+function editSelectedTodo() {
+  const todo = todosCache.find(t => t.todo_id === selectedTodoId);
+  if (todo) openTodoModal(todo);
+}
+
+async function saveTodo() {
   const title = document.getElementById('todo-title').value.trim();
   const due = document.getElementById('todo-due').value;
   const priority = document.getElementById('todo-priority').value;
   if (!title) { alert('Title required'); return; }
-  await api('POST', '/api/todos', { title, due_date: due || null, priority });
-  document.getElementById('todo-title').value = '';
-  loadView('todos');
+  const payload = { title, due_date: due || null, priority };
+  if (editingTodoId) await api('PUT', '/api/todos/' + editingTodoId, payload);
+  else await api('POST', '/api/todos', payload);
+  closeModal('todo-modal');
+  await loadView('todos');
 }
 
-// --- Complete todo ---
-async function completeTodo(id) {
-  await api('PUT', '/api/todos/' + id, { status: 'completed' });
-  loadView('todos');
+async function completeSelectedTodo() {
+  if (!selectedTodoId) return;
+  await api('PUT', '/api/todos/' + selectedTodoId, { status: 'completed' });
+  selectedTodoId = '';
+  document.getElementById('todo-actions').hidden = true;
+  await loadView('todos');
 }
 
-// --- Delete helpers ---
-async function deleteTodo(id) {
-  await api('DELETE', '/api/todos/' + id);
-  loadView('todos');
-}
-async function deleteEvent(id) {
-  await api('DELETE', '/api/calendar/' + id);
-  loadView('calendar');
+async function deleteSelectedTodo() {
+  if (!selectedTodoId || !confirm('Delete this task?')) return;
+  await api('DELETE', '/api/todos/' + selectedTodoId);
+  selectedTodoId = '';
+  document.getElementById('todo-actions').hidden = true;
+  await loadView('todos');
 }
 
 // --- Init ---

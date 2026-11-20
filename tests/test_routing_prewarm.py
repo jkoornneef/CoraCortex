@@ -162,6 +162,50 @@ def test_prewarm_skips_background_busy_and_resident_eviction_cases():
     assert empty_state.loads == []
 
 
+def test_warm_residents_loads_missing_resident_models():
+    resident = normalize_model("ollama/resident")
+    plan = _plan(
+        resident=[resident],
+        verified=[resident],
+        ctx={resident: 8192},
+        profiles={"synthesis": SimpleNamespace(
+            home=resident,
+            think=None,
+            release="resident",
+        )},
+    )
+    state = FakeState()
+    manager = PrewarmManager(
+        state, FakeLock(), plan_provider=lambda: plan, executor=InlineExecutor()
+    )
+
+    manager.warm_residents()
+
+    assert state.loads == [(resident, 8192, "30m", None)]
+
+
+def test_warm_profiles_loads_expert_profile_homes():
+    analysis = normalize_model("ollama/analysis")
+    synthesis = normalize_model("ollama/synthesis")
+    plan = _plan(
+        resident=[analysis],
+        verified=[analysis],
+        ctx={analysis: 4096, synthesis: 8192},
+        profiles={
+            "analysis": SimpleNamespace(home=analysis, think=None, release="resident"),
+            "synthesis": SimpleNamespace(home=synthesis, think=True, release="resident"),
+        },
+    )
+    state = FakeState([analysis])
+    manager = PrewarmManager(
+        state, FakeLock(), plan_provider=lambda: plan, executor=InlineExecutor()
+    )
+
+    manager.warm_profiles(("analysis", "synthesis"))
+
+    assert state.loads == [(synthesis, 8192, "30m", True)]
+
+
 def test_cold_start_workhorse_uses_its_pinned_context_and_keepalive():
     workhorse = normalize_model("ollama/workhorse")
     plan = _plan(

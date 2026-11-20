@@ -182,6 +182,20 @@ class TestOrchestratorRegistry:
         assert reg.get_active() is None
         assert orch.status == OrchestratorStatus.PAUSED
 
+    def test_switching_experts_suspends_previous_and_resumes_next(self):
+        reg = OrchestratorRegistry()
+        vacation = StubOrchestrator("a")
+        shopping = StubOrchestrator("b")
+        reg.register(vacation)
+        reg.register(shopping)
+
+        reg.activate("a")
+        reg.activate("b")
+
+        assert reg.get_active() is shopping
+        assert vacation.status is OrchestratorStatus.PAUSED
+        assert shopping.status is OrchestratorStatus.ACTIVE
+
     def test_deactivate_when_none_active(self):
         reg = OrchestratorRegistry()
         assert reg.deactivate() is None

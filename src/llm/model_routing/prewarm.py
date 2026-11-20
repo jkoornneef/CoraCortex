@@ -44,6 +44,49 @@ class PrewarmManager:
                 getattr(self._resource_lock, "current_user_token", None),
             )
 
+    def warm_residents(self) -> None:
+        """Best-effort warm-up of the plan's resident models.
+
+        Used when the UI becomes active again.  It is advisory: busy/failed
+        lifecycle work never raises into chat or UI handlers.
+        """
+        plan = self._plan_provider()
+        if plan is None:
+            return
+        resident = tuple(plan.resident_set or ())
+        if not resident:
+            return
+        self._submit(
+            self._run_resident_warm,
+            plan,
+            resident,
+            getattr(self._resource_lock, "current_user_token", None),
+        )
+
+    def warm_profiles(self, profiles: tuple[str, ...]) -> None:
+        """Warm the home model for one or more routing profiles.
+
+        Used by Expert tab activity, where an orchestrator can switch profiles
+        (for example structured analysis versus prose/synthesis).
+        """
+        plan = self._plan_provider()
+        if plan is None:
+            return
+        homes = tuple(
+            normalize_model(profile.home)
+            for name in profiles
+            if (profile := (plan.profiles or {}).get(name)) is not None
+            and getattr(profile, "home", None)
+        )
+        if not homes:
+            return
+        self._submit(
+            self._run_profile_warm,
+            plan,
+            tuple(dict.fromkeys(homes)),
+            getattr(self._resource_lock, "current_user_token", None),
+        )
+
     def end_turn(self, turn: Any) -> None:
         plan = self._plan_provider()
         if plan is None:
@@ -83,6 +126,95 @@ class PrewarmManager:
             logger.debug("[routing] Model lifecycle work failed", exc_info=True)
         finally:
             lock.release("ollama:lifecycle")
+
+    def _run_resident_warm(
+        self,
+        plan: Any,
+        resident: tuple[str, ...],
+        user_token: str | None,
+    ) -> None:
+        lock = self._resource_lock
+        acquire = getattr(lock, "try_acquire", None) if lock is not None else None
+        if acquire is None or not acquire(
+            "ollama:lifecycle-warm", allow_user_token=user_token
+        ):
+            return
+        try:
+            snapshot = self._state.snapshot()
+            if snapshot is None:
+                return
+
+            for model in resident:
+                target = normalize_model(model)
+                if target in snapshot:
+                    continue
+                ctx = plan.model_ctx(target)
+                if ctx is None:
+                    continue
+                target_profile = next(
+                    (
+                        profile
+                        for profile in plan.profiles.values()
+                        if normalize_model(profile.home) == target
+                    ),
+                    None,
+                )
+                if not self._state.load(
+                    target,
+                    ctx=ctx,
+                    keep_alive=_resident_keep_alive(),
+                    think=target_profile.think if target_profile else None,
+                ):
+                    continue
+                snapshot = self._state.snapshot() or snapshot
+                logger.info("[routing] Warmed resident model %s", target)
+        except Exception:  # noqa: BLE001 — warm-up is advisory
+            logger.debug("[routing] Resident model warm-up failed", exc_info=True)
+        finally:
+            lock.release("ollama:lifecycle-warm")
+
+    def _run_profile_warm(
+        self,
+        plan: Any,
+        homes: tuple[str, ...],
+        user_token: str | None,
+    ) -> None:
+        lock = self._resource_lock
+        acquire = getattr(lock, "try_acquire", None) if lock is not None else None
+        if acquire is None or not acquire(
+            "ollama:lifecycle-profile-warm", allow_user_token=user_token
+        ):
+            return
+        try:
+            snapshot = self._state.snapshot()
+            if snapshot is None:
+                return
+            for model in homes:
+                if model in snapshot:
+                    continue
+                ctx = plan.model_ctx(model)
+                if ctx is None:
+                    continue
+                target_profile = next(
+                    (
+                        profile
+                        for profile in plan.profiles.values()
+                        if normalize_model(profile.home) == model
+                    ),
+                    None,
+                )
+                if self._state.load(
+                    model,
+                    ctx=ctx,
+                    keep_alive=_resident_keep_alive(),
+                    think=target_profile.think if target_profile else None,
+                ):
+                    snapshot = self._state.snapshot() or snapshot
+                    logger.info("[routing] Warmed profile model %s", model)
+        except Exception:  # noqa: BLE001 — warm-up is advisory
+            logger.debug("[routing] Profile model warm-up failed", exc_info=True)
+        finally:
+            lock.release("ollama:lifecycle-profile-warm")
 
     def _release_excursions(self, plan: Any, touched: tuple[str, ...]) -> None:
         resident = set(plan.resident_set)

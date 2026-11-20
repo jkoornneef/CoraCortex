@@ -242,3 +242,6 @@ data/trip_plans.db
 
 # MiMo coding agent
 .mimocode/
+
+## Interstate Data
+InterstateData/

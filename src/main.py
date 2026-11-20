@@ -31,7 +31,11 @@ from src.channels.email import EmailAdapter
 from src.channels.email_idle import EmailIdleService
 from src.mail.operations import EmailOperations
 from src.conversation import ConversationService, ConversationStore
-from src.conversation.state import ConversationRegistry
+from src.conversation.state import (
+    CORA_WORKSPACE_ID,
+    ConversationRegistry,
+    expert_workspace_id,
+)
 from src.conversation.subagent import Relation, SubagentRunner
 from src.conversation.state import PluginMode, current_mode, publish_mode
 from src.plugins.skills.base import message_ends_plugin_mode
@@ -1030,6 +1034,21 @@ class PersonalAssistant:
         return getattr(self.road_trip_planner, "_pending_choice", None) \
             if getattr(self, "road_trip_planner", None) else None
 
+    def warm_chat_models(self) -> None:
+        """Warm plan resident models for an active Cora browser session."""
+        manager = getattr(self, "prewarm_manager", None)
+        if manager is not None:
+            manager.warm_residents()
+
+    def warm_expert_models(self) -> None:
+        """Warm profile homes used by Expert workflows."""
+        manager = getattr(self, "prewarm_manager", None)
+        if manager is not None:
+            manager.warm_residents()
+            manager.warm_profiles(
+                ("analysis", "synthesis", "reasoning", "reasoning_strong")
+            )
+
     def chat_with_choice(self, query: str, history: list) -> tuple[str, dict | None]:
         """Run one chat turn and also return any pending choice.
 
@@ -1040,6 +1059,127 @@ class PersonalAssistant:
         """
         answer = self.chat(query, history)
         return answer, self.pending_choice
+
+    def _expert_turn(self, query: str, history: list, expert_name: str) -> tuple[str, dict | None]:
+        """Run one Expert turn and return its text plus an optional choice."""
+        text = str(query or "").strip()
+        expert_name = str(expert_name or "").strip()
+        if not text:
+            return "", None
+        if not expert_name:
+            return "Select an Expert context first.", None
+
+        expert = self.registry.orchestrator_registry.get(expert_name)
+        if expert is None:
+            return f"The {expert_name.replace('_', ' ').title()} Expert is not available.", None
+
+        workspace_id = expert_workspace_id(expert_name)
+        choice_holder = {"choice": None}
+
+        def expert_responder(content, history_rows, conversation):
+            activated = self.registry.orchestrator_registry.activate(expert_name)
+            if activated is None:
+                self._clear_orchestrator_mode(conversation)
+                return f"The {expert_name.replace('_', ' ').title()} Expert is not available."
+            if not activated.can_handle(content, history_rows):
+                self.registry.orchestrator_registry.deactivate()
+                self._clear_orchestrator_mode(conversation)
+                return (
+                    f"This message is outside the {expert_name.replace('_', ' ').title()} "
+                    "Expert context. Switch contexts or use Cora for this request."
+                )
+
+            self._publish_orchestrator_mode(activated, conversation)
+            from src.clock import now_iso as _now_iso
+            from functools import partial
+
+            orch_llm = partial(
+                self._orchestrator_llm_call,
+                relation=Relation.CONTINUES,
+                conversation=conversation,
+            )
+            try:
+                response = activated.handle_message(
+                    content,
+                    history_rows,
+                    llm_call=orch_llm,
+                    rag_search=self.rag_search.search,
+                    skill_registry=self.registry.skill_registry,
+                    now_iso=_now_iso(),
+                )
+                if isinstance(response, dict) and response.get("not_mine"):
+                    self.registry.orchestrator_registry.deactivate()
+                    self._clear_orchestrator_mode(conversation)
+                    return (
+                        f"This message is outside the {expert_name.replace('_', ' ').title()} "
+                        "Expert context. Switch contexts or use Cora for this request."
+                    )
+                if getattr(response, "needs_input", False):
+                    current_set(
+                        ProgressStage.ASKING,
+                        detail=getattr(activated, "phase", "") or "answer the question above",
+                    )
+                choice = getattr(response, "needs_choice", None)
+                if choice is None:
+                    choice = getattr(activated, "pending_choice", None)
+                if isinstance(choice, dict):
+                    choice_holder["choice"] = choice
+                return str(response.message)
+            except Exception as exc:
+                logger.error("Expert %s failed: %s", expert_name, exc)
+                self.registry.orchestrator_registry.deactivate()
+                self._clear_orchestrator_mode(conversation)
+                if is_shutdown_requested():
+                    return "CoraCortex is shutting down — this request was not processed."
+                return "The Expert could not complete that request. Try Cora or switch contexts."
+
+        self.llm_lock.claim_user_priority(task_id="chat:gradio-expert")
+        try:
+            result = self.conversation_service.handle_message(
+                profile_id="owner",
+                channel="gradio",
+                channel_conversation_id=workspace_id,
+                content=text,
+                responder_override=expert_responder,
+            )
+            answer = str(result["answer"])
+            choice = choice_holder["choice"]
+            if choice is None:
+                pending = getattr(expert, "pending_choice", None)
+                if isinstance(pending, dict):
+                    choice = pending
+            return answer, choice
+        finally:
+            self.llm_lock.clear_user_priority()
+
+    def chat_with_choice_and_suggestion(
+        self, query: str, history: list
+    ) -> tuple[str, dict | None, str | None]:
+        """Return Cora answer, choice, and an optional explicit Expert suggestion."""
+        answer = self.chat(query, history)
+        state = self.conversation_state.get("owner:gradio:gradio-cora")
+        suggestion = getattr(state, "suggest_expert", None) if state else None
+        return answer, self.pending_choice, suggestion
+
+    def expert_chat(self, query: str, history: list, expert_name: str) -> str:
+        """Compatibility wrapper for callers that need text only."""
+        answer, _choice = self._expert_turn(query, history, expert_name)
+        return answer
+
+    def _get_expert_conversation(self, expert_name: str):
+        """Resolve the durable state object for one Expert workspace."""
+        name = str(expert_name or "").strip()
+        if not name:
+            return None
+        workspace_id = expert_workspace_id(name)
+        conversation_id = f"owner:gradio:{workspace_id}"
+        return self.conversation_state.get(conversation_id)
+
+    def expert_chat_with_choice(
+        self, query: str, history: list, expert_name: str
+    ) -> tuple[str, dict | None]:
+        """Run an Expert turn and return a structured choice, if any."""
+        return self._expert_turn(query, history, expert_name)
 
     #: Which skill action answers a given picker ``kind``.
     #:
@@ -1142,7 +1282,7 @@ class PersonalAssistant:
             result = self.conversation_service.handle_message(
                 profile_id="owner",
                 channel="gradio",
-                channel_conversation_id="gradio-main",
+                channel_conversation_id=CORA_WORKSPACE_ID,
                 content=str(query),
             )
         finally:
@@ -2160,7 +2300,14 @@ class PersonalAssistant:
             mode.name, query[:60],
         )
         capabilities = self.registry.skill_registry.all_capabilities()
-        action_plan = self.action_classifier.classify(query, capabilities)
+        allow_expert_activation = not (
+            getattr(conversation, "workspace_type", "") == "cora"
+        )
+        action_plan = self.action_classifier.classify(
+            query,
+            capabilities,
+            allow_orchestrator_activation=allow_expert_activation,
+        )
         if mode.name in (action_plan.relevant_skills or ()):
             reply = self._run_verbatim_skill(skill, query, mode, conversation)
             if reply is not None:
@@ -2462,6 +2609,8 @@ class PersonalAssistant:
         """
         if orch is None:
             return
+        if conversation is not None:
+            conversation.enter_expert(getattr(orch, "name", ""))
         publish_mode(getattr(conversation, "conversation_id", ""), PluginMode(
             kind="orchestrator",
             name=orch.name,
@@ -2469,7 +2618,9 @@ class PersonalAssistant:
         ))
 
     def _clear_orchestrator_mode(self, conversation=None) -> None:
-        """Drop the orchestrator badge when no orchestrator is active."""
+        """Drop only this conversation's orchestrator badge and Expert session."""
+        if conversation is not None:
+            conversation.exit_expert(getattr(conversation, "workspace_target", None))
         publish_mode(getattr(conversation, "conversation_id", ""), None)
 
     def _answer_impl(self, query: str, history: list[dict[str, str]] | None = None,
@@ -2499,6 +2650,12 @@ class PersonalAssistant:
         # 0. Check for active orchestrator — if one is active and wants
         #    to handle this message, it takes over the pipeline.
         active_orch = self.registry.orchestrator_registry.get_active()
+        cora_workspace = (
+            getattr(conversation, "channel", "") == "gradio"
+            and getattr(conversation, "workspace_type", "") == "cora"
+        )
+        if cora_workspace:
+            active_orch = None
         if active_orch and active_orch.can_handle(query, history or []):
             logger.info("Orchestrator %s handling message", active_orch.name)
             # Show which workflow owns the conversation.  Orchestrator
@@ -2595,7 +2752,20 @@ class PersonalAssistant:
         # 1. Classify intent (question / action / both)
         current_set(ProgressStage.UNDERSTANDING)
         capabilities = self.registry.skill_registry.all_capabilities()
-        action_plan = self.action_classifier.classify(query, capabilities)
+        allow_expert_activation = not (
+            getattr(conversation, "workspace_type", "") == "cora"
+        )
+        action_plan = self.action_classifier.classify(
+            query,
+            capabilities,
+            allow_orchestrator_activation=allow_expert_activation,
+        )
+        if conversation is not None:
+            conversation.suggest_expert = (
+                action_plan.suggest_expert
+                if getattr(conversation, "workspace_type", "") == "cora"
+                else None
+            )
         logger.info("ActionPlan: query=%r intent=%s search=%s skills=%s ctx=%s orch=%s",
                      query[:200], action_plan.intent.value, action_plan.search_type,
                      action_plan.relevant_skills, action_plan.context_sources,
@@ -4245,12 +4415,12 @@ SOURCE_TYPE_HELP = {
 with gr.Blocks() as demo:
     gr.Markdown("# Personal Knowledge Assistant")
 
-    with gr.Tabs():
-        # Chat tab
-        with gr.Tab("Chat"):
+    with gr.Tabs(selected="Cora") as main_tabs:
+        # Cora tab
+        with gr.Tab("Cora"):
             gr.Markdown(
                 "<h2 style='text-align:center;margin-bottom:.75rem'>"
-                "Ask me anything about your personal knowledge or the web</h2>"
+                "Ask Cora about your personal knowledge or the web</h2>"
             )
 
             # Flex column: conversation grows/shrinks, splitter + activity
@@ -4382,6 +4552,13 @@ with gr.Blocks() as demo:
                     lines=1,
                 )
                 choice_status = gr.Markdown("", visible=False)
+                cora_suggestion_name = gr.State(None)
+                cora_expert_suggestion = gr.Button(
+                    "Open Expert",
+                    visible=False,
+                    variant="secondary",
+                    elem_id="cora_expert_suggestion",
+                )
 
                 textbox = gr.Textbox(
                     show_label=False,
@@ -4390,6 +4567,11 @@ with gr.Blocks() as demo:
                     autofocus=True,
                     container=False,
                     elem_id="cora_composer",
+                )
+                model_warm_button = gr.Button(
+                    "Warm models",
+                    visible=False,
+                    elem_id="cora_model_warm",
                 )
 
             # ── Chat event wiring (mirrors ChatInterface's submit chain) ─
@@ -4418,9 +4600,13 @@ with gr.Blocks() as demo:
                         gr.update(),
                         gr.update(),
                         gr.update(),
+                        gr.update(visible=False),
+                        None,
                     )
                 history = list(history or [])
-                answer, choice = assistant.chat_with_choice(text, history)
+                answer, choice, suggested_expert = assistant.chat_with_choice_and_suggestion(
+                    text, history
+                )
                 history.append({"role": "assistant", "content": answer})
                 labels = option_labels(choice)
                 return (
@@ -4437,6 +4623,15 @@ with gr.Blocks() as demo:
                         value="",
                     ),
                     gr.update(value="", visible=False),
+                    gr.update(
+                        value=(
+                            f"Open {(suggested_expert or '').replace('_', ' ').title()} Expert"
+                            if suggested_expert
+                            else "Open Expert"
+                        ),
+                        visible=bool(suggested_expert),
+                    ),
+                    suggested_expert,
                 )
 
             picker_outputs = [
@@ -4445,6 +4640,11 @@ with gr.Blocks() as demo:
                 choice_other,
                 choice_status,
             ]
+
+            model_warm_button.click(
+                lambda: assistant.warm_chat_models(),
+                queue=False,
+            )
 
             # Submit: clear → append user (instant) → run turn (slow).
             submit_clear = textbox.submit(
@@ -4464,7 +4664,7 @@ with gr.Blocks() as demo:
             submit_append.then(
                 _run_turn,
                 [saved_msg, chatbot],
-                [chatbot, *picker_outputs],
+                [chatbot, *picker_outputs, cora_expert_suggestion, cora_suggestion_name],
                 concurrency_limit=1,
             )
 
@@ -4489,7 +4689,7 @@ with gr.Blocks() as demo:
             example_append.then(
                 _run_turn,
                 [saved_msg, chatbot],
-                [chatbot, *picker_outputs],
+                [chatbot, *picker_outputs, cora_expert_suggestion, cora_suggestion_name],
                 concurrency_limit=1,
             )
 
@@ -4529,7 +4729,7 @@ with gr.Blocks() as demo:
             retry_append.then(
                 _run_turn,
                 [saved_msg, chatbot],
-                [chatbot, *picker_outputs],
+                [chatbot, *picker_outputs, cora_expert_suggestion, cora_suggestion_name],
                 concurrency_limit=1,
             )
 
@@ -4615,6 +4815,350 @@ with gr.Blocks() as demo:
                 show_progress="hidden",
             )
         
+        # ---- Experts tab ----
+        expert_names = [
+            orchestrator.name
+            for orchestrator in assistant.registry.orchestrator_registry.list_all()
+        ]
+        expert_choices = sorted(expert_names)
+
+        with gr.Tab("Experts"):
+            gr.Markdown("## Experts")
+
+            with gr.Row():
+                expert_context = gr.Dropdown(
+                    choices=expert_choices,
+                    value=None,
+                    label="Expert context",
+                    allow_custom_value=False,
+                    scale=4,
+                )
+                expert_exit = gr.Button("Exit Expert", scale=1)
+
+            expert_header = gr.Markdown("Select an Expert to begin.")
+            expert_active = gr.State(None)
+            expert_histories = gr.State({})
+
+            with gr.Column(elem_id="cora_expert_col"):
+                expert_chatbot = gr.Chatbot(
+                    elem_id="cora_expert_chatbot",
+                    placeholder="Choose an Expert context above.",
+                    buttons=["copy", "copy_all"],
+                    height=420,
+                )
+                expert_activity = gr.HTML("", elem_id="cora_expert_activity")
+                expert_choice_question = gr.Markdown("", visible=False)
+                expert_choice_options = gr.Radio(
+                    choices=[], label="", interactive=True,
+                    visible=False, elem_id="cora_expert_choice_picker",
+                )
+                expert_choice_other = gr.Textbox(
+                    label="Or give your own answer",
+                    placeholder="…",
+                    visible=False,
+                    lines=1,
+                )
+                expert_choice_status = gr.Markdown("", visible=False)
+                expert_textbox = gr.Textbox(
+                    show_label=False,
+                    placeholder="Select an Expert first",
+                    interactive=False,
+                    elem_id="cora_expert_composer",
+                )
+                expert_model_warm_button = gr.Button(
+                    "Warm Expert models",
+                    visible=False,
+                    elem_id="cora_expert_model_warm",
+                )
+
+            expert_model_warm_button.click(
+                lambda: assistant.warm_expert_models(),
+                queue=False,
+            )
+
+            def _switch_expert(name, active_name, histories, history):
+                selected = str(name or "").strip() or None
+                saved = dict(histories or {})
+                if active_name:
+                    saved[str(active_name)] = list(history or [])
+                    if active_name != selected:
+                        previous = assistant._get_expert_conversation(str(active_name))
+                        if previous is not None:
+                            previous.exit_expert(str(active_name))
+                        try:
+                            assistant.registry.orchestrator_registry.deactivate()
+                        except Exception:
+                            pass
+
+                if selected is None:
+                    return (
+                        None,
+                        saved,
+                        [],
+                        gr.update(value="Select an Expert to begin."),
+                        gr.update(
+                            value="",
+                            placeholder="Select an Expert first",
+                            interactive=False,
+                        ),
+                    )
+
+                restored = list(saved.get(selected, []) or [])
+                title = selected.replace("_", " ").title()
+                assistant.warm_expert_models()
+                return (
+                    selected,
+                    saved,
+                    restored,
+                    gr.update(value=f"### {title} Expert"),
+                    gr.update(
+                        value="",
+                        placeholder=f"Message {title} Expert",
+                        interactive=True,
+                    ),
+                )
+
+            expert_saved_msg = gr.State("")
+
+            def _expert_clear_and_save(message):
+                return "", str(message or "")
+
+            def _expert_append_user(message, history):
+                text = str(message or "").strip()
+                if not text:
+                    return history
+                result = list(history or [])
+                result.append({"role": "user", "content": text})
+                return result
+
+            def _expert_run_turn(message, history, active_name):
+                text = str(message or "").strip()
+                if not text:
+                    return history, gr.update(), gr.update(), gr.update(), gr.update()
+                if not active_name:
+                    result = list(history or [])
+                    result.append({"role": "assistant", "content": "Select an Expert context first."})
+                    return (
+                        result,
+                        gr.update(value="", visible=False),
+                        gr.update(choices=[], value=None, visible=False),
+                        gr.update(value="", visible=False),
+                        gr.update(value="", visible=False),
+                    )
+
+                result = list(history or [])
+                answer, choice = assistant.expert_chat_with_choice(
+                    text, history, str(active_name)
+                )
+                result.append({"role": "assistant", "content": answer})
+                labels = option_labels(choice)
+                return (
+                    result,
+                    gr.update(value=question_text(choice), visible=bool(labels)),
+                    gr.update(choices=labels, value=None, visible=bool(labels)),
+                    gr.update(
+                        visible=bool(labels),
+                        placeholder=resolve_free_text_hint(choice) or "…",
+                        value="",
+                    ),
+                    gr.update(value="", visible=False),
+                )
+
+            expert_submit_clear = expert_textbox.submit(
+                _expert_clear_and_save,
+                [expert_textbox],
+                [expert_textbox, expert_saved_msg],
+                queue=False,
+                show_progress="hidden",
+            )
+            expert_submit_append = expert_submit_clear.then(
+                _expert_append_user,
+                [expert_saved_msg, expert_chatbot],
+                [expert_chatbot],
+                queue=False,
+                show_progress="hidden",
+            )
+            expert_picker_outputs = [
+                expert_choice_question,
+                expert_choice_options,
+                expert_choice_other,
+                expert_choice_status,
+            ]
+            expert_submit_append.then(
+                _expert_run_turn,
+                [expert_saved_msg, expert_chatbot, expert_active],
+                [expert_chatbot, *expert_picker_outputs],
+                concurrency_limit=1,
+            )
+
+            expert_context.change(
+                _switch_expert,
+                inputs=[expert_context, expert_active, expert_histories, expert_chatbot],
+                outputs=[
+                    expert_active,
+                    expert_histories,
+                    expert_chatbot,
+                    expert_header,
+                    expert_textbox,
+                ],
+                queue=False,
+                show_progress="hidden",
+            )
+
+            def _open_suggested_expert(name, histories, history):
+                selected = str(name or "").strip() or None
+                if selected is None:
+                    return gr.update(), gr.update(), None, [], gr.update(), gr.update()
+
+                saved = dict(histories or {})
+                switched = _switch_expert(
+                    selected,
+                    None,
+                    saved,
+                    history,
+                )
+                selected_name, saved_histories, restored, header_update, textbox_update = switched
+                return (
+                    gr.update(value=selected_name),
+                    gr.update(selected="Experts"),
+                    selected_name,
+                    saved_histories,
+                    restored,
+                    header_update,
+                    textbox_update,
+                )
+
+            cora_expert_suggestion.click(
+                _open_suggested_expert,
+                inputs=[cora_suggestion_name, expert_histories, expert_chatbot],
+                outputs=[
+                    expert_context,
+                    main_tabs,
+                    expert_active,
+                    expert_histories,
+                    expert_chatbot,
+                    expert_header,
+                    expert_textbox,
+                ],
+                queue=False,
+                show_progress="hidden",
+            )
+
+            def _exit_expert(active_name, histories, history):
+                saved = dict(histories or {})
+                if active_name:
+                    saved[str(active_name)] = list(history or [])
+                    expert_conversation = assistant._get_expert_conversation(str(active_name))
+                    if expert_conversation is not None:
+                        expert_conversation.exit_expert(str(active_name))
+                    try:
+                        assistant.registry.orchestrator_registry.deactivate()
+                    except Exception:
+                        pass
+                return (
+                    gr.update(value=None),
+                    None,
+                    saved,
+                    [],
+                    gr.update(value="Select an Expert to begin."),
+                    gr.update(
+                        value="",
+                        placeholder="Select an Expert first",
+                        interactive=False,
+                    ),
+                )
+
+            def _expert_choose(label, history, active_name):
+                choice = getattr(
+                    assistant.registry.orchestrator_registry.get(active_name),
+                    "pending_choice",
+                    None,
+                ) if active_name else None
+                if not choice:
+                    return gr.update(value="", visible=False), gr.update(
+                        choices=[], value=None, visible=False
+                    ), gr.update(value="", visible=False), gr.update(
+                        value="That question has already been answered.", visible=True
+                    )
+                ref = label_to_ref(choice, str(label or ""))
+                if ref == OTHER_LABEL:
+                    hint = resolve_free_text_hint(choice) or "Type your answer."
+                    return (
+                        history,
+                        gr.update(value="", visible=False),
+                        gr.update(choices=[], value=None, visible=False),
+                        gr.update(visible=True, value="", placeholder=hint),
+                        gr.update(value=f"{hint} Then press Enter.", visible=True),
+                    )
+                chosen_text = ref or str(label or "")
+                result = list(history or [])
+                result.append({"role": "user", "content": chosen_text})
+                answer, next_choice = assistant.expert_chat_with_choice(
+                    chosen_text, result, str(active_name)
+                )
+                labels = option_labels(next_choice)
+                result.append({"role": "assistant", "content": answer})
+                return (
+                    result,
+                    gr.update(value=question_text(next_choice), visible=bool(labels)),
+                    gr.update(choices=labels, value=None, visible=bool(labels)),
+                    gr.update(value="", visible=False),
+                    gr.update(value="", visible=False),
+                )
+
+            def _expert_choose_named(name, history, active_name):
+                name = str(name or "").strip()
+                if not name or not active_name:
+                    return (
+                        history,
+                        gr.update(value="", visible=False),
+                        gr.update(choices=[], value=None, visible=False),
+                        gr.update(value="", visible=False),
+                        gr.update(value="", visible=False),
+                    )
+                result = list(history or [])
+                result.append({"role": "user", "content": name})
+                answer, next_choice = assistant.expert_chat_with_choice(
+                    name, result, str(active_name)
+                )
+                labels = option_labels(next_choice)
+                result.append({"role": "assistant", "content": answer})
+                return (
+                    result,
+                    gr.update(value=question_text(next_choice), visible=bool(labels)),
+                    gr.update(choices=labels, value=None, visible=bool(labels)),
+                    gr.update(value="", visible=False),
+                    gr.update(value="", visible=False),
+                )
+
+            expert_choice_options.select(
+                _expert_choose,
+                inputs=[expert_choice_options, expert_chatbot, expert_active],
+                outputs=[expert_chatbot, *expert_picker_outputs],
+                show_progress="hidden",
+            )
+            expert_choice_other.submit(
+                _expert_choose_named,
+                inputs=[expert_choice_other, expert_chatbot, expert_active],
+                outputs=[expert_chatbot, *expert_picker_outputs],
+                show_progress="hidden",
+            )
+
+            expert_exit.click(
+                _exit_expert,
+                inputs=[expert_active, expert_histories, expert_chatbot],
+                outputs=[
+                    expert_context,
+                    expert_active,
+                    expert_histories,
+                    expert_chatbot,
+                    expert_header,
+                    expert_textbox,
+                ],
+                queue=False,
+                show_progress="hidden",
+            )
+
         # Knowledge base management
         with gr.Tab("Knowledge Base"):
             gr.Markdown("## Managed Sources")
@@ -4940,69 +5484,119 @@ with gr.Blocks() as demo:
                 headers=["ID", "Summary", "Start", "End", "Location", "Source"],
                 value=_load_calendar_events(display_tz=_local_tz),
                 interactive=False,
+                static_columns=[0, 1, 2, 3, 4, 5],
+                buttons=[],
+                elem_classes=["coracortex-data-grid"],
                 label="Upcoming events (30 days)",
             )
 
-            with gr.Row():
-                cal_summary = gr.Textbox(label="Event title", placeholder="Team standup")
-                cal_location = gr.Textbox(label="Location (optional)", placeholder="Conference room")
-                cal_tz = gr.Dropdown(
-                    choices=COMMON_TIMEZONES,
-                    value=_local_tz,
-                    label="Event timezone",
-                )
-
-            with gr.Row():
-                cal_start = gr.DateTime(type="string", include_time=True, timezone=_local_tz, label="Start", interactive=True)
-                cal_end = gr.DateTime(type="string", include_time=True, timezone=_local_tz, label="End", interactive=True)
-
-            with gr.Row():
-                cal_add_btn = gr.Button("Add Event", variant="primary")
-                cal_refresh_btn = gr.Button("Refresh")
-                cal_delete_id = gr.Textbox(label="Event ID to delete", placeholder="evt_...")
+            cal_selected_id = gr.State("")
+            with gr.Row(visible=False) as cal_action_row:
+                cal_edit_btn = gr.Button("Edit", variant="secondary")
                 cal_delete_btn = gr.Button("Delete", variant="stop")
 
-            cal_status = gr.Textbox(label="Status", interactive=False)
+            with gr.Row():
+                cal_add_btn = gr.Button("+ Add Event", variant="primary")
+                cal_refresh_btn = gr.Button("Refresh")
 
-            def add_calendar_event(summary, start, end, location, event_tz):
+            with gr.Column(visible=False) as cal_editor:
+                gr.Markdown("### Event details")
+                cal_editor_title = gr.Textbox(label="Event title")
+                cal_editor_location = gr.Textbox(label="Location (optional)")
+                cal_editor_tz = gr.Dropdown(choices=COMMON_TIMEZONES, value=_local_tz, label="Event timezone")
+                cal_editor_start = gr.DateTime(type="string", include_time=True, timezone=_local_tz, label="Start")
+                cal_editor_end = gr.DateTime(type="string", include_time=True, timezone=_local_tz, label="End")
+                with gr.Row():
+                    cal_save_btn = gr.Button("Save", variant="primary")
+                    cal_cancel_btn = gr.Button("Cancel")
+
+            def open_calendar_editor():
+                return (
+                    gr.Column(visible=True),
+                    "", "", _local_tz, None, None,
+                    gr.Row(visible=False),
+                    "",
+                )
+
+            def select_calendar_event(evt: gr.SelectData):
+                index = evt.index
+                if isinstance(index, (list, tuple)):
+                    index = index[0] if index else None
+                if index is None:
+                    return "", gr.Row(visible=False)
+                try:
+                    if int(index) >= len(cal_table.value):
+                        return "", gr.Row(visible=False)
+                except (TypeError, ValueError):
+                    return "", gr.Row(visible=False)
+                row = evt.row_value
+                event_id = str(row[0])
+                event = assistant.calendar_store.get(event_id)
+                if not event:
+                    return "", gr.Row(visible=False)
+                return event_id, gr.Row(visible=True)
+
+            def edit_calendar_event(event_id):
+                event = assistant.calendar_store.get(event_id)
+                if not event:
+                    gr.Warning("Select an event first.")
+                    return gr.Column(visible=False), "", "", "UTC", None, None
+                return (
+                    gr.Column(visible=True),
+                    event.summary,
+                    event.location or "",
+                    event.timezone or "UTC",
+                    utc_to_tz(event.start_time, event.timezone or "UTC"),
+                    utc_to_tz(event.end_time, event.timezone or "UTC"),
+                )
+
+            def save_calendar_event(event_id, summary, location, event_tz, start, end):
                 if not summary or not start:
-                    return _load_calendar_events(display_tz=cal_display_tz.value), "Title and start time are required."
-                # start/end come as strings like "2026-09-20 14:30:00" from gr.DateTime
-                # Convert to ISO format if needed
-                start_iso = str(start).replace(" ", "T") if start else ""
+                    gr.Warning("Title and start time are required.")
+                    return _load_calendar_events(cal_display_tz.value), gr.Column(visible=True)
+                start_iso = str(start).replace(" ", "T")
                 end_iso = str(end).replace(" ", "T") if end else ""
                 if not end_iso:
                     from datetime import datetime, timedelta
                     try:
-                        dt = datetime.fromisoformat(start_iso)
-                        end_iso = (dt + timedelta(hours=1)).isoformat()
+                        end_iso = (datetime.fromisoformat(start_iso) + timedelta(hours=1)).isoformat()
                     except (ValueError, TypeError):
                         end_iso = start_iso
                 try:
-                    evt = assistant.calendar_store.create(
-                        summary=summary,
-                        start_time=start_iso,
-                        end_time=end_iso,
-                        location=location or "",
-                        timezone=event_tz or "UTC",
-                    )
+                    if event_id:
+                        evt = assistant.calendar_store.update(
+                            event_id, summary=summary, location=location or "",
+                            timezone=event_tz or "UTC", start_time=start_iso, end_time=end_iso,
+                        )
+                        message = f"Updated: {evt.summary}" if evt else "Event not found."
+                    else:
+                        evt = assistant.calendar_store.create(
+                            summary=summary, start_time=start_iso, end_time=end_iso,
+                            location=location or "", timezone=event_tz or "UTC",
+                        )
+                        message = f"Created: {evt.summary}"
                 except ValueError as exc:
-                    return _load_calendar_events(display_tz=cal_display_tz.value), str(exc)
-                return _load_calendar_events(display_tz=cal_display_tz.value), f"Created: {evt.summary} (ID: {evt.event_id})"
+                    gr.Error(str(exc))
+                    return _load_calendar_events(cal_display_tz.value), gr.Column(visible=True)
+                gr.Success(message)
+                return _load_calendar_events(cal_display_tz.value), gr.Column(visible=False)
 
             def delete_calendar_event(event_id):
                 if not event_id:
-                    return _load_calendar_events(display_tz=cal_display_tz.value), "Enter an event ID to delete."
+                    gr.Warning("Select an event first.")
+                    return _load_calendar_events(display_tz=cal_display_tz.value), gr.Row(visible=False)
                 deleted = assistant.calendar_store.delete(event_id)
                 if deleted:
-                    return _load_calendar_events(display_tz=cal_display_tz.value), f"Deleted: {event_id}"
-                return _load_calendar_events(display_tz=cal_display_tz.value), f"Not found: {event_id}"
+                    gr.Success(f"Deleted event.")
+                    return _load_calendar_events(display_tz=cal_display_tz.value), gr.Row(visible=False)
+                gr.Error("Event not found.")
+                return _load_calendar_events(display_tz=cal_display_tz.value), gr.Row(visible=False)
 
-            cal_add_btn.click(
-                add_calendar_event,
-                inputs=[cal_summary, cal_start, cal_end, cal_location, cal_tz],
-                outputs=[cal_table, cal_status],
-            )
+            cal_add_btn.click(open_calendar_editor, outputs=[cal_editor, cal_editor_title, cal_editor_location, cal_editor_tz, cal_editor_start, cal_editor_end, cal_action_row, cal_selected_id])
+            cal_save_btn.click(save_calendar_event, inputs=[cal_selected_id, cal_editor_title, cal_editor_location, cal_editor_tz, cal_editor_start, cal_editor_end], outputs=[cal_table, cal_editor])
+            cal_cancel_btn.click(lambda: gr.Column(visible=False), outputs=[cal_editor])
+            cal_table.select(select_calendar_event, outputs=[cal_selected_id, cal_action_row])
+            cal_edit_btn.click(edit_calendar_event, inputs=[cal_selected_id], outputs=[cal_editor, cal_editor_title, cal_editor_location, cal_editor_tz, cal_editor_start, cal_editor_end])
             cal_refresh_btn.click(
                 lambda display_tz: _load_calendar_events(display_tz=display_tz),
                 inputs=[cal_display_tz],
@@ -5010,8 +5604,8 @@ with gr.Blocks() as demo:
             )
             cal_delete_btn.click(
                 delete_calendar_event,
-                inputs=[cal_delete_id],
-                outputs=[cal_table, cal_status],
+                inputs=[cal_selected_id],
+                outputs=[cal_table, cal_action_row],
             )
 
             # Display timezone changes refresh the table
@@ -5043,74 +5637,122 @@ with gr.Blocks() as demo:
                 headers=["ID", "Title", "Priority", "Due Date", "Status", "Source"],
                 value=_load_todos(),
                 interactive=False,
+                static_columns=[0, 1, 2, 3, 4, 5],
+                buttons=[],
+                elem_classes=["coracortex-data-grid"],
                 label="Open tasks",
             )
 
+            todo_selected_id = gr.State("")
+            with gr.Row(visible=False) as todo_action_row:
+                todo_edit_btn = gr.Button("Edit", variant="secondary")
+                todo_complete_btn = gr.Button("Complete", variant="secondary")
+                todo_delete_btn = gr.Button("Delete", variant="stop")
+
             with gr.Row():
-                todo_title = gr.Textbox(label="Task title", placeholder="Buy groceries")
-                todo_due = gr.DateTime(include_time=False, type="string", label="Due date", interactive=True)
-                todo_priority = gr.Dropdown(
+                todo_add_btn = gr.Button("+ Add Task", variant="primary")
+                todo_refresh_btn = gr.Button("Refresh")
+
+            with gr.Column(visible=False) as todo_editor:
+                gr.Markdown("### Task details")
+                todo_editor_title = gr.Textbox(label="Task title")
+                todo_editor_due = gr.DateTime(include_time=False, type="string", label="Due date")
+                todo_editor_priority = gr.Dropdown(
                     choices=["low", "medium", "high", "urgent"],
                     value="medium",
                     label="Priority",
                 )
+                with gr.Row():
+                    todo_save_btn = gr.Button("Save", variant="primary")
+                    todo_cancel_btn = gr.Button("Cancel")
 
-            with gr.Row():
-                todo_add_btn = gr.Button("Add Task", variant="primary")
-                todo_refresh_btn = gr.Button("Refresh")
+            def open_todo_editor():
+                return gr.Column(visible=True), "", None, "medium", gr.Row(visible=False), ""
 
-            with gr.Row():
-                todo_complete_id = gr.Textbox(label="Task ID to complete", placeholder="todo_...")
-                todo_complete_btn = gr.Button("Complete", variant="secondary")
-                todo_delete_id = gr.Textbox(label="Task ID to delete", placeholder="todo_...")
-                todo_delete_btn = gr.Button("Delete", variant="stop")
+            def select_todo(evt: gr.SelectData):
+                index = evt.index
+                if isinstance(index, (list, tuple)):
+                    index = index[0] if index else None
+                if index is None:
+                    return "", gr.Row(visible=False)
+                row = evt.row_value
+                return str(row[0]), gr.Row(visible=True)
 
-            todo_status = gr.Textbox(label="Status", interactive=False)
+            def edit_todo(todo_id):
+                item = assistant.todo_store.get(todo_id)
+                if not item:
+                    gr.Warning("Select a task first.")
+                    return gr.Column(visible=False), "", None, "medium"
+                return (
+                    gr.Column(visible=True),
+                    item.title,
+                    item.due_date,
+                    item.priority.value,
+                )
 
-            def add_todo(title, due, priority):
+            def save_todo(todo_id, title, due, priority):
                 if not title:
-                    return _load_todos(), "Title is required."
+                    gr.Warning("Title is required.")
+                    return _load_todos(), gr.Column(visible=True)
                 from src.core.contracts import TodoPriority
                 try:
                     p = TodoPriority(priority)
                 except ValueError:
                     p = TodoPriority.MEDIUM
-                item = assistant.todo_store.create(
-                    title=title, due_date=due if due else None, priority=p
-                )
-                return _load_todos(), f"Created: {item.title} (ID: {item.todo_id})"
+                if todo_id:
+                    item = assistant.todo_store.update(
+                        todo_id, title=title, due_date=due if due else None,
+                        priority=p,
+                    )
+                    message = f"Updated: {item.title}" if item else "Task not found."
+                    if not item:
+                        gr.Error(message)
+                        return _load_todos(), gr.Column(visible=True)
+                else:
+                    item = assistant.todo_store.create(
+                        title=title, due_date=due if due else None, priority=p
+                    )
+                    message = f"Created: {item.title}"
+                gr.Success(message)
+                return _load_todos(), gr.Column(visible=False)
 
             def complete_todo(todo_id):
                 if not todo_id:
-                    return _load_todos(), "Enter a task ID to complete."
+                    gr.Warning("Select a task first.")
+                    return _load_todos(), gr.Row(visible=False)
                 item = assistant.todo_store.complete(todo_id)
                 if item:
-                    return _load_todos(), f"Completed: {item.title}"
-                return _load_todos(), f"Not found: {todo_id}"
+                    gr.Success(f"Completed: {item.title}")
+                    return _load_todos(), gr.Row(visible=False)
+                gr.Error("Task not found.")
+                return _load_todos(), gr.Row(visible=False)
 
             def delete_todo(todo_id):
                 if not todo_id:
-                    return _load_todos(), "Enter a task ID to delete."
+                    gr.Warning("Select a task first.")
+                    return _load_todos(), gr.Row(visible=False)
                 deleted = assistant.todo_store.delete(todo_id)
                 if deleted:
-                    return _load_todos(), f"Deleted: {todo_id}"
-                return _load_todos(), f"Not found: {todo_id}"
+                    gr.Success("Deleted task.")
+                    return _load_todos(), gr.Row(visible=False)
+                gr.Error("Task not found.")
+                return _load_todos(), gr.Row(visible=False)
 
-            todo_add_btn.click(
-                add_todo,
-                inputs=[todo_title, todo_due, todo_priority],
-                outputs=[todo_table, todo_status],
-            )
+            todo_add_btn.click(open_todo_editor, outputs=[todo_editor, todo_editor_title, todo_editor_due, todo_editor_priority, todo_action_row, todo_selected_id])
+            todo_save_btn.click(save_todo, inputs=[todo_selected_id, todo_editor_title, todo_editor_due, todo_editor_priority], outputs=[todo_table, todo_editor])
+            todo_cancel_btn.click(lambda: gr.Column(visible=False), outputs=[todo_editor])
+            todo_table.select(select_todo, outputs=[todo_selected_id, todo_action_row])
+            todo_edit_btn.click(edit_todo, inputs=[todo_selected_id], outputs=[todo_editor, todo_editor_title, todo_editor_due, todo_editor_priority])
             todo_refresh_btn.click(lambda: _load_todos(), outputs=todo_table)
             todo_complete_btn.click(
                 complete_todo,
-                inputs=[todo_complete_id],
-                outputs=[todo_table, todo_status],
+                inputs=[todo_selected_id],
+                outputs=[todo_table, todo_action_row],
             )
             todo_delete_btn.click(
                 delete_todo,
-                inputs=[todo_delete_id],
-                outputs=[todo_table, todo_status],
+                inputs=[todo_selected_id],
+                outputs=[todo_table, todo_action_row],
             )
 
             # --- Auto-refresh: poll todo store every 5 seconds ---
@@ -5132,61 +5774,138 @@ with gr.Blocks() as demo:
                 headers=["ID", "Title", "Target Date", "Status", "Progress"],
                 value=_load_goals(),
                 interactive=False,
+                static_columns=[0, 1, 2, 3, 4],
+                buttons=[],
+                elem_classes=["coracortex-data-grid"],
                 label="Goals",
             )
 
-            with gr.Row():
-                goal_title = gr.Textbox(label="Goal title", placeholder="Trip to Japan")
-                goal_target = gr.DateTime(include_time=False, type="string", label="Target date", interactive=True)
-                goal_desc = gr.Textbox(label="Description (optional)", placeholder="Two-week vacation")
+            goal_selected_id = gr.State("")
+            with gr.Row(visible=False) as goal_action_row:
+                goal_edit_btn = gr.Button("Edit", variant="secondary")
+                goal_complete_btn = gr.Button("Complete", variant="secondary")
+                goal_delete_btn = gr.Button("Delete", variant="stop")
 
             with gr.Row():
-                goal_add_btn = gr.Button("Create Goal", variant="primary")
+                goal_add_btn = gr.Button("+ Add Goal", variant="primary")
                 goal_refresh_btn = gr.Button("Refresh")
 
-            goal_status = gr.Textbox(label="Status", interactive=False)
+            with gr.Column(visible=False) as goal_editor:
+                gr.Markdown("### Goal details")
+                goal_editor_title = gr.Textbox(label="Goal title")
+                goal_editor_target = gr.DateTime(include_time=False, type="string", label="Target date")
+                goal_editor_desc = gr.Textbox(label="Description (optional)")
+                with gr.Row():
+                    goal_save_btn = gr.Button("Save", variant="primary")
+                    goal_cancel_btn = gr.Button("Cancel")
 
-            def add_goal(title, target, desc):
-                if not title:
-                    return _load_goals(), "Title is required."
-                from src.core.contracts import GoalStatus
-                item = assistant.goal_store.create_goal(
-                    title=title,
-                    description=desc or "",
-                    target_date=target if target else None,
+            def open_goal_editor():
+                return gr.Column(visible=True), "", None, "", gr.Row(visible=False), ""
+
+            def select_goal(evt: gr.SelectData):
+                index = evt.index
+                if isinstance(index, (list, tuple)):
+                    index = index[0] if index else None
+                if index is None:
+                    return "", gr.Row(visible=False), []
+                row = evt.row_value
+                goal_id = str(row[0])
+                return goal_id, gr.Row(visible=True), load_steps(goal_id)
+
+            def edit_goal(goal_id):
+                goal = assistant.goal_store.get_goal(goal_id)
+                if not goal:
+                    gr.Warning("Select a goal first.")
+                    return gr.Column(visible=False), "", None, ""
+                return (
+                    gr.Column(visible=True),
+                    goal.title,
+                    goal.target_date,
+                    goal.description or "",
                 )
-                return _load_goals(), f"Created: {item.title} (ID: {item.goal_id})"
 
-            goal_add_btn.click(
-                add_goal,
-                inputs=[goal_title, goal_target, goal_desc],
-                outputs=[goal_table, goal_status],
-            )
+            def save_goal(goal_id, title, target, desc):
+                if not title:
+                    gr.Warning("Title is required.")
+                    return _load_goals(), gr.Column(visible=True)
+                from src.core.contracts import GoalStatus
+                if goal_id:
+                    item = assistant.goal_store.update_goal(
+                        goal_id, title=title, description=desc or "",
+                        target_date=target if target else None,
+                    )
+                    message = f"Updated: {item.title}" if item else "Goal not found."
+                    if not item:
+                        gr.Error(message)
+                        return _load_goals(), gr.Column(visible=True)
+                else:
+                    item = assistant.goal_store.create_goal(
+                        title=title,
+                        description=desc or "",
+                        target_date=target if target else None,
+                    )
+                    message = f"Created: {item.title}"
+                gr.Success(message)
+                return _load_goals(), gr.Column(visible=False)
+
+            def complete_goal(goal_id):
+                if not goal_id:
+                    gr.Warning("Select a goal first.")
+                    return _load_goals(), gr.Row(visible=False)
+                from src.core.contracts import GoalStatus
+                item = assistant.goal_store.update_goal(goal_id, status=GoalStatus.COMPLETED)
+                if item:
+                    gr.Success(f"Completed: {item.title}")
+                    return _load_goals(), gr.Row(visible=False)
+                gr.Error("Goal not found.")
+                return _load_goals(), gr.Row(visible=False)
+
+            def delete_goal(goal_id):
+                if not goal_id:
+                    gr.Warning("Select a goal first.")
+                    return _load_goals(), gr.Row(visible=False)
+                deleted = assistant.goal_store.delete_goal(goal_id)
+                if deleted:
+                    gr.Success("Deleted goal.")
+                    return _load_goals(), gr.Row(visible=False)
+                gr.Error("Goal not found.")
+                return _load_goals(), gr.Row(visible=False)
+
+            goal_add_btn.click(open_goal_editor, outputs=[goal_editor, goal_editor_title, goal_editor_target, goal_editor_desc, goal_action_row, goal_selected_id])
+            goal_save_btn.click(save_goal, inputs=[goal_selected_id, goal_editor_title, goal_editor_target, goal_editor_desc], outputs=[goal_table, goal_editor])
+            goal_cancel_btn.click(lambda: gr.Column(visible=False), outputs=[goal_editor])
+            goal_edit_btn.click(edit_goal, inputs=[goal_selected_id], outputs=[goal_editor, goal_editor_title, goal_editor_target, goal_editor_desc])
+            goal_complete_btn.click(complete_goal, inputs=[goal_selected_id], outputs=[goal_table, goal_action_row])
+            goal_delete_btn.click(delete_goal, inputs=[goal_selected_id], outputs=[goal_table, goal_action_row])
             goal_refresh_btn.click(lambda: _load_goals(), outputs=goal_table)
 
             # --- Steps for selected goal ---
             gr.Markdown("### Goal Steps")
-
-            with gr.Row():
-                step_goal_id = gr.Textbox(label="Goal ID", placeholder="goal_...")
-                step_title = gr.Textbox(label="Step title", placeholder="Research visa requirements")
-                step_due = gr.DateTime(include_time=False, type="string", label="Due date (optional)", interactive=True)
-
-            with gr.Row():
-                step_add_btn = gr.Button("Add Step", variant="primary")
-                step_complete_id = gr.Textbox(label="Step ID to complete", placeholder="step_...")
-                step_complete_btn = gr.Button("Complete Step", variant="secondary")
-                step_delete_id = gr.Textbox(label="Step ID to delete", placeholder="step_...")
-                step_delete_btn = gr.Button("Delete Step", variant="stop")
-
-            step_status = gr.Textbox(label="Step Status", interactive=False)
-
             step_table = gr.Dataframe(
                 headers=["Step ID", "Title", "Due", "Status", "Order"],
                 value=[],
                 interactive=False,
+                static_columns=[0, 1, 2, 3, 4],
+                buttons=[],
+                elem_classes=["coracortex-data-grid"],
                 label="Steps for selected goal",
             )
+            step_selected_id = gr.State("")
+            with gr.Row(visible=False) as step_action_row:
+                step_edit_btn = gr.Button("Edit", variant="secondary")
+                step_complete_btn = gr.Button("Complete", variant="secondary")
+                step_delete_btn = gr.Button("Delete", variant="stop")
+
+            with gr.Row():
+                step_add_btn = gr.Button("+ Add Step", variant="primary")
+
+            with gr.Column(visible=False) as step_editor:
+                gr.Markdown("#### Step details")
+                step_editor_title = gr.Textbox(label="Step title")
+                step_editor_due = gr.DateTime(include_time=False, type="string", label="Due date (optional)")
+                with gr.Row():
+                    step_save_btn = gr.Button("Save", variant="primary")
+                    step_cancel_btn = gr.Button("Cancel")
 
             def load_steps(goal_id):
                 if not goal_id:
@@ -5194,53 +5913,82 @@ with gr.Blocks() as demo:
                 steps = assistant.goal_store.get_steps_for_goal(goal_id)
                 return [[s.step_id, s.title, s.due_date or "", s.status.value, s.sort_order] for s in steps]
 
-            def add_step(goal_id, title, due):
-                if not goal_id or not title:
-                    return load_steps(goal_id), "Goal ID and title are required."
-                step = assistant.goal_store.add_step(
-                    goal_id=goal_id, title=title, due_date=due if due else None
-                )
+            def open_step_editor(goal_id):
+                if not goal_id:
+                    gr.Warning("Select a goal first.")
+                    return gr.Column(visible=False), "", None
+                return gr.Column(visible=True), "", None
+
+            def select_step(evt: gr.SelectData, goal_id):
+                index = evt.index
+                if isinstance(index, (list, tuple)):
+                    index = index[0] if index else None
+                if index is None:
+                    return "", gr.Row(visible=False)
+                row = evt.row_value
+                return str(row[0]), gr.Row(visible=True)
+
+            def edit_step(step_id):
+                step = assistant.goal_store.get_step(step_id)
+                if not step:
+                    gr.Warning("Select a step first.")
+                    return gr.Column(visible=False), "", None
+                return gr.Column(visible=True), step.title, step.due_date
+
+            def save_step(goal_id, step_id, title, due):
+                if not goal_id:
+                    gr.Warning("Select a goal first.")
+                    return load_steps(goal_id), gr.Column(visible=True)
+                if not title:
+                    gr.Warning("Step title is required.")
+                    return load_steps(goal_id), gr.Column(visible=True)
+                if step_id:
+                    step = assistant.goal_store.update_step(step_id, title=title, due_date=due if due else None)
+                    message = f"Updated: {step.title}" if step else "Step not found."
+                else:
+                    step = assistant.goal_store.add_step(
+                        goal_id=goal_id, title=title, due_date=due if due else None
+                    )
+                    message = f"Added: {step.title}" if step else "Goal not found."
                 if step:
-                    return load_steps(goal_id), f"Added: {step.title}"
-                return load_steps(goal_id), f"Goal not found: {goal_id}"
+                    gr.Success(message)
+                    return load_steps(goal_id), gr.Column(visible=False)
+                gr.Error(message)
+                return load_steps(goal_id), gr.Column(visible=True)
 
             def complete_step(step_id):
                 if not step_id:
-                    return "Enter a step ID."
+                    gr.Warning("Select a step first.")
+                    return [], gr.Row(visible=False)
                 step = assistant.goal_store.complete_step(step_id)
                 if step:
-                    return f"Completed: {step.title}"
-                return f"Step not found: {step_id}"
+                    goal_id = step.goal_id
+                    gr.Success(f"Completed: {step.title}")
+                    return load_steps(goal_id), gr.Row(visible=False)
+                gr.Error("Step not found.")
+                return [], gr.Row(visible=False)
 
             def delete_step(step_id):
                 if not step_id:
-                    return "Enter a step ID."
+                    gr.Warning("Select a step first.")
+                    return [], gr.Row(visible=False)
+                step = assistant.goal_store.get_step(step_id)
+                goal_id = step.goal_id if step else None
                 deleted = assistant.goal_store.delete_step(step_id)
                 if deleted:
-                    return f"Deleted: {step_id}"
-                return f"Step not found: {step_id}"
+                    gr.Success("Deleted step.")
+                    return load_steps(goal_id) if goal_id else [], gr.Row(visible=False)
+                gr.Error("Step not found.")
+                return load_steps(goal_id) if goal_id else [], gr.Row(visible=False)
 
-            step_add_btn.click(
-                add_step,
-                inputs=[step_goal_id, step_title, step_due],
-                outputs=[step_table, step_status],
-            )
-            step_complete_btn.click(
-                complete_step,
-                inputs=[step_complete_id],
-                outputs=[step_status],
-            )
-            step_delete_btn.click(
-                delete_step,
-                inputs=[step_delete_id],
-                outputs=[step_status],
-            )
-            # Auto-load steps when goal ID is entered
-            step_goal_id.change(
-                load_steps,
-                inputs=[step_goal_id],
-                outputs=[step_table],
-            )
+            goal_table.select(select_goal, outputs=[goal_selected_id, goal_action_row, step_table])
+            step_add_btn.click(open_step_editor, inputs=[goal_selected_id], outputs=[step_editor, step_editor_title, step_editor_due])
+            step_save_btn.click(save_step, inputs=[goal_selected_id, step_selected_id, step_editor_title, step_editor_due], outputs=[step_table, step_editor])
+            step_cancel_btn.click(lambda: gr.Column(visible=False), outputs=[step_editor])
+            step_table.select(select_step, inputs=[goal_selected_id], outputs=[step_selected_id, step_action_row])
+            step_edit_btn.click(edit_step, inputs=[step_selected_id], outputs=[step_editor, step_editor_title, step_editor_due])
+            step_complete_btn.click(complete_step, inputs=[step_selected_id], outputs=[step_table, step_action_row])
+            step_delete_btn.click(delete_step, inputs=[step_selected_id], outputs=[step_table, step_action_row])
 
             # --- Auto-refresh: poll goals store every 5 seconds ---
             _goal_timer = gr.Timer(value=5)
@@ -5282,7 +6030,23 @@ if __name__ == "__main__":
         # the constructor and warns if they are passed there.
         demo.launch(
             share=False,
-            css=CHOICE_PICKER_CSS + "\n" + CHAT_PANE_CSS,
+            css=CHOICE_PICKER_CSS + "\n" + CHAT_PANE_CSS + r"""
+.coracortex-data-grid [role="gridcell"] button,
+.coracortex-data-grid [role="gridcell"] [role="button"] {
+    display: none !important;
+}
+.coracortex-data-grid [role="gridcell"][aria-selected="true"],
+.coracortex-data-grid [role="gridcell"]:focus,
+.coracortex-data-grid [role="gridcell"]:focus-within {
+    outline: none !important;
+    border: none !important;
+    box-shadow: none !important;
+}
+.coracortex-data-grid [role="row"]:has([aria-selected="true"]) {
+    background: #fff7ed !important;
+    box-shadow: inset 3px 0 0 #f97316, inset 0 1px 0 #fed7aa, inset 0 -1px 0 #fed7aa !important;
+}
+""",
             js=CHAT_PANE_JS,
         )
     except KeyboardInterrupt:

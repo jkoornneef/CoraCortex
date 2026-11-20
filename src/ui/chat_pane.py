@@ -470,6 +470,46 @@ CHAT_PANE_JS = f"""
     }});
   }}
 
+  // ── resident model warm-up ──────────────────────────────────────
+  var lastWarmRequest = 0;
+  var warmDelayMs = 45000;
+
+  function requestModelWarm() {{
+    if (document.hidden || !document.hasFocus()) return;
+    var selectedTab = document.querySelector('[role="tab"][aria-selected="true"]');
+    var tabName = selectedTab ? (selectedTab.textContent || '').trim() : '';
+    var isExpert = tabName === 'Experts';
+    var composerId = isExpert ? 'cora_expert_composer' : 'cora_composer';
+    var warmId = isExpert ? 'cora_expert_model_warm' : 'cora_model_warm';
+    var composer = document.getElementById(composerId);
+    if (!composer || composer.offsetParent === null) return;
+    var now = Date.now();
+    if (now - lastWarmRequest < warmDelayMs) return;
+    lastWarmRequest = now;
+
+    var shell = document.getElementById(warmId);
+    var button = shell ? shell.querySelector('button') : null;
+    if (button) button.click();
+  }}
+
+  function initModelWarm() {{
+    ['cora_composer', 'cora_expert_composer'].forEach(function (composerId) {{
+      var composer = document.getElementById(composerId);
+      if (!composer || composer.dataset.coraWarmWired) return;
+      composer.dataset.coraWarmWired = '1';
+
+      var textarea = composer.querySelector('textarea');
+      if (textarea) {{
+        textarea.addEventListener('input', requestModelWarm, {{ passive: true }});
+      }}
+    }});
+  }}
+
+  window.addEventListener('focus', requestModelWarm);
+  document.addEventListener('visibilitychange', function () {{
+    if (!document.hidden) requestModelWarm();
+  }});
+
   function initAutoscroll() {{
     var pane = document.getElementById('cora_activity');
     if (!pane) return;
@@ -507,6 +547,7 @@ CHAT_PANE_JS = f"""
   function wireAll() {{
     initSplitter();
     initAutoscroll();
+    initModelWarm();
   }}
 
   if (document.readyState === 'loading') {{
@@ -515,5 +556,6 @@ CHAT_PANE_JS = f"""
     wireAll();
   }}
   setInterval(wireAll, 400);
+  setInterval(requestModelWarm, 60000);
 }})();
 """

@@ -56,6 +56,8 @@ class ActionClassifier:
         self,
         query: str,
         capabilities: list[SkillCapability],
+        *,
+        allow_orchestrator_activation: bool = True,
     ) -> ActionPlan:
         """Classify the user query and return an :class:`ActionPlan`.
 
@@ -80,7 +82,7 @@ class ActionClassifier:
 
         # Build orchestrator catalogue if registry is available
         orch_section = ""
-        if self._orchestrator_registry:
+        if allow_orchestrator_activation and self._orchestrator_registry:
             orch_list = self._orchestrator_registry.list_all()
             if orch_list:
                 orch_descriptions = "\n".join(
@@ -391,25 +393,32 @@ TIER 1 SKILLS — extract structured params directly (code executes them):
         else:
             activate_orch = explicit_orch if explicit_orch is not None else None
 
+        suggested_expert = None
+        if not allow_orchestrator_activation:
+            suggested_expert = activate_orch
+
         # Ask the orchestrator itself whether the message clearly falls in its
         # domain.  This keeps orchestration generic and plugin-owned: adding a
         # new orchestrator requires only its own marker list, not another
         # hard-coded branch in this classifier.  A bad explicit suggestion does
         # not unlock the generic auto-match fallback.
-        activate_orch = self._resolve_orchestrator_activation(
-            query,
-            activate_orch,
-            allow_auto_match=(
-                not invalid_orchestrator
-                and not (explicit_orch_present and explicit_orch is None)
-            ),
-        )
+        if not allow_orchestrator_activation:
+            activate_orch = None
+        else:
+            activate_orch = self._resolve_orchestrator_activation(
+                query,
+                activate_orch,
+                allow_auto_match=(
+                    not invalid_orchestrator
+                    and not (explicit_orch_present and explicit_orch is None)
+                ),
+            )
 
         # Prefer an orchestrator named in the skills list ONLY when the
         # dedicated field is empty.  An explicit ``activate_orchestrator``
         # is the model's considered answer and must not be overridden — this
         # is a fallback for the field mix-up, not a second opinion.
-        if activate_orch is None and misplaced_orch is not None:
+        if allow_orchestrator_activation and activate_orch is None and misplaced_orch is not None:
             candidate = misplaced_orch
             if self._orchestrator_registry is not None:
                 plugin = self._orchestrator_registry.get(candidate)
@@ -443,6 +452,7 @@ TIER 1 SKILLS — extract structured params directly (code executes them):
             reasoning=reasoning,
             keywords_to_search=keywords,
             activate_orchestrator=activate_orch,
+            suggest_expert=suggested_expert,
             action_params=result.get("action_params"),
             utility=utility,
         )

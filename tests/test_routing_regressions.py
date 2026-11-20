@@ -266,6 +266,59 @@ class TestOrchestratorRouting:
                               orchestrator_registry=registry)
         assert clf.classify("buy a toaster", []).activate_orchestrator is None
 
+    def test_personal_future_trip_lookup_stays_on_document_search(self):
+        from tests.test_phase_b_integration import FakeModel, _router_with_fake
+
+        registry = _FakeRegistry(["vacation_planner"])
+        fake = FakeModel(json.dumps({
+            "intent": "question",
+            "search_type": "document_search",
+            "relevant_skills": [],
+            "context_sources": [],
+            "activate_orchestrator": None,
+            "reasoning": "next cruise details are personal stored knowledge",
+        }))
+        clf = ActionClassifier(
+            _router_with_fake(fake),
+            orchestrator_registry=registry,
+        )
+
+        plan = clf.classify(
+            "What islands are we going to on my next cruise?",
+            [],
+            allow_orchestrator_activation=False,
+        )
+
+        assert plan.search_type == "document_search"
+        assert plan.activate_orchestrator is None
+        assert plan.suggest_expert is None
+
+    def test_cora_classification_can_disable_orchestrator_activation(self):
+        from tests.test_phase_b_integration import FakeModel, _router_with_fake
+
+        registry = _FakeRegistry(["shopping_coordinator"])
+        fake = FakeModel(json.dumps({
+            "intent": "action",
+            "search_type": "none",
+            "relevant_skills": [],
+            "context_sources": [],
+            "activate_orchestrator": "shopping_coordinator",
+            "reasoning": "model suggested Expert workflow",
+        }))
+        clf = ActionClassifier(
+            _router_with_fake(fake),
+            orchestrator_registry=registry,
+        )
+
+        plan = clf.classify(
+            "I need to buy a laptop",
+            [],
+            allow_orchestrator_activation=False,
+        )
+
+        assert plan.activate_orchestrator is None
+        assert plan.suggest_expert == "shopping_coordinator"
+
     def test_orchestrators_supply_their_own_activation_markers(self):
         """The classifier should query orchestrators for their own domain markers."""
         from tests.test_phase_b_integration import FakeModel, _router_with_fake

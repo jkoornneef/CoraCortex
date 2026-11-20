@@ -5,6 +5,8 @@ Tier 2 freeform notes → memory.md (always on)
 Tier 3 wiki page — gated by wiki.auto_promote {enabled, min_confidence}
 """
 
+from types import SimpleNamespace
+
 from src.config import AppConfig
 from src.conversation import ConversationService, ConversationStore
 from src.main import PersonalAssistant
@@ -181,6 +183,10 @@ class TestGradioPersistence:
         assistant = object.__new__(PersonalAssistant)
         store = ConversationStore(tmp_path / "conversations.db")
         assistant.conversation_service = ConversationService(store, answer)
+        assistant.llm_lock = SimpleNamespace(
+            claim_user_priority=lambda **kwargs: None,
+            clear_user_priority=lambda: None,
+        )
         return assistant, store
 
     def test_chat_persists_both_turns_and_passes_store_history(self, tmp_path):
@@ -195,7 +201,7 @@ class TestGradioPersistence:
         reply = assistant.chat("Hi there, my name is Jim", [])
 
         assert reply == "echo:Hi there, my name is Jim"
-        messages = store.list_messages("owner:gradio:gradio-main")
+        messages = store.list_messages("owner:gradio:gradio-cora")
         assert [(m.role, m.content) for m in messages] == [
             ("user", "Hi there, my name is Jim"),
             ("assistant", "echo:Hi there, my name is Jim"),
@@ -216,7 +222,7 @@ class TestGradioPersistence:
         )
 
         assert assistant.chat("   ", []) == ""
-        assert store.list_messages("owner:gradio:gradio-main") == []
+        assert store.list_messages("owner:gradio:gradio-cora") == []
 
     def test_chat_two_turns_accumulate_one_conversation(self, tmp_path):
         assistant, store = self._assistant_with_store(
@@ -226,7 +232,7 @@ class TestGradioPersistence:
         assistant.chat("first", [])
         assistant.chat("second", [])
 
-        messages = store.list_messages("owner:gradio:gradio-main")
+        messages = store.list_messages("owner:gradio:gradio-cora")
         assert [m.content for m in messages] == [
             "first", "n=1", "second", "n=3",
         ]

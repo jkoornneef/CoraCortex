@@ -23,7 +23,15 @@ import pytest
 
 from src.clock import set_mock_time, sleep, use_real_time
 from src.conversation.service import ConversationService, _responder_arity
-from src.conversation.state import Conversation, ConversationRegistry, TurnContext
+from src.conversation.state import (
+    Conversation,
+    ConversationRegistry,
+    TurnContext,
+    CALENDAR_WORKSPACE_ID,
+    CORA_WORKSPACE_ID,
+    expert_workspace_id,
+    parse_workspace_identity,
+)
 from src.conversation.store import ConversationStore
 from src.skills.session import DEFAULT_TTL, SkillSession
 
@@ -100,6 +108,31 @@ class TestStateReachesResponder:
             )
         assert seen[0] is seen[1] is seen[2]
 
+    def test_responder_override_uses_workspace_state_and_persistence(self, store):
+        seen = []
+
+        def normal_responder(query, history, conversation):
+            return "normal"
+
+        def expert_responder(query, history, conversation):
+            seen.append(conversation)
+            return f"expert:{query}"
+
+        svc = ConversationService(store, normal_responder)
+        result = svc.handle_message(
+            profile_id="owner",
+            channel="gradio",
+            channel_conversation_id="gradio-expert:vacation_planner",
+            content="show the itinerary",
+            responder_override=expert_responder,
+        )
+
+        assert result["answer"] == "expert:show the itinerary"
+        assert seen[0].workspace_type == "expert"
+        assert seen[0].workspace_target == "vacation_planner"
+        messages = store.list_messages(result["conversation_id"])
+        assert [message.role for message in messages] == ["user", "assistant"]
+
     def test_different_conversations_do_not_share_state(self, store):
         seen = []
 
@@ -120,6 +153,63 @@ class TestStateReachesResponder:
 # ---------------------------------------------------------------------------
 
 class TestConversationRegistry:
+    def test_workspace_identity_helpers(self):
+        assert parse_workspace_identity(CORA_WORKSPACE_ID) == ("cora", None)
+        assert parse_workspace_identity(CALENDAR_WORKSPACE_ID) == ("calendar", None)
+        assert parse_workspace_identity("gradio-main") == ("cora", None)
+        assert expert_workspace_id("vacation_planner") == "gradio-expert:vacation_planner"
+        assert parse_workspace_identity("gradio-expert:vacation_planner") == (
+            "expert", "vacation_planner"
+        )
+
+    def test_cora_calendar_and_expert_ids_are_unique(self):
+        cora = expert_workspace_id("cora")
+        calendar = CALENDAR_WORKSPACE_ID
+        expert = expert_workspace_id("vacation_planner")
+        assert len({CORA_WORKSPACE_ID, calendar, expert}) == 3
+        assert cora != expert
+
+    def test_expert_enter_and_exit_are_workspace_scoped(self):
+        reg = ConversationRegistry()
+        vacation = reg.get_or_create(
+            "owner:gradio:gradio-expert:vacation_planner",
+            profile_id="owner",
+            channel="gradio",
+            channel_conversation_id="gradio-expert:vacation_planner",
+        )
+        shopping = reg.get_or_create(
+            "owner:gradio:gradio-expert:shopping_coordinator",
+            profile_id="owner",
+            channel="gradio",
+            channel_conversation_id="gradio-expert:shopping_coordinator",
+        )
+
+        vacation.enter_expert("vacation_planner")
+        shopping.enter_expert("shopping_coordinator")
+        vacation.exit_expert("vacation_planner")
+
+        assert vacation.expert_active_name is None
+        assert shopping.expert_active_name == "shopping_coordinator"
+
+    def test_expert_conversations_have_separate_registry_state(self):
+        reg = ConversationRegistry()
+        vacation = reg.get_or_create(
+            "owner:gradio:gradio-expert:vacation_planner",
+            profile_id="owner",
+            channel="gradio",
+            channel_conversation_id="gradio-expert:vacation_planner",
+        )
+        shopping = reg.get_or_create(
+            "owner:gradio:gradio-expert:shopping_coordinator",
+            profile_id="owner",
+            channel="gradio",
+            channel_conversation_id="gradio-expert:shopping_coordinator",
+        )
+        assert vacation is not shopping
+        assert vacation.workspace_type == "expert"
+        assert vacation.workspace_target == "vacation_planner"
+        assert shopping.workspace_target == "shopping_coordinator"
+
     def test_skill_session_ttl_comes_from_config(self):
         """skill_docs.session_ttl must reach SkillSession."""
         cfg = SimpleNamespace(session_ttl=9)

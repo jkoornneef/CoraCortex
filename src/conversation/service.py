@@ -90,6 +90,7 @@ class ConversationService:
         content: str,
         external_message_id: str | None = None,
         model: str | None = None,
+        responder_override: Responder | None = None,
     ) -> dict:
         """Handle one inbound message.
 
@@ -151,19 +152,25 @@ class ConversationService:
             if produced_by:
                 entry["_model"] = produced_by
             history.append(entry)
-        if self._responder_takes_state:
+        responder = responder_override or self.responder
+        responder_takes_state = (
+            _responder_arity(responder) >= 3
+            if responder_override is not None
+            else self._responder_takes_state
+        )
+        if responder_takes_state:
             state = self.state.get_or_create(
                 conversation_id,
                 profile_id=profile_id,
                 channel=channel,
                 channel_conversation_id=channel_conversation_id,
             )
-            answer = self.responder(content, history, state)
+            answer = responder(content, history, state)
         else:
             # Legacy 2-arg responder: no per-conversation state crosses the
             # boundary, so the response gets a now-only time header and no
             # skill session — exactly the behaviour before Phase 1.
-            answer = self.responder(content, history)
+            answer = responder(content, history)
         # Record which model answered.  Without this a later model switch is
         # invisible: reconciliation would have no way to tell "this tool turn
         # is stale" from "this tool turn is current".  ``None`` means the

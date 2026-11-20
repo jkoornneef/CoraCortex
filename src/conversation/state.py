@@ -93,6 +93,33 @@ class PluginMode:
             else f"{self.kind}:{self.name}"
 
 
+CORA_WORKSPACE_ID = "gradio-cora"
+CALENDAR_WORKSPACE_ID = "gradio-calendar"
+LEGACY_GRADIO_WORKSPACE_ID = "gradio-main"
+EXPERT_WORKSPACE_PREFIX = "gradio-expert:"
+
+
+def expert_workspace_id(orchestrator_name: str) -> str:
+    """Build a deterministic conversation suffix for one Expert domain."""
+    name = str(orchestrator_name or "").strip()
+    if not name:
+        raise ValueError("orchestrator_name cannot be empty")
+    return f"{EXPERT_WORKSPACE_PREFIX}{name}"
+
+
+def parse_workspace_identity(channel_conversation_id: str) -> tuple[str, str | None]:
+    """Return (workspace_type, workspace_target) from a channel ID."""
+    suffix = str(channel_conversation_id or "")
+    if suffix.startswith(EXPERT_WORKSPACE_PREFIX):
+        target = suffix[len(EXPERT_WORKSPACE_PREFIX):].strip()
+        return ("expert", target or None)
+    if suffix in {CORA_WORKSPACE_ID, LEGACY_GRADIO_WORKSPACE_ID, "main"}:
+        return ("cora", None)
+    if suffix == CALENDAR_WORKSPACE_ID:
+        return ("calendar", None)
+    return ("other", None)
+
+
 @dataclass
 class Conversation:
     """Durable per-conversation state.
@@ -124,9 +151,26 @@ class Conversation:
     channel: str = ""
     channel_conversation_id: str = ""
     started_at: str | None = None
+    workspace_type: str = ""
+    workspace_target: str | None = None
     skill_session: SkillSession = field(default_factory=SkillSession)
     time_state: TimeState = field(default_factory=TimeState)
     plugin_mode: PluginMode | None = None
+    suggest_expert: str | None = None
+    expert_active_name: str | None = None
+
+    def enter_expert(self, name: str) -> None:
+        """Mark this Expert workspace as active."""
+        name = str(name or "").strip()
+        if name and self.workspace_type == "expert" and self.workspace_target == name:
+            self.expert_active_name = name
+
+    def exit_expert(self, name: str | None = None) -> None:
+        """Clear only this Expert workspace's active session."""
+        name = str(name or "").strip() or None
+        if name is not None and self.workspace_target != name:
+            return
+        self.expert_active_name = None
 
     #: The subject-change question awaiting an answer, if any.
     #:
@@ -142,6 +186,14 @@ class Conversation:
     #: singleton (see the note on ``publish_mode`` below for why that mirror
     #: exists and why it must not be routed on).
     plugin_mode_question: dict | None = None
+
+    def __post_init__(self) -> None:
+        if not self.workspace_type:
+            self.workspace_type, inferred_target = parse_workspace_identity(
+                self.channel_conversation_id
+            )
+            if self.workspace_target is None:
+                self.workspace_target = inferred_target
 
     @property
     def label(self) -> str:

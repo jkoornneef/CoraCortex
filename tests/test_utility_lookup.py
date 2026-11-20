@@ -90,6 +90,31 @@ class TestClassifierCarriesUtility:
         assert plan.utility == {"tool": "get_current_time", "args": {}}
         assert plan.search_type == "none"
 
+    def test_utility_remains_code_owned_with_activation_disabled(self):
+        from tests.test_phase_b_integration import FakeModel, _router_with_fake
+
+        payload = {
+            "intent": "question",
+            "search_type": "none",
+            "relevant_skills": [],
+            "context_sources": [],
+            "activate_orchestrator": None,
+            "utility": {"tool": "convert_units", "args": {
+                "value": 2,
+                "from_unit": "lb",
+                "to_unit": "kg",
+            }},
+        }
+        clf = ActionClassifier(
+            _router_with_fake(FakeModel(json.dumps(payload)))
+        )
+        plan = clf.classify("what is 2 lb in kg", [], allow_orchestrator_activation=False)
+
+        assert plan.search_type == "none"
+        assert plan.activate_orchestrator is None
+        assert plan.suggest_expert is None
+        assert plan.utility["tool"] == "convert_units"
+
     def test_bad_utility_is_dropped(self):
         plan = self._classify({
             "intent": "question", "search_type": "web_search",
