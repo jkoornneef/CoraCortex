@@ -3119,6 +3119,7 @@ class PersonalAssistant:
                     suggest_web_search=action_plan.suggest_web_search,
                     memory_context=self._synthesis_context_block(),
                     exchange=exchange,
+                    skill_routing_enabled=bool(action_plan.relevant_skills),
                 )
         else:
             # Standard synthesis (no tool calls)
@@ -3143,6 +3144,7 @@ class PersonalAssistant:
                 suggest_web_search=action_plan.suggest_web_search,
                 memory_context=self._synthesis_context_block(),
                 exchange=exchange,
+                skill_routing_enabled=bool(action_plan.relevant_skills),
             )
 
         self.last_grounded_interaction = {

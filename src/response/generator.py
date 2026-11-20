@@ -158,7 +158,8 @@ class ResponseGenerator:
                  suggest_web_search: bool = False,
                  memory_context: str | None = None,
                  conversation: Any = None,
-                 exchange: ToolExchange | None = None) -> str:
+                 exchange: ToolExchange | None = None,
+                 skill_routing_enabled: bool = True) -> str:
         """
         Route query based on search_type.
         Use STANDARD or SIMPLE model to reason over results.
@@ -189,14 +190,14 @@ class ResponseGenerator:
             return self._handle_web_search(query, web_results, history, execution_plan, memory_context, conversation, exchange=exchange)
 
         elif search_type == "document_search":
-            answer = self._handle_document_search(query, search_results, history, execution_plan, memory_context, conversation, exchange=exchange)
+            answer = self._handle_document_search(query, search_results, history, execution_plan, memory_context, conversation, exchange=exchange, skill_routing_enabled=skill_routing_enabled)
             # RAG-first: offer web search when personal results are light
             if suggest_web_search and len(search_results) < 2:
                 answer += "\n\n*I can also search the web for more information if you'd like.*"
             return answer
 
         elif search_type == "hybrid":
-            return self._handle_hybrid_search(query, search_results, web_results=web_results, history=history, execution_plan=execution_plan, memory_context=memory_context, conversation=conversation, exchange=exchange)
+            return self._handle_hybrid_search(query, search_results, web_results=web_results, history=history, execution_plan=execution_plan, memory_context=memory_context, conversation=conversation, exchange=exchange, skill_routing_enabled=skill_routing_enabled)
 
         elif search_type == "none":
             return self._handle_statement(query, history, execution_plan, memory_context)
@@ -271,14 +272,12 @@ class ResponseGenerator:
                                 execution_plan: ExecutionPlan | None = None,
                                 memory_context: str | None = None,
                                 conversation: Any = None,
-                                exchange: ToolExchange | None = None) -> str:
+                                exchange: ToolExchange | None = None,
+                                skill_routing_enabled: bool = True) -> str:
         """
         Given search results from personal docs + skill results,
         use LLM to extract the answer.
         """
-        
-        llm = self._synthesis_model(execution_plan)
-        
         # Separate skill action results from document evidence
         skill_results = [r for r in search_results if r.get("source_path") == "skill"]
         doc_results = [r for r in search_results if r.get("source_path") != "skill"]
@@ -347,6 +346,7 @@ class ResponseGenerator:
         response = self._generate_with_calculate(
             query, prompt, execution_plan=execution_plan, conversation=conversation,
             history=history, exchange=exchange,
+            skill_routing_enabled=skill_routing_enabled,
         )
         return self._ensure_citations(response, search_results)
     
@@ -357,11 +357,9 @@ class ResponseGenerator:
                               execution_plan: ExecutionPlan | None = None,
                               memory_context: str | None = None,
                               conversation: Any = None,
-                              exchange: ToolExchange | None = None) -> str:
+                              exchange: ToolExchange | None = None,
+                              skill_routing_enabled: bool = True) -> str:
         """Handle queries needing both personal + web data"""
-        
-        llm = self._synthesis_model(execution_plan)
-        
         doc_context = self._format_context(doc_results)
         web_context = self._format_web_context(web_results) if web_results else "(no web results)"
         # Named ``history_text``, not ``conversation``: the prompt variable
@@ -398,6 +396,7 @@ class ResponseGenerator:
         response = self._generate_with_calculate(
             query, prompt, execution_plan=execution_plan, conversation=conversation,
             history=history, exchange=exchange,
+            skill_routing_enabled=skill_routing_enabled,
         )
         return self._ensure_citations(response, doc_results)
 
@@ -519,6 +518,7 @@ class ResponseGenerator:
         conversation: Any = None,
         history: list | None = None,
         exchange: ToolExchange | None = None,
+        skill_routing_enabled: bool = True,
     ) -> str:
         """Generate an answer with the route's allowed tools available.
 
@@ -536,8 +536,6 @@ class ResponseGenerator:
         schemas, handlers = self._route_tools(route)
         if not schemas or not handlers:
             return self._synthesis_model(execution_plan).generate(prompt)
-
-        llm = self.model_router._model(route)
 
         # Some models emit tool calls as plain text (a JSON envelope) rather
         # than through the native tools channel.  Without this flag the call
@@ -572,16 +570,29 @@ class ResponseGenerator:
         # ``self``: this generator is a single shared instance.
         skill_session = getattr(conversation, "skill_session", None)
         time_state = getattr(conversation, "time_state", None)
+        active_skill = skill_session is not None and getattr(skill_session, "is_active", False)
 
-        skill_name, skill_prompt = resolve_skill_for_prompt(
-            llm, prompt,
-            library=get_skill_library(),
-            schemas=schemas,
-            handlers=handlers,
-            text_fallback=execution_fallback,
-            session=skill_session,
-            route_name="synthesis",
-        )
+        if skill_routing_enabled or active_skill:
+            llm = self.model_router._model(route)
+            skill_name, skill_prompt = resolve_skill_for_prompt(
+                llm, prompt,
+                library=get_skill_library(),
+                schemas=schemas,
+                handlers=handlers,
+                text_fallback=execution_fallback,
+                session=skill_session,
+                route_name="synthesis",
+            )
+        else:
+            skill_name, skill_prompt = None, None
+            schemas = [
+                s for s in schemas
+                if s.get("function", {}).get("name") != "load_skill"
+            ]
+            handlers = {
+                k: v for k, v in handlers.items()
+                if k != "load_skill"
+            }
 
         # ── Time awareness ────────────────────────────────────────────
         # No local stamping here: this path now goes through llm_call, which
@@ -712,8 +723,6 @@ class ResponseGenerator:
         
         if not web_results:
             return "I couldn't find any web results for your query. Web search may be disabled or the search engine returned no results."
-        
-        llm = self._synthesis_model(execution_plan)
         web_context = self._format_web_context(web_results)
         # See the note in ``_handle_hybrid_search``: this used to shadow the
         # ``conversation`` parameter with the formatted history string, so
