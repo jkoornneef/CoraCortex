@@ -8,6 +8,23 @@
 
 CoraCortex is a modular, local-first AI framework (Cora) for personal knowledge and automation. Using a privacy-centric RAG architecture, Cora indexes sources like Obsidian and OneNote while executing skills via a four-family plugin system (file converters, ingestion plugins, orchestrator plugins, capability plugins). It supports smart document parsing and personal workflows, with home automation on the roadmap.
 
+## Cora and Experts
+
+The Gradio interface separates normal conversation from stateful workflows:
+
+- **Cora** is the default workspace for personal-knowledge questions, RAG and wiki
+  lookup, web search, calendar/todo utilities, and code-backed capabilities.
+- **Experts** is an explicit workspace for registered orchestrators. Select an
+  Expert in the `Expert context` switcher; that Expert owns subsequent turns
+  until you switch, complete it, or exit it.
+- **Calendar** remains a direct operations workspace for calendar and todo data,
+  rather than an implicit Expert workflow.
+
+Cora, Calendar, and each Expert use separate conversation identities and history.
+Normal Cora chat does not silently activate an orchestrator. Expert selection is
+authoritative in the Experts tab, and an active Expert can reject a message that
+is outside its domain instead of leaking state into Cora.
+
 ## What makes this framework unique
 
 Most AI assistants are LLM-first: the model orchestrates, calls tools, and hopes it picked the right ones. This flips it. Your query hits a plugin-first architecture: LLM parses intent → plugin executes deterministically → LLM synthesizes results → plugin acts and formats response. Minimizing hallucinated function calls. No tool ambiguity. Just: understand → execute → interpret → respond. All AI processing and reasoning runs locally unless you wish to use a cloud LLM. Swap your LLM backend (OpenAI, Ollama, whatever) without touching your plugin logic.

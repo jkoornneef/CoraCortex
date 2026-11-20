@@ -488,6 +488,22 @@ class TestPerConversationScoping:
         publish_mode(conv.conversation_id, None)
         assert current_mode() is None
 
+    def test_badge_mirror_isolated_by_conversation(self):
+        cora = Conversation(conversation_id="owner:gradio:gradio-cora")
+        cora.plugin_mode = PluginMode(kind="skill", name="road_trip_planner")
+        expert = Conversation(conversation_id="owner:gradio:gradio-expert:vacation_planner")
+        expert.plugin_mode = PluginMode(kind="orchestrator", name="vacation_planner")
+
+        publish_mode(cora.conversation_id, cora.plugin_mode)
+        publish_mode(expert.conversation_id, expert.plugin_mode)
+
+        assert current_mode(cora.conversation_id).name == "road_trip_planner"
+        assert current_mode(expert.conversation_id).name == "vacation_planner"
+
+        publish_mode(expert.conversation_id, None)
+        assert current_mode(expert.conversation_id) is None
+        assert current_mode(cora.conversation_id).name == "road_trip_planner"
+
 
 # ---------------------------------------------------------------------------
 # The real skill

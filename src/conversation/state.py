@@ -301,25 +301,28 @@ class ConversationRegistry:
 
 _MODE_MIRROR_LOCK = threading.Lock()
 _mode_mirror: tuple[int, PluginMode | None] = (0, None)
+_mode_mirror_by_conversation: dict[str, PluginMode | None] = {}
 
 
 def publish_mode(conversation_id: str, mode: PluginMode | None) -> None:
-    """Publish (or clear) the mode for the UI badge.
-
-    ``conversation_id`` is kept for symmetry with the routing field and for
-    future multi-conversation use; the badge resolves by ``seq`` alone today.
-    """
+    """Publish (or clear) a display mode for one conversation."""
     global _mode_mirror
     with _MODE_MIRROR_LOCK:
         _mode_mirror = (_mode_mirror[0] + 1, mode)
-    del conversation_id  # unused today; see the note above
+        conversation_id = str(conversation_id or "")
+        if conversation_id:
+            _mode_mirror_by_conversation[conversation_id] = mode
 
 
-def current_mode() -> PluginMode | None:
+def current_mode(conversation_id: str | None = None) -> PluginMode | None:
     """The most recently published mode, or ``None``.
 
     Only for display.  Never route on this: it is process-wide and cannot
-    distinguish two conversations.
+    distinguish routing state.  Pass ``conversation_id`` for workspace-
+    isolated badge rendering; omitting it preserves the legacy latest-mode
+    lookup for existing callers.
     """
     with _MODE_MIRROR_LOCK:
+        if conversation_id is not None:
+            return _mode_mirror_by_conversation.get(str(conversation_id or ""), None)
         return _mode_mirror[1]

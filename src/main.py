@@ -759,7 +759,7 @@ class PersonalAssistant:
             config.data_root / "memory.json",
             config.data_root / "memory.md",
         )
-        self.memory_store.set("agent_name", config.dual_email.assistant_name)
+        self.memory_store.set("agent_name", config.assistant_name)
 
         # Resolve the header timezone ONCE, here — the first point where the
         # memory store exists.  Every later call reads the cached value.
@@ -813,7 +813,7 @@ class PersonalAssistant:
             config=config.ingest_email,
             on_chat=lambda parsed, raw: self.email_chat_adapter.handle_inbound(parsed),
             cache_path=config.ingest_email.cache_path,
-            trigger_override=config.dual_email.assistant_name,
+            trigger_override=config.assistant_name,
             chat_only=not config.ingest_email.ingestion_enabled,
             max_age_days=config.email_max_age_days,
         )
@@ -826,7 +826,7 @@ class PersonalAssistant:
                 config=acct,
                 on_chat=lambda parsed, raw: self.email_chat_adapter.handle_inbound(parsed),
                 cache_path=acct.cache_path,
-                trigger_override=config.dual_email.assistant_name,
+                trigger_override=config.assistant_name,
                 max_age_days=config.email_max_age_days,
             )
             for acct in config.dual_email.extra_ingest
@@ -2303,11 +2303,23 @@ class PersonalAssistant:
         allow_expert_activation = not (
             getattr(conversation, "workspace_type", "") == "cora"
         )
-        action_plan = self.action_classifier.classify(
-            query,
-            capabilities,
-            allow_orchestrator_activation=allow_expert_activation,
-        )
+        classify = getattr(self.action_classifier, "classify", None)
+        try:
+            import inspect
+            classify_signature = inspect.signature(classify)
+            supports_expert_gate = (
+                "allow_orchestrator_activation" in classify_signature.parameters
+            )
+        except (TypeError, ValueError):
+            supports_expert_gate = True
+        if supports_expert_gate:
+            action_plan = classify(
+                query,
+                capabilities,
+                allow_orchestrator_activation=allow_expert_activation,
+            )
+        else:
+            action_plan = classify(query, capabilities)
         if mode.name in (action_plan.relevant_skills or ()):
             reply = self._run_verbatim_skill(skill, query, mode, conversation)
             if reply is not None:
@@ -3119,6 +3131,7 @@ class PersonalAssistant:
                     suggest_web_search=action_plan.suggest_web_search,
                     memory_context=self._synthesis_context_block(),
                     exchange=exchange,
+                    skill_routing_enabled=bool(action_plan.relevant_skills),
                 )
         else:
             # Standard synthesis (no tool calls)
@@ -3143,6 +3156,7 @@ class PersonalAssistant:
                 suggest_web_search=action_plan.suggest_web_search,
                 memory_context=self._synthesis_context_block(),
                 exchange=exchange,
+                skill_routing_enabled=bool(action_plan.relevant_skills),
             )
 
         self.last_grounded_interaction = {
@@ -4415,12 +4429,12 @@ SOURCE_TYPE_HELP = {
 with gr.Blocks() as demo:
     gr.Markdown("# Personal Knowledge Assistant")
 
-    with gr.Tabs(selected="Cora") as main_tabs:
+    with gr.Tabs(selected=config.assistant_name) as main_tabs:
         # Cora tab
-        with gr.Tab("Cora"):
+        with gr.Tab(config.assistant_name):
             gr.Markdown(
                 "<h2 style='text-align:center;margin-bottom:.75rem'>"
-                "Ask Cora about your personal knowledge or the web</h2>"
+                f"Ask {config.assistant_name} about your personal knowledge or the web</h2>"
             )
 
             # Flex column: conversation grows/shrinks, splitter + activity
@@ -4458,7 +4472,9 @@ with gr.Blocks() as demo:
                     body = render_activity(
                         hops, stage_html, turn_elapsed=elapsed
                     )
-                    mode_out = render_mode_badge(current_mode())
+                    mode_out = render_mode_badge(
+                        current_mode("owner:gradio:gradio-cora")
+                    )
                     open_cls = "cora-activity-open" if pane_open else ""
                     if (
                         body == _last_tick["activity"]
@@ -4838,6 +4854,7 @@ with gr.Blocks() as demo:
             expert_header = gr.Markdown("Select an Expert to begin.")
             expert_active = gr.State(None)
             expert_histories = gr.State({})
+            expert_mode_badge = gr.HTML("", elem_id="cora_expert_mode_badge")
 
             with gr.Column(elem_id="cora_expert_col"):
                 expert_chatbot = gr.Chatbot(
@@ -4875,6 +4892,16 @@ with gr.Blocks() as demo:
                 lambda: assistant.warm_expert_models(),
                 queue=False,
             )
+
+            def _tick_expert_mode(active_name):
+                name = str(active_name or "").strip()
+                if not name:
+                    return gr.update(value="")
+                conversation_id = f"owner:gradio:{expert_workspace_id(name)}"
+                mode_out = render_mode_badge(current_mode(conversation_id))
+                return gr.update(value=mode_out)
+
+            expert_mode_timer = gr.Timer(0.5, active=True)
 
             def _switch_expert(name, active_name, histories, history):
                 selected = str(name or "").strip() or None
@@ -5002,6 +5029,13 @@ with gr.Blocks() as demo:
                     expert_textbox,
                 ],
                 queue=False,
+                show_progress="hidden",
+            )
+
+            expert_mode_timer.tick(
+                _tick_expert_mode,
+                inputs=[expert_active],
+                outputs=[expert_mode_badge],
                 show_progress="hidden",
             )
 

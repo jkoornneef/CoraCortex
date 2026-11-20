@@ -1345,6 +1345,7 @@ class PluginGlobalConfig:
 
 @dataclass
 class AppConfig:
+    assistant_name: str = "Cora"
     kb_root: Path = Path("./kb")
     wiki_root: Path = Path("./wiki")
     data_root: Path = Path("./data")
@@ -1576,6 +1577,17 @@ class AppConfig:
             or {}
         )
         dual_email = _resolve_dual_email(email_data)
+        assistant_name = str(app_data.get("assistant_name", "")).strip()
+        if not assistant_name:
+            assistant_name = str(dual_email.assistant_name or "").strip() or "Cora"
+        dual_email.assistant_name = assistant_name
+        for email_account in (
+            [dual_email.ingest]
+            + ([dual_email.chat] if dual_email.chat is not None else [])
+            + dual_email.extra_ingest
+        ):
+            if email_account is not None:
+                email_account.assistant_name = assistant_name
         # Email age gate: email.maximum_age_days (top-level email: block,
         # falling back to smtp_imap.email:). 0 = ingest mail of any age.
         email_block = data.get("email") or {}
@@ -1698,6 +1710,7 @@ class AppConfig:
             )
 
         return cls(
+            assistant_name=assistant_name,
             kb_root=Path(storage.get("kb_root", "./kb")).resolve(),
             wiki_root=Path(storage.get("wiki_root", "./wiki")).resolve(),
             data_root=Path(storage.get("data_root", "./data")).resolve(),

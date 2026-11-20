@@ -1,7 +1,5 @@
 # Contributing to CoraCortex
 
-* This document needs cleanup.
-
 Thanks for helping build the digital brain! 🧠
 CoraCortex is a plugin-first AI framework, so contributions come in several flavors: core framework improvements, new plugins, integrations, and documentation. This guide covers all of them.
 
@@ -53,15 +51,9 @@ Plugin Categories:
 * Confirm it doesn't duplicate existing plugins
 * Check what category it fits (or if it spans multiple)
 * Your plugin should:
-  * Inherit from the appropriate base class (
-    ```python
-    RetrievalPlugin 
-    ```
-  ,
-    ```python
-    ExecutionPlugin
-    ```
-  , etc.)
+  * Inherit from the appropriate runtime base class:
+    `DocumentPlugin`, `SkillPlugin`, or `OrchestratorPlugin`. See the
+    [Plugin Guide](docs/PLUGIN-GUIDE.md) for registration and configuration.
   * Include docstrings (Google style)
   * Have unit tests (pytest)
   * Include a

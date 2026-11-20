@@ -22,7 +22,7 @@ flags mirror the role-based configuration used by `google_workspace:gmail` and
                         +----------------------------------+
                         | app.yaml config                  |
                         | smtp_imap.email:                 |
-                        |   assistant_name, whitelist      |
+                        | global assistant_name, whitelist |
                         |   accounts:                      |
                         |     primary: (both flags)        |
                         |     archive: (ingestion only)    |
@@ -66,9 +66,11 @@ Configure named accounts in `config/app.yaml`. At most one account may set
 `email.account/ingest/chat` format is still accepted.
 
 ```yaml
+app:
+  assistant_name: "Cora"            # global assistant identity and email trigger
+
 smtp_imap:
   email:
-    assistant_name: "Cora"          # subject trigger + mark-as-read filter
     whitelist:                      # senders allowed to chat
       - "you@example.com"
 

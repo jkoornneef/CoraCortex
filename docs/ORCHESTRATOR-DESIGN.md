@@ -1,8 +1,8 @@
 # Orchestrator & Composite Plugin Design
 
-> **Status:** Phases 1–4 implemented and tested (1084 tests passing).
-> Phase 5 is planned but not yet started.
-> Last updated: 2026-09-15.
+> **Status:** Core orchestrator infrastructure and the Cora/Experts workspace
+> split are implemented and tested.
+> Last updated: 2026-11-18.
 
 This document defines the architecture for **Orchestrator Plugins** and
 **Composite Skills** — the third plugin family in CoraCortex, extending
@@ -79,7 +79,9 @@ Month 2:  VP spawns RoadTripComposite for drive to cruise port
 
 ## 3. Plugin Family Overview
 
-CoraCortex now has **three** plugin families:
+CoraCortex exposes **three extendable runtime plugin families** in this
+document; the full plugin guide also distinguishes file converters and
+SKILL.md documents:
 
 | Plugin Type | Base Class | Purpose | State | Lifetime |
 |-------------|-----------|---------|-------|----------|
@@ -254,8 +256,9 @@ class OrchestratorPlugin(ABC):
 
 > **Implementation note:** The actual `OrchestratorResponse` is not frozen
 > (mutable dataclass) to allow building responses incrementally. The
-> `resume()` method is implemented in the registry's `activate()` rather
-> than the base class, keeping the ABC minimal.
+> registry retains lifecycle compatibility methods, while the Experts UI
+> keeps authoritative workspace selection and state on each Expert
+> conversation.
 
 ### 4.2 Why a New ABC Instead of Extending SkillPlugin?
 
@@ -331,22 +334,21 @@ graph TD
 
 ```mermaid
 graph TD
-    A[User Message] --> B{Active Orchestrator?}
-    B -->|Yes| C[Orchestrator.handle_message]
-    B -->|No| D[ActionClassifier]
-    D --> E{Intent + Skills}
-    E --> F[Context Providers]
-    F --> G[RAG / Web Search]
-    G --> H{Skills Relevant?}
-    H -->|Yes| I[LLM with Tools]
-    H -->|No| J[LLM Synthesis]
-    I --> K[Response]
-    J --> K
-    C --> L{OrchestratorResponse}
-    L --> K
+    A[User Message] --> B{Workspace}
+    B -->|Cora| C[Normal Cora Pipeline]
+    B -->|Calendar| D[Direct Calendar / Todo Operations]
+    B -->|Experts| E{Expert Selected?}
+    E -->|No| F[Neutral Expert Picker]
+    E -->|Yes| G[Orchestrator.handle_message]
+    C --> H[ActionClassifier + RAG / Web / Capability Skills]
+    G --> I{OrchestratorResponse}
+    I --> J[Response]
+    H --> J
+    D --> J
+    F --> J
 
     subgraph "Orchestrator Internals"
-        C --> C1[Determine Phase]
+        G --> C1[Determine Phase]
         C1 --> C2[Use LLM for NL Understanding]
         C2 --> C3[Call Atomic Skills]
         C3 --> C4[Query RAG]
@@ -357,39 +359,37 @@ graph TD
 
 ### 5.3 Integration Point
 
-The orchestrator check happens **before** the ActionClassifier in the
-main `_answer()` pipeline:
+Orchestrators are not activated by normal Cora intent classification. In the
+Gradio Experts tab, the UI-selected Expert conversation resolves the
+orchestrator and calls it directly before the normal Cora `ActionClassifier`
+pipeline:
 
 ```python
-# In src/main.py — _answer() pseudocode
-
-async def _answer(message: str, history: list[dict], ...) -> str:
-
-    # ── NEW: Check for active orchestrator ──
-    active_orchestrator = orchestrator_registry.get_active()
-    if active_orchestrator and active_orchestrator.can_handle(message, history):
-        response = await active_orchestrator.handle_message(
-            message, history,
-            llm_call=llm_call,
-            rag_search=rag_search,
-            skill_registry=registry.skill_registry,
-            now_iso=now_iso(),
-        )
-        return response.message
-
-    # ── Existing pipeline ──
-    action_plan = action_classifier.classify(message, capabilities)
-    # ... rest of existing flow
+# Selected Expert turn, from src/main.py
+orchestrator = orchestrator_registry.get(selected_name)
+response = await orchestrator.handle_message(
+    message,
+    history,
+    llm_call=llm_call,
+    rag_search=rag_search,
+    skill_registry=registry.skill_registry,
+    now_iso=now_iso(),
+)
 ```
 
 ### 5.4 Orchestrator Activation
 
-An orchestrator becomes active when:
+An orchestrator becomes active for a workspace when:
 
-1. **User triggers it** — "I'm planning a vacation" → ActionClassifier
-   detects vacation intent → `OrchestratorRegistry.activate("vacation_planner")`
-2. **Scheduled check-in fires** — Scheduler calls `orchestrator.check_in()`
-3. **Another orchestrator spawns it** — VP spawns RoadTripComposite
+1. **The user explicitly selects it** in the Experts tab.
+2. **A Cora turn explicitly requests an Expert switch**, and the user confirms
+   the offered UI action. Cora never activates it implicitly.
+3. **A scheduled check-in fires** — Scheduler calls `orchestrator.check_in()`.
+
+The active orchestrator is stored on its per-Expert `Conversation`, not in a
+process-global UI variable. Switching tabs or Experts preserves separate
+histories and workflow state. An Expert veto or completion/exit clears only
+that Expert workspace's active state.
 
 ```python
 class OrchestratorRegistry:
@@ -420,31 +420,12 @@ class OrchestratorRegistry:
     def __contains__(self, name: str) -> bool: ...
 ```
 
-> `activate()` deactivates any currently active orchestrator first and
-> returns the newly activated one (or None if not found). Self-heals if
-> the active orchestrator is removed.
-
 ### 5.5 ActionClassifier Integration
 
-The ActionClassifier needs awareness of orchestrators so it can suggest
-activation. Add orchestrator descriptions to the classification prompt:
-
-```python
-# ActionClassifier prompt addition:
-orchestrator_descriptions = "\n".join(
-    f"- {o.name}: {o.description}" for o in registry.list_all()
-)
-
-system_prompt = f"""
-...
-Available orchestrators (activate for multi-step workflows):
-{orchestrator_descriptions}
-
-If the user's request matches an orchestrator's domain, return:
-  "activate_orchestrator": "<orchestrator_name>"
-in your response.
-"""
-```
+Normal Cora routing does not receive registered orchestrators as implicit
+activation targets. It still uses capability plugins, RAG, wiki, web search,
+and utility routing. Cora may return an explicit `suggest_expert` field, but
+only the user/UI performs the switch.
 
 ---
 
@@ -1081,7 +1062,8 @@ tests/
 └── test_vacation_planner.py         # 75 tests (models, store, extractors, prompts, Phase 1–4 integration)
 ```
 
-> **Total: 1084 tests passing** (91 orchestrator + 993 existing)
+> Test totals change frequently; run the focused suites and the full suite
+> rather than relying on a number in this document.
 
 ---
 
@@ -1097,11 +1079,11 @@ tests/
 - [x] `TripStore` with SQLite persistence in `vacation/store.py`
 - [x] `TripExtractor` with LLM-assisted extraction in `vacation/extractor.py`
 - [x] `VacationPlannerOrchestrator` with `initial_planning` phase in `vacation/planner.py`
-- [x] Pipeline integration in `src/main.py` (orchestrator check before ActionClassifier)
-- [x] ActionClassifier integration (recognize vacation intent, suggest activation)
+- [x] Pipeline integration in `src/main.py` (selected Expert turn before normal Cora routing)
+- [x] Cora/Experts workspace split and separate conversation identities
 - [x] Unit tests for TripStore, TripExtractor, and VacationPlanner phases
 
-**Exit criteria:** User says "I'm planning a trip in 3 months" → VP activates → extracts details → asks follow-ups → creates calendar event + todos → state persists → next message continues where left off.
+**Exit criteria:** User explicitly selects the Vacation Expert → VP extracts details → asks follow-ups → creates calendar event + todos → state persists → subsequent Expert turns continue where the workflow left off.
 
 ### Phase 2: Itinerary & RAG Integration ✅ Complete
 
@@ -1155,7 +1137,8 @@ tests/
 
 ## 13. Testing Strategy
 
-**Current:** 91 orchestrator tests + 993 existing = **1084 total tests passing**
+**Current:** Use `pytest tests/ -v` for the complete suite and the focused
+files below while changing orchestrator behavior.
 
 ### Test Inventory
 

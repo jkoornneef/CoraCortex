@@ -91,8 +91,11 @@ Response (`200`):
 }
 ```
 
-The answer is produced by the standard pipeline (action classifier →
-context/RAG → response generation), exactly like the Gradio UI.
+The answer is produced by the Cora pipeline (action classifier where applicable,
+context/RAG, web search, capability tools, and response generation). The HTTP
+API selects conversation context with its conversation ID; it does not provide
+a separate Gradio Expert-workspace switcher. An API front end can add explicit
+workspace routing while keeping the same server pipeline.
 
 When a skill or orchestrator has an outstanding structured question (the
 "which hotel?" picker), the response also carries a `choice` object —

@@ -179,6 +179,44 @@ class TestGroundingSurvivesRouting:
         assert "Never compute a result from memory" in system
         assert _SYNTHESIS_GROUNDING in system
 
+    def test_pure_question_skips_hidden_skill_routing(self, monkeypatch):
+        """A document question keeps direct tools but does not probe SKILL.md."""
+        model = _FakeModel("The answer is grounded.")
+        gen = _generator(model)
+        allowed = ("calculate", "convert_units", "convert_currency", "load_skill")
+        monkeypatch.setattr(
+            gen, "_synthesis_route", lambda *a, **k: _route(allowed),
+            raising=False,
+        )
+        monkeypatch.setattr(
+            gen, "_route_tools",
+            lambda route: (_schemas(*allowed), _handlers(*allowed)),
+            raising=False,
+        )
+
+        from src.llm import llm_call as llm_call_mod
+
+        def unexpected_resolve(*args, **kwargs):
+            raise AssertionError("hidden skill routing should be skipped")
+
+        monkeypatch.setattr(
+            llm_call_mod, "resolve_skill_for_prompt", unexpected_resolve,
+        )
+
+        gen._generate_with_calculate(
+            "q",
+            "A grounded question.",
+            skill_routing_enabled=False,
+        )
+
+        assert model.calls
+        tools = model.calls[0]["tools"]
+        tool_names = [t["function"]["name"] for t in tools]
+        assert "load_skill" not in tool_names
+        assert "calculate" in tool_names
+        assert "convert_units" in tool_names
+        assert "convert_currency" in tool_names
+
     def test_load_skill_is_stripped_from_the_execution_tool_set(
         self, monkeypatch
     ):

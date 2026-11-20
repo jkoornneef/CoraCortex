@@ -139,7 +139,8 @@ Design notes:
   at least every 60s as a safety net.
 - On notification: ingest via the Gmail plugin pipeline, then route
   chat messages using the **same rules as IMAP** (sender in
-  `whitelist`, subject contains `assistant_name`/`trigger_pattern`).
+  `whitelist`, subject contains the global `app.assistant_name`/
+  `trigger_pattern`).
   With no whitelist/trigger configured, everything goes to ingestion —
   nothing auto-replies.
 - The watch and the ingestion plugin share one state file, so push and

@@ -101,6 +101,53 @@ def test_config_file_is_read_as_utf8_not_the_os_default(tmp_path: Path):
     assert AppConfig.from_file(str(config_file)).image_ingest.vision_prompt == "x"
 
 
+def test_global_assistant_name_overrides_email_setting(tmp_path: Path):
+    config_file = _write(
+        tmp_path,
+        """
+app:
+  assistant_name: "Morea"
+smtp_imap:
+  email:
+    assistant_name: "Cora"
+    whitelist: ["jim@example.com"]
+    accounts:
+      primary:
+        channel_enabled: true
+        ingestion_enabled: true
+        imap_host: "imap.example.com"
+        imap_username: "mail@example.com"
+""",
+    )
+
+    config = AppConfig.from_file(str(config_file))
+
+    assert config.assistant_name == "Morea"
+    assert config.dual_email.assistant_name == "Morea"
+    assert config.ingest_email.assistant_name == "Morea"
+
+
+def test_email_assistant_name_remains_legacy_fallback(tmp_path: Path):
+    config_file = _write(
+        tmp_path,
+        """
+smtp_imap:
+  email:
+    assistant_name: "LegacyName"
+    accounts:
+      primary:
+        channel_enabled: true
+        ingestion_enabled: true
+""",
+    )
+
+    config = AppConfig.from_file(str(config_file))
+
+    assert config.assistant_name == "LegacyName"
+    assert config.dual_email.assistant_name == "LegacyName"
+    assert config.ingest_email.assistant_name == "LegacyName"
+
+
 def test_real_project_config_loads():
     """The shipped app.yaml and app.yaml.sample must both stay loadable.
 

@@ -29,7 +29,7 @@ generic host are in `plan/generic_plugin_interface.md`.
 
 | Family | LLM role | Plugin role |
 |---|---|---|
-| **Orchestrator** | **Recognize** which workflow should handle the turn, then **assist** (extract entities, draft prose) | **Direct and control** — state machine, next question, side effects |
+| **Orchestrator** | **Assist** only after the user or UI has selected the Expert (extract entities, draft within source facts) | **Direct and control** — selection, state machine, next question, side effects |
 | **SkillPlugin** | **First** — the LLM decides to call the tool | **Assist / enhance** (math, time, conversion, weather) |
 
 Soft-coding here means *how plugins are found, configured, and registered*,
@@ -95,8 +95,9 @@ Launch registration is no longer hand-wired in `main.py`:
 Samples ship as `config/<name>.yaml.sample`. Copy to `<name>.yaml` and edit.
 A missing or malformed file degrades to defaults; the app must still boot.
 
-`enabled: false` → the plugin is **never registered** (invisible to the
-ActionClassifier / tool schemas). A factory exception is logged and skipped.
+`enabled: false` → the plugin is **never registered** (absent from capability
+tool schemas and absent from the Experts switcher for orchestrators). A
+factory exception is logged and skipped.
 
 ---
 
@@ -588,8 +589,9 @@ def create_my_workflow(deps: PluginDeps, cfg: PluginConfig) -> MyOrchestrator | 
 3. Append `("my_workflow", create_my_workflow)` to `ORCHESTRATOR_FACTORIES`.
 4. Ship `config/my_workflow.yaml.sample` with `enabled: true` and any keys
    the factory understands.
-5. Re-launch. The ActionClassifier picks up the new `name` + `description`
-   from the registry automatically — no classifier code change.
+5. Re-launch. The orchestrator appears in the Experts switcher through
+   `OrchestratorRegistry.list_all()`; no classifier or `main.py` registration
+   change is needed.
 
 `config/my_workflow.yaml`:
 

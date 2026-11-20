@@ -36,6 +36,22 @@ citations, and maintains a sourced wiki of durable conclusions.
 
 ## Core Data Flow
 
+### 0. Workspace routing
+
+The Gradio interface has three primary workspace types:
+
+| Workspace | Conversation ID | Routing |
+|-----------|-----------------|---------|
+| Cora | `gradio-cora` | RAG, wiki, web, utilities, and capability plugins |
+| Calendar | `gradio-calendar` | Direct calendar/todo operations |
+| Expert | `gradio-expert:<orchestrator_name>` | The explicitly selected orchestrator owns the turn |
+
+Each workspace has an independent conversation record and history. Normal Cora
+chat does not activate registered orchestrators implicitly. The Experts tab
+enumerates enabled `OrchestratorRegistry` entries and routes the selected Expert
+before the normal `ActionClassifier`. Switching away or switching Experts does
+not merge histories or workflow state.
+
 ### 1. Ingestion (offline, background)
 
 ```
