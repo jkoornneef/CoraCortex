@@ -124,6 +124,8 @@ class TripExtractor:
         additional = extraction.get("additional_info", {})
         if isinstance(additional, dict):
             trip.model_extra.update(additional)
+        if extraction.get("duration_days") is not None:
+            trip.model_extra["duration_days"] = extraction["duration_days"]
 
         return trip
 

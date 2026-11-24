@@ -2,6 +2,10 @@
 
 app:
   name: "Personal Knowledge Assistant"
+
+  # Assistant name for mark-as-read filter and single-account subject
+  # trigger. Only emails addressed to this name will be marked as read.
+  assistant_name: "Cora"
   version: "0.1.0"
   logging_level: "INFO"  # DEBUG | INFO | WARNING | ERROR | CRITICAL
   log_file: "data/cora.log"  # rotating file log (10 MB x5); "" = console only
@@ -483,9 +487,6 @@ email:
 # Flags split across ACCOUNTS → dual-account mode (one chat, one ingest, ...)
 smtp_imap:
   email:
-    # Assistant name for mark-as-read filter and single-account subject
-    # trigger. Only emails addressed to this name will be marked as read.
-    assistant_name: "Cora"
     # Senders allowed to chat — service-level, applied to the
     # channel_enabled account (single-account mode: the combined account)
     whitelist:

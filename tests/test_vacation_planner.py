@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -18,6 +19,14 @@ from src.plugins.orchestrators.vacation.models import (
 from src.plugins.orchestrators.vacation.store import TripStore
 from src.plugins.orchestrators.vacation.extractor import TripExtractor
 from src.plugins.orchestrators.vacation.prompts import get_missing_fields
+from src.plugins.orchestrators.vacation.discovery import (
+    DISCOVERY_KEY,
+    build_candidate_routes,
+    calculate_distance_budget,
+    destination_point,
+    merge_discovery_intake,
+    next_discovery_question,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -375,6 +384,234 @@ class TestTripExtractor:
     def test_parse_json_invalid(self):
         result = TripExtractor._parse_json("not json at all")
         assert result == {}
+
+    def test_open_road_trip_discovery_state(self):
+        trip = Trip(trip_id="t1", name="Western Road Trip")
+        extraction = {
+            "duration_days": 3,
+            "trip_type": "road_trip",
+            "transport_mode": "drive",
+            "additional_info": {
+                "direction_or_region": "out west",
+                "must_visit": [],
+            },
+        }
+        TripExtractor.merge_into_trip(trip, extraction)
+        state = merge_discovery_intake(
+            trip.model_extra,
+            message="Plan a 3 day road trip out west",
+            extraction=extraction,
+            discovery_enabled=True,
+        )
+        assert state["duration_days"] == 3
+        assert state["direction_or_region"] == "out west"
+        assert state["must_visit"] == []
+        assert next_discovery_question(state) == (
+            "What city or location should I use as the starting point?"
+        )
+
+
+class TestRoadTripDiscoveryBudget:
+    def test_three_day_out_and_back_budget(self):
+        budget = calculate_distance_budget(
+            3,
+            8,
+            driving_share=0.75,
+            average_speed_mph=55,
+        )
+        assert budget.driving_days == 2.25
+        assert budget.attraction_days == 0.75
+        assert budget.driving_hours_each_way == 9
+        assert budget.max_one_way_miles == 495
+
+    def test_invalid_distance_budget_inputs_raise(self):
+        with pytest.raises(ValueError):
+            calculate_distance_budget(0, 8)
+        with pytest.raises(ValueError):
+            calculate_distance_budget(3, 0)
+
+    def test_open_request_starts_one_question_intake(self, tmp_path):
+        from src.plugins.orchestrators.vacation.planner import (
+            VacationPlannerOrchestrator,
+        )
+
+        store = TripStore(tmp_path / "trips.db")
+        planner = VacationPlannerOrchestrator(trip_store=store)
+
+        def mock_llm(prompt, system=""):
+            return json.dumps({
+                "name": "Western Road Trip",
+                "trip_type": "road_trip",
+                "transport_mode": "drive",
+                "duration_days": 3,
+                "additional_info": {
+                    "direction_or_region": "out west",
+                },
+            })
+
+        response = planner.handle_message(
+            "Plan a 3 day road trip out west",
+            [],
+            llm_call=mock_llm,
+            rag_search=lambda query: [],
+            skill_registry=MockSkillRegistry(),
+            now_iso="2026-11-23T12:00:00",
+        )
+
+        assert response.needs_input is True
+        assert "starting point" in response.message.lower()
+        saved = store.get_active_trip()
+        assert saved is not None
+        assert saved.model_extra[DISCOVERY_KEY]["duration_days"] == 3
+
+    def test_destination_point_moves_west(self):
+        lat, lon = destination_point(
+            43.0,
+            -79.0,
+            270,
+            495 * 1609.344,
+        )
+        assert abs(lat - 43.0) < 0.5
+        assert lon < -85.0
+
+    def test_candidate_routes_are_measured_and_feasible(self):
+        class StubGeo:
+            def resolve(self, query):
+                if query == "Toronto":
+                    return SimpleNamespace(
+                        lat=43.6532,
+                        lon=-79.3832,
+                        display_name="Toronto, Ontario",
+                    )
+                return SimpleNamespace(
+                    lat=41.0,
+                    lon=-80.0,
+                    display_name=query,
+                )
+
+            def reverse(self, lat, lon):
+                return SimpleNamespace(
+                    display_name=f"Candidate {lat:.2f}, {lon:.2f}",
+                )
+
+        class StubRoute:
+            def route(self, origin, destination, *, via=()):
+                return SimpleNamespace(
+                    total_distance_m=600 * 1609.344,
+                    total_duration_s=10 * 3600,
+                    provider="stub",
+                )
+
+        budget = calculate_distance_budget(
+            3,
+            8,
+            driving_share=0.75,
+            average_speed_mph=55,
+        )
+        candidates = build_candidate_routes(
+            origin="Toronto",
+            direction="out west",
+            must_visit=[],
+            budget=budget,
+            geocoding_service=StubGeo(),
+            routing_service=StubRoute(),
+        )
+
+        assert len(candidates) == 3
+        assert candidates[0].round_trip_miles == 1200
+        assert candidates[0].round_trip_hours == 20
+        assert candidates[0].feasible is False
+
+    def test_candidate_selection_is_persisted(self, tmp_path):
+        from src.plugins.orchestrators.vacation.planner import (
+            VacationPlannerOrchestrator,
+        )
+
+        store = TripStore(tmp_path / "trips.db")
+        trip = Trip(trip_id="candidate-trip", name="Western Road Trip")
+        trip.model_extra["road_trip_candidates"] = [
+            {
+                "label": "West",
+                "destination": "Candidate West",
+                "round_trip_miles": 480,
+                "round_trip_hours": 16,
+                "feasible": True,
+            },
+            {
+                "label": "Northwest",
+                "destination": "Candidate Northwest",
+                "round_trip_miles": 500,
+                "round_trip_hours": 17,
+                "feasible": True,
+            },
+        ]
+        store.save_trip(trip)
+        planner = VacationPlannerOrchestrator(trip_store=store)
+        planner._trip = trip
+
+        response = planner._maybe_answer_candidate_route("2")
+
+        assert response is not None
+        assert "Northwest" in response.message
+        saved = store.get_trip(trip.trip_id)
+        assert saved is not None
+        assert saved.model_extra["road_trip_candidate_selected"]["index"] == 2
+
+    def test_selected_candidate_hands_off_outbound_and_return(self, tmp_path):
+        from src.plugins.orchestrators.vacation.planner import (
+            VacationPlannerOrchestrator,
+        )
+
+        store = TripStore(tmp_path / "trips.db")
+        trip = Trip(
+            trip_id="handoff-trip",
+            name="Western Road Trip",
+            start_date="2026-12-01",
+        )
+        trip.model_extra[DISCOVERY_KEY] = {
+            "origin": "Toronto",
+            "duration_days": 3,
+        }
+        trip.model_extra["road_trip_candidate_selected"] = {
+            "index": 1,
+            "label": "West",
+            "destination": "Candidate West",
+            "one_way_hours": 8,
+            "feasible": True,
+        }
+        store.save_trip(trip)
+
+        skill = MockSkill(
+            "road_trip_planner",
+            result={
+                "success": True,
+                "output": "Measured road-trip segment.",
+                "data": {
+                    "days": [{"date": "2026-12-01"}],
+                },
+            },
+        )
+        planner = VacationPlannerOrchestrator(trip_store=store)
+        planner._trip = trip
+
+        response = planner._handoff_selected_candidate(
+            skill_registry=MockSkillRegistry({
+                "road_trip_planner": skill,
+            }),
+        )
+
+        assert response is not None
+        assert "two measured road-trip segments" in response.message.lower()
+        saved = store.get_trip(trip.trip_id)
+        segments = saved.model_extra["road_trip_segments"]
+        assert [segment["side"] for segment in segments] == [
+            "outbound",
+            "return",
+        ]
+        assert segments[0]["origin"] == "Toronto"
+        assert segments[0]["destination"] == "Candidate West"
+        assert segments[1]["travel_date"] == "2026-12-02"
+        assert len(skill.calls) == 2
 
 
 # ---------------------------------------------------------------------------

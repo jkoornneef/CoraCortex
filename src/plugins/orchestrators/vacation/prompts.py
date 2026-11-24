@@ -30,7 +30,15 @@ Extract into this JSON structure (use null for unknown fields):
     "end_date": "ISO date (YYYY-MM-DD) or null",
     "duration_days": number or null,
     "transport_mode": "drive|fly|cruise|train|null",
-    "additional_info": {{}},
+    "additional_info": {{
+        "origin": "starting city/location or null",
+        "direction_or_region": "direction or region or null",
+        "must_visit": ["place names"] or null,
+        "pace": "slow|balanced|fast or null",
+        "party": "solo|couple|family|friends or null",
+        "budget": "budget level or null",
+        "driving_share": number from 0 to 1 or null
+    }},
     "inferred_from_context": ["list of clues you used"]
 }}
 

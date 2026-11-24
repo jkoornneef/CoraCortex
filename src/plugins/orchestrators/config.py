@@ -169,6 +169,12 @@ class VacationConfig:
     """Run the document (passport/visa/vaccine) check once the trip is within
     this many days."""
 
+    driving_share: float = 0.75
+    """Fraction of open-ended road-trip duration allocated to driving."""
+
+    average_speed_mph: float = 55.0
+    """Planning estimate used only for distance ceilings, never for route facts."""
+
     @classmethod
     def from_dict(cls, data: Any) -> "VacationConfig":
         """Build from a config-file fragment, tolerating a missing entry."""
@@ -206,6 +212,8 @@ class VacationConfig:
             document_check_threshold_days=int(
                 _as_float(data.get("document_check_threshold_days"), 60.0)
             ),
+            driving_share=_as_float(data.get("driving_share"), 0.75),
+            average_speed_mph=_as_float(data.get("average_speed_mph"), 55.0),
         )
 
 

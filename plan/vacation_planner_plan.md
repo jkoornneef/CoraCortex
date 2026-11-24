@@ -327,3 +327,50 @@ them to the user.
   fixtures that force them off.
 - Tests must check magnitudes (hours, miles, days), not just shape.
 - Never write to the real wiki or data directories from tests.
+
+
+
+## 10. Summarized "What's Missing"
+- Open-ended vacation discovery: No guided “what did you have in mind?” flow for regions, pace, season, party, budget, or must-see stops.
+- Distance-budgeted destination discovery: No route-shape proposals, bearing/radius search, or loop-versus-out-and-back comparison.
+- Reservation management: There is only a generic bookings list, with no dedicated reservation model or workflow for hotels, flights, rentals, tickets, cruises, cancellation dates, or conflicts.
+- Dependency-checking: The final checklist cannot yet reliably verify hotel-before-flight, airport transfer, parking, pet care, insurance, cruise arrival buffers, or gaps and overlaps.
+- Booking execution: “Booking” currently means waiting for the user to say the bookings are complete. It does not search or book flights, hotels, cars, or excursions.
+- ACTIVE and POST_TRIP lifecycle: They exist in the model but have no meaningful active-trip or post-trip handlers.
+- Mixed-trip composition: No coordinator-level chaining of cruise/flight/car/drive segments, although standalone road-trip and flight skills exist separately.
+- Seasonal and constraint-aware planning: No systematic handling of weather, opening hours, timed entry, ferries, tolls, borders, EV charging, return-route needs, or conflict costs.
+- Real time and reservation synchronization: Email itinerary extraction exists, but it does not continuously reconcile flight changes, booking updates, cancellations, or conflicts.
+
+## 11. My assessment
+The Vacation Planner is currently a working travel-state and preparation assistant,
+not yet a complete travel coordinator. The active roadmap priority is to finish
+open-ended road-trip discovery before reservations and dependency rules.
+
+- Structured intake and a code-owned distance budget are implemented.
+- Measured 2–3 candidate out-and-back concepts and candidate selection are implemented.
+- Attraction fit/ranking and segment hand-off remain next.
+- Reservation capture and code-owned dependency rules remain important later work.
+- ACTIVE and POST_TRIP lifecycle work remains after coordinator planning is stable.
+
+## 12. Standalone Road Trip capabilities completed
+- Measured routes, geocoding, and route-day splitting.
+- A `max_driving_days` constraint, including 3-day planning and infeasible-route rejection.
+- Real lodging, meal, rest, and attraction candidates from the highway exit corpus.
+- Attraction discovery on request, with ranking that excludes invented places.
+- Preference, rejection, and follow-up handling.
+- Persisted and editable standalone road-trip plans.
+
+This is not the complete “plan a 3-day road trip out west” feature. It covers
+the standalone Road Trip planner, but not the Vacation/Expert discovery and
+multi-route coordinator workflow.
+
+## 13. Vacation/Expert discovery workflow incomplete
+- Open-ended "what did you have in mind?" intake is partially implemented.
+- Structured interpretation of “out west.” is partially implemented.
+- Distance-budgeted 2–3 candidate route concepts and numeric budget fit are implemented.
+- Candidate route selection is persisted.
+- Selected candidates can be handed off as outbound and return Road Trip segments.
+- No loop-versus-out-and-back proposals.
+- The default 75/25 driving-versus-attraction calculation is implemented and configurable.
+- No multi-candidate attraction fit and preference ranking.
+- Multi-attraction segment ordering and dwell-time chaining remain incomplete.

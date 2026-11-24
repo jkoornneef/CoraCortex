@@ -30,6 +30,13 @@ from src.plugins.orchestrators.base import (
     OrchestratorStatus,
 )
 from src.plugins.orchestrators.vacation.extractor import TripExtractor
+from src.plugins.orchestrators.vacation.discovery import (
+    DISCOVERY_KEY,
+    build_candidate_routes,
+    calculate_distance_budget,
+    merge_discovery_intake,
+    next_discovery_question,
+)
 from src.plugins.orchestrators.vacation.models import (
     Trip,
     TripCheckIn,
@@ -80,12 +87,16 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         trip_store: TripStore,
         config: "VacationConfig | None" = None,
         memory_store: Any = None,
+        routing_service: Any = None,
+        geocoding_service: Any = None,
     ) -> None:
         self._store = trip_store
         self._extractor = TripExtractor()
         self._trip: Trip | None = None
         self._config = config or VacationConfig()
         self._memory_store = memory_store
+        self._routing_service = routing_service
+        self._geocoding_service = geocoding_service
         #: The overnight question currently awaiting an answer, or ``None``.
         #:
         #: ⚠️ Deliberately **per-orchestrator, not per-turn**. A pending choice
@@ -106,6 +117,20 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         ordinal, which would collide with an exit number on the same screen.
         """
         return self._pending_choice
+
+    def _routing(self) -> Any:
+        if self._routing_service is None:
+            from src.config import AppConfig
+            from src.llm.routing import get_service
+            self._routing_service = get_service(AppConfig.from_file().routing)
+        return self._routing_service
+
+    def _geocoding(self) -> Any:
+        if self._geocoding_service is None:
+            from src.config import AppConfig
+            from src.llm.geocoding import get_service
+            self._geocoding_service = get_service(AppConfig.from_file().geocoding)
+        return self._geocoding_service
 
     def _maybe_handle_stay(
         self,
@@ -1016,6 +1041,13 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
                 message, llm_call, rag_search, skill_registry, now_iso
             )
 
+        candidate_reply = self._maybe_answer_candidate_route(
+            message,
+            skill_registry=skill_registry,
+        )
+        if candidate_reply is not None:
+            return candidate_reply
+
         # Determine current phase
         phase = self._determine_phase()
 
@@ -1820,6 +1852,44 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             )
         self._trip = TripExtractor.merge_into_trip(self._trip, extraction)
 
+        discovery_enabled = self._is_open_ended_road_trip_discovery(
+            message,
+            extraction,
+        )
+
+        previous_discovery_question = None
+        existing_state = self._trip.model_extra.get(DISCOVERY_KEY)
+        if isinstance(existing_state, dict):
+            previous_discovery_question = next_discovery_question(existing_state)
+
+        merge_discovery_intake(
+            self._trip.model_extra,
+            message=message,
+            extraction=extraction,
+            answering=previous_discovery_question,
+            discovery_enabled=discovery_enabled,
+        )
+        state = self._trip.model_extra.get(DISCOVERY_KEY)
+        if isinstance(state, dict) and not state.get("origin"):
+            origin = self._resolve_road_trip_origin()
+            if origin:
+                state["origin"] = origin
+                self._trip.model_extra[DISCOVERY_KEY] = state
+
+        discovery_state = self._trip.model_extra.get(DISCOVERY_KEY)
+        if (
+            isinstance(discovery_state, dict)
+            and not self._trip.model_extra.get("road_trip_discovery_complete")
+            and (
+                self._is_open_ended_road_trip_discovery(message, extraction)
+                or next_discovery_question(discovery_state) is not None
+            )
+        ):
+            return self._handle_road_trip_discovery(
+                llm_call=llm_call,
+                now_iso=now_iso,
+            )
+
         if self._is_direct_road_trip_request(message):
             self._trip.model_extra["direct_road_trip_request"] = message
         if route_resolution and route_resolution.get("intent") == "plan":
@@ -1973,6 +2043,60 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         ))
         return bool((has_stop_subject or names_break_location) and has_time_or_move)
 
+    def _maybe_answer_candidate_route(
+        self,
+        message: str,
+        skill_registry: Any = None,
+    ) -> OrchestratorResponse | None:
+        """Record a persisted 1/2/3 candidate selection."""
+        if self._trip is None:
+            return None
+        candidates = self._trip.model_extra.get("road_trip_candidates")
+        if not isinstance(candidates, list) or not candidates:
+            return None
+        if self._trip.model_extra.get("road_trip_candidate_selected") is not None:
+            return None
+
+        lowered = str(message or "").strip().casefold()
+        match = re.fullmatch(r"(?:route\s*)?([1-3])(?:[.)])?", lowered)
+        if not match:
+            return None
+
+        index = int(match.group(1)) - 1
+        if index >= len(candidates):
+            return None
+        selected = candidates[index]
+        if not bool(selected.get("feasible")):
+            return OrchestratorResponse(
+                message=(
+                    f"Route {index + 1} exceeds the current driving budget. "
+                    "Choose a feasible route, or add more days."
+                ),
+                needs_input=True,
+            )
+
+        self._trip.model_extra["road_trip_candidate_selected"] = {
+            "index": index + 1,
+            **selected,
+        }
+        self._store.save_trip(self._trip)
+
+        handoff = self._handoff_selected_candidate(
+            skill_registry=skill_registry,
+        )
+        if handoff is not None:
+            return handoff
+
+        return OrchestratorResponse(
+            message=(
+                f"Selected route {index + 1}: **{selected.get('label')}** "
+                f"via {selected.get('destination')}. "
+                f"It is measured at {selected.get('round_trip_miles')} round-trip miles "
+                f"and {selected.get('round_trip_hours')} round-trip driving hours."
+            ),
+            needs_input=False,
+        )
+
     @staticmethod
     def _parse_direct_road_trip_request(message: str) -> dict[str, Any]:
         details: dict[str, Any] = {}
@@ -2016,6 +2140,271 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             details["max_driving_days"] = int(days.group("value"))
 
         return details
+
+    def _handoff_selected_candidate(
+        self,
+        *,
+        skill_registry: Any,
+    ) -> OrchestratorResponse | None:
+        """Hand a selected candidate to the Road Trip skill as two persisted legs."""
+        if skill_registry is None or self._trip is None:
+            return None
+        skill = skill_registry.get("road_trip_planner")
+        if skill is None:
+            return None
+
+        selected = self._trip.model_extra.get("road_trip_candidate_selected")
+        discovery = self._trip.model_extra.get(DISCOVERY_KEY)
+        if not isinstance(selected, dict) or not isinstance(discovery, dict):
+            return None
+
+        origin = str(discovery.get("origin") or "").strip()
+        destination = str(selected.get("destination") or "").strip()
+        if not origin or not destination:
+            return OrchestratorResponse(
+                message="I could not hand off the route because an origin or destination is missing.",
+                needs_input=True,
+            )
+
+        daily_hours = float(
+            self._trip.model_extra.get("max_daily_driving_hours")
+            or 8.0
+        )
+        one_way_hours = float(selected.get("one_way_hours") or 0.0)
+        segment_days = max(
+            1,
+            int(one_way_hours / daily_hours)
+            + (1 if one_way_hours % daily_hours > 0.001 else 0),
+        )
+        travel_date = str(self._trip.start_date or "TBD")
+
+        outbound = skill.execute(
+            action="plan",
+            origin=origin,
+            destination=destination,
+            travel_date=travel_date,
+            max_driving_days=segment_days,
+            via_points=[],
+        )
+        if not outbound.get("success"):
+            return OrchestratorResponse(
+                message=str(
+                    outbound.get("output")
+                    or "I could not create the outbound road-trip segment."
+                ),
+                needs_input=True,
+            )
+
+        outbound_data = outbound.get("data") or {}
+        outbound_days = outbound_data.get("days") or []
+        return_date = travel_date
+        if outbound_days:
+            last_day = outbound_days[-1]
+            last_date = str(last_day.get("date") or "").strip()
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", last_date):
+                try:
+                    return_date = (
+                        datetime.fromisoformat(last_date).date() + timedelta(days=1)
+                    ).isoformat()
+                except ValueError:
+                    pass
+
+        inbound = skill.execute(
+            action="plan",
+            origin=destination,
+            destination=origin,
+            travel_date=return_date,
+            max_driving_days=segment_days,
+            via_points=[],
+        )
+        if not inbound.get("success"):
+            return OrchestratorResponse(
+                message=str(
+                    inbound.get("output")
+                    or "I created the outbound leg, but could not create the return leg."
+                ),
+                needs_input=True,
+            )
+
+        segments = [
+            {
+                "side": "outbound",
+                "origin": origin,
+                "destination": destination,
+                "travel_date": travel_date,
+                "plan": outbound.get("data") or {},
+            },
+            {
+                "side": "return",
+                "origin": destination,
+                "destination": origin,
+                "travel_date": return_date,
+                "plan": inbound.get("data") or {},
+            },
+        ]
+        self._trip.model_extra["road_trip_segments"] = segments
+        self._trip.model_extra["road_trip_handoff_complete"] = True
+        self._store.save_trip(self._trip)
+
+        return OrchestratorResponse(
+            message=(
+                f"Created two measured road-trip segments:\n"
+                f"1. **Outbound:** {origin} → {destination}\n"
+                f"2. **Return:** {destination} → {origin}\n\n"
+                f"{outbound.get('output') or ''}".rstrip()
+            ),
+            needs_input=False,
+        )
+
+    def _is_open_ended_road_trip_discovery(
+        self,
+        message: str,
+        extraction: dict[str, Any],
+    ) -> bool:
+        text = str(message or "")
+        if re.search(
+            r"\bfrom\s+.+?\s+to\s+.+",
+            text,
+            re.I,
+        ):
+            return False
+        lowered = text.casefold()
+        trip_type = str(extraction.get("trip_type") or "").casefold()
+        transport = str(extraction.get("transport_mode") or "").casefold()
+        has_discovery_cue = bool(
+            re.search(r"\b(?:out\s+west|drive\s+west|westward|eastward|northward|southward)\b", lowered)
+            or re.search(r"\b\d+\s*(?:day|days)\b", lowered)
+            or re.search(r"\b(?:drive|road trip)\b", lowered)
+        )
+        return trip_type == "road_trip" or transport == "drive" or (
+            "road trip" in lowered and has_discovery_cue
+        )
+
+    def _handle_road_trip_discovery(
+        self,
+        *,
+        llm_call: Callable[..., str],
+        now_iso: str,
+    ) -> OrchestratorResponse | None:
+        """Persist open-ended road-trip intake and return exactly one question."""
+        if self._trip is None:
+            return None
+
+        state = self._trip.model_extra.get(DISCOVERY_KEY)
+        if not isinstance(state, dict):
+            return None
+
+        question = next_discovery_question(state)
+        if question:
+            self._store.save_trip(self._trip)
+            return OrchestratorResponse(
+                message=question,
+                needs_input=True,
+            )
+
+        daily_hours = float(
+            self._trip.model_extra.get("max_daily_driving_hours")
+            or 8.0
+        )
+        try:
+            budget = calculate_distance_budget(
+                int(state["duration_days"]),
+                daily_hours,
+                driving_share=float(state.get("driving_share", self._config.driving_share)),
+                average_speed_mph=float(self._config.average_speed_mph),
+            )
+        except (TypeError, ValueError):
+            return OrchestratorResponse(
+                message="I could not build the trip distance budget from the values provided.",
+                needs_input=True,
+            )
+
+        self._trip.model_extra["road_trip_distance_budget"] = {
+            "duration_days": budget.duration_days,
+            "driving_share": budget.driving_share,
+            "daily_drive_hours": budget.daily_drive_hours,
+            "average_speed_mph": budget.average_speed_mph,
+            "driving_days": round(budget.driving_days, 2),
+            "attraction_days": round(budget.attraction_days, 2),
+            "driving_hours_each_way": round(budget.driving_hours_each_way, 2),
+            "max_one_way_miles": round(budget.max_one_way_miles, 1),
+            "shape": budget.shape,
+        }
+        self._trip.model_extra["road_trip_discovery_complete"] = True
+        self._store.save_trip(self._trip)
+
+        must_visit = state.get("must_visit") or []
+        must_text = (
+            "Must-see stops: " + ", ".join(must_visit) + "."
+            if must_visit
+            else "No must-see stops were added."
+        )
+        candidate_routes: list[Any] = []
+        candidate_error = ""
+        try:
+            candidate_routes = build_candidate_routes(
+                origin=str(state["origin"]),
+                direction=str(state["direction_or_region"]),
+                must_visit=[str(name) for name in must_visit],
+                budget=budget,
+                geocoding_service=self._geocoding(),
+                routing_service=self._routing(),
+            )
+        except Exception as exc:
+            logger.warning("Road-trip candidate discovery unavailable: %s", exc)
+            candidate_error = " Measured candidate routing is unavailable; no route was claimed."
+
+        if candidate_routes:
+            self._trip.model_extra["road_trip_candidates"] = [
+                {
+                    "label": candidate.label,
+                    "origin": candidate.origin,
+                    "destination": candidate.destination,
+                    "destination_lat": candidate.destination_lat,
+                    "destination_lon": candidate.destination_lon,
+                    "one_way_miles": candidate.one_way_miles,
+                    "round_trip_miles": candidate.round_trip_miles,
+                    "one_way_hours": candidate.one_way_hours,
+                    "round_trip_hours": candidate.round_trip_hours,
+                    "attraction_hours": candidate.attraction_hours,
+                    "feasible": candidate.feasible,
+                    "provider": candidate.provider,
+                }
+                for candidate in candidate_routes
+            ]
+            self._store.save_trip(self._trip)
+
+        message = (
+            f"For a {budget.duration_days}-day out-and-back road trip, "
+            f"{budget.driving_share:.0%} of the available time is allocated to "
+            f"driving and {1 - budget.driving_share:.0%} to attractions and stops.\n\n"
+            f"- Maximum one-way distance: about {budget.max_one_way_miles:.0f} miles\n"
+            f"- Driving time each way: about {budget.driving_hours_each_way:.1f} hours\n"
+            f"- Driving share: {budget.driving_days:.1f} days\n"
+            f"- Attraction/share time: {budget.attraction_days:.1f} days\n"
+            f"- {must_text}"
+            f"{candidate_error}"
+        )
+        if candidate_routes:
+            message += "\n\n**Measured candidate routes:**"
+            for index, candidate in enumerate(candidate_routes, start=1):
+                status = "fits the budget" if candidate.feasible else "exceeds the budget"
+                message += (
+                    f"\n{index}. **{candidate.label}** via {candidate.destination} — "
+                    f"{candidate.round_trip_miles:.0f} round-trip miles, "
+                    f"{candidate.round_trip_hours:.1f} round-trip driving hours "
+                    f"({status})."
+                )
+            feasible_count = sum(1 for candidate in candidate_routes if candidate.feasible)
+            if feasible_count:
+                message += "\n\nWhich route should I use: 1, 2, or 3?"
+            else:
+                message += "\n\nNone of these directions fit within the current budget. "
+                message += "Would you like more time, fewer stops, or a different direction?"
+        return OrchestratorResponse(
+            message=message,
+            needs_input=True,
+        )
 
     # -- Phase: Itinerary Building ------------------------------------------
 
