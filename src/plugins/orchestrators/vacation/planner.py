@@ -2519,6 +2519,8 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
                     "attraction_hours": candidate.attraction_hours,
                     "feasible": candidate.feasible,
                     "provider": candidate.provider,
+                    "radius_km": candidate.radius_km,
+                    "point_only": candidate.point_only,
                 }
                 for candidate in candidate_routes
             ]
@@ -2539,11 +2541,16 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             message += "\n\n**Measured candidate routes:**"
             for index, candidate in enumerate(candidate_routes, start=1):
                 status = "fits the budget" if candidate.feasible else "exceeds the budget"
+                region_note = (
+                    f" — 50 km inferred region"
+                    if candidate.point_only
+                    else ""
+                )
                 message += (
                     f"\n{index}. **{candidate.label}** via {candidate.destination} — "
                     f"{candidate.round_trip_miles:.0f} round-trip miles, "
                     f"{candidate.round_trip_hours:.1f} round-trip driving hours "
-                    f"({status})."
+                    f"({status}){region_note}."
                 )
             feasible_count = sum(1 for candidate in candidate_routes if candidate.feasible)
             if feasible_count:

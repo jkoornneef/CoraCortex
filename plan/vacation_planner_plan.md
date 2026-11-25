@@ -385,8 +385,19 @@ multi-route coordinator workflow.
   so it is not limited to 3 days or to a western destination.
 - The 3-day/495-mile figures in tests and examples are test fixtures, not
   implementation constants.
-- `"2 weeks"` is not yet a dedicated pure-code duration parser; `"14 days"` or
-  a date range is reliably understood today.
-- A named region such as `"Florida"` is not yet a complete candidate-destination
-  implementation. It needs region geocoding and a bearing/boundary strategy
-  before it can be offered as reliably as cardinal-direction discovery.
+- `"2 weeks"` is now parsed by the shared time/duration parser as 14 calendar
+  days, but the Vacation flow asks whether weekends are included or whether
+  "2 weeks" means workdays plus surrounding weekends.
+- `"10 working days"` is parsed as 10 workdays and receives an estimated 14
+  calendar-day span for planning. Exact start/end dates remain calendar-derived.
+- Shared duration parsing now lives in `src/llm/time_duration.py` and is usable
+  by Vacation and other trip planners.
+- For `"2 weeks"`, the planner preserves an ambiguity and asks whether weekends
+  are included as calendar days or the phrase means workdays plus weekends.
+- Named regions such as `"Florida"` are resolved as grounded geocoded candidates.
+  The planner searches primary, west-side, and east-side variants and refuses
+  to route prose-only or unverified region guesses.
+- When a name such as `"The Poconos"` or `"Kawarthas"` resolves only to a
+  matching place, the planner asks the user to choose and offers a 50 km
+  region around that place (center, west side, east side). The point is not
+  presented as an exact destination; it is an inferred region candidate.

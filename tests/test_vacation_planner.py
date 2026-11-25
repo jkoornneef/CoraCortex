@@ -29,6 +29,8 @@ from src.plugins.orchestrators.vacation.discovery import (
     merge_discovery_intake,
     next_discovery_question,
     next_segment_start,
+    resolve_named_region,
+    resolve_region_candidates,
 )
 from src.llm.time_duration import (
     calendar_days_for_workdays,
@@ -456,6 +458,58 @@ class TestTripExtractor:
 
 
 class TestRoadTripDiscoveryBudget:
+    def test_named_region_resolution_rejects_cardinal_phrase(self):
+        class StubGeo:
+            def search(self, query, limit=1):
+                raise AssertionError("cardinal phrases must not call region search")
+
+        assert resolve_named_region("out west", StubGeo()) is None
+
+    def test_named_region_candidates_are_grounded(self):
+        class StubGeo:
+            def search(self, query, limit=1):
+                from types import SimpleNamespace
+                coords = {
+                    "Florida": (27.8, -81.5),
+                    "Florida west": (27.2, -82.4),
+                    "Florida east": (27.9, -80.1),
+                }
+                lat, lon = coords.get(query, (0.0, 0.0))
+                if lat == 0:
+                    return []
+                return [SimpleNamespace(
+                    lat=lat,
+                    lon=lon,
+                    display_name=f"{query}, United States",
+                    kind="state",
+                    address={"state": "Florida", "country": "USA"},
+                )]
+
+        candidates = resolve_region_candidates("Florida", StubGeo())
+        assert len(candidates) >= 1
+        assert candidates[0].display_name.startswith("Florida")
+
+    def test_place_only_region_expands_to_50km_candidates(self):
+        class StubGeo:
+            def search(self, query, limit=1):
+                from types import SimpleNamespace
+                if "Poconos" not in query:
+                    return []
+                return [SimpleNamespace(
+                    lat=41.0777,
+                    lon=-75.0961,
+                    display_name="Country Club of the Poconos",
+                    kind="unknown",
+                    place_class="recreation_ground",
+                    category="landuse",
+                    address={"state": "Pennsylvania", "country": "USA"},
+                )]
+
+        candidates = resolve_region_candidates("The Poconos", StubGeo())
+        assert len(candidates) == 3
+        assert all(candidate.point_only for candidate in candidates)
+        assert all(candidate.radius_km == 50 for candidate in candidates)
+
     def test_parse_two_weeks_as_calendar_duration_with_ambiguity(self):
         parsed = parse_duration("We want a 2 week vacation")
         assert parsed is not None

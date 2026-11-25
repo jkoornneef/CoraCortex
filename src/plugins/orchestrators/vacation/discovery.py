@@ -40,6 +40,18 @@ class CandidateRoute:
     attraction_hours: float
     feasible: bool
     provider: str
+    radius_km: float = 0.0
+    point_only: bool = False
+
+
+@dataclass(frozen=True)
+class NamedRegion:
+    name: str
+    lat: float
+    lon: float
+    display_name: str
+    radius_km: float = 0.0
+    point_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -367,6 +379,152 @@ EARTH_RADIUS_M = 6371008.8
 METERS_PER_MILE = 1609.344
 
 
+CARDINAL_DIRECTIONS = frozenset({
+    "north", "south", "east", "west",
+    "northwest", "northeast", "southwest", "southeast",
+    "out west",
+})
+
+
+def resolve_named_region(
+    region: str,
+    geocoding_service: Any,
+) -> NamedRegion | None:
+    """Resolve a named region and reject ambiguous cardinal phrases."""
+    query = str(region or "").strip()
+    if not query or query.casefold() in CARDINAL_DIRECTIONS:
+        return None
+    try:
+        found = geocoding_service.search(query, limit=5)
+    except Exception:
+        try:
+            found = [geocoding_service.resolve(query)]
+        except Exception:
+            return None
+
+    region_key = query.casefold()
+    matching: list[Any] = []
+    region_matches: list[Any] = []
+    strict_region_types = {
+        "region", "state", "province", "territory", "county",
+        "municipality", "district", "area", "administrative",
+    }
+    for place in found or []:
+        display = str(getattr(place, "display_name", "") or "").casefold()
+        kind = str(getattr(place, "kind", "") or "").casefold()
+        place_class = str(getattr(place, "place_class", "") or "").casefold()
+        category = str(getattr(place, "category", "") or "").casefold()
+        address = getattr(place, "address", None)
+        address = address if isinstance(address, dict) else {}
+        address_text = " ".join(
+            str(address.get(key) or "")
+            for key in ("state", "region", "county", "country")
+        ).casefold()
+        matched = region_key in display or region_key in address_text
+        if not matched:
+            continue
+        matching.append(place)
+        type_text = " ".join((kind, place_class, category))
+        if any(token in type_text for token in strict_region_types):
+            region_matches.append(place)
+
+    if region_matches:
+        place = region_matches[0]
+        point_only = False
+        radius_km = 0.0
+    elif matching:
+        place = matching[0]
+        point_only = True
+        radius_km = 50.0
+    else:
+        return None
+
+    lat = float(getattr(place, "lat", 0.0) or 0.0)
+    lon = float(getattr(place, "lon", 0.0) or 0.0)
+    if lat == 0.0 and lon == 0.0:
+        return None
+    return NamedRegion(
+        name=query,
+        lat=lat,
+        lon=lon,
+        display_name=str(getattr(place, "display_name", "") or query),
+        radius_km=radius_km,
+        point_only=point_only,
+    )
+
+
+def resolve_region_candidates(
+    region: str,
+    geocoding_service: Any,
+) -> list[NamedRegion]:
+    """Resolve named-region alternatives without inventing a destination."""
+    base = str(region or "").strip()
+    if not base or base.casefold() in CARDINAL_DIRECTIONS:
+        return []
+
+    base_region = resolve_named_region(base, geocoding_service)
+    if base_region is not None and base_region.point_only:
+        ring_km = base_region.radius_km
+        ring_m = ring_km * 1000.0
+        ring: list[NamedRegion] = []
+        for label, bearing in (
+            ("Region center", 0),
+            ("West of center", 270),
+            ("East of center", 90),
+        ):
+            if label == "Region center":
+                lat, lon = base_region.lat, base_region.lon
+            else:
+                lat, lon = destination_point(
+                    base_region.lat,
+                    base_region.lon,
+                    bearing,
+                    ring_m,
+                )
+            ring.append(NamedRegion(
+                name=f"{label}: {base_region.name}",
+                lat=lat,
+                lon=lon,
+                display_name=(
+                    f"{base_region.display_name} 50 km {label.lower()}"
+                    if label != "Region center"
+                    else f"{base_region.display_name} (50 km region)"
+                ),
+                radius_km=ring_km,
+                point_only=True,
+            ))
+        return ring
+
+    queries = [
+        ("Primary", base),
+        ("West side", f"{base} west"),
+        ("East side", f"{base} east"),
+    ]
+    found: list[NamedRegion] = []
+    for label, query in queries:
+        region_place = resolve_named_region(query, geocoding_service)
+        if region_place is None:
+            continue
+        key = (
+            round(region_place.lat, 3),
+            round(region_place.lon, 3),
+        )
+        if any(
+            (round(item.lat, 3), round(item.lon, 3)) == key
+            for item in found
+        ):
+            continue
+        found.append(NamedRegion(
+            name=f"{label}: {region_place.name}",
+            lat=region_place.lat,
+            lon=region_place.lon,
+            display_name=region_place.display_name,
+            radius_km=region_place.radius_km,
+            point_only=region_place.point_only,
+        ))
+    return found
+
+
 def destination_point(
     lat: float,
     lon: float,
@@ -468,23 +626,48 @@ def build_candidate_routes(
 
     max_round_trip_hours = budget.driving_days * budget.daily_drive_hours
     candidates: list[CandidateRoute] = []
+    named_regions = resolve_region_candidates(direction, geocoding_service)
+    named_region_mode = bool(named_regions)
+    if named_region_mode:
+        bearings = [
+            (region.name, 0)
+            for region in named_regions
+        ]
+        named_region_points = {
+            region.name: region
+            for region in named_regions
+        }
+    else:
+        named_region_points = {}
     for label, bearing in bearings:
-        lat, lon = destination_point(
-            origin_place.lat,
-            origin_place.lon,
-            bearing,
-            budget.max_one_way_miles * METERS_PER_MILE,
-        )
+        if named_region_mode:
+            region = named_region_points[label]
+            lat = region.lat
+            lon = region.lon
+            region_label = region.display_name
+            candidate_label = label
+        else:
+            lat, lon = destination_point(
+                origin_place.lat,
+                origin_place.lon,
+                bearing,
+                budget.max_one_way_miles * METERS_PER_MILE,
+            )
+            region_label = ""
+            candidate_label = label
 
         destination_label = label
-        reverse = getattr(geocoding_service, "reverse", None)
-        if callable(reverse):
-            try:
-                reversed_place = reverse(lat, lon)
-                if getattr(reversed_place, "display_name", ""):
-                    destination_label = str(reversed_place.display_name)
-            except Exception:
-                pass
+        if named_region_mode:
+            destination_label = region_label
+        else:
+            reverse = getattr(geocoding_service, "reverse", None)
+            if callable(reverse):
+                try:
+                    reversed_place = reverse(lat, lon)
+                    if getattr(reversed_place, "display_name", ""):
+                        destination_label = str(reversed_place.display_name)
+                except Exception:
+                    pass
 
         route = routing_service.route(
             (origin_place.lat, origin_place.lon),
@@ -510,6 +693,16 @@ def build_candidate_routes(
             attraction_hours=attraction_hours,
             feasible=round_trip_hours <= max_round_trip_hours,
             provider=str(getattr(route, "provider", "") or "unknown"),
+            radius_km=(
+                region.radius_km
+                if named_region_mode
+                else 0.0
+            ),
+            point_only=(
+                region.point_only
+                if named_region_mode
+                else False
+            ),
         ))
 
     return candidates
