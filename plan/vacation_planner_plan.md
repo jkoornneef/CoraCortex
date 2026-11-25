@@ -372,5 +372,21 @@ multi-route coordinator workflow.
 - Selected candidates can be handed off as outbound and return Road Trip segments.
 - No loop-versus-out-and-back proposals.
 - The default 75/25 driving-versus-attraction calculation is implemented and configurable.
-- No multi-candidate attraction fit and preference ranking.
-- Multi-attraction segment ordering and dwell-time chaining remain incomplete.
+- Ranked attraction suggestions reuse the standalone Road Trip skill's real exit-corpus ranking.
+- Attraction dwell fit is code-owned and configurable, with excess options marked deferred.
+- Must-see stops are passed as route waypoints when a selected candidate is handed off.
+- Multi-attraction outbound and return ordering is implemented as persisted segment chains.
+- Dwell-adjusted departure clocks are derived between consecutive segments.
+- Return travel starts on the day after outbound arrival at the configured 08:00 default.
+
+### Generality and known limits
+- The discovery and segment-chain implementation is duration- and direction-agnostic.
+  It uses the extracted `duration_days` and code-defined direction/bearing values,
+  so it is not limited to 3 days or to a western destination.
+- The 3-day/495-mile figures in tests and examples are test fixtures, not
+  implementation constants.
+- `"2 weeks"` is not yet a dedicated pure-code duration parser; `"14 days"` or
+  a date range is reliably understood today.
+- A named region such as `"Florida"` is not yet a complete candidate-destination
+  implementation. It needs region geocoding and a bearing/boundary strategy
+  before it can be offered as reliably as cardinal-direction discovery.

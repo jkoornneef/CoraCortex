@@ -40,6 +40,26 @@ class CandidateRoute:
     provider: str
 
 
+@dataclass(frozen=True)
+class AttractionFit:
+    available_hours: float
+    dwell_hours_per_attraction: float
+    selected: list[dict[str, Any]]
+    deferred: list[dict[str, Any]]
+    total_dwell_hours: float
+    feasible: bool
+
+
+@dataclass(frozen=True)
+class SegmentSpec:
+    origin: str
+    destination: str
+    travel_date: str
+    start_at: str
+    dwell_after_hours: float
+    label: str
+
+
 def calculate_distance_budget(
     duration_days: int,
     daily_drive_hours: float,
@@ -211,6 +231,102 @@ def next_discovery_question(state: dict[str, Any]) -> str | None:
     return None
 
 
+def clock_plus_hours(clock: str, hours: float) -> str:
+    """Advance an HH:MM clock by hours, wrapping past midnight."""
+    match = re.fullmatch(r"(?:[0-1]?\d|2[0-3]):[0-5]\d", str(clock or "").strip())
+    if not match:
+        return ""
+    hour, minute = (int(part) for part in match.group(0).split(":"))
+    total_minutes = hour * 60 + minute + round(max(0.0, hours) * 60)
+    total_minutes %= 24 * 60
+    return f"{total_minutes // 60:02d}:{total_minutes % 60:02d}"
+
+
+def build_segment_chain(
+    *,
+    origin: str,
+    destination: str,
+    stops: list[str],
+    travel_date: str,
+    start_at: str = "08:00",
+    dwell_hours: float = 1.5,
+) -> list[SegmentSpec]:
+    """Build ordered outbound or return leg specifications."""
+    origin = str(origin or "").strip()
+    destination = str(destination or "").strip()
+    if not origin or not destination:
+        raise ValueError("origin and destination are required")
+
+    ordered: list[str] = []
+    forbidden = {
+        origin.casefold(),
+        destination.casefold(),
+    }
+    for stop in stops:
+        name = str(stop or "").strip()
+        key = name.casefold()
+        if name and key not in forbidden and key not in {
+            item.casefold() for item in ordered
+        }:
+            ordered.append(name)
+
+    specs: list[SegmentSpec] = []
+    leg_origin = origin
+    leg_start = str(start_at or "08:00").strip() or "08:00"
+    for index, stop in enumerate([*ordered, destination]):
+        is_destination = index == len(ordered)
+        specs.append(SegmentSpec(
+            origin=leg_origin,
+            destination=stop,
+            travel_date=str(travel_date or "TBD"),
+            start_at=leg_start,
+            dwell_after_hours=0.0 if is_destination else dwell_hours,
+            label=stop,
+        ))
+        leg_origin = stop
+        if not is_destination:
+            leg_start = clock_plus_hours(leg_start, dwell_hours)
+    return specs
+
+
+def next_segment_start(
+    plan: dict[str, Any],
+    *,
+    dwell_hours: float,
+    fallback_date: str,
+    fallback_start_at: str = "08:00",
+) -> tuple[str, str]:
+    """Derive the next leg's date and start time from the completed leg."""
+    days = plan.get("days") if isinstance(plan, dict) else None
+    if not isinstance(days, list) or not days:
+        return str(fallback_date or "TBD"), str(fallback_start_at or "08:00")
+
+    last = days[-1]
+    if not isinstance(last, dict):
+        return str(fallback_date or "TBD"), str(fallback_start_at or "08:00")
+
+    travel_date = str(last.get("date") or fallback_date or "TBD")
+    arrival = str(last.get("arrive_at") or "").strip()
+    match = re.fullmatch(r"(?:[0-1]?\d|2[0-3]):[0-5]\d", arrival)
+    if not match:
+        return travel_date, str(fallback_start_at or "08:00")
+
+    hour, minute = (int(part) for part in arrival.split(":"))
+    elapsed = hour * 60 + minute + round(max(0.0, dwell_hours) * 60)
+    rollover = elapsed // (24 * 60)
+    elapsed %= 24 * 60
+    next_start = f"{elapsed // 60:02d}:{elapsed % 60:02d}"
+    if rollover and re.fullmatch(r"\d{4}-\d{2}-\d{2}", travel_date):
+        try:
+            from datetime import date, timedelta
+            travel_date = (
+                date.fromisoformat(travel_date) + timedelta(days=rollover)
+            ).isoformat()
+        except ValueError:
+            pass
+    return travel_date, next_start
+
+
 EARTH_RADIUS_M = 6371008.8
 METERS_PER_MILE = 1609.344
 
@@ -237,6 +353,46 @@ def destination_point(
     )
     lon2 = (lon2 + math.pi) % (2 * math.pi) - math.pi
     return math.degrees(lat2), math.degrees(lon2)
+
+
+def fit_attractions(
+    options: list[Any],
+    *,
+    duration_days: int,
+    driving_share: float,
+    dwell_hours_per_attraction: float = 1.5,
+) -> AttractionFit:
+    """Fit ranked attractions into the non-driving share of a trip."""
+    if duration_days < 1:
+        raise ValueError("duration_days must be at least 1")
+    if not 0 < driving_share <= 1:
+        raise ValueError("driving_share must be greater than 0 and at most 1")
+    if dwell_hours_per_attraction <= 0:
+        raise ValueError("dwell_hours_per_attraction must be positive")
+
+    available_hours = round(duration_days * 24 * (1 - driving_share), 2)
+    selected: list[dict[str, Any]] = []
+    deferred: list[dict[str, Any]] = []
+    total_dwell = 0.0
+    for option in options:
+        if isinstance(option, dict):
+            item = dict(option)
+        else:
+            item = {"name": str(option)}
+        if total_dwell + dwell_hours_per_attraction <= available_hours:
+            selected.append(item)
+            total_dwell = round(total_dwell + dwell_hours_per_attraction, 2)
+        else:
+            deferred.append(item)
+
+    return AttractionFit(
+        available_hours=available_hours,
+        dwell_hours_per_attraction=dwell_hours_per_attraction,
+        selected=selected,
+        deferred=deferred,
+        total_dwell_hours=total_dwell,
+        feasible=not deferred,
+    )
 
 
 def build_candidate_routes(

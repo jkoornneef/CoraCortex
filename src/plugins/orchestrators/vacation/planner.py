@@ -32,10 +32,13 @@ from src.plugins.orchestrators.base import (
 from src.plugins.orchestrators.vacation.extractor import TripExtractor
 from src.plugins.orchestrators.vacation.discovery import (
     DISCOVERY_KEY,
+    build_segment_chain,
     build_candidate_routes,
     calculate_distance_budget,
+    fit_attractions,
     merge_discovery_intake,
     next_discovery_question,
+    next_segment_start,
 )
 from src.plugins.orchestrators.vacation.models import (
     Trip,
@@ -2141,6 +2144,63 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
 
         return details
 
+    def _execute_segment_chain(
+        self,
+        *,
+        skill: Any,
+        origin: str,
+        destination: str,
+        stops: list[str],
+        travel_date: str,
+        start_at: str,
+        max_driving_days: int,
+        dwell_hours: float,
+        side: str,
+    ) -> tuple[list[dict[str, Any]], str, str] | tuple[None, str, str]:
+        """Execute one ordered segment chain and carry arrival clocks forward."""
+        specs = build_segment_chain(
+            origin=origin,
+            destination=destination,
+            stops=stops,
+            travel_date=travel_date,
+            start_at=start_at,
+            dwell_hours=dwell_hours,
+        )
+        completed: list[dict[str, Any]] = []
+        next_date = travel_date
+        next_start = start_at
+
+        for spec in specs:
+            result = skill.execute(
+                action="plan",
+                origin=spec.origin,
+                destination=spec.destination,
+                travel_date=next_date,
+                start_at=next_start,
+                max_driving_days=max_driving_days,
+                via_points=[],
+            )
+            if not result.get("success"):
+                return None, next_date, next_start
+            plan = result.get("data") or {}
+            completed.append({
+                "side": side,
+                "origin": spec.origin,
+                "destination": spec.destination,
+                "travel_date": next_date,
+                "start_at": next_start,
+                "dwell_after_hours": spec.dwell_after_hours,
+                "plan": plan,
+            })
+            next_date, next_start = next_segment_start(
+                plan,
+                dwell_hours=spec.dwell_after_hours,
+                fallback_date=next_date,
+                fallback_start_at=next_start,
+            )
+
+        return completed, next_date, next_start
+
     def _handoff_selected_candidate(
         self,
         *,
@@ -2177,81 +2237,171 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             + (1 if one_way_hours % daily_hours > 0.001 else 0),
         )
         travel_date = str(self._trip.start_date or "TBD")
+        must_visit = [
+            str(name).strip()
+            for name in discovery.get("must_visit", [])
+            if str(name).strip()
+        ]
+        dwell_hours = float(self._config.attraction_visit_hours)
 
-        outbound = skill.execute(
+        outbound_probe = skill.execute(
             action="plan",
             origin=origin,
             destination=destination,
             travel_date=travel_date,
             max_driving_days=segment_days,
-            via_points=[],
+            via_points=must_visit,
         )
-        if not outbound.get("success"):
+        if not outbound_probe.get("success"):
             return OrchestratorResponse(
                 message=str(
-                    outbound.get("output")
+                    outbound_probe.get("output")
                     or "I could not create the outbound road-trip segment."
                 ),
                 needs_input=True,
             )
 
-        outbound_data = outbound.get("data") or {}
-        outbound_days = outbound_data.get("days") or []
-        return_date = travel_date
-        if outbound_days:
-            last_day = outbound_days[-1]
-            last_date = str(last_day.get("date") or "").strip()
-            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", last_date):
-                try:
-                    return_date = (
-                        datetime.fromisoformat(last_date).date() + timedelta(days=1)
-                    ).isoformat()
-                except ValueError:
-                    pass
+        outbound_attractions = skill.execute(action="suggest_attractions")
+        outbound_options = []
+        if outbound_attractions.get("success"):
+            attraction_data = outbound_attractions.get("data") or {}
+            outbound_options = [
+                {"name": str(line)}
+                for line in (attraction_data.get("lines") or [])
+                if str(line).strip()
+            ]
 
-        inbound = skill.execute(
+        driving_share = float(discovery.get("driving_share") or self._config.driving_share)
+        outbound_fit = fit_attractions(
+            outbound_options,
+            duration_days=int(discovery.get("duration_days") or 1),
+            driving_share=driving_share,
+            dwell_hours_per_attraction=dwell_hours,
+        )
+
+        outbound_stops = [
+            *must_visit,
+            *[str(item.get("name") or "").strip() for item in outbound_fit.selected],
+        ]
+        outbound_segments, return_date, return_start = self._execute_segment_chain(
+            skill=skill,
+            origin=origin,
+            destination=destination,
+            stops=outbound_stops,
+            travel_date=travel_date,
+            start_at="08:00",
+            max_driving_days=segment_days,
+            dwell_hours=dwell_hours,
+            side="outbound",
+        )
+        if outbound_segments is None:
+            return OrchestratorResponse(
+                message=str(
+                    outbound_probe.get("output")
+                    or "I could not execute the outbound segment chain."
+                ),
+                needs_input=True,
+            )
+
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", return_date):
+            try:
+                return_date = (
+                    datetime.fromisoformat(return_date).date() + timedelta(days=1)
+                ).isoformat()
+            except ValueError:
+                pass
+        return_start = "08:00"
+
+        inbound_probe = skill.execute(
             action="plan",
             origin=destination,
             destination=origin,
             travel_date=return_date,
+            start_at=return_start,
             max_driving_days=segment_days,
-            via_points=[],
+            via_points=list(reversed(must_visit)),
         )
-        if not inbound.get("success"):
+        if not inbound_probe.get("success"):
             return OrchestratorResponse(
                 message=str(
-                    inbound.get("output")
+                    inbound_probe.get("output")
                     or "I created the outbound leg, but could not create the return leg."
                 ),
                 needs_input=True,
             )
 
-        segments = [
-            {
-                "side": "outbound",
-                "origin": origin,
-                "destination": destination,
-                "travel_date": travel_date,
-                "plan": outbound.get("data") or {},
-            },
-            {
-                "side": "return",
-                "origin": destination,
-                "destination": origin,
-                "travel_date": return_date,
-                "plan": inbound.get("data") or {},
-            },
+        inbound_attractions = skill.execute(action="suggest_attractions")
+        inbound_options = []
+        if inbound_attractions.get("success"):
+            attraction_data = inbound_attractions.get("data") or {}
+            inbound_options = [
+                {"name": str(line)}
+                for line in (attraction_data.get("lines") or [])
+                if str(line).strip()
+            ]
+
+        inbound_fit = fit_attractions(
+            inbound_options,
+            duration_days=int(discovery.get("duration_days") or 1),
+            driving_share=driving_share,
+            dwell_hours_per_attraction=dwell_hours,
+        )
+        return_stops = [
+            *list(reversed(must_visit)),
+            *[str(item.get("name") or "").strip() for item in inbound_fit.selected],
+        ]
+        inbound_segments, _, _ = self._execute_segment_chain(
+            skill=skill,
+            origin=destination,
+            destination=origin,
+            stops=return_stops,
+            travel_date=return_date,
+            start_at=return_start,
+            max_driving_days=segment_days,
+            dwell_hours=dwell_hours,
+            side="return",
+        )
+        if inbound_segments is None:
+            return OrchestratorResponse(
+                message="I created the outbound chain, but could not execute the return segment chain.",
+                needs_input=True,
+            )
+
+        segments = outbound_segments + inbound_segments
+        segments[0]["attractions"] = [
+            dict(item) for item in outbound_fit.selected
+        ]
+        segments[0]["deferred_attractions"] = [
+            dict(item) for item in outbound_fit.deferred
+        ]
+        segments[len(outbound_segments)]["attractions"] = [
+            dict(item) for item in inbound_fit.selected
+        ]
+        segments[len(outbound_segments)]["deferred_attractions"] = [
+            dict(item) for item in inbound_fit.deferred
         ]
         self._trip.model_extra["road_trip_segments"] = segments
+        self._trip.model_extra["road_trip_attraction_fit"] = {
+            "available_hours": outbound_fit.available_hours,
+            "dwell_hours_per_attraction": dwell_hours,
+            "outbound_selected_count": len(outbound_fit.selected),
+            "outbound_deferred_count": len(outbound_fit.deferred),
+            "return_selected_count": len(inbound_fit.selected),
+            "return_deferred_count": len(inbound_fit.deferred),
+            "feasible": outbound_fit.feasible and inbound_fit.feasible,
+        }
         self._trip.model_extra["road_trip_handoff_complete"] = True
         self._store.save_trip(self._trip)
 
         return OrchestratorResponse(
             message=(
-                f"Created two measured road-trip segments:\n"
+                f"Created measured outbound and return segment chains:\n"
                 f"1. **Outbound:** {origin} → {destination}\n"
                 f"2. **Return:** {destination} → {origin}\n\n"
-                f"{outbound.get('output') or ''}".rstrip()
+                f"Attraction fit: {len(outbound_fit.selected) + len(inbound_fit.selected)} "
+                f"ranked stops fit within the available attraction time "
+                f"({outbound_fit.available_hours:.1f} hours). "
+                f"{len(outbound_fit.deferred) + len(inbound_fit.deferred)} are deferred."
             ),
             needs_input=False,
         )

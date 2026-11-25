@@ -22,10 +22,13 @@ from src.plugins.orchestrators.vacation.prompts import get_missing_fields
 from src.plugins.orchestrators.vacation.discovery import (
     DISCOVERY_KEY,
     build_candidate_routes,
+    build_segment_chain,
     calculate_distance_budget,
     destination_point,
+    fit_attractions,
     merge_discovery_intake,
     next_discovery_question,
+    next_segment_start,
 )
 
 
@@ -587,7 +590,7 @@ class TestRoadTripDiscoveryBudget:
                 "success": True,
                 "output": "Measured road-trip segment.",
                 "data": {
-                    "days": [{"date": "2026-12-01"}],
+                    "days": [{"date": "2026-12-01", "arrive_at": "23:30"}],
                 },
             },
         )
@@ -601,7 +604,7 @@ class TestRoadTripDiscoveryBudget:
         )
 
         assert response is not None
-        assert "two measured road-trip segments" in response.message.lower()
+        assert "measured outbound and return segment chains" in response.message.lower()
         saved = store.get_trip(trip.trip_id)
         segments = saved.model_extra["road_trip_segments"]
         assert [segment["side"] for segment in segments] == [
@@ -611,7 +614,56 @@ class TestRoadTripDiscoveryBudget:
         assert segments[0]["origin"] == "Toronto"
         assert segments[0]["destination"] == "Candidate West"
         assert segments[1]["travel_date"] == "2026-12-02"
-        assert len(skill.calls) == 2
+        assert len(skill.calls) == 6
+
+    def test_attraction_options_fit_25_percent_time_budget(self):
+        options = [
+            {"name": "Museum"},
+            {"name": "Park"},
+            {"name": "Lookout"},
+            {"name": "Historic Site"},
+        ]
+        fit = fit_attractions(
+            options,
+            duration_days=3,
+            driving_share=0.75,
+            dwell_hours_per_attraction=1.5,
+        )
+
+        assert fit.available_hours == 18
+        assert fit.total_dwell_hours == 6
+        assert len(fit.selected) == 4
+        assert fit.deferred == []
+
+    def test_build_segment_chain_deduplicates_and_ends_at_destination(self):
+        specs = build_segment_chain(
+            origin="Toronto",
+            destination="Candidate West",
+            stops=["Museum", "Toronto", "Museum", "Park"],
+            travel_date="2026-12-01",
+            start_at="08:00",
+            dwell_hours=1.5,
+        )
+
+        assert [(spec.origin, spec.destination) for spec in specs] == [
+            ("Toronto", "Museum"),
+            ("Museum", "Park"),
+            ("Park", "Candidate West"),
+        ]
+        assert specs[0].start_at == "08:00"
+        assert specs[1].start_at == "09:30"
+        assert specs[2].start_at == "11:00"
+        assert specs[-1].dwell_after_hours == 0
+
+    def test_next_segment_start_uses_arrival_and_dwell(self):
+        date, start_at = next_segment_start(
+            {"days": [{"date": "2026-12-01", "arrive_at": "23:30"}]},
+            dwell_hours=1.5,
+            fallback_date="2026-12-01",
+        )
+
+        assert date == "2026-12-02"
+        assert start_at == "01:00"
 
 
 # ---------------------------------------------------------------------------

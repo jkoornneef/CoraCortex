@@ -175,6 +175,9 @@ class VacationConfig:
     average_speed_mph: float = 55.0
     """Planning estimate used only for distance ceilings, never for route facts."""
 
+    attraction_visit_hours: float = 1.5
+    """Default dwell time used when code fits ranked attractions into trip time."""
+
     @classmethod
     def from_dict(cls, data: Any) -> "VacationConfig":
         """Build from a config-file fragment, tolerating a missing entry."""
@@ -214,6 +217,9 @@ class VacationConfig:
             ),
             driving_share=_as_float(data.get("driving_share"), 0.75),
             average_speed_mph=_as_float(data.get("average_speed_mph"), 55.0),
+            attraction_visit_hours=_as_float(
+                data.get("attraction_visit_hours"), 1.5
+            ),
         )
 
 

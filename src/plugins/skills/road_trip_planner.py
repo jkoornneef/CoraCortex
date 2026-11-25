@@ -341,6 +341,12 @@ ACTION_CATALOG: tuple[ActionCatalogEntry, ...] = (
     ),
     ActionCatalogEntry("get_plan", "retrieve the current plan"),
     ActionCatalogEntry(
+        "suggest_attractions",
+        "offer real attractions near the active route without changing the itinerary",
+        examples=("show attractions along the way", "what can we see on this route"),
+        followup_eligible=True,
+    ),
+    ActionCatalogEntry(
         "get_table",
         "render the plan as a day-by-day table with dates, times, and "
         "per-day mileage",
@@ -1664,6 +1670,7 @@ class RoadTripPlannerSkill(SkillPlugin):
             "move_stop_time": self._move_stop_time,
             "remove_stop": self._remove_stop,
             "get_plan": self._get_plan,
+            "suggest_attractions": self._suggest_attractions,
             "get_table": self._get_table,
             "create_todos": self._create_todos,
             "list_plans": self._list_plans,
@@ -3204,6 +3211,17 @@ class RoadTripPlannerSkill(SkillPlugin):
             "success": True,
             "output": f"{confirmation}\n\n{output}",
             "data": self._current_plan,
+        }
+
+    def _suggest_attractions(self, **_: Any) -> dict[str, Any]:
+        """Return ranked real attractions for the active measured route."""
+        ranked = self._render_category("attraction")
+        if ranked is not None:
+            return ranked
+        return {
+            "success": True,
+            "output": "No suitable real attractions were found near this route.",
+            "data": {"category": "attraction", "lines": [], "ranked": False},
         }
 
     def _get_plan(self, **_: Any) -> dict[str, Any]:
