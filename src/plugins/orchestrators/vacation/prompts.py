@@ -29,6 +29,7 @@ Extract into this JSON structure (use null for unknown fields):
     "start_date": "ISO date (YYYY-MM-DD) or null",
     "end_date": "ISO date (YYYY-MM-DD) or null",
     "duration_days": number or null,
+    "duration_basis": "calendar|workdays|explicit or null",
     "transport_mode": "drive|fly|cruise|train|null",
     "additional_info": {{
         "origin": "starting city/location or null",

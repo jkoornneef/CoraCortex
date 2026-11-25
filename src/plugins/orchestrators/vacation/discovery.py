@@ -7,6 +7,8 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
+from src.llm.time_duration import parse_duration
+
 
 DISCOVERY_KEY = "road_trip_discovery"
 
@@ -142,6 +144,14 @@ def merge_discovery_intake(
     duration = extraction.get("duration_days")
     if duration is None:
         duration = parse_duration_days(message)
+    parsed_duration = parse_duration(message)
+    if parsed_duration is not None:
+        duration = parsed_duration.duration_days
+        state["duration_text"] = parsed_duration.text
+        state["duration_basis"] = parsed_duration.basis
+        state["duration_workdays"] = parsed_duration.workdays
+        if parsed_duration.ambiguity == "week_count":
+            state.setdefault("weekend_inclusion_answered", False)
     try:
         duration = int(duration) if duration is not None else None
     except (TypeError, ValueError):
@@ -202,6 +212,22 @@ def merge_discovery_intake(
             ]
             state["must_visit_answered"] = True
 
+    if (
+        answering
+        and re.search(r"\b(?:include|including)\s+weekends?\b", answering.casefold())
+    ):
+        lowered = message.casefold()
+        if re.search(
+            r"\b(?:no|not|work(?:ing)?\s*days?\s*only|weekdays?\s*only|calendar\s*days?)\b",
+            lowered,
+        ) and not re.search(r"\b(?:yes|including|calendar)\b", lowered):
+            state["duration_basis"] = "workdays"
+            state["workdays_included"] = False
+        else:
+            state["duration_basis"] = "calendar"
+            state["workdays_included"] = True
+        state["weekend_inclusion_answered"] = True
+
     for key in ("pace", "party", "budget"):
         value = additional.get(key)
         if isinstance(value, str) and value.strip():
@@ -222,6 +248,16 @@ def next_discovery_question(state: dict[str, Any]) -> str | None:
     """Return exactly one missing discovery question."""
     if not state.get("duration_days"):
         return "How many days should this road trip be?"
+    if (
+        state.get("duration_basis") == "calendar"
+        and state.get("weekend_inclusion_answered") is False
+    ):
+        weeks = max(1, int(state.get("duration_days", 0)) // 7)
+        week_label = f"{weeks} week" if weeks == 1 else f"{weeks} weeks"
+        return (
+            f"Should those {week_label} include weekends as calendar days, "
+            f"or do you mean workdays plus the surrounding weekends?"
+        )
     if not state.get("origin"):
         return "What city or location should I use as the starting point?"
     if not state.get("direction_or_region"):

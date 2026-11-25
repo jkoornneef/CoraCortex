@@ -30,6 +30,11 @@ from src.plugins.orchestrators.vacation.discovery import (
     next_discovery_question,
     next_segment_start,
 )
+from src.llm.time_duration import (
+    calendar_days_for_workdays,
+    parse_duration,
+    resolve_date_span,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -413,8 +418,62 @@ class TestTripExtractor:
             "What city or location should I use as the starting point?"
         )
 
+    def test_two_week_request_asks_weekend_inclusion(self):
+        trip = Trip(trip_id="t2", name="Vacation")
+        extraction = {
+            "duration_days": 14,
+            "trip_type": "road_trip",
+            "additional_info": {},
+        }
+        TripExtractor.merge_into_trip(trip, extraction)
+        state = merge_discovery_intake(
+            trip.model_extra,
+            message="We want a 2 week vacation",
+            extraction=extraction,
+            discovery_enabled=True,
+        )
+        question = next_discovery_question(state)
+        assert state["duration_days"] == 14
+        assert "include weekends" in question
+
+    def test_weekend_inclusion_answer_is_persisted(self):
+        model_extra = {
+            DISCOVERY_KEY: {
+                "duration_days": 14,
+                "duration_basis": "calendar",
+                "weekend_inclusion_answered": False,
+            },
+        }
+        state = merge_discovery_intake(
+            model_extra,
+            message="We mean 10 workdays, not the weekends",
+            extraction={"duration_days": 14, "additional_info": {}},
+            answering="Should those 2 weeks include weekends as calendar days?",
+            discovery_enabled=True,
+        )
+        assert state["weekend_inclusion_answered"] is True
+        assert state["duration_basis"] == "workdays"
+
 
 class TestRoadTripDiscoveryBudget:
+    def test_parse_two_weeks_as_calendar_duration_with_ambiguity(self):
+        parsed = parse_duration("We want a 2 week vacation")
+        assert parsed is not None
+        assert parsed.duration_days == 14
+        assert parsed.basis == "calendar"
+        assert parsed.ambiguity == "week_count"
+
+    def test_parse_workdays_and_resolve_inclusive_span(self):
+        parsed = parse_duration("Plan 10 working days")
+        assert parsed is not None
+        assert parsed.basis == "workdays"
+        assert parsed.workdays == 10
+        assert calendar_days_for_workdays(10) == 14
+        assert resolve_date_span(
+            start_date="2026-12-01",
+            duration_days=14,
+        ) == ("2026-12-01", "2026-12-14")
+
     def test_three_day_out_and_back_budget(self):
         budget = calculate_distance_budget(
             3,
