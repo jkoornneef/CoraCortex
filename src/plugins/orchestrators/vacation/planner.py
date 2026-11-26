@@ -32,8 +32,10 @@ from src.plugins.orchestrators.base import (
 from src.plugins.orchestrators.vacation.extractor import TripExtractor
 from src.plugins.orchestrators.vacation.discovery import (
     DISCOVERY_KEY,
+    apply_attraction_preferences,
     build_segment_chain,
     build_candidate_routes,
+    build_route_shape_comparison,
     calculate_distance_budget,
     fit_attractions,
     merge_discovery_intake,
@@ -1050,6 +1052,17 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         )
         if candidate_reply is not None:
             return candidate_reply
+
+        route_shape_reply = self._maybe_answer_route_shape(
+            message,
+            skill_registry=skill_registry,
+        )
+        if route_shape_reply is not None:
+            return route_shape_reply
+
+        attraction_reply = self._maybe_answer_attraction_preferences(message)
+        if attraction_reply is not None:
+            return attraction_reply
 
         # Determine current phase
         phase = self._determine_phase()
@@ -2082,20 +2095,319 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             "index": index + 1,
             **selected,
         }
+        try:
+            origin = str(
+                self._trip.model_extra.get(DISCOVERY_KEY, {}).get("origin")
+                or ""
+            )
+            must_visit = [
+                str(name).strip()
+                for name in self._trip.model_extra.get(DISCOVERY_KEY, {}).get(
+                    "must_visit", []
+                )
+                if str(name).strip()
+            ]
+            shape = build_route_shape_comparison(
+                origin=origin,
+                destination=str(selected.get("destination") or ""),
+                destination_lat=float(selected.get("destination_lat") or 0),
+                destination_lon=float(selected.get("destination_lon") or 0),
+                geocoding_service=self._geocoding(),
+                routing_service=self._routing(),
+                via_points=must_visit,
+            )
+            self._trip.model_extra["road_trip_route_shape"] = {
+                "outbound_miles": shape.outbound_miles,
+                "outbound_hours": shape.outbound_hours,
+                "return_miles": shape.return_miles,
+                "return_hours": shape.return_hours,
+                "out_and_back_miles": shape.out_and_back_miles,
+                "out_and_back_hours": shape.out_and_back_hours,
+                "loop_miles": shape.loop_miles,
+                "loop_hours": shape.loop_hours,
+                "loop_available": shape.loop_available,
+                "border_crossing": shape.border_crossing,
+                "default_shape": shape.default_shape,
+            }
+        except Exception as exc:
+            logger.warning("Road-trip route shape comparison unavailable: %s", exc)
+            self._trip.model_extra["road_trip_route_shape"] = {
+                "loop_available": False,
+                "border_crossing": False,
+                "default_shape": "out-and-back",
+            }
+        self._trip.model_extra["road_trip_route_shape_pending"] = "choose"
         self._store.save_trip(self._trip)
 
+        shape = self._trip.model_extra["road_trip_route_shape"]
+        if shape.get("loop_available"):
+            return OrchestratorResponse(
+                message=(
+                    f"Selected route {index + 1}: **{selected.get('label')}** "
+                    f"via {selected.get('destination')}.\n\n"
+                    f"Choose a route shape: **out-and-back** "
+                    f"(about {shape.get('out_and_back_miles', 0):g} miles) "
+                    f"or **loop** "
+                    f"(about {shape.get('loop_miles', 0):g} miles). "
+                    f"Your current default is out-and-back."
+                ),
+                needs_input=True,
+            )
+        selected["route_shape"] = "out-and-back"
+        self._trip.model_extra["road_trip_route_shape_selected"] = "out-and-back"
+        self._trip.model_extra["road_trip_route_shape_pending"] = None
         handoff = self._handoff_selected_candidate(
             skill_registry=skill_registry,
         )
         if handoff is not None:
             return handoff
-
         return OrchestratorResponse(
             message=(
                 f"Selected route {index + 1}: **{selected.get('label')}** "
-                f"via {selected.get('destination')}. "
-                f"It is measured at {selected.get('round_trip_miles')} round-trip miles "
-                f"and {selected.get('round_trip_hours')} round-trip driving hours."
+                f"via {selected.get('destination')}.\n\n"
+                "No distinct measured loop route was found, so the "
+                "route shape is **out-and-back**."
+            ),
+            needs_input=False,
+        )
+
+    def _maybe_answer_route_shape(
+        self,
+        message: str,
+        *,
+        skill_registry: Any = None,
+    ) -> OrchestratorResponse | None:
+        """Resolve out-and-back, loop, and border confirmation choices."""
+        if self._trip is None:
+            return None
+        pending = self._trip.model_extra.get("road_trip_route_shape_pending")
+        if pending not in {"choose", "border-confirm"}:
+            return None
+
+        lowered = str(message or "").strip().casefold()
+        shape = self._trip.model_extra.get("road_trip_route_shape") or {}
+
+        if pending == "border-confirm":
+            if re.search(r"\b(?:yes|confirm|ok|correct|go ahead)\b", lowered):
+                self._trip.model_extra["road_trip_route_shape_selected"] = "loop"
+                selected = self._trip.model_extra.get(
+                    "road_trip_candidate_selected",
+                )
+                if isinstance(selected, dict):
+                    selected["route_shape"] = "loop"
+                self._trip.model_extra["road_trip_border_confirmed"] = True
+                self._trip.model_extra["road_trip_route_shape_pending"] = None
+                handoff = self._handoff_selected_candidate(
+                    skill_registry=skill_registry,
+                )
+                if handoff is not None:
+                    return handoff
+            if re.search(r"\b(?:no|cancel|nevermind|never mind|out-and-back)\b", lowered):
+                self._trip.model_extra["road_trip_route_shape_selected"] = "out-and-back"
+                selected = self._trip.model_extra.get(
+                    "road_trip_candidate_selected",
+                )
+                if isinstance(selected, dict):
+                    selected["route_shape"] = "out-and-back"
+                self._trip.model_extra["road_trip_border_confirmed"] = False
+                self._trip.model_extra["road_trip_route_shape_pending"] = None
+                handoff = self._handoff_selected_candidate(
+                    skill_registry=skill_registry,
+                )
+                if handoff is not None:
+                    return handoff
+            return OrchestratorResponse(
+                message="Should I use the loop, or keep the out-and-back route?",
+                needs_input=True,
+            )
+
+        if re.search(r"\bout[- ]and[- ]back|same route|return (?:the )?same\b", lowered):
+            self._trip.model_extra["road_trip_route_shape_selected"] = "out-and-back"
+            selected = self._trip.model_extra.get("road_trip_candidate_selected")
+            if isinstance(selected, dict):
+                selected["route_shape"] = "out-and-back"
+            self._trip.model_extra["road_trip_route_shape_pending"] = None
+            handoff = self._handoff_selected_candidate(
+                skill_registry=skill_registry,
+            )
+            if handoff is not None:
+                return handoff
+            return OrchestratorResponse(
+                message="Using an out-and-back route.",
+                needs_input=False,
+            )
+
+        if re.search(r"\bloop\b", lowered):
+            if not shape.get("loop_available"):
+                return OrchestratorResponse(
+                    message="I could not verify a distinct measured loop. Using out-and-back is safer.",
+                    needs_input=True,
+                )
+            if shape.get("border_crossing"):
+                self._trip.model_extra["road_trip_route_shape_pending"] = "border-confirm"
+                return OrchestratorResponse(
+                    message=(
+                        "This loop may cross the origin and destination country boundary. "
+                        "Do you confirm that you want the loop route?"
+                    ),
+                    needs_input=True,
+                )
+            self._trip.model_extra["road_trip_route_shape_selected"] = "loop"
+            selected = self._trip.model_extra.get("road_trip_candidate_selected")
+            if isinstance(selected, dict):
+                selected["route_shape"] = "loop"
+            self._trip.model_extra["road_trip_route_shape_pending"] = None
+            handoff = self._handoff_selected_candidate(
+                skill_registry=skill_registry,
+            )
+            if handoff is not None:
+                return handoff
+
+        return OrchestratorResponse(
+            message="Choose **out-and-back** or **loop**.",
+            needs_input=True,
+        )
+
+    def _maybe_answer_attraction_preferences(
+        self,
+        message: str,
+    ) -> OrchestratorResponse | None:
+        """Re-rank or reject persisted attraction choices and re-fit them."""
+        if self._trip is None:
+            return None
+        segments = self._trip.model_extra.get("road_trip_segments")
+        if not isinstance(segments, list) or not segments:
+            return None
+        text = str(message or "").strip()
+        lowered = text.casefold()
+        if not re.search(
+            r"\b(?:rank|prefer|priority|reject|skip|remove|not interested|no attractions?)\b",
+            lowered,
+        ):
+            return None
+
+        preferences = self._trip.model_extra.setdefault(
+            "road_trip_attraction_preferences",
+            {"ranked_names": [], "rejected_names": []},
+        )
+        if not isinstance(preferences, dict):
+            preferences = {"ranked_names": [], "rejected_names": []}
+            self._trip.model_extra["road_trip_attraction_preferences"] = preferences
+        ranked = [
+            str(name).strip()
+            for name in preferences.setdefault("ranked_names", [])
+            if str(name).strip()
+        ]
+        rejected = [
+            str(name).strip()
+            for name in preferences.setdefault("rejected_names", [])
+            if str(name).strip()
+        ]
+
+        reject_match = re.search(
+            r"\b(?:reject|skip|remove|not interested in)\s+(.+)",
+            text,
+            re.I,
+        )
+        if reject_match:
+            names = [
+                name.strip(" .")
+                for name in re.split(r"\s*(?:,| and | & )\s*", reject_match.group(1))
+                if name.strip(" .")
+            ]
+            for name in names:
+                if name.casefold() not in {item.casefold() for item in rejected}:
+                    rejected.append(name)
+
+        rank_match = re.search(
+            r"\b(?:rank|prefer|priority)\s*(?:attractions?\s*)?(?:as\s*)?"
+            r"(.+?)(?=;|\breject\b|\bskip\b|\bremove\b|\bnot interested\b|$)",
+            text,
+            re.I,
+        )
+        if rank_match:
+            names = [
+                name.strip(" .")
+                for name in re.split(r"\s*(?:,|>| then | -> | and | & )\s*", rank_match.group(1))
+                if name.strip(" .")
+            ]
+            ranked = names
+
+        existing_options: list[dict[str, Any]] = []
+        for segment in segments:
+            for attraction in segment.get("attractions") or []:
+                if isinstance(attraction, dict):
+                    existing_options.append(dict(attraction))
+            for attraction in segment.get("deferred_attractions") or []:
+                if isinstance(attraction, dict):
+                    existing_options.append(dict(attraction))
+
+        unique: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for option in existing_options:
+            name = str(option.get("name") or "").strip()
+            key = name.casefold()
+            if name and key not in seen:
+                seen.add(key)
+                unique.append(option)
+
+        reranked = apply_attraction_preferences(
+            unique,
+            ranked_names=ranked,
+            rejected_names=rejected,
+        )
+        discovery = self._trip.model_extra.get(DISCOVERY_KEY) or {}
+        duration_days = int(discovery.get("duration_days") or 1)
+        driving_share = float(
+            discovery.get("driving_share")
+            or getattr(self._config, "driving_share", 0.75)
+        )
+        fit = fit_attractions(
+            reranked,
+            duration_days=duration_days,
+            driving_share=driving_share,
+            dwell_hours_per_attraction=float(
+                getattr(self._config, "attraction_visit_hours", 1.5)
+            ),
+        )
+
+        if segments:
+            segments[0]["attractions"] = [
+                dict(item) for item in fit.selected
+            ]
+            segments[0]["deferred_attractions"] = [
+                dict(item) for item in fit.deferred
+            ]
+            for segment in segments[1:]:
+                segment["attractions"] = []
+                segment["deferred_attractions"] = []
+        preferences["ranked_names"] = ranked
+        preferences["rejected_names"] = rejected
+        self._trip.model_extra["road_trip_attraction_preferences"] = preferences
+        self._trip.model_extra["road_trip_segments"] = segments
+        self._trip.model_extra["road_trip_attraction_fit"] = {
+            "available_hours": fit.available_hours,
+            "dwell_hours_per_attraction": fit.dwell_hours_per_attraction,
+            "selected_count": len(fit.selected),
+            "deferred_count": len(fit.deferred),
+            "feasible": fit.feasible,
+        }
+        self._store.save_trip(self._trip)
+
+        selected_names = [
+            str(item.get("name") or "").strip()
+            for item in fit.selected
+        ]
+        deferred_names = [
+            str(item.get("name") or "").strip()
+            for item in fit.deferred
+        ]
+        return OrchestratorResponse(
+            message=(
+                f"Updated the attraction preference list.\n\n"
+                f"- Fits: {', '.join(selected_names) if selected_names else 'none'}\n"
+                f"- Deferred: {', '.join(deferred_names) if deferred_names else 'none'}\n"
+                f"- Available attraction time: {fit.available_hours:.1f} hours"
             ),
             needs_input=False,
         )
@@ -2217,6 +2529,11 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         discovery = self._trip.model_extra.get(DISCOVERY_KEY)
         if not isinstance(selected, dict) or not isinstance(discovery, dict):
             return None
+        route_shape = str(
+            selected.get("route_shape")
+            or self._trip.model_extra.get("road_trip_route_shape_selected")
+            or "out-and-back"
+        )
 
         origin = str(discovery.get("origin") or "").strip()
         destination = str(selected.get("destination") or "").strip()
@@ -2380,6 +2697,8 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         segments[len(outbound_segments)]["deferred_attractions"] = [
             dict(item) for item in inbound_fit.deferred
         ]
+        for segment in segments:
+            segment["route_shape"] = route_shape
         self._trip.model_extra["road_trip_segments"] = segments
         self._trip.model_extra["road_trip_attraction_fit"] = {
             "available_hours": outbound_fit.available_hours,
@@ -2395,7 +2714,7 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
 
         return OrchestratorResponse(
             message=(
-                f"Created measured outbound and return segment chains:\n"
+                f"Created measured {route_shape} outbound and return segment chains:\n"
                 f"1. **Outbound:** {origin} → {destination}\n"
                 f"2. **Return:** {destination} → {origin}\n\n"
                 f"Attraction fit: {len(outbound_fit.selected) + len(inbound_fit.selected)} "

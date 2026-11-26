@@ -21,7 +21,9 @@ from src.plugins.orchestrators.vacation.extractor import TripExtractor
 from src.plugins.orchestrators.vacation.prompts import get_missing_fields
 from src.plugins.orchestrators.vacation.discovery import (
     DISCOVERY_KEY,
+    apply_attraction_preferences,
     build_candidate_routes,
+    build_route_shape_comparison,
     build_segment_chain,
     calculate_distance_budget,
     destination_point,
@@ -458,6 +460,119 @@ class TestTripExtractor:
 
 
 class TestRoadTripDiscoveryBudget:
+    def test_attraction_preferences_rank_and_reject(self):
+        options = [
+            {"name": "Museum"},
+            {"name": "Park"},
+            {"name": "Lookout"},
+        ]
+        reranked = apply_attraction_preferences(
+            options,
+            ranked_names=["Lookout", "Museum"],
+            rejected_names=["Park"],
+        )
+        assert [item["name"] for item in reranked] == [
+            "Lookout",
+            "Museum",
+        ]
+
+    def test_attraction_preference_change_is_persisted(self, tmp_path):
+        from src.plugins.orchestrators.vacation.planner import (
+            VacationPlannerOrchestrator,
+        )
+
+        store = TripStore(tmp_path / "trips.db")
+        trip = Trip(trip_id="preference-trip", name="Western Road Trip")
+        trip.model_extra[DISCOVERY_KEY] = {
+            "duration_days": 3,
+            "driving_share": 0.75,
+        }
+        trip.model_extra["road_trip_segments"] = [
+            {
+                "side": "outbound",
+                "attractions": [
+                    {"name": "Museum"},
+                    {"name": "Park"},
+                ],
+                "deferred_attractions": [],
+            },
+        ]
+        store.save_trip(trip)
+        planner = VacationPlannerOrchestrator(trip_store=store)
+        planner._trip = trip
+
+        response = planner._maybe_answer_attraction_preferences(
+            "rank Park, Museum; reject Museum"
+        )
+
+        assert response is not None
+        saved = store.get_trip(trip.trip_id)
+        preferences = saved.model_extra["road_trip_attraction_preferences"]
+        assert "Park" in preferences["ranked_names"]
+        assert preferences["rejected_names"] == ["Museum"]
+        assert "Park" in response.message
+
+    def test_route_shape_comparison_requires_distinct_return_option(self):
+        class StubGeo:
+            def resolve(self, query):
+                if query == "Toronto":
+                    return SimpleNamespace(
+                        lat=43.65,
+                        lon=-79.38,
+                        address={"country": "Canada"},
+                    )
+                return SimpleNamespace(
+                    lat=44.0,
+                    lon=-78.0,
+                    address={"country": "Canada"},
+                )
+
+            def reverse(self, lat, lon):
+                return SimpleNamespace(address={"country": "Canada"})
+
+        class StubRoute:
+            def __init__(self, distance_m, duration_s, signature):
+                self.total_distance_m = distance_m
+                self.total_duration_s = duration_s
+                self.points = tuple(
+                    SimpleNamespace(lat=lat, lon=lon)
+                    for lat, lon in signature
+                )
+
+        class StubRouting:
+            def route(self, origin, destination, **kwargs):
+                return StubRoute(
+                    600 * 1609.344,
+                    10 * 3600,
+                    [(43.65, -79.38), (44.0, -78.0)],
+                )
+
+            def route_options(self, origin, destination, **kwargs):
+                return [
+                    StubRoute(
+                        600 * 1609.344,
+                        10 * 3600,
+                        [(44.0, -78.0), (43.65, -79.38)],
+                    ),
+                    StubRoute(
+                        650 * 1609.344,
+                        11 * 3600,
+                        [(44.0, -78.0), (43.2, -77.0), (43.65, -79.38)],
+                    ),
+                ]
+
+        comparison = build_route_shape_comparison(
+            origin="Toronto",
+            destination="Candidate West",
+            destination_lat=44.0,
+            destination_lon=-78.0,
+            geocoding_service=StubGeo(),
+            routing_service=StubRouting(),
+        )
+        assert comparison.loop_available is True
+        assert comparison.loop_miles > comparison.out_and_back_miles
+        assert comparison.border_crossing is False
+
     def test_named_region_resolution_rejects_cardinal_phrase(self):
         class StubGeo:
             def search(self, query, limit=1):

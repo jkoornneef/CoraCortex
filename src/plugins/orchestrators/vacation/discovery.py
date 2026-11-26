@@ -74,6 +74,21 @@ class SegmentSpec:
     label: str
 
 
+@dataclass(frozen=True)
+class RouteShapeComparison:
+    outbound_miles: float
+    outbound_hours: float
+    return_miles: float
+    return_hours: float
+    out_and_back_miles: float
+    out_and_back_hours: float
+    loop_miles: float
+    loop_hours: float
+    loop_available: bool
+    border_crossing: bool
+    default_shape: str
+
+
 def calculate_distance_budget(
     duration_days: int,
     daily_drive_hours: float,
@@ -586,6 +601,165 @@ def fit_attractions(
         deferred=deferred,
         total_dwell_hours=total_dwell,
         feasible=not deferred,
+    )
+
+
+def apply_attraction_preferences(
+    options: list[dict[str, Any]],
+    *,
+    ranked_names: list[str],
+    rejected_names: list[str],
+) -> list[dict[str, Any]]:
+    """Apply user preference order and rejections deterministically."""
+    rejected = {
+        str(name).strip().casefold()
+        for name in rejected_names
+        if str(name).strip()
+    }
+    rank = {
+        str(name).strip().casefold(): index
+        for index, name in enumerate(ranked_names)
+    }
+    kept: list[dict[str, Any]] = []
+    for option in options:
+        name = str(option.get("name") or "").strip()
+        if name and name.casefold() not in rejected:
+            kept.append(dict(option))
+    kept.sort(
+        key=lambda option: (
+            rank.get(str(option.get("name") or "").strip().casefold(), 10_000),
+            str(option.get("name") or "").casefold(),
+        )
+    )
+    return kept
+
+
+def _route_signature(route: Any) -> tuple[tuple[float, float], ...]:
+    points: list[tuple[float, float]] = []
+    for point in getattr(route, "points", ()) or ():
+        lat = getattr(point, "lat", None)
+        lon = getattr(point, "lon", None)
+        if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+            points.append((round(float(lat), 2), round(float(lon), 2)))
+    if points:
+        return tuple(points[:: max(1, len(points) // 20)])
+    steps = getattr(route, "steps", ()) or ()
+    for step in steps:
+        lat = getattr(step, "lat", None)
+        lon = getattr(step, "lon", None)
+        if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+            points.append((round(float(lat), 2), round(float(lon), 2)))
+    return tuple(points)
+
+
+def build_route_shape_comparison(
+    *,
+    origin: str,
+    destination: str,
+    destination_lat: float,
+    destination_lon: float,
+    geocoding_service: Any,
+    routing_service: Any,
+    via_points: list[str] | None = None,
+) -> RouteShapeComparison:
+    """Compare measured out-and-back and a distinct alternate return route."""
+    origin_place = geocoding_service.resolve(origin)
+    via: list[Any] = []
+    for name in via_points or []:
+        try:
+            via.append(geocoding_service.resolve(str(name)))
+        except Exception:
+            continue
+
+    outbound = routing_service.route(
+        (origin_place.lat, origin_place.lon),
+        (float(destination_lat), float(destination_lon)),
+        via=[(place.lat, place.lon) for place in via],
+    )
+    outbound_miles = float(outbound.total_distance_m) / METERS_PER_MILE
+    outbound_hours = float(outbound.total_duration_s) / 3600.0
+
+    loop_available = False
+    loop_miles = 0.0
+    loop_hours = 0.0
+    try:
+        route_options = getattr(routing_service, "route_options", None)
+        if callable(route_options):
+            return_options = route_options(
+                (float(destination_lat), float(destination_lon)),
+                (origin_place.lat, origin_place.lon),
+                via=[(place.lat, place.lon) for place in reversed(via)],
+                alternatives=True,
+            )
+        else:
+            return_options = []
+        return_route = return_options[0] if return_options else outbound
+        if len(return_options) > 1:
+            distinct = [
+                option for option in return_options[1:]
+                if _route_signature(option) != _route_signature(return_route)
+            ]
+            if distinct:
+                return_route = distinct[0]
+        if len(return_options) > 1 and distinct:
+            loop_available = True
+            loop_miles = (
+                outbound_miles
+                + float(return_route.total_distance_m) / METERS_PER_MILE
+            )
+            loop_hours = (
+                outbound_hours
+                + float(return_route.total_duration_s) / 3600.0
+            )
+    except Exception:
+        loop_available = False
+
+    border_crossing = False
+    try:
+        origin_country = ""
+        destination_country = ""
+        origin_address = getattr(origin_place, "address", None)
+        if isinstance(origin_address, dict):
+            origin_country = str(origin_address.get("country") or "").casefold()
+        reverse = getattr(geocoding_service, "reverse", None)
+        if callable(reverse):
+            destination_place = reverse(
+                float(destination_lat),
+                float(destination_lon),
+            )
+            destination_address = getattr(destination_place, "address", None)
+            if isinstance(destination_address, dict):
+                destination_country = str(
+                    destination_address.get("country") or ""
+                ).casefold()
+        border_crossing = bool(
+            origin_country
+            and destination_country
+            and origin_country != destination_country
+        )
+    except Exception:
+        border_crossing = False
+
+    return RouteShapeComparison(
+        outbound_miles=round(outbound_miles, 1),
+        outbound_hours=round(outbound_hours, 1),
+        return_miles=round(
+            outbound_miles if not loop_available else
+            loop_miles - outbound_miles,
+            1,
+        ),
+        return_hours=round(
+            outbound_hours if not loop_available else
+            loop_hours - outbound_hours,
+            1,
+        ),
+        out_and_back_miles=round(outbound_miles * 2, 1),
+        out_and_back_hours=round(outbound_hours * 2, 1),
+        loop_miles=round(loop_miles, 1),
+        loop_hours=round(loop_hours, 1),
+        loop_available=loop_available,
+        border_crossing=border_crossing,
+        default_shape="out-and-back",
     )
 
 
