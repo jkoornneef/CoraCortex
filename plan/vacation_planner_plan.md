@@ -371,8 +371,11 @@ multi-route coordinator workflow.
 - Candidate route selection is persisted.
 - Selected candidates can be handed off as outbound and return Road Trip segments.
 - Out-and-back is the default; loops are offered only when routing provides a distinct measured return corridor.
+- Distinct loop return corridors are persisted as bounded corridor waypoints and passed into return-segment planning.
 - Border-crossing loops require explicit confirmation before handoff.
 - Attraction ranking and rejection preferences are persisted and re-fitted against the available attraction-time budget.
+- Attraction preference changes re-run the selected segment chain and recalculate dates, dwell, and departure clocks.
+- Final trip fit checks compare measured driving totals and selected attraction dwell against the duration budget.
 - The default 75/25 driving-versus-attraction calculation is implemented and configurable.
 - Ranked attraction suggestions reuse the standalone Road Trip skill's real exit-corpus ranking.
 - Attraction dwell fit is code-owned and configurable, with excess options marked deferred.

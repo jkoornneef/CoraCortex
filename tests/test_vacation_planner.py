@@ -26,6 +26,7 @@ from src.plugins.orchestrators.vacation.discovery import (
     build_route_shape_comparison,
     build_segment_chain,
     calculate_distance_budget,
+    calculate_trip_fit,
     destination_point,
     fit_attractions,
     merge_discovery_intake,
@@ -572,6 +573,23 @@ class TestRoadTripDiscoveryBudget:
         assert comparison.loop_available is True
         assert comparison.loop_miles > comparison.out_and_back_miles
         assert comparison.border_crossing is False
+        assert comparison.loop_return_via_points
+
+    def test_trip_fit_reports_infeasible_driving_and_dwell(self):
+        fit = calculate_trip_fit(
+            duration_days=3,
+            daily_drive_hours=8,
+            driving_share=0.75,
+            segments=[
+                {"plan": {"total_driving_hours": 12}},
+                {"plan": {"total_driving_hours": 12}},
+            ],
+            selected_attractions=[{"name": "Museum"}] * 20,
+            dwell_hours_per_attraction=1.5,
+        )
+        assert fit.feasible is False
+        assert "Driving totals" in fit.details[0]
+        assert "Attraction dwell totals" in fit.details[1]
 
     def test_named_region_resolution_rejects_cardinal_phrase(self):
         class StubGeo:

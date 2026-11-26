@@ -75,6 +75,18 @@ class SegmentSpec:
 
 
 @dataclass(frozen=True)
+class TripFit:
+    duration_days: int
+    driving_hours: float
+    driving_budget_hours: float
+    attraction_hours: float
+    attraction_budget_hours: float
+    dwell_hours: float
+    feasible: bool
+    details: list[str]
+
+
+@dataclass(frozen=True)
 class RouteShapeComparison:
     outbound_miles: float
     outbound_hours: float
@@ -87,6 +99,7 @@ class RouteShapeComparison:
     loop_available: bool
     border_crossing: bool
     default_shape: str
+    loop_return_via_points: list[str] = None
 
 
 def calculate_distance_budget(
@@ -634,6 +647,91 @@ def apply_attraction_preferences(
     return kept
 
 
+def calculate_trip_fit(
+    *,
+    duration_days: int,
+    daily_drive_hours: float,
+    driving_share: float,
+    segments: list[dict[str, Any]],
+    selected_attractions: list[dict[str, Any]],
+    dwell_hours_per_attraction: float,
+) -> TripFit:
+    """Check final chain totals against duration and configured budgets."""
+    if duration_days < 1:
+        raise ValueError("duration_days must be at least 1")
+    if daily_drive_hours <= 0:
+        raise ValueError("daily_drive_hours must be positive")
+    if not 0 < driving_share <= 1:
+        raise ValueError("driving_share must be greater than 0 and at most 1")
+
+    driving_hours = 0.0
+    for segment in segments:
+        plan = segment.get("plan")
+        if not isinstance(plan, dict):
+            continue
+        driving_hours += float(plan.get("total_driving_hours") or 0.0)
+
+    dwell_hours = round(
+        max(0, len(selected_attractions)) * dwell_hours_per_attraction,
+        2,
+    )
+    driving_budget = duration_days * daily_drive_hours * driving_share
+    attraction_budget = duration_days * 24 * (1 - driving_share)
+    details: list[str] = []
+    feasible = True
+    if driving_hours > driving_budget + 0.001:
+        details.append(
+            f"Driving totals {driving_hours:.1f}h exceed "
+            f"{driving_budget:.1f}h across the trip."
+        )
+        feasible = False
+    if dwell_hours > attraction_budget + 0.001:
+        details.append(
+            f"Attraction dwell totals {dwell_hours:.1f}h exceed "
+            f"{attraction_budget:.1f}h."
+        )
+        feasible = False
+    if not details:
+        details.append("The chain fits the configured time budgets.")
+
+    return TripFit(
+        duration_days=duration_days,
+        driving_hours=round(driving_hours, 2),
+        driving_budget_hours=round(driving_budget, 2),
+        attraction_hours=round(dwell_hours, 2),
+        attraction_budget_hours=round(attraction_budget, 2),
+        dwell_hours=dwell_hours,
+        feasible=feasible,
+        details=details,
+    )
+
+
+def _route_via_coordinates(route: Any) -> list[str]:
+    """Return bounded 25/50/75 corridor waypoints for a distinct route."""
+    points: list[tuple[float, float]] = []
+    for point in getattr(route, "points", ()) or ():
+        lat = getattr(point, "lat", None)
+        lon = getattr(point, "lon", None)
+        if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+            points.append((float(lat), float(lon)))
+    if not points:
+        for step in getattr(route, "steps", ()) or ():
+            lat = getattr(step, "lat", None)
+            lon = getattr(step, "lon", None)
+            if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+                points.append((float(lat), float(lon)))
+    if len(points) < 3:
+        return []
+    indexes = sorted(set(
+        max(0, min(len(points) - 1, round((len(points) - 1) * fraction)))
+        for fraction in (0.25, 0.50, 0.75)
+    ))
+    return [
+        f"{points[index][0]:.5f},{points[index][1]:.5f}"
+        for index in indexes
+    ]
+
+
 def _route_signature(route: Any) -> tuple[tuple[float, float], ...]:
     points: list[tuple[float, float]] = []
     for point in getattr(route, "points", ()) or ():
@@ -682,6 +780,8 @@ def build_route_shape_comparison(
     loop_available = False
     loop_miles = 0.0
     loop_hours = 0.0
+    loop_return_via_points: list[str] = []
+    distinct = []
     try:
         route_options = getattr(routing_service, "route_options", None)
         if callable(route_options):
@@ -703,6 +803,7 @@ def build_route_shape_comparison(
                 return_route = distinct[0]
         if len(return_options) > 1 and distinct:
             loop_available = True
+            loop_return_via_points = _route_via_coordinates(return_route)
             loop_miles = (
                 outbound_miles
                 + float(return_route.total_distance_m) / METERS_PER_MILE
@@ -760,6 +861,7 @@ def build_route_shape_comparison(
         loop_available=loop_available,
         border_crossing=border_crossing,
         default_shape="out-and-back",
+        loop_return_via_points=loop_return_via_points,
     )
 
 

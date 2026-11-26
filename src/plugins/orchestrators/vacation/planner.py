@@ -37,6 +37,7 @@ from src.plugins.orchestrators.vacation.discovery import (
     build_candidate_routes,
     build_route_shape_comparison,
     calculate_distance_budget,
+    calculate_trip_fit,
     fit_attractions,
     merge_discovery_intake,
     next_discovery_question,
@@ -1060,7 +1061,10 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         if route_shape_reply is not None:
             return route_shape_reply
 
-        attraction_reply = self._maybe_answer_attraction_preferences(message)
+        attraction_reply = self._maybe_answer_attraction_preferences(
+            message,
+            skill_registry=skill_registry,
+        )
         if attraction_reply is not None:
             return attraction_reply
 
@@ -2128,6 +2132,7 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
                 "loop_available": shape.loop_available,
                 "border_crossing": shape.border_crossing,
                 "default_shape": shape.default_shape,
+                "loop_return_via_points": shape.loop_return_via_points,
             }
         except Exception as exc:
             logger.warning("Road-trip route shape comparison unavailable: %s", exc)
@@ -2271,6 +2276,7 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
     def _maybe_answer_attraction_preferences(
         self,
         message: str,
+        skill_registry: Any = None,
     ) -> OrchestratorResponse | None:
         """Re-rank or reject persisted attraction choices and re-fit them."""
         if self._trip is None:
@@ -2394,6 +2400,12 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         }
         self._store.save_trip(self._trip)
 
+        handoff = self._handoff_selected_candidate(
+            skill_registry=skill_registry,
+        )
+        if handoff is not None:
+            return handoff
+
         selected_names = [
             str(item.get("name") or "").strip()
             for item in fit.selected
@@ -2468,6 +2480,7 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         max_driving_days: int,
         dwell_hours: float,
         side: str,
+        via_points: list[str] | None = None,
     ) -> tuple[list[dict[str, Any]], str, str] | tuple[None, str, str]:
         """Execute one ordered segment chain and carry arrival clocks forward."""
         specs = build_segment_chain(
@@ -2490,7 +2503,7 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
                 travel_date=next_date,
                 start_at=next_start,
                 max_driving_days=max_driving_days,
-                via_points=[],
+                via_points=list(via_points or []),
             )
             if not result.get("success"):
                 return None, next_date, next_start
@@ -2677,6 +2690,14 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             max_driving_days=segment_days,
             dwell_hours=dwell_hours,
             side="return",
+            via_points=(
+                list(
+                    (self._trip.model_extra.get("road_trip_route_shape") or {})
+                    .get("loop_return_via_points", [])
+                )
+                if route_shape == "loop"
+                else []
+            ),
         )
         if inbound_segments is None:
             return OrchestratorResponse(
@@ -2700,6 +2721,30 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         for segment in segments:
             segment["route_shape"] = route_shape
         self._trip.model_extra["road_trip_segments"] = segments
+        selected_attractions = [
+            dict(item)
+            for item in (
+                outbound_fit.selected + inbound_fit.selected
+            )
+        ]
+        trip_fit = calculate_trip_fit(
+            duration_days=int(discovery.get("duration_days") or 1),
+            daily_drive_hours=daily_hours,
+            driving_share=driving_share,
+            segments=segments,
+            selected_attractions=selected_attractions,
+            dwell_hours_per_attraction=dwell_hours,
+        )
+        self._trip.model_extra["road_trip_final_fit"] = {
+            "duration_days": trip_fit.duration_days,
+            "driving_hours": trip_fit.driving_hours,
+            "driving_budget_hours": trip_fit.driving_budget_hours,
+            "attraction_hours": trip_fit.attraction_hours,
+            "attraction_budget_hours": trip_fit.attraction_budget_hours,
+            "dwell_hours": trip_fit.dwell_hours,
+            "feasible": trip_fit.feasible,
+            "details": trip_fit.details,
+        }
         self._trip.model_extra["road_trip_attraction_fit"] = {
             "available_hours": outbound_fit.available_hours,
             "dwell_hours_per_attraction": dwell_hours,
@@ -2720,7 +2765,10 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
                 f"Attraction fit: {len(outbound_fit.selected) + len(inbound_fit.selected)} "
                 f"ranked stops fit within the available attraction time "
                 f"({outbound_fit.available_hours:.1f} hours). "
-                f"{len(outbound_fit.deferred) + len(inbound_fit.deferred)} are deferred."
+                f"{len(outbound_fit.deferred) + len(inbound_fit.deferred)} are deferred.\n\n"
+                f"Final fit: {'fits' if trip_fit.feasible else 'does not fit'} "
+                f"{trip_fit.driving_hours:.1f}/{trip_fit.driving_budget_hours:.1f} driving hours "
+                f"and {trip_fit.dwell_hours:.1f}/{trip_fit.attraction_budget_hours:.1f} attraction hours."
             ),
             needs_input=False,
         )
