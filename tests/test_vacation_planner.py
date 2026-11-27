@@ -43,6 +43,10 @@ from src.llm.time_duration import (
     parse_duration,
     resolve_date_span,
 )
+from src.plugins.orchestrators.vacation.dependencies import (
+    evaluate_dependencies,
+    find_reservation_conflicts,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -227,6 +231,126 @@ class TestVacationRouting:
 
         with pytest.raises(ReachedClassifier):
             assistant._answer_impl("When did we visit Aruba in 1999?")
+
+
+class TestDependencyRules:
+    def test_overlapping_hotels_are_a_conflict(self):
+        reservations = [
+            Reservation(
+                reservation_id="h1",
+                trip_id="t1",
+                reservation_type=ReservationType.HOTEL,
+                name="Hotel A",
+                start_at="2026-12-01",
+                end_at="2026-12-04",
+                confirmed=True,
+            ),
+            Reservation(
+                reservation_id="h2",
+                trip_id="t1",
+                reservation_type=ReservationType.HOTEL,
+                name="Hotel B",
+                start_at="2026-12-03",
+                end_at="2026-12-06",
+                confirmed=True,
+            ),
+        ]
+        conflicts = find_reservation_conflicts(reservations)
+        assert len(conflicts) == 1
+        assert conflicts[0].conflict_type == "overlap"
+
+    def test_early_flight_requires_hotel_or_not_needed(self):
+        trip = Trip(
+            trip_id="t1",
+            name="Trip",
+            start_date="2026-12-01",
+            end_date="2026-12-05",
+        )
+        flight = Reservation(
+            reservation_id="f1",
+            trip_id="t1",
+            reservation_type=ReservationType.FLIGHT,
+            name="AA 123",
+            start_at="2026-12-01T06:30",
+            confirmed=True,
+        )
+        result = evaluate_dependencies(
+            trip,
+            [flight],
+            now_iso="2026-11-26T12:00:00+00:00",
+        )
+        assert any(
+            item.rule_id == "hotel_before_early_flight"
+            for item in result.items
+        )
+
+    def test_cancellation_deadline_is_open_item(self):
+        trip = Trip(trip_id="t1", name="Trip")
+        hotel = Reservation(
+            reservation_id="h1",
+            trip_id="t1",
+            reservation_type=ReservationType.HOTEL,
+            name="Hotel",
+            cancellation_deadline="2026-11-28T12:00:00+00:00",
+            confirmed=True,
+        )
+        result = evaluate_dependencies(
+            trip,
+            [hotel],
+            now_iso="2026-11-26T12:00:00+00:00",
+        )
+        assert any(
+            item.rule_id.startswith("cancellation_deadline:")
+            for item in result.items
+        )
+
+    def test_not_needed_suppresses_rule(self):
+        trip = Trip(
+            trip_id="t1",
+            name="Trip",
+            start_date="2026-12-01",
+            end_date="2026-12-05",
+            model_extra={"dependency_not_needed": ["airport_transfer"]},
+        )
+        flight = Reservation(
+            reservation_id="f1",
+            trip_id="t1",
+            reservation_type=ReservationType.FLIGHT,
+            name="AA 123",
+            start_at="2026-12-01T12:00",
+            confirmed=True,
+        )
+        result = evaluate_dependencies(
+            trip,
+            [flight],
+            now_iso="2026-11-26T12:00:00+00:00",
+        )
+        assert not any(
+            item.rule_id == "airport_transfer"
+            for item in result.items
+        )
+
+    def test_mark_bookings_complete_is_blocked_by_open_dependency(self, tmp_path):
+        from src.plugins.orchestrators.vacation.planner import (
+            VacationPlannerOrchestrator,
+        )
+        store = TripStore(tmp_path / "trips.db")
+        trip = Trip(
+            trip_id="t1",
+            name="Trip",
+            destination="Miami",
+            start_date="2026-12-01",
+            end_date="2026-12-05",
+            model_extra={"international": True},
+        )
+        store.save_trip(trip)
+        planner = VacationPlannerOrchestrator(trip_store=store)
+        planner._trip = trip
+
+        actions = planner.mark_bookings_complete()
+
+        assert any("Bookings remain blocked" in action for action in actions)
+        assert trip.model_extra.get("bookings_complete") is not True
 
 
 # ---------------------------------------------------------------------------

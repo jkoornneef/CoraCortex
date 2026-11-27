@@ -43,6 +43,9 @@ from src.plugins.orchestrators.vacation.discovery import (
     next_discovery_question,
     next_segment_start,
 )
+from src.plugins.orchestrators.vacation.dependencies import (
+    evaluate_dependencies,
+)
 from src.plugins.orchestrators.vacation.models import (
     ReservationStatus,
     ReservationType,
@@ -337,22 +340,112 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         if trip is None:
             return "<p>No active vacation checklist.</p>"
         reservations = self._store.list_reservations(trip.trip_id)
-        items = [
-            "Confirm reservation candidates",
-            "Review cancellation deadlines",
-            "Check documents and visa requirements",
-        ]
-        if reservations:
-            items.append("Review reservation times and conflicts")
-        parts = ["<h3>Vacation checklist</h3><ul>"]
-        for item in items:
-            parts.append(f"<li>{item}</li>")
-        parts.append("</ul>")
-        parts.append(
-            "<p><small>Dependency-rule evaluation is pending; "
-            "this checklist is a preparation placeholder.</small></p>"
+        result = evaluate_dependencies(
+            trip,
+            reservations,
+            now_iso=datetime.now(timezone.utc).isoformat(),
+            early_flight_hour=self._config.early_flight_hour,
+            airport_drive_threshold_hours=self._config.airport_drive_threshold_hours,
+            long_trip_days=self._config.long_trip_days,
+            cancellation_todo_days=self._config.cancellation_todo_days,
+            document_check_threshold_days=self._config.document_check_threshold_days,
         )
+        trip.model_extra["dependency_items"] = [
+            item.to_dict() for item in result.items
+        ]
+        trip.model_extra["reservation_conflicts"] = [
+            conflict.to_dict() for conflict in result.conflicts
+        ]
+        self._store.save_trip(trip)
+        parts = ["<h3>Vacation checklist</h3><ul>"]
+        if not result.items:
+            parts.append("<li>No dependency open items found.</li>")
+        for item in result.items:
+            status = "Open" if item.status == "open" else item.status.title()
+            parts.append(
+                f"<li><b>{status}: {item.title}</b>"
+                f"<br>{item.description}</li>"
+            )
+        parts.append("</ul>")
         return "".join(parts)
+
+    def evaluate_dependency_items(self) -> dict[str, Any]:
+        trip = self._load_active_trip()
+        if trip is None:
+            return {"items": [], "conflicts": [], "blocking": []}
+        reservations = self._store.list_reservations(trip.trip_id)
+        from src.clock import now_iso as clock_now_iso
+        result = evaluate_dependencies(
+            trip,
+            reservations,
+            now_iso=clock_now_iso(),
+            early_flight_hour=self._config.early_flight_hour,
+            airport_drive_threshold_hours=self._config.airport_drive_threshold_hours,
+            long_trip_days=self._config.long_trip_days,
+            cancellation_todo_days=self._config.cancellation_todo_days,
+            document_check_threshold_days=self._config.document_check_threshold_days,
+        )
+        trip.model_extra["dependency_items"] = [
+            item.to_dict() for item in result.items
+        ]
+        trip.model_extra["reservation_conflicts"] = [
+            conflict.to_dict() for conflict in result.conflicts
+        ]
+        self._store.save_trip(trip)
+        return {
+            "items": [item.to_dict() for item in result.items],
+            "conflicts": [conflict.to_dict() for conflict in result.conflicts],
+            "blocking": [item.to_dict() for item in result.blocking_items],
+        }
+
+    def mark_dependency_not_needed(self, rule_id: str) -> list[str]:
+        trip = self._load_active_trip()
+        if trip is None:
+            return []
+        rule_id = str(rule_id or "").strip()
+        if not rule_id:
+            return []
+        not_needed = trip.model_extra.setdefault(
+            "dependency_not_needed",
+            [],
+        )
+        if not isinstance(not_needed, list):
+            not_needed = []
+        if rule_id not in not_needed:
+            not_needed.append(rule_id)
+        trip.model_extra["dependency_not_needed"] = not_needed
+        self._store.save_trip(trip)
+        return not_needed
+
+    def _maybe_mark_dependency_not_needed(
+        self,
+        message: str,
+    ) -> OrchestratorResponse | None:
+        """Record an explicit 'not needed' answer for an open dependency."""
+        lowered = str(message or "").strip().casefold()
+        if not re.search(r"\b(?:not needed|not necessary|we don't need|no need)\b", lowered):
+            return None
+        dependency = self.evaluate_dependency_items()
+        matched: list[str] = []
+        for item in dependency["blocking"]:
+            rule_id = str(item["rule_id"])
+            title = str(item["title"]).casefold()
+            rule_terms = rule_id.replace("_", " ").casefold()
+            if (
+                rule_terms in lowered
+                or any(term in lowered and term in title for term in (
+                    "hotel", "cruise", "flight", "parking", "transfer",
+                    "rental", "insurance", "document", "lodging",
+                ))
+            ):
+                self.mark_dependency_not_needed(rule_id)
+                matched.append(item["title"])
+        if not matched:
+            return None
+        return OrchestratorResponse(
+            message="Marked not needed: " + ", ".join(matched) + ".",
+            needs_input=False,
+        )
 
     def _routing(self) -> Any:
         if self._routing_service is None:
@@ -1185,6 +1278,10 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         if self._trip is None:
             self._trip = self._store.get_active_trip()
 
+        dependency_reply = self._maybe_mark_dependency_not_needed(message)
+        if dependency_reply is not None:
+            return dependency_reply
+
         reservation_reply = self._answer_pending_reservation(message)
         if reservation_reply is not None:
             return reservation_reply
@@ -1317,6 +1414,22 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         if phase == VacationPhase.BOOKING and self._classify_bookings_done(
             message, llm_call
         ):
+            dependency = self.evaluate_dependency_items()
+            blocking = dependency["blocking"]
+            if blocking:
+                lines = "\n".join(
+                    f"- **{item['title']}**: {item['description']}"
+                    for item in blocking
+                )
+                return OrchestratorResponse(
+                    message=(
+                        "Bookings are not complete yet. I found these blocking "
+                        "dependency items:\n\n"
+                        + lines
+                        + "\n\nResolve these items or mark each one 'not needed'."
+                    ),
+                    needs_input=True,
+                )
             actions = self.mark_bookings_complete()
             self._store.save_trip(self._trip)
             return OrchestratorResponse(
@@ -2669,6 +2782,18 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         if self._trip is None:
             return None
         lowered = str(message or "").casefold()
+        status_statement = re.search(
+            r"\b(?:bookings?\s+(?:are\s+)?(?:complete|done|finished|sorted)"
+            r"|done\s+(?:with\s+)?(?:the\s+)?bookings?"
+            r"|all\s+(?:bookings?\s+)?(?:done|set|complete|sorted))\b",
+            lowered,
+        )
+        status_flights = re.search(
+            r"\b(?:we|we've|i)\s+(?:have\s+)?booked\s+(?:the\s+)?flights?\b",
+            lowered,
+        )
+        if status_statement or status_flights:
+            return None
         capture_cue = re.search(
             r"\b(?:i booked|we booked|reservation(?: number)?|confirmation(?: number)?|"
             r"booking confirmation|hotel confirmation|flight confirmation)\b",
@@ -4133,19 +4258,26 @@ Respond with JSON only: {{"intent": "..."}}
             if is_follow_up:
                 result = road_trip_skill.execute_from_query(message)
             else:
-                result = road_trip_skill.execute(
-                    action="plan",
-                    origin=origin,
-                    destination=trip.destination or "TBD",
-                    travel_date=trip.start_date or "TBD",
-                    start_at=stated_start_at(message),
-                    max_drive_hours_per_day=trip.model_extra.get(
-                        "max_daily_driving_hours"
+                plan_kwargs: dict[str, Any] = {
+                    "action": "plan",
+                    "origin": origin,
+                    "destination": trip.destination or "TBD",
+                    "travel_date": trip.start_date or "TBD",
+                    "start_at": stated_start_at(message),
+                    "via_points": trip.model_extra.get("via_points", []),
+                    "food_preferences": (
+                        "family-friendly"
+                        if trip.travel_party == TravelParty.FAMILY
+                        else ""
                     ),
-                    max_driving_days=trip.model_extra.get("max_driving_days"),
-                    via_points=trip.model_extra.get("via_points", []),
-                    food_preferences="family-friendly" if trip.travel_party == TravelParty.FAMILY else "",
-                )
+                }
+                max_daily = trip.model_extra.get("max_daily_driving_hours")
+                if max_daily is not None:
+                    plan_kwargs["max_drive_hours_per_day"] = max_daily
+                max_days = trip.model_extra.get("max_driving_days")
+                if max_days is not None:
+                    plan_kwargs["max_driving_days"] = max_days
+                result = road_trip_skill.execute(**plan_kwargs)
 
             if result.get("success"):
                 plan_data = result.get("data") or {}
@@ -4298,6 +4430,34 @@ Respond with JSON only: {{"intent": "..."}}
             prompt,
             system="Generate a final preparation checklist.",
         )
+
+        dependency = self.evaluate_dependency_items()
+        open_items = dependency["blocking"]
+        dependency_lines = []
+        if open_items:
+            for item in open_items:
+                dependency_lines.append(
+                    f"- **{item['title']}**: {item['description']}"
+                )
+                if todo_skill:
+                    try:
+                        todo_skill.execute(
+                            action="create",
+                            title=item["title"],
+                            priority="high" if item["blocking"] else "medium",
+                            due_date=item["due_at"] or None,
+                        )
+                        actions_taken.append(
+                            f"Created todo: {item['title']}"
+                        )
+                    except Exception:
+                        pass
+        if dependency_lines:
+            response = (
+                response.rstrip()
+                + "\n\n## Blocking dependency items\n"
+                + "\n".join(dependency_lines)
+            )
 
         return OrchestratorResponse(
             message=response,
@@ -4561,6 +4721,14 @@ Respond with JSON only: {{"intent": "..."}}
         """
         if self._trip is None:
             return []
+        dependency = self.evaluate_dependency_items()
+        if dependency["blocking"]:
+            return [
+                "Bookings remain blocked: "
+                + ", ".join(
+                    item["title"] for item in dependency["blocking"]
+                )
+            ]
         if self._trip.model_extra.get("bookings_complete"):
             return []
         self._trip.model_extra["bookings_complete"] = True

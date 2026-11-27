@@ -178,6 +178,18 @@ class VacationConfig:
     attraction_visit_hours: float = 1.5
     """Default dwell time used when code fits ranked attractions into trip time."""
 
+    early_flight_hour: float = 8.0
+    """Departures before this hour require pre-flight lodging or explicit not-needed."""
+
+    airport_drive_threshold_hours: float = 2.0
+    """Reserved for airport/port transfer and pre-travel lodging thresholds."""
+
+    long_trip_days: int = 7
+    """Trips longer than this require a long-term parking decision."""
+
+    cancellation_todo_days: int = 7
+    """Cancellation deadlines within this window are blocking todo items."""
+
     @classmethod
     def from_dict(cls, data: Any) -> "VacationConfig":
         """Build from a config-file fragment, tolerating a missing entry."""
@@ -219,6 +231,18 @@ class VacationConfig:
             average_speed_mph=_as_float(data.get("average_speed_mph"), 55.0),
             attraction_visit_hours=_as_float(
                 data.get("attraction_visit_hours"), 1.5
+            ),
+            early_flight_hour=_as_float(
+                data.get("early_flight_hour"), 8.0
+            ),
+            airport_drive_threshold_hours=_as_float(
+                data.get("airport_drive_threshold_hours"), 2.0
+            ),
+            long_trip_days=int(
+                _as_float(data.get("long_trip_days"), 7.0)
+            ),
+            cancellation_todo_days=int(
+                _as_float(data.get("cancellation_todo_days"), 7.0)
             ),
         )
 

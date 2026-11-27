@@ -289,24 +289,33 @@ them to the user.
 2. Manual and email reservation capture — implemented
    - Email and pasted/manual facts create unconfirmed candidates.
    - User confirmation is required before status becomes `booked`.
-3. Dependency rule engine
+3. Conflict and cancellation-deadline checks — implemented
+   - Same-type overlapping reservations are detected.
+   - Cancellation deadlines become open todo candidates.
+4. Dependency rule engine — implemented
    - Pure-code module returning `OpenItem[]` from trip + reservations + config.
    - Replace the generic final checklist with rule output plus the generic
      items.
    - Tests: one per rule, including "satisfied by explicit not-needed".
-4. Discovery intake
+5. Todo/calendar open-item creation — implemented
+   - The final checklist creates todos for blocking dependency items.
+6. Booking-completion gate — implemented
+   - "Bookings complete" is blocked while dependency items remain open.
+7. Replace the generic final checklist — implemented
+   - Dependency open items are appended to the final preparation checklist.
+8. Discovery intake
    - Structured intake model; LLM parses text, code validates and geocodes.
    - One-question-at-a-time follow-ups.
-5. Distance-budget route proposal
+9. Distance-budget route proposal
    - Budget calculator, bearing fan, corridor attraction lookup, fit checker.
    - Tests with fixed fixtures: provider replay, no network, no browser.
-6. Preference loop
+10. Preference loop
    - Ranking input, per-route fit check, trade-off rendering in code.
-7. Segment hand-off to `road_trip_planner` (start-time chaining from
+11. Segment hand-off to `road_trip_planner` (start-time chaining from
    attraction departure, per-segment re-run), then `flight_planner` and
    mixed (drive then fly) composition.
-8. Anchor types and sub-items (cruise ports, multi-park, excursions).
-9. Config surface for thresholds and `driving_share`.
+12. Anchor types and sub-items (cruise ports, multi-park, excursions).
+13. Config surface for thresholds and `driving_share`.
 
 ## 8. Decisions needed
 
@@ -334,26 +343,33 @@ them to the user.
 
 
 ## 10. Summarized "What's Missing"
-- Open-ended vacation discovery: No guided “what did you have in mind?” flow for regions, pace, season, party, budget, or must-see stops.
-- Distance-budgeted destination discovery: No route-shape proposals, bearing/radius search, or loop-versus-out-and-back comparison.
-- Reservation management: There is only a generic bookings list, with no dedicated reservation model or workflow for hotels, flights, rentals, tickets, cruises, cancellation dates, or conflicts.
-- Dependency-checking: The final checklist cannot yet reliably verify hotel-before-flight, airport transfer, parking, pet care, insurance, cruise arrival buffers, or gaps and overlaps.
-- Booking execution: “Booking” currently means waiting for the user to say the bookings are complete. It does not search or book flights, hotels, cars, or excursions.
+- Open-ended vacation discovery is now partially implemented with structured
+  intake, duration parsing, named-region routing, and route concepts.
+- Reservation management is implemented for capture, persistence, review,
+  edit, confirm, and discard. It does not yet provide provider-specific booking
+  execution or full conflict editing.
+- Dependency checking is implemented for overlap, cancellation deadlines,
+  early-flight lodging, cruise lodging, transfer, parking, insurance,
+  documents, and lodging gaps. Broader pet/person-care and home-shutdown
+  data entry remain incomplete.
+- Booking execution remains an external-provider gap. Cora records and
+  coordinates bookings but does not search or book flights, hotels, cars,
+  or excursions.
 - ACTIVE and POST_TRIP lifecycle: They exist in the model but have no meaningful active-trip or post-trip handlers.
 - Mixed-trip composition: No coordinator-level chaining of cruise/flight/car/drive segments, although standalone road-trip and flight skills exist separately.
 - Seasonal and constraint-aware planning: No systematic handling of weather, opening hours, timed entry, ferries, tolls, borders, EV charging, return-route needs, or conflict costs.
 - Real time and reservation synchronization: Email itinerary extraction exists, but it does not continuously reconcile flight changes, booking updates, cancellations, or conflicts.
 
 ## 11. My assessment
-The Vacation Planner is currently a working travel-state and preparation assistant,
-not yet a complete travel coordinator. The active roadmap priority is to finish
-open-ended road-trip discovery before reservations and dependency rules.
+The Vacation Planner is now a working travel-state, discovery, and
+reservation-coordination assistant, with code-owned dependency checks.
 
-- Structured intake and a code-owned distance budget are implemented.
-- Measured 2–3 candidate out-and-back concepts and candidate selection are implemented.
-- Attraction fit/ranking and segment hand-off remain next.
-- Reservation capture and code-owned dependency rules remain important later work.
-- ACTIVE and POST_TRIP lifecycle work remains after coordinator planning is stable.
+- Reservation capture, review, edit, confirm, and discard are implemented.
+- Code-owned overlap, cancellation, lodging, transfer, parking, insurance,
+  document, and cruise/flight dependency items are implemented.
+- "Bookings complete" is blocked while blocking dependency items remain open.
+- External booking and provider search are still missing.
+- ACTIVE and POST_TRIP lifecycle work remains after reservation management is complete.
 
 ## 12. Standalone Road Trip capabilities completed
 - Measured routes, geocoding, and route-day splitting.
@@ -414,6 +430,10 @@ multi-route coordinator workflow.
   matching place, the planner asks the user to choose and offers a 50 km
   region around that place (center, west side, east side). The point is not
   presented as an exact destination; it is an inferred region candidate.
+- Reservation capture, edit, confirm, discard, and source preview are implemented
+  in the Vacation workspace.
+- Dependency open items are code-owned and block booking completion until
+  satisfied or explicitly marked not needed.
 - Cora and the Experts tab share a `+` attachment control beside the chat
   composer. Supported files use the common text/PDF/email/image/Office
   extraction pipeline. Cora answers generally; an active Expert routes the
