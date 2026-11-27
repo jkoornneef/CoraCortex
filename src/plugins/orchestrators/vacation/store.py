@@ -15,7 +15,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from src.plugins.orchestrators.vacation.models import Trip, TripCheckIn
+from src.plugins.orchestrators.vacation.models import (
+    Reservation,
+    ReservationStatus,
+    Trip,
+    TripCheckIn,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +88,21 @@ class TripStore:
                 FOREIGN KEY (trip_id) REFERENCES trips(trip_id)
             );
 
+            CREATE TABLE IF NOT EXISTS trip_reservations (
+                reservation_id TEXT PRIMARY KEY,
+                trip_id        TEXT NOT NULL,
+                reservation_type TEXT NOT NULL,
+                status         TEXT NOT NULL,
+                confirmed      INTEGER NOT NULL DEFAULT 0,
+                start_at       TEXT NOT NULL DEFAULT '',
+                end_at         TEXT NOT NULL DEFAULT '',
+                location       TEXT NOT NULL DEFAULT '',
+                data           JSON NOT NULL,
+                created_at     TEXT NOT NULL,
+                updated_at     TEXT NOT NULL,
+                FOREIGN KEY (trip_id) REFERENCES trips(trip_id)
+            );
+
             CREATE INDEX IF NOT EXISTS idx_trips_status
                 ON trips(status);
             CREATE INDEX IF NOT EXISTS idx_trips_phase
@@ -91,6 +111,10 @@ class TripStore:
                 ON trip_checkins(scheduled_at, completed);
             CREATE INDEX IF NOT EXISTS idx_checkins_trip
                 ON trip_checkins(trip_id);
+            CREATE INDEX IF NOT EXISTS idx_reservations_trip
+                ON trip_reservations(trip_id);
+            CREATE INDEX IF NOT EXISTS idx_reservations_status
+                ON trip_reservations(trip_id, status, confirmed);
             """
         )
         self.conn.commit()
@@ -117,6 +141,9 @@ class TripStore:
                     now,
                 ),
             )
+        for reservation in trip.reservations:
+            reservation.trip_id = trip.trip_id
+            self.save_reservation(reservation)
 
     def get_trip(self, trip_id: str) -> Trip | None:
         """Return a trip by ID, or ``None``."""
@@ -124,7 +151,9 @@ class TripStore:
             "SELECT data FROM trips WHERE trip_id = ?", (trip_id,)
         ).fetchone()
         if row:
-            return Trip.from_dict(json.loads(row[0]))
+            trip = Trip.from_dict(json.loads(row[0]))
+            trip.reservations = self.list_reservations(trip_id)
+            return trip
         return None
 
     def get_active_trip(self) -> Trip | None:
@@ -134,7 +163,9 @@ class TripStore:
             "ORDER BY updated_at DESC LIMIT 1"
         ).fetchone()
         if row:
-            return Trip.from_dict(json.loads(row[0]))
+            trip = Trip.from_dict(json.loads(row[0]))
+            trip.reservations = self.list_reservations(trip.trip_id)
+            return trip
         return None
 
     def list_trips(self, *, status: str | None = None) -> list[Trip]:
@@ -148,7 +179,12 @@ class TripStore:
             rows = self.conn.execute(
                 "SELECT data FROM trips ORDER BY updated_at DESC"
             ).fetchall()
-        return [Trip.from_dict(json.loads(r[0])) for r in rows]
+        trips: list[Trip] = []
+        for row in rows:
+            trip = Trip.from_dict(json.loads(row[0]))
+            trip.reservations = self.list_reservations(trip.trip_id)
+            trips.append(trip)
+        return trips
 
     def delete_trip(self, trip_id: str) -> bool:
         """Delete a trip and its check-ins.  Returns ``True`` if deleted."""
@@ -158,6 +194,119 @@ class TripStore:
             )
             self.conn.execute(
                 "DELETE FROM trip_checkins WHERE trip_id = ?", (trip_id,)
+            )
+            self.conn.execute(
+                "DELETE FROM trip_reservations WHERE trip_id = ?", (trip_id,)
+            )
+            return cursor.rowcount > 0
+
+    # -- reservation CRUD -----------------------------------------------
+
+    def save_reservation(self, reservation: Reservation) -> Reservation:
+        """Insert or update a typed reservation."""
+        now = _now_iso()
+        reservation.created_at = reservation.created_at or now
+        reservation.updated_at = now
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT OR REPLACE INTO trip_reservations
+                    (reservation_id, trip_id, reservation_type, status, confirmed,
+                     start_at, end_at, location, data, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    reservation.reservation_id,
+                    reservation.trip_id,
+                    reservation.reservation_type.value,
+                    reservation.status.value,
+                    1 if reservation.confirmed else 0,
+                    reservation.start_at,
+                    reservation.end_at,
+                    reservation.location,
+                    json.dumps(reservation.to_dict()),
+                    reservation.created_at,
+                    reservation.updated_at,
+                ),
+            )
+        return reservation
+
+    def get_reservation(self, reservation_id: str) -> Reservation | None:
+        row = self.conn.execute(
+            """
+            SELECT data FROM trip_reservations
+            WHERE reservation_id = ?
+            """,
+            (reservation_id,),
+        ).fetchone()
+        return Reservation.from_dict(json.loads(row[0])) if row else None
+
+    def list_reservations(
+        self,
+        trip_id: str,
+        *,
+        confirmed: bool | None = None,
+    ) -> list[Reservation]:
+        if confirmed is None:
+            rows = self.conn.execute(
+                """
+                SELECT data FROM trip_reservations
+                WHERE trip_id = ?
+                ORDER BY start_at, created_at
+                """,
+                (trip_id,),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                SELECT data FROM trip_reservations
+                WHERE trip_id = ? AND confirmed = ?
+                ORDER BY start_at, created_at
+                """,
+                (trip_id, 1 if confirmed else 0),
+            ).fetchall()
+        return [Reservation.from_dict(json.loads(row[0])) for row in rows]
+
+    def confirm_reservation(
+        self,
+        reservation_id: str,
+        *,
+        status: ReservationStatus = ReservationStatus.BOOKED,
+    ) -> Reservation | None:
+        reservation = self.get_reservation(reservation_id)
+        if reservation is None:
+            return None
+        reservation.confirmed = True
+        reservation.status = status
+        now = _now_iso()
+        reservation.updated_at = now
+        data = reservation.to_dict()
+        with self.conn:
+            cursor = self.conn.execute(
+                """
+                UPDATE trip_reservations
+                SET confirmed = 1,
+                    status = ?,
+                    data = ?,
+                    updated_at = ?
+                WHERE reservation_id = ?
+                """,
+                (
+                    status.value,
+                    json.dumps(data),
+                    now,
+                    reservation_id,
+                ),
+            )
+        if cursor.rowcount <= 0:
+            return None
+        return reservation
+
+    def delete_reservation(self, reservation_id: str) -> bool:
+        with self.conn:
+            cursor = self.conn.execute(
+                "DELETE FROM trip_reservations WHERE reservation_id = ?",
+                (reservation_id,),
             )
             return cursor.rowcount > 0
 

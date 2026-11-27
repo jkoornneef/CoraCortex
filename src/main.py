@@ -1,6 +1,7 @@
 # src/main.py
 
 from pathlib import Path
+from typing import Any
 import json
 import logging
 import threading
@@ -1180,6 +1181,70 @@ class PersonalAssistant:
     ) -> tuple[str, dict | None]:
         """Run an Expert turn and return a structured choice, if any."""
         return self._expert_turn(query, history, expert_name)
+
+    def process_attachment(
+        self,
+        files: Any,
+        history: list | None = None,
+        expert_name: str | None = None,
+    ) -> tuple[str, dict | None, str | None]:
+        """Extract uploaded files and route them through Cora or an Expert."""
+        if isinstance(files, (str, Path)):
+            file_paths = [str(files)]
+        elif isinstance(files, (list, tuple)):
+            file_paths = [str(item) for item in files if item]
+        else:
+            file_paths = []
+        if not file_paths:
+            return "No file was attached.", None, None
+
+        from src.ingestion.content_extract import extract_content
+
+        extracted: list[str] = []
+        unsupported: list[str] = []
+        for file_path in file_paths:
+            path = Path(file_path)
+            try:
+                text = extract_content(path, file_name=path.name)
+            except Exception as exc:
+                logger.warning("Attachment extraction failed for %s: %s", path, exc)
+                text = None
+            if text and str(text).strip():
+                content = str(text).strip()
+                if len(content) > 50000:
+                    content = content[:50000] + "\n[Attachment text truncated]"
+                extracted.append(f"### Attached file: {path.name}\n\n{content}")
+            else:
+                unsupported.append(path.name)
+
+        if not extracted:
+            names = ", ".join(unsupported) if unsupported else "the attachment"
+            return (
+                f"I could not extract readable text from {names}. "
+                "Try a PDF, text, HTML, EML, or image with readable text.",
+                None,
+                None,
+            )
+
+        prompt = (
+            "Analyze the attached document(s). "
+            "If this is a reservation confirmation, extract booking facts "
+            "but do not claim a candidate is confirmed until the user confirms it.\n\n"
+            + "\n\n".join(extracted)
+        )
+        if unsupported:
+            prompt += "\n\nAlso could not read: " + ", ".join(unsupported)
+
+        history_rows = list(history or [])
+        if expert_name:
+            answer, choice = self._expert_turn(prompt, history_rows, expert_name)
+            return answer, choice, None
+
+        answer, choice, suggestion = self.chat_with_choice_and_suggestion(
+            prompt,
+            history_rows,
+        )
+        return answer, choice, suggestion
 
     #: Which skill action answers a given picker ``kind``.
     #:
@@ -4576,14 +4641,28 @@ with gr.Blocks() as demo:
                     elem_id="cora_expert_suggestion",
                 )
 
-                textbox = gr.Textbox(
-                    show_label=False,
-                    placeholder="Type a message…",
-                    scale=1,
-                    autofocus=True,
-                    container=False,
-                    elem_id="cora_composer",
-                )
+                with gr.Row(elem_id="cora_composer_row"):
+                    cora_upload = gr.UploadButton(
+                        "+",
+                        file_count="multiple",
+                        file_types=[
+                            ".pdf", ".eml", ".html", ".htm", ".txt", ".md",
+                            ".docx", ".xlsx", ".pptx", ".png", ".jpg",
+                            ".jpeg", ".webp",
+                        ],
+                        size="sm",
+                        scale=0,
+                        min_width=44,
+                        elem_id="cora_attachment_add",
+                    )
+                    textbox = gr.Textbox(
+                        show_label=False,
+                        placeholder="Type a message…",
+                        scale=1,
+                        autofocus=True,
+                        container=False,
+                        elem_id="cora_composer",
+                    )
                 model_warm_button = gr.Button(
                     "Warm models",
                     visible=False,
@@ -4681,6 +4760,63 @@ with gr.Blocks() as demo:
                 _run_turn,
                 [saved_msg, chatbot],
                 [chatbot, *picker_outputs, cora_expert_suggestion, cora_suggestion_name],
+                concurrency_limit=1,
+            )
+
+            def _cora_attachment_turn(files, history):
+                if isinstance(files, (list, tuple)):
+                    names = [str(Path(str(file)).name) for file in files if file]
+                elif files:
+                    names = [str(Path(str(files)).name)]
+                else:
+                    names = []
+                result = list(history or [])
+                if names:
+                    result.append({
+                        "role": "user",
+                        "content": "Attached: " + ", ".join(names),
+                    })
+                answer, choice, suggested_expert = assistant.process_attachment(
+                    files,
+                    history=result,
+                )
+                result.append({"role": "assistant", "content": answer})
+                labels = option_labels(choice)
+                return (
+                    result,
+                    gr.update(value=question_text(choice), visible=bool(labels)),
+                    gr.update(choices=labels, value=None, visible=bool(labels)),
+                    gr.update(
+                        visible=bool(labels),
+                        placeholder=resolve_free_text_hint(choice) or "…",
+                        value="",
+                    ),
+                    gr.update(value="", visible=False),
+                    gr.update(
+                        value=(
+                            f"Open {(suggested_expert or '').replace('_', ' ').title()} Expert"
+                            if suggested_expert
+                            else "Open Expert"
+                        ),
+                        visible=bool(suggested_expert),
+                    ),
+                    suggested_expert,
+                    gr.update(value=None),
+                )
+
+            cora_attachment_outputs = [
+                chatbot,
+                *picker_outputs,
+                cora_expert_suggestion,
+                cora_suggestion_name,
+                cora_upload,
+            ]
+            cora_upload.upload(
+                _cora_attachment_turn,
+                [cora_upload, chatbot],
+                cora_attachment_outputs,
+                queue=True,
+                show_progress="hidden",
                 concurrency_limit=1,
             )
 
@@ -4856,6 +4992,119 @@ with gr.Blocks() as demo:
             expert_histories = gr.State({})
             expert_mode_badge = gr.HTML("", elem_id="cora_expert_mode_badge")
 
+            with gr.Column(
+                elem_id="vacation_reservations_panel",
+                visible=False,
+            ) as vacation_panel:
+                gr.Markdown("## Vacation workspace")
+                with gr.Tabs():
+                    with gr.Tab("Overview"):
+                        vacation_overview = gr.HTML(
+                            "<p>No active vacation trip.</p>"
+                        )
+                    with gr.Tab("Itinerary"):
+                        vacation_itinerary = gr.HTML(
+                            "<p>No active vacation itinerary.</p>"
+                        )
+                    with gr.Tab("Reservations"):
+                        with gr.Row():
+                            vacation_file = gr.File(
+                                file_count="multiple",
+                                file_types=[
+                                    ".pdf", ".eml", ".html", ".htm",
+                                    ".txt", ".md", ".png", ".jpg",
+                                    ".jpeg", ".webp",
+                                ],
+                                label="Add reservation file",
+                                type="filepath",
+                            )
+                            vacation_paste = gr.Textbox(
+                                label="Paste confirmation",
+                                placeholder="Paste a hotel, flight, cruise, or excursion confirmation...",
+                                lines=5,
+                            )
+                        with gr.Row():
+                            vacation_paste_button = gr.Button(
+                                "Capture pasted text",
+                                variant="secondary",
+                            )
+                            vacation_refresh = gr.Button(
+                                "Refresh",
+                                variant="secondary",
+                            )
+                        vacation_capture_status = gr.Markdown("")
+                        vacation_table = gr.Dataframe(
+                            headers=[
+                                "ID", "Type", "Name", "Provider",
+                                "Confirmation", "Dates", "Location",
+                                "Review", "Status", "Source",
+                            ],
+                            value=[],
+                            interactive=False,
+                            static_columns=list(range(10)),
+                            label="Reservations",
+                        )
+                        vacation_selected_map = gr.State({})
+                        vacation_selected = gr.Dropdown(
+                            choices=[],
+                            value=None,
+                            allow_custom_value=False,
+                            label="Select reservation to review",
+                        )
+                        vacation_type = gr.Dropdown(
+                            choices=[
+                                "hotel", "flight", "rental_car", "cruise",
+                                "park_ticket", "restaurant", "excursion",
+                                "transfer", "parking", "insurance", "other",
+                            ],
+                            value="other",
+                            label="Type",
+                        )
+                        with gr.Row():
+                            vacation_name = gr.Textbox(label="Name")
+                            vacation_provider = gr.Textbox(label="Provider")
+                            vacation_confirmation = gr.Textbox(
+                                label="Confirmation number"
+                            )
+                        with gr.Row():
+                            vacation_start = gr.Textbox(
+                                label="Start date/time"
+                            )
+                            vacation_end = gr.Textbox(
+                                label="End date/time"
+                            )
+                            vacation_location = gr.Textbox(label="Location")
+                        with gr.Row():
+                            vacation_cost = gr.Number(label="Cost")
+                            vacation_currency = gr.Textbox(label="Currency")
+                            vacation_cancellation = gr.Textbox(
+                                label="Cancellation deadline"
+                            )
+                        vacation_source_preview = gr.HTML(
+                            "<p>Select a reservation to review its source text.</p>"
+                        )
+                        vacation_source_name = gr.Textbox(
+                            label="Source name",
+                            interactive=False,
+                        )
+                        with gr.Row():
+                            vacation_save = gr.Button(
+                                "Save edits",
+                                variant="secondary",
+                            )
+                            vacation_confirm = gr.Button(
+                                "Confirm",
+                                variant="primary",
+                            )
+                            vacation_discard = gr.Button(
+                                "Discard",
+                                variant="stop",
+                            )
+                    with gr.Tab("Checklist"):
+                        vacation_checklist = gr.HTML(
+                            "<p>No active vacation checklist.</p>"
+                        )
+
             with gr.Column(elem_id="cora_expert_col"):
                 expert_chatbot = gr.Chatbot(
                     elem_id="cora_expert_chatbot",
@@ -4876,12 +5125,27 @@ with gr.Blocks() as demo:
                     lines=1,
                 )
                 expert_choice_status = gr.Markdown("", visible=False)
-                expert_textbox = gr.Textbox(
-                    show_label=False,
-                    placeholder="Select an Expert first",
-                    interactive=False,
-                    elem_id="cora_expert_composer",
-                )
+                with gr.Row(elem_id="cora_expert_composer_row"):
+                    expert_upload = gr.UploadButton(
+                        "+",
+                        file_count="multiple",
+                        file_types=[
+                            ".pdf", ".eml", ".html", ".htm", ".txt", ".md",
+                            ".docx", ".xlsx", ".pptx", ".png", ".jpg",
+                            ".jpeg", ".webp",
+                        ],
+                        size="sm",
+                        scale=0,
+                        min_width=44,
+                        elem_id="cora_expert_attachment_add",
+                    )
+                    expert_textbox = gr.Textbox(
+                        show_label=False,
+                        placeholder="Select an Expert first",
+                        interactive=False,
+                        container=False,
+                        elem_id="cora_expert_composer",
+                    )
                 expert_model_warm_button = gr.Button(
                     "Warm Expert models",
                     visible=False,
@@ -4902,6 +5166,217 @@ with gr.Blocks() as demo:
                 return gr.update(value=mode_out)
 
             expert_mode_timer = gr.Timer(0.5, active=True)
+
+            def _vacation_reservation_refresh(active_name):
+                if str(active_name or "").strip() != "vacation_planner":
+                    return (
+                        gr.update(value="<p>Vacation workspace inactive.</p>"),
+                        gr.update(value="<p>Vacation workspace inactive.</p>"),
+                        gr.update(value=[]),
+                        gr.update(choices=[], value=None),
+                        gr.update(value={}),
+                        gr.update(value=""),
+                        gr.update(value="<p>Vacation workspace inactive.</p>"),
+                    )
+                planner = assistant.vacation_planner
+                if planner is None:
+                    return (
+                        gr.update(value="<p>Vacation Expert unavailable.</p>"),
+                        gr.update(value="<p>Vacation Expert unavailable.</p>"),
+                        gr.update(value=[]),
+                        gr.update(choices=[], value=None),
+                        gr.update(value={}),
+                        gr.update(value=""),
+                        gr.update(value="<p>Vacation Expert unavailable.</p>"),
+                    )
+                rows = planner.get_reservation_rows()
+                choices_map: dict[str, str] = {}
+                choices: list[str] = []
+                for label, reservation_id in planner.get_reservation_options():
+                    choices.append(label)
+                    choices_map[label] = reservation_id
+                return (
+                    gr.update(value=planner.get_overview_html()),
+                    gr.update(value=planner.get_itinerary_html()),
+                    gr.update(value=rows),
+                    gr.update(choices=choices, value=(choices[0] if choices else None)),
+                    gr.update(value=choices_map),
+                    gr.update(value=f"{len(rows)} reservation record(s)."),
+                    gr.update(value=planner.get_checklist_html()),
+                )
+
+            def _vacation_select(label, choices_map):
+                reservation_id = (choices_map or {}).get(str(label or ""), "")
+                planner = assistant.vacation_planner
+                if planner is None or not reservation_id:
+                    return (
+                        gr.update(value="other"),
+                        gr.update(value=""),
+                        gr.update(value=""),
+                        gr.update(value=""),
+                        gr.update(value=""),
+                        gr.update(value=""),
+                        gr.update(value=""),
+                        gr.update(value=None),
+                        gr.update(value=""),
+                        gr.update(value="<p>Select a reservation to review its source text.</p>"),
+                    )
+                reservation = planner.get_reservation(reservation_id)
+                if reservation is None:
+                    return (
+                        gr.update(value="other"),
+                        gr.update(value=""),
+                        gr.update(value=""),
+                        gr.update(value=""),
+                        gr.update(value=""),
+                        gr.update(value=""),
+                        gr.update(value=""),
+                        gr.update(value=None),
+                        gr.update(value=""),
+                        gr.update(value="<p>Reservation not found.</p>"),
+                    )
+                import html
+                raw_text = str(reservation.get("raw_text") or "")
+                preview = (
+                    "<p>No source text stored.</p>"
+                    if not raw_text
+                    else f"<pre style='white-space:pre-wrap'>{html.escape(raw_text[:12000])}</pre>"
+                )
+                cost = reservation.get("cost")
+                return (
+                    gr.update(value=str(reservation.get("reservation_type") or "other")),
+                    gr.update(value=str(reservation.get("name") or "")),
+                    gr.update(value=str(reservation.get("provider") or "")),
+                    gr.update(value=str(reservation.get("confirmation_number") or "")),
+                    gr.update(value=str(reservation.get("start_at") or "")),
+                    gr.update(value=str(reservation.get("end_at") or "")),
+                    gr.update(value=str(reservation.get("location") or "")),
+                    gr.update(value=cost),
+                    gr.update(value=str(reservation.get("currency") or "")),
+                    gr.update(value=str(reservation.get("cancellation_deadline") or "")),
+                    gr.update(value=str(reservation.get("source_name") or reservation.get("source") or "")),
+                    gr.update(value=preview),
+                )
+
+            def _vacation_capture_text(text, active_name):
+                if str(active_name or "").strip() != "vacation_planner":
+                    return "Select the Vacation Planner Expert first."
+                text = str(text or "").strip()
+                if not text:
+                    return "Paste or drop reservation text before saving."
+                planner = assistant.vacation_planner
+                if planner is None:
+                    return "Vacation Planner is unavailable."
+                candidate = planner.capture_reservation_text(
+                    text,
+                    source="manual",
+                    source_name="Pasted confirmation",
+                )
+                if candidate is None:
+                    return "Could not create a reservation candidate."
+                return (
+                    f"Captured {candidate.get('name') or candidate.get('reservation_type')} "
+                    "as a candidate. Review and confirm it below."
+                )
+
+            def _vacation_capture_files(files, active_name):
+                if str(active_name or "").strip() != "vacation_planner":
+                    return "Select the Vacation Planner Expert first."
+                planner = assistant.vacation_planner
+                if planner is None:
+                    return "Vacation Planner is unavailable."
+                if isinstance(files, (str, Path)):
+                    file_paths = [str(files)]
+                elif isinstance(files, (list, tuple)):
+                    file_paths = [str(item) for item in files if item]
+                else:
+                    file_paths = []
+                if not file_paths:
+                    return "No reservation file was added."
+
+                from src.ingestion.content_extract import extract_content
+
+                captured = 0
+                unsupported: list[str] = []
+                for file_path in file_paths:
+                    path = Path(file_path)
+                    try:
+                        text = extract_content(path, file_name=path.name)
+                    except Exception:
+                        text = None
+                    if not text or not str(text).strip():
+                        unsupported.append(path.name)
+                        continue
+                    suffix = path.suffix.casefold()
+                    source = "email" if suffix == ".eml" else "file"
+                    candidate = planner.capture_reservation_text(
+                        str(text).strip(),
+                        source=source,
+                        source_name=path.name,
+                        source_path=str(path),
+                    )
+                    if candidate is not None:
+                        captured += 1
+                if unsupported:
+                    return (
+                        f"Captured {captured} candidate(s). "
+                        f"Could not read: {', '.join(unsupported)}"
+                    )
+                return f"Captured {captured} reservation candidate(s)."
+
+            def _vacation_save(
+                label,
+                choices_map,
+                reservation_type,
+                name,
+                provider,
+                confirmation,
+                start_at,
+                end_at,
+                location,
+                cost,
+                currency,
+                cancellation,
+            ):
+                planner = assistant.vacation_planner
+                reservation_id = (choices_map or {}).get(str(label or ""), "")
+                if planner is None or not reservation_id:
+                    return "Select a reservation first."
+                planner.update_reservation(
+                    reservation_id,
+                    {
+                        "reservation_type": reservation_type,
+                        "name": name,
+                        "provider": provider,
+                        "confirmation_number": confirmation,
+                        "start_at": start_at,
+                        "end_at": end_at,
+                        "location": location,
+                        "cost": cost,
+                        "currency": currency,
+                        "cancellation_deadline": cancellation,
+                    },
+                )
+                return "Reservation edits saved."
+
+            def _vacation_confirm(label, choices_map):
+                planner = assistant.vacation_planner
+                reservation_id = (choices_map or {}).get(str(label or ""), "")
+                if planner is None or not reservation_id:
+                    return "Select a reservation first."
+                result = planner.confirm_reservation(reservation_id)
+                if result is None:
+                    return "Reservation not found."
+                return "Reservation confirmed and stored."
+
+            def _vacation_discard(label, choices_map):
+                planner = assistant.vacation_planner
+                reservation_id = (choices_map or {}).get(str(label or ""), "")
+                if planner is None or not reservation_id:
+                    return "Select a reservation first."
+                if planner.discard_reservation(reservation_id):
+                    return "Reservation candidate discarded."
+                return "Reservation not found."
 
             def _switch_expert(name, active_name, histories, history):
                 selected = str(name or "").strip() or None
@@ -5018,6 +5493,67 @@ with gr.Blocks() as demo:
                 concurrency_limit=1,
             )
 
+            def _expert_attachment_turn(files, history, active_name):
+                if not active_name:
+                    result = list(history or [])
+                    result.append({
+                        "role": "assistant",
+                        "content": "Select an Expert context first.",
+                    })
+                    return (
+                        result,
+                        gr.update(value="", visible=False),
+                        gr.update(choices=[], value=None, visible=False),
+                        gr.update(value="", visible=False),
+                        gr.update(value="", visible=False),
+                        gr.update(value=None),
+                    )
+                if isinstance(files, (list, tuple)):
+                    names = [str(Path(str(file)).name) for file in files if file]
+                elif files:
+                    names = [str(Path(str(files)).name)]
+                else:
+                    names = []
+                result = list(history or [])
+                if names:
+                    result.append({
+                        "role": "user",
+                        "content": "Attached: " + ", ".join(names),
+                    })
+                answer, choice, _suggestion = assistant.process_attachment(
+                    files,
+                    history=result,
+                    expert_name=str(active_name),
+                )
+                result.append({"role": "assistant", "content": answer})
+                labels = option_labels(choice)
+                return (
+                    result,
+                    gr.update(value=question_text(choice), visible=bool(labels)),
+                    gr.update(choices=labels, value=None, visible=bool(labels)),
+                    gr.update(
+                        visible=bool(labels),
+                        placeholder=resolve_free_text_hint(choice) or "…",
+                        value="",
+                    ),
+                    gr.update(value="", visible=False),
+                    gr.update(value=None),
+                )
+
+            expert_attachment_outputs = [
+                expert_chatbot,
+                *expert_picker_outputs,
+                expert_upload,
+            ]
+            expert_upload.upload(
+                _expert_attachment_turn,
+                [expert_upload, expert_chatbot, expert_active],
+                expert_attachment_outputs,
+                queue=True,
+                show_progress="hidden",
+                concurrency_limit=1,
+            )
+
             expert_context.change(
                 _switch_expert,
                 inputs=[expert_context, expert_active, expert_histories, expert_chatbot],
@@ -5028,6 +5564,151 @@ with gr.Blocks() as demo:
                     expert_header,
                     expert_textbox,
                 ],
+                queue=False,
+                show_progress="hidden",
+            )
+
+            vacation_refresh_outputs = [
+                vacation_overview,
+                vacation_itinerary,
+                vacation_table,
+                vacation_selected,
+                vacation_selected_map,
+                vacation_capture_status,
+                vacation_checklist,
+            ]
+
+            expert_context.change(
+                lambda name: gr.update(
+                    visible=str(name or "").strip() == "vacation_planner"
+                ),
+                inputs=[expert_context],
+                outputs=[vacation_panel],
+                queue=False,
+                show_progress="hidden",
+            )
+            expert_context.change(
+                _vacation_reservation_refresh,
+                inputs=[expert_context],
+                outputs=vacation_refresh_outputs,
+                queue=False,
+                show_progress="hidden",
+            )
+
+            vacation_refresh.click(
+                _vacation_reservation_refresh,
+                inputs=[expert_context],
+                outputs=vacation_refresh_outputs,
+                queue=False,
+                show_progress="hidden",
+            )
+
+            vacation_selected.change(
+                _vacation_select,
+                inputs=[vacation_selected, vacation_selected_map],
+                outputs=[
+                    vacation_type,
+                    vacation_name,
+                    vacation_provider,
+                    vacation_confirmation,
+                    vacation_start,
+                    vacation_end,
+                    vacation_location,
+                    vacation_cost,
+                    vacation_currency,
+                    vacation_cancellation,
+                    vacation_source_name,
+                    vacation_source_preview,
+                ],
+                queue=False,
+                show_progress="hidden",
+            )
+
+            vacation_paste_button.click(
+                _vacation_capture_text,
+                inputs=[vacation_paste, expert_context],
+                outputs=[vacation_capture_status],
+                queue=False,
+                show_progress="hidden",
+            )
+            vacation_paste_button.click(
+                _vacation_reservation_refresh,
+                inputs=[expert_context],
+                outputs=vacation_refresh_outputs,
+                queue=False,
+                show_progress="hidden",
+            )
+
+            vacation_file.upload(
+                _vacation_capture_files,
+                inputs=[vacation_file, expert_context],
+                outputs=[vacation_capture_status],
+                queue=True,
+                show_progress="hidden",
+                concurrency_limit=1,
+            )
+            vacation_file.upload(
+                _vacation_reservation_refresh,
+                inputs=[expert_context],
+                outputs=vacation_refresh_outputs,
+                queue=False,
+                show_progress="hidden",
+            )
+
+            vacation_save.click(
+                _vacation_save,
+                inputs=[
+                    vacation_selected,
+                    vacation_selected_map,
+                    vacation_type,
+                    vacation_name,
+                    vacation_provider,
+                    vacation_confirmation,
+                    vacation_start,
+                    vacation_end,
+                    vacation_location,
+                    vacation_cost,
+                    vacation_currency,
+                    vacation_cancellation,
+                ],
+                outputs=[vacation_capture_status],
+                queue=False,
+                show_progress="hidden",
+            )
+            vacation_save.click(
+                _vacation_reservation_refresh,
+                inputs=[expert_context],
+                outputs=vacation_refresh_outputs,
+                queue=False,
+                show_progress="hidden",
+            )
+
+            vacation_confirm.click(
+                _vacation_confirm,
+                inputs=[vacation_selected, vacation_selected_map],
+                outputs=[vacation_capture_status],
+                queue=False,
+                show_progress="hidden",
+            )
+            vacation_confirm.click(
+                _vacation_reservation_refresh,
+                inputs=[expert_context],
+                outputs=vacation_refresh_outputs,
+                queue=False,
+                show_progress="hidden",
+            )
+
+            vacation_discard.click(
+                _vacation_discard,
+                inputs=[vacation_selected, vacation_selected_map],
+                outputs=[vacation_capture_status],
+                queue=False,
+                show_progress="hidden",
+            )
+            vacation_discard.click(
+                _vacation_reservation_refresh,
+                inputs=[expert_context],
+                outputs=vacation_refresh_outputs,
                 queue=False,
                 show_progress="hidden",
             )

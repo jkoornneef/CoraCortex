@@ -44,6 +44,8 @@ from src.plugins.orchestrators.vacation.discovery import (
     next_segment_start,
 )
 from src.plugins.orchestrators.vacation.models import (
+    ReservationStatus,
+    ReservationType,
     Trip,
     TripCheckIn,
     TripType,
@@ -123,6 +125,234 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         ordinal, which would collide with an exit number on the same screen.
         """
         return self._pending_choice
+
+    def _load_active_trip(self) -> Trip | None:
+        if self._trip is None:
+            self._trip = self._store.get_active_trip()
+        return self._trip
+
+    def get_reservation_rows(self) -> list[list[str]]:
+        """Return UI-safe reservation rows for the Gradio panel."""
+        trip = self._load_active_trip()
+        if trip is None:
+            return []
+        reservations = self._store.list_reservations(trip.trip_id)
+        trip.reservations = reservations
+        rows: list[list[str]] = []
+        for reservation in reservations:
+            dates = reservation.start_at
+            if reservation.end_at:
+                dates = f"{dates} → {reservation.end_at}" if dates else reservation.end_at
+            rows.append([
+                reservation.reservation_id,
+                reservation.reservation_type.value,
+                reservation.name,
+                reservation.provider,
+                reservation.confirmation_number,
+                dates,
+                reservation.location,
+                "confirmed" if reservation.confirmed else "needs review",
+                reservation.status.value,
+                reservation.source_name or reservation.source,
+            ])
+        return rows
+
+    def get_reservation_options(self) -> list[tuple[str, str]]:
+        """Return (label, reservation_id) choices for the review dropdown."""
+        trip = self._load_active_trip()
+        if trip is None:
+            return []
+        options: list[tuple[str, str]] = []
+        for reservation in self._store.list_reservations(trip.trip_id):
+            label = reservation.name or reservation.reservation_type.value
+            if reservation.confirmation_number:
+                label += f" — {reservation.confirmation_number}"
+            status = "confirmed" if reservation.confirmed else "needs review"
+            options.append((f"{label} ({status})", reservation.reservation_id))
+        return options
+
+    def get_reservation(self, reservation_id: str) -> dict[str, Any] | None:
+        reservation = self._store.get_reservation(str(reservation_id or "").strip())
+        return reservation.to_dict() if reservation is not None else None
+
+    def capture_reservation_text(
+        self,
+        text: str,
+        *,
+        source: str = "manual",
+        source_name: str = "",
+        source_path: str = "",
+    ) -> dict[str, Any] | None:
+        """Parse and persist one unconfirmed reservation candidate."""
+        trip = self._load_active_trip()
+        if trip is None:
+            return None
+        reservation = self._extractor.parse_manual_reservation(
+            trip,
+            text,
+            source=source,
+        )
+        if reservation is None:
+            return None
+        reservation.source_name = str(source_name or "")
+        reservation.source_path = str(source_path or "")
+        reservation = self._store.save_reservation(reservation)
+        trip.reservations = self._store.list_reservations(trip.trip_id)
+        pending = trip.model_extra.setdefault("pending_reservation_ids", [])
+        if not isinstance(pending, list):
+            pending = []
+        if reservation.reservation_id not in pending:
+            pending.append(reservation.reservation_id)
+        trip.model_extra["pending_reservation_ids"] = pending
+        self._store.save_trip(trip)
+        return reservation.to_dict()
+
+    def update_reservation(
+        self,
+        reservation_id: str,
+        fields: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Edit an existing reservation without changing confirmation semantics."""
+        reservation = self._store.get_reservation(str(reservation_id or "").strip())
+        if reservation is None:
+            return None
+
+        if "reservation_type" in fields:
+            try:
+                reservation.reservation_type = ReservationType(
+                    str(fields["reservation_type"] or "other")
+                )
+            except ValueError:
+                pass
+        for field_name in (
+            "name", "provider", "confirmation_number", "start_at", "end_at",
+            "location", "currency", "cancellation_deadline", "source_name",
+            "source_path", "raw_text",
+        ):
+            if field_name in fields:
+                setattr(reservation, field_name, str(fields[field_name] or "").strip())
+        if "cost" in fields:
+            try:
+                reservation.cost = (
+                    float(fields["cost"]) if str(fields["cost"]).strip() else None
+                )
+            except (TypeError, ValueError):
+                reservation.cost = None
+
+        return self._store.save_reservation(reservation).to_dict()
+
+    def confirm_reservation(self, reservation_id: str) -> dict[str, Any] | None:
+        reservation = self._store.confirm_reservation(
+            str(reservation_id or "").strip(),
+            status=ReservationStatus.BOOKED,
+        )
+        if reservation is None:
+            return None
+        trip = self._load_active_trip()
+        if trip is not None:
+            trip.reservations = self._store.list_reservations(trip.trip_id)
+            pending = trip.model_extra.get("pending_reservation_ids")
+            if isinstance(pending, list):
+                trip.model_extra["pending_reservation_ids"] = [
+                    item for item in pending
+                    if item != reservation.reservation_id
+                ]
+            self._store.save_trip(trip)
+        return reservation.to_dict()
+
+    def discard_reservation(self, reservation_id: str) -> bool:
+        reservation_id = str(reservation_id or "").strip()
+        deleted = self._store.delete_reservation(reservation_id)
+        trip = self._load_active_trip()
+        if trip is not None:
+            trip.reservations = self._store.list_reservations(trip.trip_id)
+            pending = trip.model_extra.get("pending_reservation_ids")
+            if isinstance(pending, list):
+                trip.model_extra["pending_reservation_ids"] = [
+                    item for item in pending if item != reservation_id
+                ]
+            self._store.save_trip(trip)
+        return deleted
+
+    def get_overview_html(self) -> str:
+        trip = self._load_active_trip()
+        if trip is None:
+            return "<p>No active vacation trip.</p>"
+        name = str(trip.name or "Vacation").replace("<", "&lt;").replace(">", "&gt;")
+        destination = str(trip.destination or "Not set").replace("<", "&lt;").replace(">", "&gt;")
+        dates = trip.start_date or "Start not set"
+        if trip.end_date:
+            dates += f" → {trip.end_date}"
+        party = trip.travel_party.value if trip.travel_party else "Not set"
+        transport = trip.transport_mode or "Not set"
+        reservations = self._store.list_reservations(trip.trip_id)
+        confirmed = sum(1 for item in reservations if item.confirmed)
+        return (
+            "<div class='vacation-overview'>"
+            f"<h3>{name}</h3>"
+            f"<p><b>Destination:</b> {destination}</p>"
+            f"<p><b>Dates:</b> {dates}</p>"
+            f"<p><b>Party:</b> {party}</p>"
+            f"<p><b>Transport:</b> {transport}</p>"
+            f"<p><b>Reservations:</b> {confirmed} confirmed / "
+            f"{len(reservations)} total</p>"
+            "</div>"
+        )
+
+    def get_itinerary_html(self) -> str:
+        trip = self._load_active_trip()
+        if trip is None:
+            return "<p>No active vacation itinerary.</p>"
+        segments = trip.model_extra.get("road_trip_segments")
+        if not isinstance(segments, list) or not segments:
+            parts = ["<h3>Itinerary</h3>"]
+            if trip.ports_of_call:
+                parts.append("<ul>")
+                for port in trip.ports_of_call:
+                    parts.append(
+                        f"<li>{str(port).replace('<', '&lt;').replace('>', '&gt;')}</li>"
+                    )
+                parts.append("</ul>")
+            else:
+                parts.append("<p>No itinerary or road-trip segments yet.</p>")
+            return "".join(parts)
+
+        parts = ["<h3>Measured road-trip segments</h3><ol>"]
+        for segment in segments:
+            side = str(segment.get("side") or "segment").title()
+            origin = str(segment.get("origin") or "").replace("<", "&lt;").replace(">", "&gt;")
+            destination = str(segment.get("destination") or "").replace("<", "&lt;").replace(">", "&gt;")
+            date = str(segment.get("travel_date") or "TBD")
+            start = str(segment.get("start_at") or "")
+            clock = f" at {start}" if start else ""
+            parts.append(
+                f"<li><b>{side}:</b> {origin} → {destination}"
+                f"<br><small>{date}{clock}</small></li>"
+            )
+        parts.append("</ol>")
+        return "".join(parts)
+
+    def get_checklist_html(self) -> str:
+        trip = self._load_active_trip()
+        if trip is None:
+            return "<p>No active vacation checklist.</p>"
+        reservations = self._store.list_reservations(trip.trip_id)
+        items = [
+            "Confirm reservation candidates",
+            "Review cancellation deadlines",
+            "Check documents and visa requirements",
+        ]
+        if reservations:
+            items.append("Review reservation times and conflicts")
+        parts = ["<h3>Vacation checklist</h3><ul>"]
+        for item in items:
+            parts.append(f"<li>{item}</li>")
+        parts.append("</ul>")
+        parts.append(
+            "<p><small>Dependency-rule evaluation is pending; "
+            "this checklist is a preparation placeholder.</small></p>"
+        )
+        return "".join(parts)
 
     def _routing(self) -> Any:
         if self._routing_service is None:
@@ -954,6 +1184,13 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         # Load active trip if not in memory
         if self._trip is None:
             self._trip = self._store.get_active_trip()
+
+        reservation_reply = self._answer_pending_reservation(message)
+        if reservation_reply is not None:
+            return reservation_reply
+        manual_reservation_reply = self._capture_manual_reservation(message)
+        if manual_reservation_reply is not None:
+            return manual_reservation_reply
 
         # An outstanding calendar question is answered before the phase
         # dispatch, for the same reason the scope and stay questions are:
@@ -2424,6 +2661,136 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             needs_input=False,
         )
 
+    def _capture_manual_reservation(
+        self,
+        message: str,
+    ) -> OrchestratorResponse | None:
+        """Capture a manually stated booking as an unconfirmed candidate."""
+        if self._trip is None:
+            return None
+        lowered = str(message or "").casefold()
+        capture_cue = re.search(
+            r"\b(?:i booked|we booked|reservation(?: number)?|confirmation(?: number)?|"
+            r"booking confirmation|hotel confirmation|flight confirmation)\b",
+            lowered,
+        )
+        if not capture_cue:
+            return None
+        reservation = self._extractor.parse_manual_reservation(
+            self._trip,
+            message,
+            source="manual",
+        )
+        if reservation is None:
+            return None
+        reservation = self._store.save_reservation(reservation)
+        self._trip.reservations.append(reservation)
+        pending = self._trip.model_extra.setdefault(
+            "pending_reservation_ids",
+            [],
+        )
+        if not isinstance(pending, list):
+            pending = []
+        if reservation.reservation_id not in pending:
+            pending.append(reservation.reservation_id)
+        self._trip.model_extra["pending_reservation_ids"] = pending
+        self._store.save_trip(self._trip)
+        return OrchestratorResponse(
+            message=(
+                f"I found a possible **{reservation.reservation_type.value}** "
+                f"reservation.\n\n"
+                f"Name: {reservation.name or 'Not provided'}\n"
+                f"Confirmation: {reservation.confirmation_number or 'Not provided'}\n"
+                f"Is this a confirmed, active reservation?"
+            ),
+            needs_input=True,
+        )
+
+    def _capture_reservation_candidates(
+        self,
+        candidates: list,
+        *,
+        source: str,
+    ) -> list:
+        """Persist extracted candidates as unconfirmed reservations."""
+        if self._trip is None:
+            return []
+        pending = self._trip.model_extra.setdefault(
+            "pending_reservation_ids",
+            [],
+        )
+        if not isinstance(pending, list):
+            pending = []
+        stored: list = []
+        for reservation in candidates:
+            if getattr(reservation, "source", "") != source:
+                reservation.source = source
+            saved = self._store.save_reservation(reservation)
+            self._trip.reservations.append(saved)
+            if saved.reservation_id not in pending:
+                pending.append(saved.reservation_id)
+            stored.append(saved)
+        self._trip.model_extra["pending_reservation_ids"] = pending
+        self._store.save_trip(self._trip)
+        return stored
+
+    def _answer_pending_reservation(
+        self,
+        message: str,
+    ) -> OrchestratorResponse | None:
+        """Confirm or discard pending reservation candidates."""
+        if self._trip is None:
+            return None
+        pending = self._trip.model_extra.get("pending_reservation_ids")
+        if not isinstance(pending, list) or not pending:
+            return None
+        lowered = str(message or "").strip().casefold()
+        if not re.search(r"\b(?:yes|confirm|confirmed|correct|active|booked)\b", lowered) \
+                and not re.search(r"\b(?:no|discard|cancel|not a reservation|incorrect)\b", lowered):
+            return None
+
+        confirmed = bool(re.search(
+            r"\b(?:yes|confirm|confirmed|correct|active|booked)\b",
+            lowered,
+        ))
+        changed: list[str] = []
+        from src.plugins.orchestrators.vacation.models import (
+            ReservationStatus,
+        )
+        for reservation_id in list(pending):
+            if confirmed:
+                reservation = self._store.confirm_reservation(
+                    reservation_id,
+                    status=ReservationStatus.BOOKED,
+                )
+                if reservation is not None:
+                    changed.append(reservation.name or reservation.reservation_type.value)
+                    for index, in_memory in enumerate(
+                        list(self._trip.reservations)
+                    ):
+                        if in_memory.reservation_id == reservation_id:
+                            self._trip.reservations[index] = reservation
+                            break
+            else:
+                self._store.delete_reservation(reservation_id)
+                for index, reservation in enumerate(list(self._trip.reservations)):
+                    if reservation.reservation_id == reservation_id:
+                        del self._trip.reservations[index]
+                        break
+                changed.append(reservation_id)
+        self._trip.model_extra["pending_reservation_ids"] = []
+        self._store.save_trip(self._trip)
+        if confirmed:
+            names = ", ".join(changed) if changed else "the reservation"
+            return OrchestratorResponse(
+                message=f"Confirmed and stored: {names}.",
+                needs_input=False,
+            )
+        return OrchestratorResponse(
+            message="Discarded the unconfirmed reservation candidate.",
+            needs_input=False,
+        )
+
     @staticmethod
     def _parse_direct_road_trip_request(message: str) -> dict[str, Any]:
         details: dict[str, Any] = {}
@@ -3167,6 +3534,20 @@ Respond with JSON only: {{"intent": "..."}}
             actions_taken.append("Extracted itinerary from email")
             self._store.save_trip(trip)
 
+        reservation_candidates = self._extractor.parse_reservation_candidates(
+            trip,
+            analysis_data,
+            source="email",
+        )
+        captured_reservations = self._capture_reservation_candidates(
+            reservation_candidates,
+            source="email",
+        )
+        if captured_reservations:
+            actions_taken.append(
+                f"Captured {len(captured_reservations)} reservation candidate(s)"
+            )
+
         # Generate response
         if itinerary_updates.get("itinerary_confirmed"):
             summary = analysis_data.get("summary", "Itinerary found in email")
@@ -3174,6 +3555,15 @@ Respond with JSON only: {{"intent": "..."}}
             response_parts = [f"**Found itinerary in email!**\n\n{summary}"]
             if ports:
                 response_parts.append(f"\n**Ports of call:** {', '.join(ports)}")
+            if captured_reservations:
+                names = ", ".join(
+                    reservation.name or reservation.reservation_type.value
+                    for reservation in captured_reservations
+                )
+                response_parts.append(
+                    f"\n**Reservation candidates:** {names}\n"
+                    "Are these confirmed, active reservations?"
+                )
             response_parts.append(
                 "\nDoes this look right? I can start researching excursions "
                 "and activities for each port."

@@ -9,10 +9,15 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+import uuid
 from typing import Any, Callable
 
 from src.plugins.orchestrators.vacation.models import (
     Trip,
+    Reservation,
+    ReservationStatus,
+    ReservationType,
     TripType,
     TravelParty,
     VacationPhase,
@@ -85,6 +90,134 @@ class TripExtractor:
         except (json.JSONDecodeError, TypeError):
             logger.warning("Failed to parse LLM JSON response: %s", text[:200])
             return {}
+
+    @staticmethod
+    def parse_manual_reservation(
+        trip: Trip,
+        text: str,
+        *,
+        source: str = "manual",
+    ) -> Reservation | None:
+        """Create one unconfirmed typed reservation from user-entered text."""
+        raw = str(text or "").strip()
+        if not raw:
+            return None
+        lowered = raw.casefold()
+        reservation_type = ReservationType.OTHER
+        for value, keywords in (
+            (
+                ReservationType.HOTEL,
+                (
+                    "hotel", "motel", "inn", "lodging", "marriott",
+                    "hilton", "hyatt", "westin", "holiday inn",
+                    "fairfield", "resort",
+                ),
+            ),
+            (ReservationType.FLIGHT, ("flight", "airline", "airport")),
+            (ReservationType.RENTAL_CAR, ("rental car", "car rental")),
+            (ReservationType.CRUISE, ("cruise", "cruise ship")),
+            (ReservationType.PARK_TICKET, ("park ticket", "theme park", "ticket")),
+            (ReservationType.RESTAURANT, ("restaurant", "dinner", "breakfast")),
+            (ReservationType.EXCURSION, ("excursion", "tour")),
+            (ReservationType.TRANSFER, ("transfer", "shuttle", "ride")),
+            (ReservationType.PARKING, ("parking", "parked")),
+            (ReservationType.INSURANCE, ("insurance", "policy")),
+        ):
+            if any(keyword in lowered for keyword in keywords):
+                reservation_type = value
+                break
+
+        confirmation = ""
+        for pattern in (
+            r"\b(?:confirmation|confirmation number|booking reference|reference)\s*[:#]?\s*([A-Z0-9]{4,})",
+            r"\b([A-Z]{2}\d{4,})\b",
+        ):
+            match = re.search(pattern, raw, re.I)
+            if match:
+                confirmation = match.group(1).upper()
+                break
+
+        cost = None
+        cost_match = re.search(
+            r"(?:\$|USD\s*|CAD\s*)\s*(\d+(?:,\d{3})*(?:\.\d+)?)",
+            raw,
+            re.I,
+        )
+        if cost_match:
+            try:
+                cost = float(cost_match.group(1).replace(",", ""))
+            except ValueError:
+                cost = None
+
+        name = raw[:120]
+        provider = ""
+        provider_match = re.search(
+            r"\b(?:provider|airline|hotel|carrier)\s*[:=]\s*(.{2,60})",
+            raw,
+            re.I,
+        )
+        if provider_match:
+            provider = provider_match.group(1).strip(" ,.")
+
+        return Reservation(
+            reservation_id=str(uuid.uuid4())[:12],
+            trip_id=trip.trip_id,
+            reservation_type=reservation_type,
+            name=name,
+            provider=provider,
+            confirmation_number=confirmation,
+            cost=cost,
+            source=source,
+            status=ReservationStatus.TENTATIVE,
+            confirmed=False,
+            raw_text=raw,
+        )
+
+    @staticmethod
+    def parse_reservation_candidates(
+        trip: Trip,
+        response: dict[str, Any],
+        *,
+        source: str,
+    ) -> list[Reservation]:
+        """Parse LLM-extracted facts into unconfirmed Reservation candidates."""
+        raw_candidates = response.get("reservation_candidates")
+        if not isinstance(raw_candidates, list):
+            return []
+        reservations: list[Reservation] = []
+        for item in raw_candidates:
+            if not isinstance(item, dict):
+                continue
+            try:
+                reservation_type = ReservationType(
+                    str(item.get("reservation_type") or "other")
+                )
+            except ValueError:
+                reservation_type = ReservationType.OTHER
+            cost = item.get("cost")
+            try:
+                cost = float(cost) if cost is not None else None
+            except (TypeError, ValueError):
+                cost = None
+            reservations.append(Reservation(
+                reservation_id=str(uuid.uuid4())[:12],
+                trip_id=trip.trip_id,
+                reservation_type=reservation_type,
+                name=str(item.get("name") or ""),
+                provider=str(item.get("provider") or ""),
+                confirmation_number=str(item.get("confirmation_number") or ""),
+                start_at=str(item.get("start_at") or ""),
+                end_at=str(item.get("end_at") or ""),
+                location=str(item.get("location") or ""),
+                cost=cost,
+                currency=str(item.get("currency") or ""),
+                cancellation_deadline=str(item.get("cancellation_deadline") or ""),
+                source=source,
+                status=ReservationStatus.TENTATIVE,
+                confirmed=False,
+                raw_text=str(item.get("raw_text") or ""),
+            ))
+        return reservations
 
     @staticmethod
     def merge_into_trip(trip: Trip, extraction: dict[str, Any]) -> Trip:

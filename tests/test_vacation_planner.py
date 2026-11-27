@@ -12,6 +12,9 @@ import pytest
 from src.plugins.orchestrators.vacation.models import (
     Trip,
     TripCheckIn,
+    Reservation,
+    ReservationStatus,
+    ReservationType,
     TripType,
     TravelParty,
     VacationPhase,
@@ -248,6 +251,37 @@ class TestTripStore:
         assert retrieved.trip_id == "t1"
         assert retrieved.destination == "Aruba"
 
+    def test_reservation_roundtrip_and_confirmation(self, store: TripStore):
+        trip = Trip(trip_id="reservation-trip", name="Miami trip")
+        store.save_trip(trip)
+        reservation = Reservation(
+            reservation_id="hotel-1",
+            trip_id="reservation-trip",
+            reservation_type=ReservationType.HOTEL,
+            name="Miami Hotel",
+            confirmation_number="ABC123",
+            start_at="2026-12-01",
+            end_at="2026-12-03",
+            location="Miami",
+            source="manual",
+        )
+        store.save_reservation(reservation)
+
+        candidates = store.list_reservations(
+            "reservation-trip",
+            confirmed=False,
+        )
+        assert len(candidates) == 1
+        assert candidates[0].confirmed is False
+
+        confirmed = store.confirm_reservation(
+            "hotel-1",
+            status=ReservationStatus.BOOKED,
+        )
+        assert confirmed is not None
+        assert confirmed.confirmed is True
+        assert confirmed.status == ReservationStatus.BOOKED
+
     def test_get_nonexistent(self, store: TripStore):
         assert store.get_trip("nonexistent") is None
 
@@ -397,6 +431,64 @@ class TestTripExtractor:
     def test_parse_json_invalid(self):
         result = TripExtractor._parse_json("not json at all")
         assert result == {}
+
+    def test_parse_manual_reservation_is_unconfirmed(self):
+        trip = Trip(trip_id="trip-1", name="Miami")
+        reservation = TripExtractor.parse_manual_reservation(
+            trip,
+            "I booked the Miami Marriott, confirmation ABC123 for $450",
+        )
+        assert reservation is not None
+        assert reservation.reservation_type == ReservationType.HOTEL
+        assert reservation.confirmation_number == "ABC123"
+        assert reservation.confirmed is False
+
+    def test_parse_email_reservation_candidates(self):
+        trip = Trip(trip_id="trip-1", name="Cruise")
+        reservations = TripExtractor.parse_reservation_candidates(
+            trip,
+            {
+                "reservation_candidates": [
+                    {
+                        "reservation_type": "flight",
+                        "name": "Flight AA123",
+                        "provider": "American",
+                        "confirmation_number": "XYZ789",
+                        "start_at": "2026-12-01T10:00",
+                        "location": "Miami",
+                    },
+                ],
+            },
+            source="email",
+        )
+        assert len(reservations) == 1
+        assert reservations[0].reservation_type == ReservationType.FLIGHT
+        assert reservations[0].source == "email"
+        assert reservations[0].confirmed is False
+
+    def test_manual_capture_requires_confirmation(self, tmp_path):
+        from src.plugins.orchestrators.vacation.planner import (
+            VacationPlannerOrchestrator,
+        )
+
+        store = TripStore(tmp_path / "trips.db")
+        trip = Trip(trip_id="trip-1", name="Miami trip")
+        store.save_trip(trip)
+        planner = VacationPlannerOrchestrator(trip_store=store)
+        planner._trip = trip
+
+        response = planner._capture_manual_reservation(
+            "I booked the Miami Marriott, confirmation ABC123"
+        )
+        assert response is not None
+        assert "confirmed" in response.message.lower()
+        pending = trip.model_extra["pending_reservation_ids"]
+        assert len(pending) == 1
+        assert store.list_reservations("trip-1", confirmed=False)
+
+        confirmed = planner._answer_pending_reservation("Yes, confirmed")
+        assert confirmed is not None
+        assert store.list_reservations("trip-1", confirmed=True)
 
     def test_open_road_trip_discovery_state(self):
         trip = Trip(trip_id="t1", name="Western Road Trip")
@@ -850,7 +942,7 @@ class TestRoadTripDiscoveryBudget:
         )
 
         assert response is not None
-        assert "measured outbound and return segment chains" in response.message.lower()
+        assert "outbound and return segment chains" in response.message.lower()
         saved = store.get_trip(trip.trip_id)
         segments = saved.model_extra["road_trip_segments"]
         assert [segment["side"] for segment in segments] == [

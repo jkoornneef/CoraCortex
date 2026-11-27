@@ -33,6 +33,123 @@ class TravelParty(str, Enum):
     BUSINESS_GROUP = "business_group"
 
 
+class ReservationType(str, Enum):
+    """A concrete travel commitment or planned purchase."""
+
+    HOTEL = "hotel"
+    FLIGHT = "flight"
+    RENTAL_CAR = "rental_car"
+    CRUISE = "cruise"
+    PARK_TICKET = "park_ticket"
+    RESTAURANT = "restaurant"
+    EXCURSION = "excursion"
+    TRANSFER = "transfer"
+    PARKING = "parking"
+    INSURANCE = "insurance"
+    OTHER = "other"
+
+
+class ReservationStatus(str, Enum):
+    """Lifecycle state for a captured reservation."""
+
+    TENTATIVE = "tentative"
+    BOOKED = "booked"
+    PAID = "paid"
+    CANCELLED = "cancelled"
+    DECLINED = "declined"
+
+
+@dataclass
+class Reservation:
+    """One travel reservation or booking candidate."""
+
+    reservation_id: str
+    trip_id: str
+    reservation_type: ReservationType
+    name: str = ""
+    provider: str = ""
+    confirmation_number: str = ""
+    start_at: str = ""
+    end_at: str = ""
+    location: str = ""
+    cost: float | None = None
+    currency: str = ""
+    cancellation_deadline: str = ""
+    source: str = "manual"
+    source_name: str = ""
+    source_path: str = ""
+    status: ReservationStatus = ReservationStatus.TENTATIVE
+    confirmed: bool = False
+    raw_text: str = ""
+    created_at: str = ""
+    updated_at: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "reservation_id": self.reservation_id,
+            "trip_id": self.trip_id,
+            "reservation_type": self.reservation_type.value,
+            "name": self.name,
+            "provider": self.provider,
+            "confirmation_number": self.confirmation_number,
+            "start_at": self.start_at,
+            "end_at": self.end_at,
+            "location": self.location,
+            "cost": self.cost,
+            "currency": self.currency,
+            "cancellation_deadline": self.cancellation_deadline,
+            "source": self.source,
+            "source_name": self.source_name,
+            "source_path": self.source_path,
+            "status": self.status.value,
+            "confirmed": self.confirmed,
+            "raw_text": self.raw_text,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Reservation":
+        reservation_type = ReservationType.OTHER
+        try:
+            reservation_type = ReservationType(str(data.get("reservation_type") or "other"))
+        except ValueError:
+            pass
+        status = ReservationStatus.TENTATIVE
+        try:
+            status = ReservationStatus(str(data.get("status") or "tentative"))
+        except ValueError:
+            pass
+        cost = data.get("cost")
+        if cost is not None:
+            try:
+                cost = float(cost)
+            except (TypeError, ValueError):
+                cost = None
+        return cls(
+            reservation_id=str(data["reservation_id"]),
+            trip_id=str(data["trip_id"]),
+            reservation_type=reservation_type,
+            name=str(data.get("name") or ""),
+            provider=str(data.get("provider") or ""),
+            confirmation_number=str(data.get("confirmation_number") or ""),
+            start_at=str(data.get("start_at") or ""),
+            end_at=str(data.get("end_at") or ""),
+            location=str(data.get("location") or ""),
+            cost=cost,
+            currency=str(data.get("currency") or ""),
+            cancellation_deadline=str(data.get("cancellation_deadline") or ""),
+            source=str(data.get("source") or "manual"),
+            source_name=str(data.get("source_name") or ""),
+            source_path=str(data.get("source_path") or ""),
+            status=status,
+            confirmed=bool(data.get("confirmed", False)),
+            raw_text=str(data.get("raw_text") or ""),
+            created_at=str(data.get("created_at") or ""),
+            updated_at=str(data.get("updated_at") or ""),
+        )
+
+
 class VacationPhase(str, Enum):
     """Workflow phases for the vacation planner.
 
@@ -89,6 +206,7 @@ class Trip:
     # -- logistics (BOOKING / PREPARATION) --------------------------------
 
     bookings: list[dict[str, Any]] = field(default_factory=list)
+    reservations: list[Reservation] = field(default_factory=list)
     packing_list_doc: str | None = None
     road_trip_id: str | None = None
 
@@ -124,6 +242,10 @@ class Trip:
             "ports_of_call": self.ports_of_call,
             "excursions": self.excursions,
             "bookings": self.bookings,
+            "reservations": [
+                reservation.to_dict()
+                for reservation in self.reservations
+            ],
             "packing_list_doc": self.packing_list_doc,
             "road_trip_id": self.road_trip_id,
             "phase": self.phase,
@@ -152,6 +274,11 @@ class Trip:
             ports_of_call=data.get("ports_of_call", []),
             excursions=data.get("excursions", []),
             bookings=data.get("bookings", []),
+            reservations=[
+                Reservation.from_dict(item)
+                for item in data.get("reservations", [])
+                if isinstance(item, dict) and item.get("reservation_id")
+            ],
             packing_list_doc=data.get("packing_list_doc"),
             road_trip_id=data.get("road_trip_id"),
             phase=data.get("phase", VacationPhase.INITIAL_PLANNING.value),

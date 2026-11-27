@@ -210,6 +210,21 @@ Respond with a JSON object:
     "itinerary_found": true/false,
     "summary": "brief summary of the itinerary if found",
     "ports_of_call": ["port1", "port2"],
+    "reservation_candidates": [
+        {{
+            "reservation_type": "hotel|flight|rental_car|cruise|park_ticket|restaurant|excursion|transfer|parking|insurance|other",
+            "name": "display name",
+            "provider": "provider or airline or hotel name",
+            "confirmation_number": "confirmation/reference or null",
+            "start_at": "ISO date-time or date or null",
+            "end_at": "ISO date-time or date or null",
+            "location": "city/address/port or null",
+            "cost": number or null,
+            "currency": "ISO currency or null",
+            "cancellation_deadline": "ISO date-time or date or null",
+            "raw_text": "source sentence for this reservation"
+        }}
+    ],
     "key_details": {{
         "cruise_line": "name or null",
         "airline": "name or null",

@@ -282,28 +282,31 @@ them to the user.
 
 ## 7. Implementation steps
 
-1. Reservation model and store
+1. Reservation model and store — implemented
    - Add `Reservation` dataclass and persistence in `TripStore`.
    - Capture from email ingestion and from manual entry.
    - Tests: roundtrip, edit, cancel, conflict detection.
-2. Dependency rule engine
+2. Manual and email reservation capture — implemented
+   - Email and pasted/manual facts create unconfirmed candidates.
+   - User confirmation is required before status becomes `booked`.
+3. Dependency rule engine
    - Pure-code module returning `OpenItem[]` from trip + reservations + config.
    - Replace the generic final checklist with rule output plus the generic
      items.
    - Tests: one per rule, including "satisfied by explicit not-needed".
-3. Discovery intake
+4. Discovery intake
    - Structured intake model; LLM parses text, code validates and geocodes.
    - One-question-at-a-time follow-ups.
-4. Distance-budget route proposal
+5. Distance-budget route proposal
    - Budget calculator, bearing fan, corridor attraction lookup, fit checker.
    - Tests with fixed fixtures: provider replay, no network, no browser.
-5. Preference loop
+6. Preference loop
    - Ranking input, per-route fit check, trade-off rendering in code.
-6. Segment hand-off to `road_trip_planner` (start-time chaining from
+7. Segment hand-off to `road_trip_planner` (start-time chaining from
    attraction departure, per-segment re-run), then `flight_planner` and
    mixed (drive then fly) composition.
-7. Anchor types and sub-items (cruise ports, multi-park, excursions).
-8. Config surface for thresholds and `driving_share`.
+8. Anchor types and sub-items (cruise ports, multi-park, excursions).
+9. Config surface for thresholds and `driving_share`.
 
 ## 8. Decisions needed
 
@@ -383,6 +386,11 @@ multi-route coordinator workflow.
 - Multi-attraction outbound and return ordering is implemented as persisted segment chains.
 - Dwell-adjusted departure clocks are derived between consecutive segments.
 - Return travel starts on the day after outbound arrival at the configured 08:00 default.
+- A Vacation-only workspace is visible in the Experts tab while `vacation_planner`
+  is selected, with Overview, Itinerary, Reservations, and Checklist subpanels.
+- The Reservations subpanel accepts pasted confirmations and file uploads,
+  shows candidate reservation tables/cards, and provides save, confirm, and
+  discard actions. Extracted source text remains attached to the candidate.
 
 ### Generality and known limits
 - The discovery and segment-chain implementation is duration- and direction-agnostic.
@@ -406,3 +414,7 @@ multi-route coordinator workflow.
   matching place, the planner asks the user to choose and offers a 50 km
   region around that place (center, west side, east side). The point is not
   presented as an exact destination; it is an inferred region candidate.
+- Cora and the Experts tab share a `+` attachment control beside the chat
+  composer. Supported files use the common text/PDF/email/image/Office
+  extraction pipeline. Cora answers generally; an active Expert routes the
+  extracted text through that Expert's orchestrator.

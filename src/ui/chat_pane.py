@@ -179,6 +179,38 @@ CHAT_PANE_CSS = f"""
   min-height: 40px !important;
   max-height: 40px !important;
 }}
+#cora_composer_row,
+#cora_expert_composer_row {{
+  flex: 0 0 auto !important;
+  height: 48px !important;
+  min-height: 48px !important;
+  max-height: 48px !important;
+  align-items: center !important;
+  gap: 6px !important;
+  overflow: visible !important;
+}}
+#cora_attachment_add,
+#cora_expert_attachment_add {{
+  flex: 0 0 44px !important;
+  width: 44px !important;
+  min-width: 44px !important;
+  max-width: 44px !important;
+  height: 40px !important;
+}}
+#cora_attachment_add button,
+#cora_expert_attachment_add button {{
+  width: 44px !important;
+  min-width: 44px !important;
+  height: 40px !important;
+  padding: 0 !important;
+  border-radius: 12px !important;
+  font-size: 20px !important;
+}}
+.cora-drop-active {{
+  outline: 2px dashed rgba(74, 144, 226, 0.95) !important;
+  outline-offset: -6px !important;
+  background: rgba(74, 144, 226, 0.08) !important;
+}}
 /* Choice picker rows sit above the composer and also must not shrink. */
 #cora_chat_col .block:has(#stay_choice_picker),
 #cora_chat_col #stay_choice_picker {{
@@ -505,6 +537,68 @@ CHAT_PANE_JS = f"""
     }});
   }}
 
+  function initAttachmentDrop() {{
+    [
+      {{
+        targetId: 'cora_chat_col',
+        uploadId: 'cora_attachment_add',
+      }},
+      {{
+        targetId: 'cora_expert_col',
+        uploadId: 'cora_expert_attachment_add',
+      }},
+    ].forEach(function (config) {{
+      var target = document.getElementById(config.targetId);
+      if (!target || target.dataset.coraDropWired) return;
+      target.dataset.coraDropWired = '1';
+
+      function addActive() {{
+        target.classList.add('cora-drop-active');
+      }}
+
+      function clearActive() {{
+        target.classList.remove('cora-drop-active');
+      }}
+
+      target.addEventListener('dragenter', function (ev) {{
+        if (!ev.dataTransfer || !ev.dataTransfer.types.includes('Files')) return;
+        ev.preventDefault();
+        addActive();
+      }}, false);
+
+      target.addEventListener('dragover', function (ev) {{
+        if (!ev.dataTransfer || !ev.dataTransfer.types.includes('Files')) return;
+        ev.preventDefault();
+        ev.dataTransfer.dropEffect = 'copy';
+        addActive();
+      }}, false);
+
+      target.addEventListener('dragleave', function (ev) {{
+        if (!target.contains(ev.relatedTarget)) clearActive();
+      }}, false);
+
+      target.addEventListener('drop', function (ev) {{
+        ev.preventDefault();
+        clearActive();
+        if (!ev.dataTransfer || !ev.dataTransfer.files.length) return;
+
+        var shell = document.getElementById(config.uploadId);
+        var input = shell
+          ? shell.querySelector('input[type="file"]')
+          : null;
+        if (!input) return;
+
+        var transfer = new DataTransfer();
+        Array.from(ev.dataTransfer.files).forEach(function (file) {{
+          transfer.items.add(file);
+        }});
+        input.files = transfer.files;
+        input.dispatchEvent(new Event('change', {{ bubbles: true }}));
+        input.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      }}, false);
+    }});
+  }}
+
   window.addEventListener('focus', requestModelWarm);
   document.addEventListener('visibilitychange', function () {{
     if (!document.hidden) requestModelWarm();
@@ -548,6 +642,7 @@ CHAT_PANE_JS = f"""
     initSplitter();
     initAutoscroll();
     initModelWarm();
+    initAttachmentDrop();
   }}
 
   if (document.readyState === 'loading') {{
