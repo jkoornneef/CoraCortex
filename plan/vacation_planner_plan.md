@@ -369,7 +369,16 @@ reservation-coordination assistant, with code-owned dependency checks.
   document, and cruise/flight dependency items are implemented.
 - "Bookings complete" is blocked while blocking dependency items remain open.
 - External booking and provider search are still missing.
-- ACTIVE and POST_TRIP lifecycle work remains after reservation management is complete.
+- ACTIVE and POST_TRIP lifecycle transitions are implemented from trip dates.
+- ACTIVE trips can update confirmed flight/hotel date or time and re-run
+  dependency evaluation.
+- Post-trip review notes and archive status are persisted.
+- Mixed-trip segment composition is implemented for ordered drive, flight,
+  cruise, and return-leg chains.
+- Flight-to-road and road-to-flight transfers use a configurable 0.5–1.0 hour
+  buffer. The default is 0.75 hours.
+- Specialist calls remain segment-scoped; the coordinator owns sequence,
+  deadlines, buffers, and total-fit validation.
 
 ## 12. Standalone Road Trip capabilities completed
 - Measured routes, geocoding, and route-day splitting.
@@ -434,7 +443,23 @@ multi-route coordinator workflow.
   in the Vacation workspace.
 - Dependency open items are code-owned and block booking completion until
   satisfied or explicitly marked not needed.
+- A Map subtab is implemented with a code-owned route/stop payload and
+  Leaflet/OpenStreetMap rendering. It includes destination and segment markers.
+- Many-to-many candidate comparison is implemented for hotels, flights,
+  cruises, rental cars, excursions, and restaurants. Candidates carry source
+  URLs, review facts, price, rating, route detour, parking, meals,
+  cancellation terms, and arbitrary notes. Ranking uses only supplied evidence
+  and configurable traveler priorities.
 - Cora and the Experts tab share a `+` attachment control beside the chat
   composer. Supported files use the common text/PDF/email/image/Office
   extraction pipeline. Cora answers generally; an active Expert routes the
   extracted text through that Expert's orchestrator.
+- Mixed-trip composition is implemented as ordered road, flight, cruise, and
+  return segments. Existing specialists plan each eligible segment; the
+  orchestrator owns sequence, transfer buffers, deadlines, and fit alternatives.
+- Flight transfer buffers use the configurable 0.5–1.0 hour range, defaulting
+  to 0.75 hour. Insufficient chains surface explicit add-time, shorten, or
+  replace-leg alternatives.
+- Comparison candidates support source and review links. Provider-neutral
+  Google Search and Maps research links are available without claiming a
+  booking or provider result.

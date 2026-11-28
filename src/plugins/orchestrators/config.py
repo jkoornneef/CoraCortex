@@ -190,6 +190,12 @@ class VacationConfig:
     cancellation_todo_days: int = 7
     """Cancellation deadlines within this window are blocking todo items."""
 
+    flight_transfer_min_hours: float = 0.5
+    """Minimum grounded buffer after flight arrival before the next leg."""
+
+    flight_transfer_max_hours: float = 1.0
+    """Maximum default transfer buffer after flight arrival."""
+
     @classmethod
     def from_dict(cls, data: Any) -> "VacationConfig":
         """Build from a config-file fragment, tolerating a missing entry."""
@@ -243,6 +249,12 @@ class VacationConfig:
             ),
             cancellation_todo_days=int(
                 _as_float(data.get("cancellation_todo_days"), 7.0)
+            ),
+            flight_transfer_min_hours=_as_float(
+                data.get("flight_transfer_min_hours"), 0.5
+            ),
+            flight_transfer_max_hours=_as_float(
+                data.get("flight_transfer_max_hours"), 1.0
             ),
         )
 

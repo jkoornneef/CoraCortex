@@ -5006,6 +5006,58 @@ with gr.Blocks() as demo:
                         vacation_itinerary = gr.HTML(
                             "<p>No active vacation itinerary.</p>"
                         )
+                    with gr.Tab("Map"):
+                        vacation_map = gr.HTML(
+                            "<p>No active vacation map.</p>",
+                            head=(
+                                "<link rel='stylesheet' "
+                                "href='https://unpkg.com/leaflet@1.9.4/dist/leaflet.css'>"
+                                "<script src='https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'></script>"
+                            ),
+                            js_on_load=(
+                                "const target=element.querySelector('#vacation-map');"
+                                "if(!target||typeof L==='undefined')return;"
+                                "if(target._leafletMap){"
+                                "target._leafletMap.remove();"
+                                "target.innerHTML='';"
+                                "}"
+                                "let center=[43.6532,-79.3832];"
+                                "let zoom=5;"
+                                "try{center=JSON.parse(target.dataset.center||'[43.6532,-79.3832]');}"
+                                "catch(e){}"
+                                "try{zoom=parseInt(target.dataset.zoom||'5',10)||5;}"
+                                "catch(e){}"
+                                "const map=L.map(target).setView(center,zoom);"
+                                "L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',"
+                                "{maxZoom:19,"
+                                "attribution:'&copy; OpenStreetMap contributors'}).addTo(map);"
+                                "target._leafletMap=map;"
+                                "let nodes=[];let legs=[];"
+                                "try{nodes=JSON.parse(target.dataset.nodes||'[]');}"
+                                "catch(e){nodes=[]}"
+                                "try{legs=JSON.parse(target.dataset.legs||'[]');}"
+                                "catch(e){legs=[]}"
+                                "const bounds=[];"
+                                "nodes.forEach(n=>{"
+                                "if(typeof n.lat==='number'&&typeof n.lon==='number'){"
+                                "const marker=L.marker([n.lat,n.lon]).addTo(map);"
+                                "marker.bindPopup(String(n.label||n.location||n.kind||'Stop'));"
+                                "bounds.push([n.lat,n.lon]);"
+                                "}"
+                                "});"
+                                "legs.forEach(l=>{"
+                                "if(Array.isArray(l.origin_coords)&&Array.isArray(l.destination_coords)){"
+                                "const poly=L.polyline([l.origin_coords,l.destination_coords],"
+                                "{color:l.side==='return'?'#2563eb':'#dc2626',weight:4,"
+                                "opacity:0.75});"
+                                "poly.addTo(map).bindPopup("
+                                "String(l.side||'Segment')+': '+String(l.origin||'')"
+                                "+' → '+String(l.destination||''));"
+                                "bounds.push(l.origin_coords,l.destination_coords);"
+                                "}"
+                                "});"
+                                "if(bounds.length>1){map.fitBounds(bounds,{padding:[30,30]});}"
+                        ))
                     with gr.Tab("Reservations"):
                         with gr.Row():
                             vacation_file = gr.File(
@@ -5104,6 +5156,87 @@ with gr.Blocks() as demo:
                         vacation_checklist = gr.HTML(
                             "<p>No active vacation checklist.</p>"
                         )
+                    with gr.Tab("Compare"):
+                        vacation_comparison_html = gr.HTML(
+                            "<p>No candidates to compare yet.</p>"
+                        )
+                        vacation_comparison_priorities = gr.CheckboxGroup(
+                            choices=[
+                                "family-friendly",
+                                "teen-friendly",
+                                "elegant",
+                                "quiet",
+                                "nightlife",
+                                "budget",
+                                "parking",
+                                "breakfast",
+                                "dinner nearby",
+                                "close to route",
+                            ],
+                            value=[],
+                            label="Priorities",
+                        )
+                        with gr.Row():
+                            vacation_candidate_category = gr.Dropdown(
+                                choices=[
+                                    "hotel", "flight", "cruise",
+                                    "rental_car", "excursion",
+                                    "restaurant", "other",
+                                ],
+                                value="hotel",
+                                label="Candidate type",
+                            )
+                            vacation_candidate_name = gr.Textbox(
+                                label="Name",
+                            )
+                            vacation_candidate_provider = gr.Textbox(
+                                label="Provider/line",
+                            )
+                        with gr.Row():
+                            vacation_candidate_price = gr.Number(label="Price")
+                            vacation_candidate_currency = gr.Textbox(
+                                label="Currency",
+                                value="USD",
+                            )
+                            vacation_candidate_rating = gr.Number(
+                                label="Rating",
+                            )
+                            vacation_candidate_detour = gr.Number(
+                                label="Detour miles",
+                            )
+                        with gr.Row():
+                            vacation_candidate_parking = gr.Textbox(
+                                label="Parking",
+                            )
+                            vacation_candidate_breakfast = gr.Textbox(
+                                label="Breakfast",
+                            )
+                            vacation_candidate_dinner = gr.Textbox(
+                                label="Dinner nearby",
+                            )
+                        vacation_candidate_cancellation = gr.Textbox(
+                            label="Cancellation",
+                        )
+                        vacation_candidate_notes = gr.Textbox(
+                            label="Notes",
+                            lines=3,
+                        )
+                        with gr.Row():
+                            vacation_candidate_review_url = gr.Textbox(
+                                label="Review URL",
+                            )
+                            vacation_candidate_source_url = gr.Textbox(
+                                label="Source URL",
+                            )
+                        with gr.Row():
+                            vacation_candidate_add = gr.Button(
+                                "Add candidate",
+                                variant="primary",
+                            )
+                            vacation_candidate_refresh = gr.Button(
+                                "Refresh comparison",
+                                variant="secondary",
+                            )
 
             with gr.Column(elem_id="cora_expert_col"):
                 expert_chatbot = gr.Chatbot(
@@ -5177,6 +5310,8 @@ with gr.Blocks() as demo:
                         gr.update(value={}),
                         gr.update(value=""),
                         gr.update(value="<p>Vacation workspace inactive.</p>"),
+                        gr.update(value="<p>No comparison candidates.</p>"),
+                        gr.update(value="<p>No active vacation map.</p>"),
                     )
                 planner = assistant.vacation_planner
                 if planner is None:
@@ -5188,6 +5323,8 @@ with gr.Blocks() as demo:
                         gr.update(value={}),
                         gr.update(value=""),
                         gr.update(value="<p>Vacation Expert unavailable.</p>"),
+                        gr.update(value="<p>No comparison candidates.</p>"),
+                        gr.update(value="<p>No active vacation map.</p>"),
                     )
                 rows = planner.get_reservation_rows()
                 choices_map: dict[str, str] = {}
@@ -5203,6 +5340,8 @@ with gr.Blocks() as demo:
                     gr.update(value=choices_map),
                     gr.update(value=f"{len(rows)} reservation record(s)."),
                     gr.update(value=planner.get_checklist_html()),
+                    gr.update(value=planner.get_comparison_html()),
+                    gr.update(value=planner.get_map_html()),
                 )
 
             def _vacation_select(label, choices_map):
@@ -5377,6 +5516,51 @@ with gr.Blocks() as demo:
                 if planner.discard_reservation(reservation_id):
                     return "Reservation candidate discarded."
                 return "Reservation not found."
+
+            def _vacation_add_comparison_candidate(
+                active_name,
+                category,
+                name,
+                provider,
+                price,
+                currency,
+                rating,
+                detour_miles,
+                parking,
+                breakfast,
+                dinner_nearby,
+                cancellation,
+                notes,
+                review_url,
+                source_url,
+            ):
+                if str(active_name or "").strip() != "vacation_planner":
+                    return "Select the Vacation Planner Expert first.", gr.update(value="")
+                planner = assistant.vacation_planner
+                if planner is None:
+                    return "Vacation Planner is unavailable.", gr.update(value="")
+                candidate = planner.add_comparison_candidate({
+                    "category": category,
+                    "name": name,
+                    "provider": provider,
+                    "price": price,
+                    "currency": currency,
+                    "rating": rating,
+                    "detour_miles": detour_miles,
+                    "parking": parking,
+                    "breakfast": breakfast,
+                    "dinner_nearby": dinner_nearby,
+                    "cancellation": cancellation,
+                    "notes": notes,
+                    "review_url": review_url,
+                    "source_url": source_url,
+                })
+                if candidate is None:
+                    return "Enter a candidate name.", gr.update(value="")
+                return (
+                    f"Added {candidate['name']} to the comparison.",
+                    gr.update(value=""),
+                )
 
             def _switch_expert(name, active_name, histories, history):
                 selected = str(name or "").strip() or None
@@ -5576,6 +5760,8 @@ with gr.Blocks() as demo:
                 vacation_selected_map,
                 vacation_capture_status,
                 vacation_checklist,
+                vacation_comparison_html,
+                vacation_map,
             ]
 
             expert_context.change(
@@ -5702,6 +5888,56 @@ with gr.Blocks() as demo:
                 _vacation_discard,
                 inputs=[vacation_selected, vacation_selected_map],
                 outputs=[vacation_capture_status],
+                queue=False,
+                show_progress="hidden",
+            )
+
+            vacation_comparison_priorities.change(
+                lambda planner_priorities, active_name: (
+                    assistant.vacation_planner.set_comparison_priorities(
+                        list(planner_priorities or [])
+                    )
+                    if str(active_name or "").strip() == "vacation_planner"
+                    and assistant.vacation_planner is not None
+                    else None
+                ),
+                inputs=[
+                    vacation_comparison_priorities,
+                    expert_context,
+                ],
+                outputs=[],
+                queue=False,
+                show_progress="hidden",
+            )
+
+            vacation_candidate_add.click(
+                _vacation_add_comparison_candidate,
+                inputs=[
+                    expert_context,
+                    vacation_candidate_category,
+                    vacation_candidate_name,
+                    vacation_candidate_provider,
+                    vacation_candidate_price,
+                    vacation_candidate_currency,
+                    vacation_candidate_rating,
+                    vacation_candidate_detour,
+                    vacation_candidate_parking,
+                    vacation_candidate_breakfast,
+                    vacation_candidate_dinner,
+                    vacation_candidate_cancellation,
+                    vacation_candidate_notes,
+                    vacation_candidate_review_url,
+                    vacation_candidate_source_url,
+                ],
+                outputs=[vacation_capture_status, vacation_candidate_name],
+                queue=False,
+                show_progress="hidden",
+            )
+
+            vacation_candidate_refresh.click(
+                _vacation_reservation_refresh,
+                inputs=[expert_context],
+                outputs=vacation_refresh_outputs,
                 queue=False,
                 show_progress="hidden",
             )

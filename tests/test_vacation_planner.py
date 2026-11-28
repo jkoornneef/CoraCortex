@@ -47,6 +47,17 @@ from src.plugins.orchestrators.vacation.dependencies import (
     evaluate_dependencies,
     find_reservation_conflicts,
 )
+from src.plugins.orchestrators.vacation.segments import (
+    TripSegment,
+    build_mixed_trip_segments,
+    transfer_start_from_arrival,
+    validate_mixed_trip,
+)
+from src.plugins.orchestrators.vacation.comparison import (
+    ComparisonCandidate,
+    build_research_links,
+    rank_comparison_candidates,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -64,6 +75,145 @@ class TestTrip:
         assert trip.phase == VacationPhase.INITIAL_PLANNING.value
         assert trip.status == "active"
         assert trip.model_extra == {}
+
+    def test_map_payload_includes_destination_and_segments(self, tmp_path):
+        from src.plugins.orchestrators.vacation.planner import (
+            VacationPlannerOrchestrator,
+        )
+
+        trip = Trip(
+            trip_id="map-trip",
+            name="Map Trip",
+            destination="Candidate West",
+            model_extra={
+                DISCOVERY_KEY: {"origin": "Toronto"},
+                "road_trip_candidate_selected": {
+                    "destination": "Candidate West",
+                    "destination_lat": 44.0,
+                    "destination_lon": -78.0,
+                },
+                "road_trip_segments": [
+                    {
+                        "side": "outbound",
+                        "origin": "Toronto",
+                        "destination": "Candidate West",
+                        "travel_date": "2026-12-01",
+                    },
+                ],
+            },
+        )
+        store = TripStore(tmp_path / "trips.db")
+        store.save_trip(trip)
+        planner = VacationPlannerOrchestrator(trip_store=store)
+        planner._trip = trip
+
+        payload = planner.get_map_payload()
+
+        assert payload["zoom"] == 5
+        assert any(
+            node["label"] == "Toronto"
+            for node in payload["nodes"]
+        )
+        assert any(
+            node["label"] == "Candidate West"
+            for node in payload["nodes"]
+        )
+        assert payload["legs"][0]["side"] == "outbound"
+
+    def test_map_html_is_leaflet_and_openstreetmap(self, tmp_path):
+        from src.plugins.orchestrators.vacation.planner import (
+            VacationPlannerOrchestrator,
+        )
+
+        trip = Trip(trip_id="map-trip", name="Map Trip")
+        store = TripStore(tmp_path / "trips.db")
+        store.save_trip(trip)
+        planner = VacationPlannerOrchestrator(trip_store=store)
+        planner._trip = trip
+
+        html = planner.get_map_html()
+        assert "vacation-map" in html
+        assert "data-nodes" in html
+        assert "data-legs" in html
+        assert "<script" not in html.casefold()
+
+    def test_lifecycle_active_and_post_trip_by_frozen_date(self, tmp_path):
+        from datetime import datetime, timezone
+        from src.clock import freeze_time, use_real_time
+        from src.plugins.orchestrators.vacation.planner import (
+            VacationPlannerOrchestrator,
+        )
+
+        trip = Trip(
+            trip_id="lifecycle",
+            name="Lifecycle Trip",
+            destination="Aruba",
+            start_date="2026-12-01",
+            end_date="2026-12-05",
+            model_extra={"itinerary_confirmed": True, "bookings_complete": True},
+        )
+        store = TripStore(tmp_path / "trips.db")
+        store.save_trip(trip)
+        planner = VacationPlannerOrchestrator(trip_store=store)
+        planner._trip = trip
+
+        freeze_time(datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc))
+        try:
+            assert planner._determine_phase() == VacationPhase.ACTIVE
+            active = planner._handle_active_trip("How are plans?", {})
+            assert "currently active" in active.message.lower()
+
+            freeze_time(datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc))
+            assert planner._determine_phase() == VacationPhase.POST_TRIP
+            post = planner._handle_post_trip("Favorite: snorkeling")
+            assert "saved" in post.message.lower()
+
+            archived = planner._handle_post_trip("archive trip")
+            assert "archived" in archived.message.lower()
+            assert trip.status == "completed"
+        finally:
+            use_real_time()
+
+    def test_active_trip_reservation_update_rechecks_dependencies(self, tmp_path):
+        from datetime import datetime, timezone
+        from src.clock import freeze_time, use_real_time
+        from src.plugins.orchestrators.vacation.planner import (
+            VacationPlannerOrchestrator,
+        )
+
+        trip = Trip(
+            trip_id="active-update",
+            name="Active Trip",
+            destination="Miami",
+            start_date="2026-12-01",
+            end_date="2026-12-05",
+            model_extra={"itinerary_confirmed": True, "bookings_complete": True},
+        )
+        store = TripStore(tmp_path / "trips.db")
+        flight = Reservation(
+            reservation_id="flight-1",
+            trip_id=trip.trip_id,
+            reservation_type=ReservationType.FLIGHT,
+            name="AA 123",
+            start_at="2026-12-01T12:00",
+            confirmed=True,
+        )
+        store.save_reservation(flight)
+        store.save_trip(trip)
+        planner = VacationPlannerOrchestrator(trip_store=store)
+        planner._trip = trip
+
+        freeze_time(datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc))
+        try:
+            response = planner._maybe_update_active_reservation(
+                "The flight changed to 2026-12-02 at 06:30"
+            )
+            assert response is not None
+            updated = store.get_reservation("flight-1")
+            assert updated is not None
+            assert updated.start_at == "2026-12-02 06:30"
+        finally:
+            use_real_time()
 
     def test_roundtrip_serialization(self):
         trip = Trip(
@@ -231,6 +381,171 @@ class TestVacationRouting:
 
         with pytest.raises(ReachedClassifier):
             assistant._answer_impl("When did we visit Aruba in 1999?")
+
+
+class TestComparisonCandidates:
+    def test_many_to_many_ranking_uses_supplied_evidence(self):
+        candidates = [
+            ComparisonCandidate(
+                candidate_id="h1",
+                category="hotel",
+                name="Family Hotel",
+                price=180,
+                currency="USD",
+                rating=4.5,
+                detour_miles=2,
+                parking="Free included",
+                breakfast="Included",
+                dinner_nearby="Two restaurants",
+                notes="Family-friendly pool and quiet rooms",
+            ),
+            ComparisonCandidate(
+                candidate_id="h2",
+                category="hotel",
+                name="Nightlife Hotel",
+                price=220,
+                currency="USD",
+                rating=4.2,
+                detour_miles=8,
+                parking="$30 nightly",
+                breakfast="None",
+                dinner_nearby="On site",
+                notes="Nightclub and adult entertainment",
+            ),
+        ]
+        ranked = rank_comparison_candidates(
+            candidates,
+            priorities=["family-friendly", "free parking", "breakfast"],
+        )
+        assert ranked[0]["candidate"]["candidate_id"] == "h1"
+        assert "free" in " ".join(ranked[0]["evidence"]).casefold()
+
+    def test_unknown_values_remain_unknown(self):
+        candidate = ComparisonCandidate(
+            candidate_id="h1",
+            category="hotel",
+            name="Unknown Hotel",
+        )
+        ranked = rank_comparison_candidates([candidate])
+        assert ranked[0]["candidate"]["price"] is None
+        assert ranked[0]["candidate"]["rating"] is None
+        assert ranked[0]["evidence"] == []
+
+
+class TestMixedTripSegments:
+    def test_flight_to_port_transfer_uses_flight_buffer(self):
+        start = transfer_start_from_arrival(
+            "2026-12-10T14:05",
+            buffer_hours=0.75,
+        )
+        assert start == "2026-12-10T14:50:00+00:00"
+
+    def test_mixed_chain_has_specialists_and_seven_segments(self):
+        segments = build_mixed_trip_segments(
+            origin="Toronto",
+            airport_origin="YYZ",
+            airport_destination="MIA",
+            port_destination="Miami cruise port",
+            cruise_start_at="2026-12-11T16:00",
+            airport_return="MIA",
+            home_destination="Toronto",
+            cruise_end_at="2026-12-18T09:00",
+            airport_home_arrival="2026-12-18T13:00",
+            transfer_buffer_hours=0.75,
+        )
+        fit = validate_mixed_trip(segments)
+        assert len(segments) == 7
+        assert fit.segment_count == 7
+        assert fit.feasible is True
+        assert fit.total_buffer_hours >= 2.0
+
+    def test_mixed_chain_reports_late_start_as_infeasible(self):
+        segments = build_mixed_trip_segments(
+            origin="Toronto",
+            airport_origin="YYZ",
+            airport_destination="MIA",
+            port_destination="Miami cruise port",
+            cruise_start_at="2026-12-11T16:00",
+            airport_return="MIA",
+            home_destination="Toronto",
+            cruise_end_at="2026-12-18T09:00",
+            airport_home_arrival="2026-12-18T13:00",
+            transfer_buffer_hours=0.75,
+        )
+        delayed = list(segments)
+        airport_to_port = delayed[2]
+        delayed[2] = TripSegment(
+            segment_id=airport_to_port.segment_id,
+            kind=airport_to_port.kind,
+            origin=airport_to_port.origin,
+            destination=airport_to_port.destination,
+            start_at="2026-12-11T16:30",
+            deadline_at="2026-12-11T16:00",
+            transfer_buffer_hours=airport_to_port.transfer_buffer_hours,
+            specialist=airport_to_port.specialist,
+            plan=airport_to_port.plan,
+        )
+        fit = validate_mixed_trip(delayed)
+        assert fit.feasible is False
+        assert fit.alternatives
+
+    def test_research_links_are_provider_neutral(self):
+        links = build_research_links(
+            category="hotel",
+            destination="Miami",
+        )
+        assert "google.com/search" in links["google_search"]
+        assert "google.com/maps/search" in links["google_maps"]
+
+    def test_execute_mixed_trip_keeps_specialists_isolated(self, tmp_path):
+        from src.plugins.orchestrators.vacation.planner import (
+            VacationPlannerOrchestrator,
+        )
+
+        class SpecialistMock(MockSkill):
+            def execute(self, **kwargs):
+                self.calls.append((kwargs,))
+                return {
+                    "success": True,
+                    "output": "Specialist result",
+                    "data": {"arrival_at": kwargs.get("travel_date") or "2026-12-11"},
+                }
+
+        store = TripStore(tmp_path / "mixed.db")
+        trip = Trip(trip_id="mixed", name="Mixed Trip")
+        trip.model_extra["mixed_trip_segments"] = [
+            segment.to_dict()
+            for segment in build_mixed_trip_segments(
+                origin="Toronto",
+                airport_origin="YYZ",
+                airport_destination="MIA",
+                port_destination="Miami cruise port",
+                cruise_start_at="2026-12-11T16:00",
+                airport_return="MIA",
+                home_destination="Toronto",
+                cruise_end_at="2026-12-18T09:00",
+                airport_home_arrival="2026-12-18T13:00",
+                transfer_buffer_hours=0.75,
+            )
+        ]
+        store.save_trip(trip)
+        planner = VacationPlannerOrchestrator(trip_store=store)
+        planner._trip = trip
+        road = SpecialistMock("road_trip_planner")
+        flight = SpecialistMock("flight_planner")
+        registry = MockSkillRegistry({
+            "road_trip_planner": road,
+            "flight_planner": flight,
+        })
+
+        result = planner.execute_mixed_trip_segments(
+            skill_registry=registry,
+        )
+
+        assert result is not None
+        assert len(result["segments"]) == 7
+        assert len(road.calls) == 4
+        assert len(flight.calls) == 2
 
 
 class TestDependencyRules:

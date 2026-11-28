@@ -46,6 +46,18 @@ from src.plugins.orchestrators.vacation.discovery import (
 from src.plugins.orchestrators.vacation.dependencies import (
     evaluate_dependencies,
 )
+from src.plugins.orchestrators.vacation.segments import (
+    TripSegment,
+    build_mixed_trip_segments,
+    transfer_start_from_arrival,
+    validate_mixed_trip,
+)
+from src.plugins.orchestrators.vacation.comparison import (
+    ComparisonCandidate,
+    build_research_links,
+    rank_comparison_candidates,
+    utc_now_iso,
+)
 from src.plugins.orchestrators.vacation.models import (
     ReservationStatus,
     ReservationType,
@@ -277,6 +289,398 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             self._store.save_trip(trip)
         return deleted
 
+    def update_reservation_and_dependencies(
+        self,
+        reservation_id: str,
+        fields: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Update a reservation and re-run code-owned dependency evaluation."""
+        updated = self.update_reservation(reservation_id, fields)
+        if updated is None:
+            return None
+        trip = self._load_active_trip()
+        if trip is not None:
+            changes = trip.model_extra.setdefault("reservation_changes", [])
+            if not isinstance(changes, list):
+                changes = []
+            changes.append({
+                "reservation_id": reservation_id,
+                "fields": dict(fields),
+            })
+            trip.model_extra["reservation_changes"] = changes
+            trip.reservations = self._store.list_reservations(trip.trip_id)
+            self._store.save_trip(trip)
+            result = self.evaluate_dependency_items()
+            updated["dependency_result"] = result
+        return updated
+
+    def add_comparison_candidate(
+        self,
+        fields: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        trip = self._load_active_trip()
+        if trip is None:
+            return None
+        name = str(fields.get("name") or "").strip()
+        if not name:
+            return None
+
+        def _optional_float(key: str) -> float | None:
+            value = fields.get(key)
+            if value in (None, ""):
+                return None
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return None
+
+        import uuid
+        candidate = ComparisonCandidate(
+            candidate_id=str(uuid.uuid4())[:12],
+            category=str(fields.get("category") or "other").strip(),
+            name=name,
+            provider=str(fields.get("provider") or "").strip(),
+            price=_optional_float("price"),
+            currency=str(fields.get("currency") or "").strip(),
+            rating=_optional_float("rating"),
+            review_source=str(fields.get("review_source") or "").strip(),
+            review_url=str(fields.get("review_url") or "").strip(),
+            source_url=str(fields.get("source_url") or "").strip(),
+            detour_miles=_optional_float("detour_miles"),
+            parking=str(fields.get("parking") or "").strip(),
+            breakfast=str(fields.get("breakfast") or "").strip(),
+            dinner_nearby=str(fields.get("dinner_nearby") or "").strip(),
+            cancellation=str(fields.get("cancellation") or "").strip(),
+            notes=str(fields.get("notes") or "").strip(),
+            captured_at=utc_now_iso(),
+        )
+        candidates = trip.model_extra.setdefault("comparison_candidates", [])
+        if not isinstance(candidates, list):
+            candidates = []
+        candidates.append(candidate.to_dict())
+        trip.model_extra["comparison_candidates"] = candidates
+        self._store.save_trip(trip)
+        return candidate.to_dict()
+
+    def get_comparison_rows(self) -> list[list[Any]]:
+        trip = self._load_active_trip()
+        if trip is None:
+            return []
+        priorities = trip.model_extra.get("comparison_priorities", [])
+        if not isinstance(priorities, list):
+            priorities = []
+        candidates = []
+        for item in trip.model_extra.get("comparison_candidates", []):
+            if isinstance(item, dict):
+                candidates.append(ComparisonCandidate.from_dict(item))
+        ranked = rank_comparison_candidates(
+            candidates,
+            priorities=priorities,
+        )
+        rows: list[list[Any]] = []
+        for rank, result in enumerate(ranked, start=1):
+            item = result["candidate"]
+            price = ""
+            if item["price"] is not None:
+                price = f"{item['currency']} {item['price']:g}" if item["currency"] else f"{item['price']:g}"
+            rows.append([
+                rank,
+                item["candidate_id"],
+                item["category"],
+                item["name"],
+                item["provider"],
+                price,
+                item["rating"] if item["rating"] is not None else "",
+                item["detour_miles"] if item["detour_miles"] is not None else "",
+                item["parking"],
+                item["breakfast"],
+                item["dinner_nearby"],
+                item["cancellation"],
+                result["score"],
+            ])
+        return rows
+
+    def set_comparison_priorities(self, priorities: list[str]) -> None:
+        trip = self._load_active_trip()
+        if trip is None:
+            return
+        cleaned = [
+            str(priority).strip()
+            for priority in priorities
+            if str(priority).strip()
+        ]
+        trip.model_extra["comparison_priorities"] = cleaned
+        self._store.save_trip(trip)
+
+    def remove_comparison_candidate(self, candidate_id: str) -> bool:
+        trip = self._load_active_trip()
+        if trip is None:
+            return False
+        candidates = trip.model_extra.get("comparison_candidates", [])
+        if not isinstance(candidates, list):
+            return False
+        kept = [
+            item for item in candidates
+            if not (
+                isinstance(item, dict)
+                and str(item.get("candidate_id") or "") == str(candidate_id)
+            )
+        ]
+        trip.model_extra["comparison_candidates"] = kept
+        self._store.save_trip(trip)
+        return len(kept) != len(candidates)
+
+    def get_research_links(
+        self,
+        *,
+        category: str,
+        origin: str = "",
+        destination: str = "",
+    ) -> dict[str, str]:
+        return build_research_links(
+            category=category,
+            origin=origin,
+            destination=destination,
+        )
+
+    def get_comparison_html(self) -> str:
+        trip = self._load_active_trip()
+        if trip is None:
+            return "<p>No active comparison.</p>"
+        import html
+        rows = self.get_comparison_rows()
+        if not rows:
+            return "<p>No candidates to compare yet.</p>"
+        parts = ["<h3>Candidate comparison</h3><ol>"]
+        for row in rows:
+            rank, _, category, name, provider, price, rating, detour, parking, breakfast, dinner, cancellation, score = row
+            links = ""
+            source = next(
+                (
+                    item for item in trip.model_extra.get("comparison_candidates", [])
+                    if isinstance(item, dict)
+                    and str(item.get("candidate_id") or "") == str(row[1])
+                ),
+                {},
+            )
+            source_links = []
+            if isinstance(source, dict) and source.get("source_url"):
+                source_links.append(
+                    f"<a href='{html.escape(str(source['source_url']), quote=True)}' "
+                    "target='_blank' rel='noopener'>Source</a>"
+                )
+            if isinstance(source, dict) and source.get("review_url"):
+                source_links.append(
+                    f"<a href='{html.escape(str(source['review_url']), quote=True)}' "
+                    "target='_blank' rel='noopener'>Reviews</a>"
+                )
+            if source_links:
+                links = "<br>" + " · ".join(source_links)
+            parts.append(
+                f"<li><b>{name}</b>"
+                f" — {category}"
+                f"{' / ' + provider if provider else ''}"
+                f"<br>Score: {score:g}"
+                f"{' | Price: ' + price if price else ''}"
+                f"{' | Rating: ' + str(rating) if rating != '' else ''}"
+                f"{' | Detour: ' + str(detour) + ' mi' if detour != '' else ''}"
+                f"{' | Parking: ' + str(parking) if parking else ''}"
+                f"{' | Breakfast: ' + str(breakfast) if breakfast else ''}"
+                f"{' | Dinner nearby: ' + str(dinner) if dinner else ''}"
+                f"{' | Cancellation: ' + str(cancellation) if cancellation else ''}"
+                f"{links}"
+                "</li>"
+            )
+        parts.append("</ol>")
+        return "".join(parts)
+
+    def build_mixed_trip(
+        self,
+        *,
+        airport_origin: str,
+        airport_destination: str,
+        port_destination: str,
+        cruise_start_at: str,
+        airport_return: str,
+        cruise_end_at: str,
+        airport_home_arrival: str,
+        transfer_buffer_hours: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Persist a generic mixed trip segment chain."""
+        trip = self._load_active_trip()
+        if trip is None:
+            return None
+        if transfer_buffer_hours is None:
+            transfer_buffer_hours = max(
+                self._config.flight_transfer_min_hours,
+                min(
+                    self._config.flight_transfer_max_hours,
+                    0.75,
+                ),
+            )
+        origin = str(
+            trip.model_extra.get(DISCOVERY_KEY, {}).get("origin")
+            or trip.model_extra.get("origin")
+            or ""
+        ).strip()
+        home_destination = str(trip.destination or origin).strip()
+        segments = build_mixed_trip_segments(
+            origin=origin or airport_origin,
+            airport_origin=airport_origin,
+            airport_destination=airport_destination,
+            port_destination=port_destination,
+            cruise_start_at=cruise_start_at,
+            airport_return=airport_return,
+            home_destination=home_destination,
+            cruise_end_at=cruise_end_at,
+            airport_home_arrival=airport_home_arrival,
+            transfer_buffer_hours=transfer_buffer_hours,
+        )
+        fit = validate_mixed_trip(segments)
+        trip.model_extra["mixed_trip_segments"] = [
+            segment.to_dict() for segment in segments
+        ]
+        trip.model_extra["mixed_trip_fit"] = fit.to_dict()
+        trip.model_extra["flight_transfer_buffer_hours"] = transfer_buffer_hours
+        self._store.save_trip(trip)
+        return {
+            "segments": [segment.to_dict() for segment in segments],
+            "fit": fit.to_dict(),
+        }
+
+    def get_mixed_trip_segments(self) -> list[dict[str, Any]]:
+        trip = self._load_active_trip()
+        if trip is None:
+            return []
+        segments = trip.model_extra.get("mixed_trip_segments")
+        return [item for item in segments if isinstance(item, dict)] \
+            if isinstance(segments, list) else []
+
+    def execute_mixed_trip_segments(
+        self,
+        *,
+        skill_registry: Any,
+    ) -> dict[str, Any] | None:
+        """Run only specialist-owned plan actions for persisted segments."""
+        trip = self._load_active_trip()
+        if trip is None:
+            return None
+        segments = trip.model_extra.get("mixed_trip_segments")
+        if not isinstance(segments, list):
+            return None
+
+        road_skill = (
+            skill_registry.get("road_trip_planner")
+            if skill_registry is not None
+            else None
+        )
+        flight_skill = (
+            skill_registry.get("flight_planner")
+            if skill_registry is not None
+            else None
+        )
+        transfer_hours = float(
+            trip.model_extra.get("flight_transfer_buffer_hours")
+            or self._config.flight_transfer_min_hours
+        )
+
+        previous_arrival: str = ""
+        executed: list[dict[str, Any]] = []
+        for raw in segments:
+            if not isinstance(raw, dict):
+                continue
+            segment = dict(raw)
+            kind = str(segment.get("kind") or "").casefold()
+            specialist = str(segment.get("specialist") or "")
+            result: dict[str, Any] | None = None
+
+            if kind == "road" and road_skill is not None:
+                segment_start = (
+                    previous_arrival
+                    or str(segment.get("start_at") or "")
+                )
+                if previous_arrival:
+                    segment_start = transfer_start_from_arrival(
+                        previous_arrival,
+                        buffer_hours=transfer_hours,
+                    )
+                result = road_skill.execute(
+                    action="plan",
+                    origin=segment.get("origin") or "",
+                    destination=segment.get("destination") or "",
+                    travel_date=str(segment.get("start_at") or "")[:10],
+                    start_at=segment_start[-5:] if "T" in segment_start else "",
+                    max_driving_days=1,
+                    via_points=[],
+                )
+            elif kind == "flight" and flight_skill is not None:
+                departure_date = str(segment.get("start_at") or "")[:10]
+                result = flight_skill.execute(
+                    action="search",
+                    origin=segment.get("origin") or "",
+                    destination=segment.get("destination") or "",
+                    departure_date=departure_date,
+                )
+            elif kind == "cruise":
+                result = {
+                    "success": True,
+                    "output": "Cruise segment retained for user confirmation.",
+                    "data": {
+                        "origin": segment.get("origin"),
+                        "destination": segment.get("destination"),
+                        "start_at": segment.get("start_at"),
+                        "deadline_at": segment.get("deadline_at"),
+                        "transfer_buffer_hours": segment.get(
+                            "transfer_buffer_hours"
+                        ),
+                    },
+                }
+
+            if result is None:
+                segment["execution"] = {
+                    "success": False,
+                    "output": f"No {specialist or kind} specialist is available.",
+                }
+                executed.append(segment)
+                continue
+            segment["execution"] = result
+            segment["plan"] = result.get("data") or {}
+            arrival = (
+                str(result.get("data", {}).get("arrival_at") or "")
+                if isinstance(result.get("data"), dict)
+                else ""
+            )
+            if arrival:
+                previous_arrival = transfer_start_from_arrival(
+                    arrival,
+                    buffer_hours=segment.get("transfer_buffer_hours") or 0,
+                )
+            executed.append(segment)
+
+        trip.model_extra["mixed_trip_segments"] = executed
+        fit = validate_mixed_trip([
+            TripSegment(
+                segment_id=str(item.get("segment_id") or ""),
+                kind=str(item.get("kind") or ""),
+                origin=str(item.get("origin") or ""),
+                destination=str(item.get("destination") or ""),
+                start_at=str(item.get("start_at") or ""),
+                deadline_at=str(item.get("deadline_at") or ""),
+                transfer_buffer_hours=float(
+                    item.get("transfer_buffer_hours") or 0
+                ),
+                specialist=str(item.get("specialist") or ""),
+                plan=item.get("plan") or {},
+            )
+            for item in executed
+        ])
+        trip.model_extra["mixed_trip_fit"] = fit.to_dict()
+        self._store.save_trip(trip)
+        return {
+            "segments": executed,
+            "fit": fit.to_dict(),
+        }
+
     def get_overview_html(self) -> str:
         trip = self._load_active_trip()
         if trip is None:
@@ -290,6 +694,14 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         transport = trip.transport_mode or "Not set"
         reservations = self._store.list_reservations(trip.trip_id)
         confirmed = sum(1 for item in reservations if item.confirmed)
+        mixed_fit = trip.model_extra.get("mixed_trip_fit")
+        mixed_line = ""
+        if isinstance(mixed_fit, dict):
+            mixed_line = (
+                f"<p><b>Mixed-trip segments:</b> "
+                f"{mixed_fit.get('segment_count', 0)} | "
+                f"{mixed_fit.get('total_buffer_hours', 0):g}h transfer buffer</p>"
+            )
         return (
             "<div class='vacation-overview'>"
             f"<h3>{name}</h3>"
@@ -297,15 +709,169 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             f"<p><b>Dates:</b> {dates}</p>"
             f"<p><b>Party:</b> {party}</p>"
             f"<p><b>Transport:</b> {transport}</p>"
+            f"<p><b>Lifecycle:</b> {trip.phase.replace('_', ' ').title()}</p>"
             f"<p><b>Reservations:</b> {confirmed} confirmed / "
             f"{len(reservations)} total</p>"
+            f"{mixed_line}"
             "</div>"
+        )
+
+    def get_map_payload(self) -> dict[str, Any]:
+        """Return code-owned map nodes and route legs for Gradio/Leaflet."""
+        trip = self._load_active_trip()
+        if trip is None:
+            return {"center": [43.6532, -79.3832], "zoom": 5, "nodes": [], "legs": []}
+
+        nodes: list[dict[str, Any]] = []
+        legs: list[dict[str, Any]] = []
+
+        origin = str(
+            trip.model_extra.get(DISCOVERY_KEY, {}).get("origin")
+            or ""
+        ).strip()
+        resolved_origin = None
+        if origin:
+            try:
+                resolved_origin = self._geocoding().resolve(origin)
+            except Exception:
+                resolved_origin = None
+        if origin:
+            nodes.append({
+                "label": origin,
+                "kind": "origin",
+                "lat": (
+                    float(resolved_origin.lat)
+                    if resolved_origin is not None
+                    else None
+                ),
+                "lon": (
+                    float(resolved_origin.lon)
+                    if resolved_origin is not None
+                    else None
+                ),
+            })
+
+        selected = trip.model_extra.get("road_trip_candidate_selected")
+        if isinstance(selected, dict):
+            lat = selected.get("destination_lat")
+            lon = selected.get("destination_lon")
+            if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+                nodes.append({
+                    "label": str(selected.get("destination") or "Destination"),
+                    "kind": "destination",
+                    "lat": float(lat),
+                    "lon": float(lon),
+                })
+
+        for segment in trip.model_extra.get("road_trip_segments", []) or []:
+            if not isinstance(segment, dict):
+                continue
+            leg_origin = str(segment.get("origin") or "")
+            leg_destination = str(segment.get("destination") or "")
+            leg_origin_coords = None
+            leg_destination_coords = None
+            for label, is_origin in (
+                (leg_origin, True),
+                (leg_destination, False),
+            ):
+                if not label:
+                    continue
+                try:
+                    place = self._geocoding().resolve(label)
+                    coords = [float(place.lat), float(place.lon)]
+                except Exception:
+                    coords = None
+                if is_origin:
+                    leg_origin_coords = coords
+                else:
+                    leg_destination_coords = coords
+            legs.append({
+                "side": str(segment.get("side") or ""),
+                "origin": leg_origin,
+                "destination": leg_destination,
+                "origin_coords": leg_origin_coords,
+                "destination_coords": leg_destination_coords,
+                "travel_date": str(segment.get("travel_date") or ""),
+                "start_at": str(segment.get("start_at") or ""),
+            })
+
+        for reservation in self._store.list_reservations(trip.trip_id):
+            if reservation.location:
+                reservation_coords = None
+                try:
+                    place = self._geocoding().resolve(reservation.location)
+                    reservation_coords = [float(place.lat), float(place.lon)]
+                except Exception:
+                    reservation_coords = None
+                nodes.append({
+                    "label": reservation.name or reservation.reservation_type.value,
+                    "kind": reservation.reservation_type.value,
+                    "location": reservation.location,
+                    "lat": reservation_coords[0] if reservation_coords else None,
+                    "lon": reservation_coords[1] if reservation_coords else None,
+                    "reservation_id": reservation.reservation_id,
+                })
+
+        return {
+            "center": [43.6532, -79.3832],
+            "zoom": 5,
+            "nodes": nodes,
+            "legs": legs,
+        }
+
+    def get_map_html(self) -> str:
+        """Render a safe Leaflet/OpenStreetMap HTML surface."""
+        payload = self.get_map_payload()
+        import html
+        import json
+        nodes_json = html.escape(json.dumps(payload["nodes"], ensure_ascii=False), quote=True)
+        legs_json = html.escape(json.dumps(payload["legs"], ensure_ascii=False), quote=True)
+        return (
+            "<div id='vacation-map'"
+            f" data-center='{html.escape(json.dumps(payload['center']), quote=True)}'"
+            f" data-zoom='{payload['zoom']}'"
+            f" data-nodes='{nodes_json}'"
+            f" data-legs='{legs_json}'"
+            " style='height:420px;border-radius:12px;overflow:hidden'>"
+            "<p style='padding:1rem'>Loading map…</p></div>"
         )
 
     def get_itinerary_html(self) -> str:
         trip = self._load_active_trip()
         if trip is None:
             return "<p>No active vacation itinerary.</p>"
+        mixed = trip.model_extra.get("mixed_trip_segments")
+        if isinstance(mixed, list) and mixed:
+            parts = ["<h3>Mixed-trip segments</h3><ol>"]
+            for segment in mixed:
+                if not isinstance(segment, dict):
+                    continue
+                kind = str(segment.get("kind") or "segment").title()
+                origin = str(segment.get("origin") or "")
+                destination = str(segment.get("destination") or "")
+                start = str(segment.get("start_at") or "")
+                deadline = str(segment.get("deadline_at") or "")
+                specialist = str(segment.get("specialist") or "")
+                details = f"<br><small>{kind}"
+                if start:
+                    details += f" · starts {start}"
+                if deadline:
+                    details += f" · deadline {deadline}"
+                if specialist:
+                    details += f" · specialist {specialist}"
+                details += "</small>"
+                parts.append(
+                    f"<li><b>{origin} → {destination}</b>{details}</li>"
+                )
+            parts.append("</ol>")
+            fit = trip.model_extra.get("mixed_trip_fit")
+            if isinstance(fit, dict):
+                parts.append(
+                    "<p><b>Transfer buffer:</b> "
+                    f"{fit.get('total_buffer_hours', 0):g} hours "
+                    f"({fit.get('segment_count', 0)} segments).</p>"
+                )
+            return "".join(parts)
         segments = trip.model_extra.get("road_trip_segments")
         if not isinstance(segments, list) or not segments:
             parts = ["<h3>Itinerary</h3>"]
@@ -1277,6 +1843,14 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         # Load active trip if not in memory
         if self._trip is None:
             self._trip = self._store.get_active_trip()
+        if self._trip is not None:
+            phase = self._determine_phase()
+            self._trip.phase = phase.value
+            if phase in (
+                VacationPhase.ACTIVE,
+                VacationPhase.POST_TRIP,
+            ):
+                self._store.save_trip(self._trip)
 
         dependency_reply = self._maybe_mark_dependency_not_needed(message)
         if dependency_reply is not None:
@@ -1404,6 +1978,10 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
 
         # Determine current phase
         phase = self._determine_phase()
+        if phase == VacationPhase.ACTIVE:
+            return self._handle_active_trip(message, skill_registry)
+        if phase == VacationPhase.POST_TRIP:
+            return self._handle_post_trip(message)
 
         # A "bookings are done" statement advances the state machine.  Without
         # this, ``bookings_complete`` was read by ``_determine_phase`` but
@@ -4780,7 +5358,241 @@ Respond with JSON only: {{"intent": "..."}}
             return VacationPhase.ITINERARY_BUILDING
         if not trip.model_extra.get("bookings_complete"):
             return VacationPhase.BOOKING
+        if self._trip_is_post_trip():
+            return VacationPhase.POST_TRIP
+        if self._trip_is_active():
+            return VacationPhase.ACTIVE
         return VacationPhase.PREPARATION
+
+    def _trip_is_active(self) -> bool:
+        if self._trip is None or not self._trip.start_date:
+            return False
+        try:
+            from src.clock import now
+            current = now()
+            start = datetime.fromisoformat(str(self._trip.start_date))
+            end_text = str(self._trip.end_date or "").strip()
+            end = (
+                datetime.fromisoformat(end_text)
+                if end_text
+                else start
+            )
+            if start.tzinfo is None:
+                start = start.replace(tzinfo=timezone.utc)
+            if end.tzinfo is None:
+                end = end.replace(tzinfo=timezone.utc)
+            end = end + timedelta(days=1)
+            return start <= current < end
+        except (TypeError, ValueError):
+            return False
+
+    def _trip_is_post_trip(self) -> bool:
+        if self._trip is None:
+            return False
+        end_text = str(self._trip.end_date or "").strip()
+        if not end_text:
+            return False
+        try:
+            from src.clock import now
+            current = now()
+            end = datetime.fromisoformat(end_text)
+            if end.tzinfo is None:
+                end = end.replace(tzinfo=timezone.utc)
+            end = end + timedelta(days=1)
+            return current >= end
+        except (TypeError, ValueError):
+            return False
+
+    def _handle_active_trip(
+        self,
+        message: str,
+        skill_registry: Any,
+    ) -> OrchestratorResponse:
+        trip = self._trip
+        if trip is None:
+            return OrchestratorResponse(
+                message="No active trip is loaded.",
+                needs_input=True,
+            )
+        lowered = str(message or "").casefold()
+        update_reply = self._maybe_update_active_reservation(message)
+        if update_reply is not None:
+            return update_reply
+        if re.search(r"\b(?:trip|vacation|we)\s+(?:is\s+)?(?:over|finished|complete|done)\b", lowered):
+            trip.status = "post_trip"
+            trip.model_extra["post_trip_review_needed"] = True
+            trip.phase = VacationPhase.POST_TRIP.value
+            self._store.save_trip(trip)
+            return OrchestratorResponse(
+                message=(
+                    "Trip marked as complete. What stood out on the trip — "
+                    "favorite experiences, places to revisit, or lessons for next time?"
+                ),
+                needs_input=True,
+            )
+        reservations = self._store.list_reservations(trip.trip_id)
+        return OrchestratorResponse(
+            message=(
+                f"**{trip.name}** is currently active.\n\n"
+                f"- Destination: {trip.destination or 'Not set'}\n"
+                f"- Dates: {trip.start_date or 'Not set'}"
+                f"{' → ' + trip.end_date if trip.end_date else ''}\n"
+                f"- Reservations: {len(reservations)} recorded\n\n"
+                "Tell me about a flight change, reservation update, delay, "
+                "or local question."
+            ),
+            needs_input=True,
+        )
+
+    def _handle_post_trip(
+        self,
+        message: str,
+    ) -> OrchestratorResponse:
+        trip = self._trip
+        if trip is None:
+            return OrchestratorResponse(
+                message="No post-trip state is loaded.",
+                needs_input=True,
+            )
+        trip.status = "post_trip"
+        trip.phase = VacationPhase.POST_TRIP.value
+        lowered = str(message or "").casefold()
+        if re.search(r"\b(?:lesson|learned|favorite|liked|revisit|review|photo|experience)\b", lowered):
+            notes = trip.model_extra.setdefault("post_trip_notes", [])
+            if not isinstance(notes, list):
+                notes = []
+            notes.append(str(message or "").strip())
+            trip.model_extra["post_trip_notes"] = notes
+            trip.model_extra["post_trip_review_needed"] = False
+            trip.model_extra["post_trip_review_complete"] = True
+            self._store.save_trip(trip)
+            return OrchestratorResponse(
+                message=(
+                    "Saved the trip review note. "
+                    "You can add more, or tell me to archive this trip."
+                ),
+                needs_input=True,
+            )
+        if re.search(r"\b(?:archive|close|retire|done with trip)\b", lowered):
+            trip.status = "completed"
+            trip.model_extra["archived"] = True
+            trip.model_extra["post_trip_review_needed"] = False
+            self._store.save_trip(trip)
+            return OrchestratorResponse(
+                message=f"Archived **{trip.name}**. It remains available in trip history.",
+                needs_input=False,
+            )
+        return OrchestratorResponse(
+            message=(
+                f"**{trip.name}** is in post-trip review.\n\n"
+                "Share favorites, lessons, experiences, or photos, "
+                "or say 'archive trip' when you're finished."
+            ),
+            needs_input=True,
+        )
+
+    def _maybe_update_active_reservation(
+        self,
+        message: str,
+    ) -> OrchestratorResponse | None:
+        """Apply an explicit date/time update to an active flight or hotel."""
+        if self._trip is None:
+            return None
+        text = str(message or "").strip()
+        lowered = text.casefold()
+        if not re.search(
+            r"\b(?:flight|hotel|reservation|booking)\b",
+            lowered,
+        ) or not re.search(
+            r"\b(?:changed|moved|updated|rescheduled|delay|delayed|new time|now departs)\b",
+            lowered,
+        ):
+            return None
+
+        reservations = self._store.list_reservations(self._trip.trip_id)
+        candidates = [
+            reservation for reservation in reservations
+            if reservation.confirmed
+            and (
+                reservation.reservation_type == ReservationType.FLIGHT
+                or reservation.reservation_type == ReservationType.HOTEL
+            )
+        ]
+        if not candidates:
+            return OrchestratorResponse(
+                message="I found no confirmed flight or hotel reservation to update.",
+                needs_input=True,
+            )
+
+        date_match = re.search(
+            r"\b(\d{4}-\d{2}-\d{2}|"
+            r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|"
+            r"may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|"
+            r"oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+\d{1,2})\b",
+            text,
+            re.I,
+        )
+        time_match = re.search(
+            r"\b(\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)|\d{1,2}:\d{2})\b",
+            text,
+            re.I,
+        )
+        if date_match is None and time_match is None:
+            return OrchestratorResponse(
+                message="What is the new date or time for the reservation?",
+                needs_input=True,
+            )
+
+        reservation = candidates[0]
+        fields: dict[str, Any] = {}
+        date_value = ""
+        if date_match:
+            date_value = date_match.group(1)
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_value):
+                fields["start_at"] = date_value
+            else:
+                fields["start_at"] = date_value
+        if time_match:
+            if date_value:
+                base = date_value
+                fields["start_at"] = f"{base} {time_match.group(1)}"
+            elif reservation.start_at:
+                base = str(reservation.start_at).strip()[:10]
+                fields["start_at"] = f"{base} {time_match.group(1)}"
+            else:
+                fields["start_at"] = time_match.group(1)
+
+        updated = self.update_reservation_and_dependencies(
+            reservation.reservation_id,
+            fields,
+        )
+        if updated is None:
+            return OrchestratorResponse(
+                message="I could not update that reservation.",
+                needs_input=True,
+            )
+        dependency = updated.get("dependency_result") or {}
+        blocking = dependency.get("blocking") or []
+        if blocking:
+            detail = "; ".join(
+                str(item.get("title") or "") for item in blocking
+            )
+            return OrchestratorResponse(
+                message=(
+                    f"Updated {reservation.reservation_type.value} reservation "
+                    f"{reservation.name or reservation.reservation_id}. "
+                    f"Dependency review found: {detail or 'open items'}."
+                ),
+                needs_input=True,
+            )
+        return OrchestratorResponse(
+            message=(
+                f"Updated {reservation.reservation_type.value} reservation "
+                f"{reservation.name or reservation.reservation_id}. "
+                "Dependency review found no blocking items."
+            ),
+            needs_input=True,
+        )
 
     def _create_initial_artifacts(
         self, skill_registry: Any

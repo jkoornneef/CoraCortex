@@ -14,3 +14,9 @@ document_check_threshold_days: 60
 driving_share: 0.75
 average_speed_mph: 55
 attraction_visit_hours: 1.5
+early_flight_hour: 8
+airport_drive_threshold_hours: 2
+long_trip_days: 7
+cancellation_todo_days: 7
+flight_transfer_min_hours: 0.5
+flight_transfer_max_hours: 1.0
