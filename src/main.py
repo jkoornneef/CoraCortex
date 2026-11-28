@@ -903,9 +903,6 @@ class PersonalAssistant:
         self.flight_planner = self.plugin_host.capabilities.get(
             "flight_planner"
         )
-        self.vacation_planner = self.plugin_host.orchestrators.get(
-            "vacation_planner"
-        )
         self.shopping_coordinator = self.plugin_host.orchestrators.get(
             "shopping_coordinator"
         )
@@ -5300,54 +5297,61 @@ with gr.Blocks() as demo:
 
             expert_mode_timer = gr.Timer(0.5, active=True)
 
-            def _vacation_reservation_refresh(active_name):
-                if str(active_name or "").strip() != "vacation_planner":
+            def _expert_workspace_refresh(active_name):
+                expert_name = str(active_name or "").strip()
+                expert = (
+                    assistant.registry.orchestrator_registry.get(expert_name)
+                    if expert_name
+                    else None
+                )
+                workspace = expert.get_workspace() if expert is not None else None
+                if workspace is None:
                     return (
-                        gr.update(value="<p>Vacation workspace inactive.</p>"),
-                        gr.update(value="<p>Vacation workspace inactive.</p>"),
+                        gr.update(value="<p>Expert workspace inactive.</p>"),
+                        gr.update(value="<p>Expert workspace inactive.</p>"),
                         gr.update(value=[]),
                         gr.update(choices=[], value=None),
                         gr.update(value={}),
                         gr.update(value=""),
-                        gr.update(value="<p>Vacation workspace inactive.</p>"),
+                        gr.update(value="<p>Expert workspace inactive.</p>"),
                         gr.update(value="<p>No comparison candidates.</p>"),
-                        gr.update(value="<p>No active vacation map.</p>"),
+                        gr.update(value="<p>No active workspace map.</p>"),
                     )
-                planner = assistant.vacation_planner
-                if planner is None:
+                try:
+                    data = expert.refresh_workspace()
+                except Exception:
+                    logger.exception("Expert workspace refresh failed: %s", expert_name)
                     return (
-                        gr.update(value="<p>Vacation Expert unavailable.</p>"),
-                        gr.update(value="<p>Vacation Expert unavailable.</p>"),
+                        gr.update(value="<p>Expert workspace unavailable.</p>"),
+                        gr.update(value="<p>Expert workspace unavailable.</p>"),
                         gr.update(value=[]),
                         gr.update(choices=[], value=None),
                         gr.update(value={}),
                         gr.update(value=""),
-                        gr.update(value="<p>Vacation Expert unavailable.</p>"),
+                        gr.update(value="<p>Expert workspace unavailable.</p>"),
                         gr.update(value="<p>No comparison candidates.</p>"),
-                        gr.update(value="<p>No active vacation map.</p>"),
+                        gr.update(value="<p>No active workspace map.</p>"),
                     )
-                rows = planner.get_reservation_rows()
-                choices_map: dict[str, str] = {}
-                choices: list[str] = []
-                for label, reservation_id in planner.get_reservation_options():
-                    choices.append(label)
-                    choices_map[label] = reservation_id
+                reservations = data.get("reservations") or {}
+                rows = reservations.get("rows") if isinstance(reservations, dict) else []
+                choices = reservations.get("choices") if isinstance(reservations, dict) else []
+                choices_map = reservations.get("choice_map") if isinstance(reservations, dict) else {}
                 return (
-                    gr.update(value=planner.get_overview_html()),
-                    gr.update(value=planner.get_itinerary_html()),
-                    gr.update(value=rows),
-                    gr.update(choices=choices, value=(choices[0] if choices else None)),
-                    gr.update(value=choices_map),
-                    gr.update(value=f"{len(rows)} reservation record(s)."),
-                    gr.update(value=planner.get_checklist_html()),
-                    gr.update(value=planner.get_comparison_html()),
-                    gr.update(value=planner.get_map_html()),
+                    gr.update(value=data.get("overview", "")),
+                    gr.update(value=data.get("itinerary", "")),
+                    gr.update(value=rows or []),
+                    gr.update(choices=choices or [], value=((choices or [None])[0])),
+                    gr.update(value=choices_map or {}),
+                    gr.update(value=reservations.get("status", "") if isinstance(reservations, dict) else ""),
+                    gr.update(value=data.get("checklist", "")),
+                    gr.update(value=data.get("comparison", "")),
+                    gr.update(value=data.get("map", "")),
                 )
 
             def _vacation_select(label, choices_map):
                 reservation_id = (choices_map or {}).get(str(label or ""), "")
-                planner = assistant.vacation_planner
-                if planner is None or not reservation_id:
+                expert = assistant.registry.orchestrator_registry.get_active()
+                if expert is None or not reservation_id:
                     return (
                         gr.update(value="other"),
                         gr.update(value=""),
@@ -5357,11 +5361,17 @@ with gr.Blocks() as demo:
                         gr.update(value=""),
                         gr.update(value=""),
                         gr.update(value=None),
+                        gr.update(value=""),
+                        gr.update(value=""),
                         gr.update(value=""),
                         gr.update(value="<p>Select a reservation to review its source text.</p>"),
                     )
-                reservation = planner.get_reservation(reservation_id)
-                if reservation is None:
+                result = expert.handle_workspace_action(
+                    "get_reservation",
+                    {"reservation_id": reservation_id},
+                )
+                reservation = result.get("reservation") if isinstance(result, dict) else None
+                if not isinstance(reservation, dict):
                     return (
                         gr.update(value="other"),
                         gr.update(value=""),
@@ -5371,6 +5381,8 @@ with gr.Blocks() as demo:
                         gr.update(value=""),
                         gr.update(value=""),
                         gr.update(value=None),
+                        gr.update(value=""),
+                        gr.update(value=""),
                         gr.update(value=""),
                         gr.update(value="<p>Reservation not found.</p>"),
                     )
@@ -5398,32 +5410,22 @@ with gr.Blocks() as demo:
                 )
 
             def _vacation_capture_text(text, active_name):
-                if str(active_name or "").strip() != "vacation_planner":
-                    return "Select the Vacation Planner Expert first."
+                expert = assistant.registry.orchestrator_registry.get(str(active_name or "").strip())
+                if expert is None:
+                    return "Select an Expert first."
                 text = str(text or "").strip()
                 if not text:
                     return "Paste or drop reservation text before saving."
-                planner = assistant.vacation_planner
-                if planner is None:
-                    return "Vacation Planner is unavailable."
-                candidate = planner.capture_reservation_text(
-                    text,
-                    source="manual",
-                    source_name="Pasted confirmation",
+                result = expert.handle_workspace_action(
+                    "capture_text",
+                    {"text": text, "source_name": "Pasted confirmation"},
                 )
-                if candidate is None:
-                    return "Could not create a reservation candidate."
-                return (
-                    f"Captured {candidate.get('name') or candidate.get('reservation_type')} "
-                    "as a candidate. Review and confirm it below."
-                )
+                return str(result.get("message") or "")
 
             def _vacation_capture_files(files, active_name):
-                if str(active_name or "").strip() != "vacation_planner":
-                    return "Select the Vacation Planner Expert first."
-                planner = assistant.vacation_planner
-                if planner is None:
-                    return "Vacation Planner is unavailable."
+                expert = assistant.registry.orchestrator_registry.get(str(active_name or "").strip())
+                if expert is None:
+                    return "Select an Expert first."
                 if isinstance(files, (str, Path)):
                     file_paths = [str(files)]
                 elif isinstance(files, (list, tuple)):
@@ -5432,36 +5434,11 @@ with gr.Blocks() as demo:
                     file_paths = []
                 if not file_paths:
                     return "No reservation file was added."
-
-                from src.ingestion.content_extract import extract_content
-
-                captured = 0
-                unsupported: list[str] = []
-                for file_path in file_paths:
-                    path = Path(file_path)
-                    try:
-                        text = extract_content(path, file_name=path.name)
-                    except Exception:
-                        text = None
-                    if not text or not str(text).strip():
-                        unsupported.append(path.name)
-                        continue
-                    suffix = path.suffix.casefold()
-                    source = "email" if suffix == ".eml" else "file"
-                    candidate = planner.capture_reservation_text(
-                        str(text).strip(),
-                        source=source,
-                        source_name=path.name,
-                        source_path=str(path),
-                    )
-                    if candidate is not None:
-                        captured += 1
-                if unsupported:
-                    return (
-                        f"Captured {captured} candidate(s). "
-                        f"Could not read: {', '.join(unsupported)}"
-                    )
-                return f"Captured {captured} reservation candidate(s)."
+                result = expert.handle_workspace_action(
+                    "capture_files",
+                    {"files": file_paths},
+                )
+                return str(result.get("message") or "")
 
             def _vacation_save(
                 label,
@@ -5477,45 +5454,51 @@ with gr.Blocks() as demo:
                 currency,
                 cancellation,
             ):
-                planner = assistant.vacation_planner
                 reservation_id = (choices_map or {}).get(str(label or ""), "")
-                if planner is None or not reservation_id:
+                expert = assistant.registry.orchestrator_registry.get_active()
+                if expert is None or not reservation_id:
                     return "Select a reservation first."
-                planner.update_reservation(
-                    reservation_id,
+                result = expert.handle_workspace_action(
+                    "update_reservation",
                     {
-                        "reservation_type": reservation_type,
-                        "name": name,
-                        "provider": provider,
-                        "confirmation_number": confirmation,
-                        "start_at": start_at,
-                        "end_at": end_at,
-                        "location": location,
-                        "cost": cost,
-                        "currency": currency,
-                        "cancellation_deadline": cancellation,
+                        "reservation_id": reservation_id,
+                        "fields": {
+                            "reservation_type": reservation_type,
+                            "name": name,
+                            "provider": provider,
+                            "confirmation_number": confirmation,
+                            "start_at": start_at,
+                            "end_at": end_at,
+                            "location": location,
+                            "cost": cost,
+                            "currency": currency,
+                            "cancellation_deadline": cancellation,
+                        },
                     },
                 )
-                return "Reservation edits saved."
+                return str(result.get("message") or "")
 
             def _vacation_confirm(label, choices_map):
-                planner = assistant.vacation_planner
                 reservation_id = (choices_map or {}).get(str(label or ""), "")
-                if planner is None or not reservation_id:
+                expert = assistant.registry.orchestrator_registry.get_active()
+                if expert is None or not reservation_id:
                     return "Select a reservation first."
-                result = planner.confirm_reservation(reservation_id)
-                if result is None:
-                    return "Reservation not found."
-                return "Reservation confirmed and stored."
+                result = expert.handle_workspace_action(
+                    "confirm_reservation",
+                    {"reservation_id": reservation_id},
+                )
+                return str(result.get("message") or "")
 
             def _vacation_discard(label, choices_map):
-                planner = assistant.vacation_planner
                 reservation_id = (choices_map or {}).get(str(label or ""), "")
-                if planner is None or not reservation_id:
+                expert = assistant.registry.orchestrator_registry.get_active()
+                if expert is None or not reservation_id:
                     return "Select a reservation first."
-                if planner.discard_reservation(reservation_id):
-                    return "Reservation candidate discarded."
-                return "Reservation not found."
+                result = expert.handle_workspace_action(
+                    "discard_reservation",
+                    {"reservation_id": reservation_id},
+                )
+                return str(result.get("message") or "")
 
             def _vacation_add_comparison_candidate(
                 active_name,
@@ -5534,31 +5517,34 @@ with gr.Blocks() as demo:
                 review_url,
                 source_url,
             ):
-                if str(active_name or "").strip() != "vacation_planner":
-                    return "Select the Vacation Planner Expert first.", gr.update(value="")
-                planner = assistant.vacation_planner
-                if planner is None:
-                    return "Vacation Planner is unavailable.", gr.update(value="")
-                candidate = planner.add_comparison_candidate({
-                    "category": category,
-                    "name": name,
-                    "provider": provider,
-                    "price": price,
-                    "currency": currency,
-                    "rating": rating,
-                    "detour_miles": detour_miles,
-                    "parking": parking,
-                    "breakfast": breakfast,
-                    "dinner_nearby": dinner_nearby,
-                    "cancellation": cancellation,
-                    "notes": notes,
-                    "review_url": review_url,
-                    "source_url": source_url,
-                })
-                if candidate is None:
-                    return "Enter a candidate name.", gr.update(value="")
+                expert = assistant.registry.orchestrator_registry.get(
+                    str(active_name or "").strip()
+                )
+                if expert is None:
+                    return "Select an Expert first.", gr.update(value="")
+                result = expert.handle_workspace_action(
+                    "add_comparison_candidate",
+                    {
+                        "candidate": {
+                            "category": category,
+                            "name": name,
+                            "provider": provider,
+                            "price": price,
+                            "currency": currency,
+                            "rating": rating,
+                            "detour_miles": detour_miles,
+                            "parking": parking,
+                            "breakfast": breakfast,
+                            "dinner_nearby": dinner_nearby,
+                            "cancellation": cancellation,
+                            "notes": notes,
+                            "review_url": review_url,
+                            "source_url": source_url,
+                        }
+                    },
+                )
                 return (
-                    f"Added {candidate['name']} to the comparison.",
+                    str(result.get("message") or ""),
                     gr.update(value=""),
                 )
 
@@ -5764,17 +5750,23 @@ with gr.Blocks() as demo:
                 vacation_map,
             ]
 
+            def _expert_workspace_visible(name):
+                expert = assistant.registry.orchestrator_registry.get(
+                    str(name or "").strip()
+                )
+                return gr.update(
+                    visible=expert is not None and expert.get_workspace() is not None
+                )
+
             expert_context.change(
-                lambda name: gr.update(
-                    visible=str(name or "").strip() == "vacation_planner"
-                ),
+                _expert_workspace_visible,
                 inputs=[expert_context],
                 outputs=[vacation_panel],
                 queue=False,
                 show_progress="hidden",
             )
             expert_context.change(
-                _vacation_reservation_refresh,
+                _expert_workspace_refresh,
                 inputs=[expert_context],
                 outputs=vacation_refresh_outputs,
                 queue=False,
@@ -5782,7 +5774,7 @@ with gr.Blocks() as demo:
             )
 
             vacation_refresh.click(
-                _vacation_reservation_refresh,
+                _expert_workspace_refresh,
                 inputs=[expert_context],
                 outputs=vacation_refresh_outputs,
                 queue=False,
@@ -5818,7 +5810,7 @@ with gr.Blocks() as demo:
                 show_progress="hidden",
             )
             vacation_paste_button.click(
-                _vacation_reservation_refresh,
+                _expert_workspace_refresh,
                 inputs=[expert_context],
                 outputs=vacation_refresh_outputs,
                 queue=False,
@@ -5834,7 +5826,7 @@ with gr.Blocks() as demo:
                 concurrency_limit=1,
             )
             vacation_file.upload(
-                _vacation_reservation_refresh,
+                _expert_workspace_refresh,
                 inputs=[expert_context],
                 outputs=vacation_refresh_outputs,
                 queue=False,
@@ -5862,7 +5854,7 @@ with gr.Blocks() as demo:
                 show_progress="hidden",
             )
             vacation_save.click(
-                _vacation_reservation_refresh,
+                _expert_workspace_refresh,
                 inputs=[expert_context],
                 outputs=vacation_refresh_outputs,
                 queue=False,
@@ -5877,7 +5869,7 @@ with gr.Blocks() as demo:
                 show_progress="hidden",
             )
             vacation_confirm.click(
-                _vacation_reservation_refresh,
+                _expert_workspace_refresh,
                 inputs=[expert_context],
                 outputs=vacation_refresh_outputs,
                 queue=False,
@@ -5892,15 +5884,19 @@ with gr.Blocks() as demo:
                 show_progress="hidden",
             )
 
+            def _expert_set_comparison_priorities(priorities, active_name):
+                expert = assistant.registry.orchestrator_registry.get(
+                    str(active_name or "").strip()
+                )
+                if expert is None:
+                    return None
+                return expert.handle_workspace_action(
+                    "set_comparison_priorities",
+                    {"priorities": list(priorities or [])},
+                )
+
             vacation_comparison_priorities.change(
-                lambda planner_priorities, active_name: (
-                    assistant.vacation_planner.set_comparison_priorities(
-                        list(planner_priorities or [])
-                    )
-                    if str(active_name or "").strip() == "vacation_planner"
-                    and assistant.vacation_planner is not None
-                    else None
-                ),
+                _expert_set_comparison_priorities,
                 inputs=[
                     vacation_comparison_priorities,
                     expert_context,
@@ -5935,14 +5931,14 @@ with gr.Blocks() as demo:
             )
 
             vacation_candidate_refresh.click(
-                _vacation_reservation_refresh,
+                _expert_workspace_refresh,
                 inputs=[expert_context],
                 outputs=vacation_refresh_outputs,
                 queue=False,
                 show_progress="hidden",
             )
             vacation_discard.click(
-                _vacation_reservation_refresh,
+                _expert_workspace_refresh,
                 inputs=[expert_context],
                 outputs=vacation_refresh_outputs,
                 queue=False,

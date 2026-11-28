@@ -76,6 +76,28 @@ class TestTrip:
         assert trip.status == "active"
         assert trip.model_extra == {}
 
+    def test_expert_workspace_contract(self, tmp_path):
+        from src.plugins.orchestrators.vacation.planner import (
+            VacationPlannerOrchestrator,
+        )
+
+        store = TripStore(tmp_path / "trips.db")
+        planner = VacationPlannerOrchestrator(trip_store=store)
+        workspace = planner.get_workspace()
+
+        assert workspace.title == "Vacation workspace"
+        assert {surface.surface_id for surface in workspace.surfaces} >= {
+            "overview",
+            "itinerary",
+            "map",
+            "reservations",
+            "checklist",
+            "comparison",
+        }
+        refreshed = planner.refresh_workspace()
+        assert "overview" in refreshed
+        assert "reservations" in refreshed
+
     def test_map_payload_includes_destination_and_segments(self, tmp_path):
         from src.plugins.orchestrators.vacation.planner import (
             VacationPlannerOrchestrator,

@@ -43,6 +43,23 @@ class OrchestratorStatus(str, Enum):
     CANCELLED = "cancelled"
 
 
+@dataclass(frozen=True)
+class ExpertSurface:
+    """One independently refreshable surface in an Expert workspace."""
+
+    surface_id: str
+    title: str
+    kind: str = "html"
+
+
+@dataclass(frozen=True)
+class ExpertWorkspace:
+    """Declarative description of an orchestrator-owned Expert panel."""
+
+    title: str
+    surfaces: tuple[ExpertSurface, ...] = ()
+
+
 @dataclass
 class OrchestratorResponse:
     """What an orchestrator returns after handling a message.
@@ -229,6 +246,29 @@ class OrchestratorPlugin(ABC):
         tell the user, or ``None`` if no action is needed.
         """
         return None
+
+    # -- Expert workspace rendering ----------------------------------------
+
+    def get_workspace(self) -> ExpertWorkspace | None:
+        """Describe optional plugin-owned surfaces shown in the Experts tab.
+
+        The default is intentionally empty.  Plugins may override this and
+        ``refresh_workspace`` to expose data without the host learning plugin
+        names or UI methods.
+        """
+        return None
+
+    def refresh_workspace(self) -> dict[str, Any]:
+        """Return current values keyed by the surface IDs in ``get_workspace``."""
+        return {}
+
+    def handle_workspace_action(
+        self,
+        action_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Handle a plugin-owned workspace action and return status data."""
+        return {"success": False, "message": "This Expert has no workspace actions."}
 
     # -- routing ------------------------------------------------------------
 

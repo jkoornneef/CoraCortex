@@ -22,9 +22,12 @@ import logging
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable
 
 from src.plugins.orchestrators.base import (
+    ExpertSurface,
+    ExpertWorkspace,
     OrchestratorPlugin,
     OrchestratorResponse,
     OrchestratorStatus,
@@ -140,6 +143,165 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         ordinal, which would collide with an exit number on the same screen.
         """
         return self._pending_choice
+
+    def get_workspace(self) -> ExpertWorkspace:
+        """Describe the Vacation Planner's plugin-owned workspace surfaces."""
+        return ExpertWorkspace(
+            title="Vacation workspace",
+            surfaces=(
+                ExpertSurface("overview", "Overview", "html"),
+                ExpertSurface("itinerary", "Itinerary", "html"),
+                ExpertSurface("map", "Map", "map"),
+                ExpertSurface("reservations", "Reservations", "reservations"),
+                ExpertSurface("checklist", "Checklist", "html"),
+                ExpertSurface("comparison", "Compare", "html"),
+            ),
+        )
+
+    def refresh_workspace(self) -> dict[str, Any]:
+        """Refresh values for the generic Expert workspace host."""
+        trip = self._load_active_trip()
+        rows = self.get_reservation_rows()
+        choices: list[str] = []
+        choice_map: dict[str, str] = {}
+        for label, reservation_id in self.get_reservation_options():
+            choices.append(label)
+            choice_map[label] = reservation_id
+        return {
+            "overview": self.get_overview_html(),
+            "itinerary": self.get_itinerary_html(),
+            "map": self.get_map_html(),
+            "reservations": {
+                "rows": rows,
+                "choices": choices,
+                "choice_map": choice_map,
+                "status": f"{len(rows)} reservation record(s).",
+            },
+            "checklist": self.get_checklist_html(),
+            "comparison": self.get_comparison_html(),
+            "active": trip is not None,
+        }
+
+    def handle_workspace_action(
+        self,
+        action_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Handle Vacation Planner controls without exposing them to main.py."""
+        if action_id == "capture_text":
+            text = str(payload.get("text") or "").strip()
+            if not text:
+                return {"success": False, "message": "Paste or drop reservation text before saving."}
+            candidate = self.capture_reservation_text(
+                text,
+                source="manual",
+                source_name=str(payload.get("source_name") or "Pasted confirmation"),
+            )
+            if candidate is None:
+                return {"success": False, "message": "Could not create a reservation candidate."}
+            return {
+                "success": True,
+                "message": (
+                    f"Captured {candidate.get('name') or candidate.get('reservation_type')} "
+                    "as a candidate. Review and confirm it below."
+                ),
+            }
+
+        if action_id == "capture_files":
+            raw_files = payload.get("files") or []
+            if isinstance(raw_files, (str, Path)):
+                raw_files = [raw_files]
+            if not isinstance(raw_files, (list, tuple)):
+                raw_files = []
+
+            from src.ingestion.content_extract import extract_content
+
+            captured = 0
+            unsupported: list[str] = []
+            for raw_file in raw_files:
+                if not raw_file:
+                    continue
+                path = Path(str(raw_file))
+                try:
+                    text = extract_content(path, file_name=path.name)
+                except Exception:
+                    text = None
+                if not text or not str(text).strip():
+                    unsupported.append(path.name)
+                    continue
+                suffix = path.suffix.casefold()
+                source = "email" if suffix == ".eml" else "file"
+                candidate = self.capture_reservation_text(
+                    str(text).strip(),
+                    source=source,
+                    source_name=path.name,
+                    source_path=str(path),
+                )
+                if candidate is not None:
+                    captured += 1
+            message = f"Captured {captured} reservation candidate(s)."
+            if unsupported:
+                message += f" Could not read: {', '.join(unsupported)}"
+            return {"success": captured > 0, "message": message, "captured": captured}
+
+        if action_id == "get_reservation":
+            reservation_id = str(payload.get("reservation_id") or "")
+            reservation = self.get_reservation(reservation_id)
+            if reservation is None:
+                return {"success": False, "message": "Reservation not found.", "reservation": None}
+            return {"success": True, "message": "", "reservation": reservation}
+
+        if action_id == "update_reservation":
+            reservation_id = str(payload.get("reservation_id") or "")
+            if not reservation_id:
+                return {"success": False, "message": "Select a reservation first."}
+            fields = payload.get("fields")
+            if not isinstance(fields, dict):
+                fields = {}
+            updated = self.update_reservation(reservation_id, fields)
+            if updated is None:
+                return {"success": False, "message": "Reservation not found."}
+            return {"success": True, "message": "Reservation edits saved."}
+
+        if action_id == "confirm_reservation":
+            reservation_id = str(payload.get("reservation_id") or "")
+            if not reservation_id:
+                return {"success": False, "message": "Select a reservation first."}
+            if self.confirm_reservation(reservation_id) is None:
+                return {"success": False, "message": "Reservation not found."}
+            return {"success": True, "message": "Reservation confirmed and stored."}
+
+        if action_id == "discard_reservation":
+            reservation_id = str(payload.get("reservation_id") or "")
+            if not reservation_id:
+                return {"success": False, "message": "Select a reservation first."}
+            if not self.discard_reservation(reservation_id):
+                return {"success": False, "message": "Reservation not found."}
+            return {"success": True, "message": "Reservation candidate discarded."}
+
+        if action_id == "set_comparison_priorities":
+            priorities = payload.get("priorities") or []
+            self.set_comparison_priorities(
+                [str(item) for item in priorities]
+                if isinstance(priorities, (list, tuple))
+                else []
+            )
+            return {"success": True, "message": "Comparison priorities saved."}
+
+        if action_id == "add_comparison_candidate":
+            candidate = payload.get("candidate")
+            if not isinstance(candidate, dict):
+                return {"success": False, "message": "Candidate details are required."}
+            saved = self.add_comparison_candidate(candidate)
+            if saved is None:
+                return {"success": False, "message": "Could not add the candidate."}
+            return {
+                "success": True,
+                "message": f"Added {saved.get('name') or saved.get('category')} to comparison.",
+                "candidate_id": saved.get("candidate_id"),
+            }
+
+        return super().handle_workspace_action(action_id, payload)
 
     def _load_active_trip(self) -> Trip | None:
         if self._trip is None:

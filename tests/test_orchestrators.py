@@ -93,6 +93,13 @@ class TestOrchestratorPlugin:
         assert response.message == "Echo: test message"
         assert orch._handle_calls == [("test message", [])]
 
+    def test_default_expert_workspace_contract(self):
+        orch = StubOrchestrator()
+        assert orch.get_workspace() is None
+        assert orch.refresh_workspace() == {}
+        result = orch.handle_workspace_action("unknown", {})
+        assert result["success"] is False
+
 
 # ---------------------------------------------------------------------------
 # OrchestratorResponse

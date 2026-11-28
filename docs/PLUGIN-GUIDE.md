@@ -571,6 +571,23 @@ See [`ORCHESTRATOR-DESIGN.md`](ORCHESTRATOR-DESIGN.md) for the state
 machine and pipeline intercept. Registration follows the same host path
 as SkillPlugins.
 
+### Expert Workspace Rendering
+
+Orchestrators may optionally expose a plugin-owned workspace in the Experts
+tab by overriding `get_workspace()`, `refresh_workspace()`, and
+`handle_workspace_action()` on `OrchestratorPlugin`.
+
+- `get_workspace()` returns an `ExpertWorkspace` containing typed
+  `ExpertSurface` descriptors.
+- `refresh_workspace()` returns values keyed by surface ID plus any
+  plugin-specific data needed by the existing host controls.
+- `handle_workspace_action()` receives an action ID and payload, keeping
+  plugin state changes out of `main.py`.
+
+The host must not branch on plugin names. It discovers availability through
+`get_workspace()` and routes refresh/action calls through the active
+orchestrator instance.
+
 ### Registering an Orchestrator Plugin
 
 1. Implement `OrchestratorPlugin` (`src/plugins/orchestrators/base.py`).
