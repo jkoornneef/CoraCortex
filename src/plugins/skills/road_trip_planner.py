@@ -1246,13 +1246,9 @@ class RoadTripPlannerSkill(SkillPlugin):
                 and getattr(getattr(stop, "status", None), "value", "") != "skipped"
                 and stop.label.strip()
             ), "")
-            label = explicit or self._boundary_location_label(
-                route,
-                day.end_offset_s,
-                origin=str(getattr(trip_plan, "route_origin", "") or "start"),
-            )
-            day.end_label = label
-            next_day.start_label = label
+            if explicit:
+                day.end_label = explicit
+                next_day.start_label = explicit
 
     def _store(self) -> Any:
         """Return the plan store, building it from config on demand.
@@ -6667,10 +6663,15 @@ class RoadTripPlannerSkill(SkillPlugin):
             leg_s = day.drive_s()
             span_m = _distance_span_m(trip_plan, day)
             is_last = day.end_offset_s >= total_s - 1.0
+            start_label = (
+                origin_label
+                if i == 0
+                else str(day.start_label or "").strip() or "(onward)"
+            )
             out_days.append({
                 "day": day.day_index + 1,
                 "date": day.date,
-                "start": origin_label if i == 0 else day.start_label,
+                "start": start_label,
                 "end": destination_label if is_last else day.end_label,
                 "driving_hours": round(leg_s / 3600.0, 2),
                 "driving_time": format_hours(leg_s),
@@ -6689,7 +6690,7 @@ class RoadTripPlannerSkill(SkillPlugin):
                 # rather than being a dead list of numbers.
                 "start_offset_s": round(day.start_offset_s, 1),
                 "end_offset_s": round(day.end_offset_s, 1),
-                "start_label": day.start_label,
+                "start_label": start_label,
                 "end_label": day.end_label,
             })
 

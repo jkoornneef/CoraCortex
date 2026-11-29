@@ -5025,6 +5025,26 @@ with gr.Blocks() as demo:
                         with gr.Column(visible=False) as vacation_trip_editor:
                             gr.Markdown("### Trip details")
                             with gr.Row():
+                                vacation_trip_template_source = gr.Dropdown(
+                                    choices=[],
+                                    value=None,
+                                    allow_custom_value=False,
+                                    label="Start with a previous trip",
+                                )
+                                vacation_trip_template_port_decisions = gr.Textbox(
+                                    label="Port decisions",
+                                    placeholder="St. Thomas | stay_ship\nSt. Maarten | keep_liked | Eagle Beach",
+                                    lines=4,
+                                )
+                                vacation_trip_template_preview_button = gr.Button(
+                                    "Preview template",
+                                    variant="secondary",
+                                )
+                            vacation_trip_template_preview = gr.Markdown(
+                                "Select a previous trip to see what will be reused.",
+                                visible=True,
+                            )
+                            with gr.Row():
                                 vacation_trip_create_name = gr.Textbox(label="Name")
                                 vacation_trip_create_destination = gr.Textbox(label="Destination")
                             with gr.Row():
@@ -5037,6 +5057,11 @@ with gr.Blocks() as demo:
                                 )
                             with gr.Row():
                                 vacation_trip_create = gr.Button("Create trip", variant="primary")
+                                vacation_trip_create_template = gr.Button(
+                                    "Create from template",
+                                    variant="primary",
+                                    visible=False,
+                                )
                                 vacation_trip_create_cancel = gr.Button("Cancel")
                     with gr.Tab("Overview"):
                         vacation_overview = gr.HTML(
@@ -6144,9 +6169,22 @@ with gr.Blocks() as demo:
                 show_progress="hidden",
             )
 
+            def _vacation_open_trip_editor(active_name):
+                expert = assistant.registry.orchestrator_registry.get(
+                    str(active_name or "").strip()
+                )
+                choices: list[str] = []
+                if expert is not None:
+                    choices, _ = expert.get_trip_options()
+                return (
+                    gr.Column(visible=True),
+                    gr.Dropdown(choices=choices, value=None),
+                )
+
             vacation_trip_add.click(
-                lambda: gr.Column(visible=True),
-                outputs=[vacation_trip_editor],
+                _vacation_open_trip_editor,
+                inputs=[expert_context],
+                outputs=[vacation_trip_editor, vacation_trip_template_source],
                 queue=False,
                 show_progress="hidden",
             )
@@ -6179,6 +6217,182 @@ with gr.Blocks() as demo:
                     return gr.Column(visible=False)
                 gr.Error(str(result.get("message") or "Could not create trip."))
                 return gr.Column(visible=True)
+
+            def _vacation_preview_template(
+                source_label,
+                name,
+                destination,
+                start_date,
+                end_date,
+                status,
+                active_name,
+            ):
+                expert = assistant.registry.orchestrator_registry.get(
+                    str(active_name or "").strip()
+                )
+                if expert is None:
+                    gr.Error("Select an Expert first.")
+                    return "Select a previous trip.", gr.Button(visible=False)
+                choices, choice_map = expert.get_trip_options()
+                source_trip_id = choice_map.get(str(source_label or ""), "")
+                if not source_trip_id:
+                    gr.Warning("Select a previous trip.")
+                    return "Select a previous trip.", gr.Button(visible=False)
+                sections = [
+                    "travel_preferences",
+                    "start_location",
+                    "transport_pattern",
+                    "overnight_pattern",
+                    "embarkation_pattern",
+                    "route_pattern",
+                    "cruise_pattern",
+                    "port_pattern",
+                    "excursion_decisions",
+                ]
+                port_decisions: list[dict[str, str]] = []
+                action_names = {
+                    "keep_liked": "keep_liked",
+                    "liked": "keep_liked",
+                    "alternatives": "alternatives",
+                    "stay_ship": "stay_ship",
+                    "ship": "stay_ship",
+                    "decide_later": "decide_later",
+                    "later": "decide_later",
+                }
+                for line in str(template_port_decisions or "").splitlines():
+                    parts = [part.strip() for part in line.split("|")]
+                    if len(parts) < 2 or not parts[0]:
+                        continue
+                    action = action_names.get(
+                        parts[1].strip().casefold(),
+                        "decide_later",
+                    )
+                    port_decisions.append({
+                        "port": parts[0],
+                        "action": action,
+                        "source_place_name": parts[2] if len(parts) > 2 else "",
+                    })
+                result = expert.handle_workspace_action(
+                    "preview_trip_template",
+                    {
+                        "source_trip_id": source_trip_id,
+                        "template_sections": sections,
+                    },
+                )
+                if not result.get("success"):
+                    gr.Error(str(result.get("message") or "Could not preview template."))
+                    return "Could not preview the template.", gr.Button(visible=False)
+                preview = result["preview"]
+                source = preview["source"]
+                copied = ", ".join(preview["copied_sections"])
+                excluded = ", ".join(preview["exclusions"])
+                text = (
+                    f"### Template preview: {source['name']}\n"
+                    f"- **New trip:** {name or source['name'] + ' - new plan'}\n"
+                    f"- **Dates:** {start_date or 'not set'} → {end_date or 'not set'}\n"
+                    f"- **Destination:** {destination or source['destination'] or 'not set'}\n"
+                    f"- **Will reuse:** {copied}\n"
+                    f"- **Will rediscover:** hotels, restaurants, flights, rental cars, cruise options, and excursions\n"
+                    f"- **Will not copy:** {excluded}\n"
+                )
+                if source["ports_of_call"]:
+                    text += "- **Ports:** " + ", ".join(source["ports_of_call"]) + "\n"
+                gr.Success("Template preview ready.")
+                return text, gr.Button(visible=True)
+
+            def _vacation_create_template(
+                source_label,
+                name,
+                destination,
+                start_date,
+                end_date,
+                status,
+                template_port_decisions,
+                active_name,
+            ):
+                expert = assistant.registry.orchestrator_registry.get(
+                    str(active_name or "").strip()
+                )
+                if expert is None:
+                    gr.Error("Select an Expert first.")
+                    return gr.Column(visible=True)
+                _, choice_map = expert.get_trip_options()
+                source_trip_id = choice_map.get(str(source_label or ""), "")
+                if not source_trip_id:
+                    gr.Warning("Select a previous trip.")
+                    return gr.Column(visible=True)
+                sections = [
+                    "travel_preferences",
+                    "start_location",
+                    "transport_pattern",
+                    "overnight_pattern",
+                    "embarkation_pattern",
+                    "route_pattern",
+                    "cruise_pattern",
+                    "port_pattern",
+                    "excursion_decisions",
+                ]
+                result = expert.handle_workspace_action(
+                    "create_trip_from_template",
+                    {
+                        "source_trip_id": source_trip_id,
+                        "name": name,
+                        "destination": destination,
+                        "start_date": start_date,
+                        "end_date": end_date,
+                        "status": status,
+                        "template_sections": sections,
+                            "port_decisions": port_decisions,
+                    },
+                )
+                if result.get("success"):
+                    gr.Success(str(result.get("message") or "Trip created from template."))
+                    return gr.Column(visible=False)
+                gr.Error(str(result.get("message") or "Could not create template."))
+                return gr.Column(visible=True)
+
+            vacation_trip_template_preview_button.click(
+                _vacation_preview_template,
+                inputs=[
+                    vacation_trip_template_source,
+                    vacation_trip_create_name,
+                    vacation_trip_create_destination,
+                    vacation_trip_create_start,
+                    vacation_trip_create_end,
+                    vacation_trip_create_status,
+                    expert_context,
+                ],
+                outputs=[
+                    vacation_trip_template_preview,
+                    vacation_trip_create_template,
+                ],
+                queue=False,
+                show_progress="hidden",
+            )
+
+            vacation_trip_create_template.click(
+                _vacation_create_template,
+                inputs=[
+                    vacation_trip_template_source,
+                    vacation_trip_create_name,
+                    vacation_trip_create_destination,
+                    vacation_trip_create_start,
+                    vacation_trip_create_end,
+                    vacation_trip_create_status,
+                    vacation_trip_template_port_decisions,
+                    expert_context,
+                ],
+                outputs=[vacation_trip_editor],
+                queue=False,
+                show_progress="hidden",
+            )
+            vacation_trip_create_template.click(
+                _expert_workspace_refresh,
+                inputs=[expert_context],
+                outputs=vacation_refresh_outputs,
+                queue=False,
+                show_progress="hidden",
+            )
 
             vacation_trip_create.click(
                 _vacation_create_trip,

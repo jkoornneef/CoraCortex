@@ -175,17 +175,24 @@ def filter_discovery_places(
     places: Iterable[DiscoveryPlace],
     *,
     excluded_categories: Iterable[str] = (),
+    excluded_names: Iterable[str] = (),
 ) -> list[DiscoveryPlace]:
     categories = {
         str(category).strip().casefold()
         for category in excluded_categories
         if str(category).strip()
     }
+    names = {
+        str(name).strip().casefold()
+        for name in excluded_names
+        if str(name).strip()
+    }
     return [
         place
         for place in places
         if place.status != ExcursionStatus.DISCARDED
         and place.category.casefold() not in categories
+        and place.name.casefold() not in names
     ]
 
 

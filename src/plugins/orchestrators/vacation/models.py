@@ -69,6 +69,106 @@ class TripStatus(str, Enum):
     COMPLETED = "completed"
 
 
+class TemplateSection(str, Enum):
+    """Reusable sections that may be copied into a new trip template."""
+
+    TRAVEL_PREFERENCES = "travel_preferences"
+    START_LOCATION = "start_location"
+    TRANSPORT_PATTERN = "transport_pattern"
+    OVERNIGHT_PATTERN = "overnight_pattern"
+    EMBARKATION_PATTERN = "embarkation_pattern"
+    ROUTE_PATTERN = "route_pattern"
+    CRUISE_PATTERN = "cruise_pattern"
+    PORT_PATTERN = "port_pattern"
+    EXCURSION_DECISIONS = "excursion_decisions"
+
+
+@dataclass
+class TripTemplateRequest:
+    """User-reviewed request to create a new trip from a previous trip."""
+
+    source_trip_id: str
+    name: str = ""
+    destination: str = ""
+    start_date: str = ""
+    end_date: str = ""
+    status: str = "active"
+    template_sections: list[str] = field(default_factory=list)
+    trip_type: str = ""
+    travel_party: str = ""
+    transport_mode: str = ""
+    start_location: str = ""
+    ports_of_call: list[str] = field(default_factory=list)
+    port_decisions: list[dict[str, Any]] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "TripTemplateRequest":
+        sections = data.get("template_sections")
+        if not isinstance(sections, list):
+            sections = []
+        ports = data.get("ports_of_call")
+        if not isinstance(ports, list):
+            ports = []
+        decisions = data.get("port_decisions")
+        if not isinstance(decisions, list):
+            decisions = []
+        return cls(
+            source_trip_id=str(data.get("source_trip_id") or ""),
+            name=str(data.get("name") or ""),
+            destination=str(data.get("destination") or ""),
+            start_date=str(data.get("start_date") or ""),
+            end_date=str(data.get("end_date") or ""),
+            status=str(data.get("status") or "active"),
+            template_sections=[str(item) for item in sections],
+            trip_type=str(data.get("trip_type") or ""),
+            travel_party=str(data.get("travel_party") or ""),
+            transport_mode=str(data.get("transport_mode") or ""),
+            start_location=str(data.get("start_location") or ""),
+            ports_of_call=[str(item) for item in ports if str(item).strip()],
+            port_decisions=[dict(item) for item in decisions if isinstance(item, dict)],
+        )
+
+
+@dataclass
+class TripTemplatePreview:
+    """Non-persistent preview of a proposed template copy."""
+
+    source: dict[str, Any]
+    copied_sections: list[str]
+    new_candidates: list[str]
+    exclusions: list[str]
+    is_ready: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source": dict(self.source),
+            "copied_sections": list(self.copied_sections),
+            "new_candidates": list(self.new_candidates),
+            "exclusions": list(self.exclusions),
+            "is_ready": self.is_ready,
+        }
+
+    def __getitem__(self, key: str) -> Any:
+        return getattr(self, key)
+
+
+@dataclass
+class TripTemplateResult:
+    """Result of creating a template copy."""
+
+    trip_id: str
+    selected: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "trip_id": self.trip_id,
+            "selected": self.selected,
+        }
+
+    def __getitem__(self, key: str) -> Any:
+        return getattr(self, key)
+
+
 class ExcursionStatus(str, Enum):
     """Human-controlled state for one discovered place."""
 

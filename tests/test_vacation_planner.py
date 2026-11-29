@@ -355,7 +355,7 @@ class TestVacationRouting:
             pass
 
         class Classifier:
-            def classify(self, query, capabilities):
+            def classify(self, query, capabilities, **kwargs):
                 raise ReachedClassifier
 
         class ActiveVacation:

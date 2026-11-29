@@ -437,7 +437,7 @@ def _day_row(plan: TripPlan, day: PlanDay, *, is_last: bool,
                 and abs(stop.offset_s - day.start_offset_s) <= 60.0
                 and stop.label.strip()
             ), "")
-            origin = previous_label or day.start_label or origin or "(onward)"
+            origin = previous_label or day.start_label or "(onward)"
         if not is_last:
             destination = (
                 overnight_label(day.end_offset_s)

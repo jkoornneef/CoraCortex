@@ -66,6 +66,10 @@ from src.plugins.orchestrators.vacation.models import (
     ExcursionStatus,
     ReservationStatus,
     ReservationType,
+    TemplateSection,
+    TripTemplatePreview,
+    TripTemplateRequest,
+    TripTemplateResult,
     TripStatus,
     Trip,
     TripCheckIn,
@@ -139,6 +143,7 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         self._pending_delete_trip_id: str | None = None
         self._pending_cancel_trip_id: str | None = None
         self._pending_archive_trip_id: str | None = None
+        self._pending_template_request: TripTemplateRequest | None = None
 
     @property
     def pending_choice(self) -> dict | None:
@@ -349,6 +354,37 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
                 if trip
                 else {"success": False, "message": "Trip name is required."}
             )
+
+        if action_id == "preview_trip_template":
+            source_trip_id = str(payload.get("source_trip_id") or "")
+            sections = payload.get("template_sections")
+            if not isinstance(sections, list):
+                sections = []
+            preview = self.build_trip_template_preview(
+                source_trip_id,
+                requested_sections=[str(item) for item in sections],
+            )
+            if preview is None:
+                return {
+                    "success": False,
+                    "message": "The previous trip could not be found or selected.",
+                }
+            return {"success": True, "preview": preview.to_dict()}
+
+        if action_id == "create_trip_from_template":
+            request = TripTemplateRequest.from_dict(payload)
+            trip = self.create_trip_from_template(request)
+            if trip is None:
+                return {
+                    "success": False,
+                    "message": "Could not create the trip template. Review the source, name, sections, and port choices.",
+                }
+            result = TripTemplateResult(trip_id=trip.trip_id, selected=True)
+            return {
+                "success": True,
+                "message": f"Created trip {trip.name} from a previous trip template.",
+                **result.to_dict(),
+            }
 
         if action_id == "cancel_trip":
             trip_id = str(payload.get("trip_id") or "")
@@ -614,6 +650,236 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             status=target,
             phase=VacationPhase.INITIAL_PLANNING.value,
             model_extra={"created_from": "trip_lifecycle_ui"},
+        )
+        self._store.save_trip(trip)
+        self._store.set_selected_trip(trip.trip_id)
+        self._trip = trip
+        return trip
+
+    def build_trip_template_preview(
+        self,
+        source_trip_id: str,
+        *,
+        requested_sections: list[str] | None = None,
+    ) -> TripTemplatePreview | None:
+        """Return a no-side-effect preview of a reusable trip template."""
+        source = self._store.get_trip(str(source_trip_id or "").strip())
+        if source is None or source.status == TripStatus.CANCELLED.value:
+            return None
+
+        valid_sections = {section.value for section in TemplateSection}
+        if requested_sections is None:
+            sections = sorted(valid_sections)
+        else:
+            sections = []
+            for item in requested_sections:
+                clean = str(item).strip().casefold()
+                if clean in valid_sections and clean not in sections:
+                    sections.append(clean)
+            if not sections:
+                sections = [
+                    TemplateSection.TRAVEL_PREFERENCES.value,
+                    TemplateSection.START_LOCATION.value,
+                    TemplateSection.TRANSPORT_PATTERN.value,
+                ]
+
+        source_ports = list(source.ports_of_call)
+        source_extra = source.model_extra if isinstance(source.model_extra, dict) else {}
+        source_origin = str(
+            source_extra.get("origin")
+            or source_extra.get("start_location")
+            or ""
+        ).strip()
+        source_destination = str(source.destination or "").strip()
+        preview_source = {
+            "trip_id": source.trip_id,
+            "name": source.name,
+            "destination": source_destination,
+            "start_date": source.start_date or "",
+            "end_date": source.end_date or "",
+            "trip_type": source.trip_type.value if source.trip_type else "",
+            "travel_party": source.travel_party.value if source.travel_party else "",
+            "transport_mode": source.transport_mode or "",
+            "start_location": source_origin,
+            "ports_of_call": source_ports,
+        }
+        exclusions = [
+            "reservations and confirmation numbers",
+            "booked, paid, cancelled, or declined reservation statuses",
+            "prices and currencies",
+            "flights, rental cars, hotels, and restaurant bookings",
+            "cruise cabin and ship assignments",
+            "calendar events",
+            "old discovery place records",
+        ]
+        candidates = [
+            "fresh hotels and restaurants",
+            "fresh flights or rental cars",
+            "fresh cruise and excursion candidates",
+            "fresh discovery places for retained ports",
+        ]
+        return TripTemplatePreview(
+            source=preview_source,
+            copied_sections=sections,
+            new_candidates=candidates,
+            exclusions=exclusions,
+            is_ready=True,
+        )
+
+    def create_trip_from_template(
+        self,
+        source_trip_id: str | TripTemplateRequest | dict[str, Any] | None = None,
+        request: TripTemplateRequest | dict[str, Any] | None = None,
+    ) -> Trip | None:
+        """Create a new trip from reviewed reusable template fields."""
+        if isinstance(source_trip_id, (TripTemplateRequest, dict)):
+            if request is not None:
+                return None
+            request = source_trip_id
+            source_id = ""
+            if isinstance(request, TripTemplateRequest):
+                source_id = request.source_trip_id
+            elif isinstance(request, dict):
+                source_id = str(request.get("source_trip_id") or "")
+        else:
+            source_id = str(source_trip_id or "")
+            if isinstance(request, dict):
+                request = TripTemplateRequest.from_dict(request)
+            if request is None:
+                request = TripTemplateRequest(source_trip_id=source_id)
+
+        if not isinstance(request, TripTemplateRequest):
+            request = TripTemplateRequest.from_dict(request)
+        if not request.source_trip_id:
+            request.source_trip_id = source_id
+        if not request.source_trip_id:
+            return None
+
+        source = self._store.get_trip(request.source_trip_id)
+        if source is None or source.status == TripStatus.CANCELLED.value:
+            return None
+
+        clean_name = " ".join(str(request.name or "").strip().split())
+        if not clean_name:
+            clean_name = f"{source.name} - new plan"
+
+        valid_sections = {section.value for section in TemplateSection}
+        sections: list[str] = []
+        for item in request.template_sections:
+            clean = str(item).strip().casefold()
+            if clean not in valid_sections:
+                return None
+            if clean not in sections:
+                sections.append(clean)
+        if not sections:
+            sections = [
+                TemplateSection.TRAVEL_PREFERENCES.value,
+                TemplateSection.START_LOCATION.value,
+                TemplateSection.TRANSPORT_PATTERN.value,
+            ]
+
+        valid_actions = {
+            "keep_liked",
+            "alternatives",
+            "stay_ship",
+            "decide_later",
+        }
+        port_decisions: list[dict[str, Any]] = []
+        for item in request.port_decisions:
+            port = str(item.get("port") or "").strip()
+            action = str(item.get("action") or "").strip().casefold()
+            if not port or action not in valid_actions:
+                return None
+            port_decisions.append({
+                "port": port,
+                "action": action,
+                "source_place_id": str(item.get("source_place_id") or ""),
+                "source_place_name": str(item.get("source_place_name") or ""),
+                "source_trip_id": source.trip_id,
+            })
+
+        target_status = str(request.status or "active").strip().casefold()
+        if target_status not in {
+            TripStatus.ACTIVE.value,
+            TripStatus.PAUSED.value,
+        }:
+            target_status = TripStatus.ACTIVE.value
+
+        trip_type = source.trip_type
+        if request.trip_type:
+            try:
+                trip_type = TripType(str(request.trip_type).strip().casefold())
+            except ValueError:
+                trip_type = source.trip_type
+        travel_party = source.travel_party
+        if request.travel_party:
+            try:
+                travel_party = TravelParty(str(request.travel_party).strip().casefold())
+            except ValueError:
+                travel_party = source.travel_party
+        transport_mode = request.transport_mode or source.transport_mode
+
+        source_extra = source.model_extra if isinstance(source.model_extra, dict) else {}
+        model_extra: dict[str, Any] = {
+            "template_source": {
+                "source_trip_id": source.trip_id,
+                "source_name": source.name,
+                "copied_at": datetime.now(timezone.utc).isoformat(),
+                "template_sections": sections,
+            },
+            "created_from": "trip_template_ui",
+            "template_port_decisions": port_decisions,
+        }
+        if TemplateSection.TRAVEL_PREFERENCES.value in sections:
+            for key in (
+                "preferences",
+                "cuisine_preferences",
+                "accommodation_preferences",
+                "trip_pace",
+            ):
+                if key in source_extra and source_extra[key] not in (None, "", []):
+                    model_extra[key] = source_extra[key]
+        if (
+            TemplateSection.START_LOCATION.value in sections
+            or TemplateSection.TRANSPORT_PATTERN.value in sections
+            or TemplateSection.ROUTE_PATTERN.value in sections
+        ):
+            for key in ("origin", "start_location", "return_route_pattern", "additional_info"):
+                if key in source_extra and source_extra[key] not in (None, "", []):
+                    model_extra[key] = source_extra[key]
+        if request.start_location:
+            model_extra["origin"] = str(request.start_location).strip()
+            model_extra["start_location"] = str(request.start_location).strip()
+
+        copied_ports = [
+            str(port).strip()
+            for port in request.ports_of_call
+            if str(port).strip()
+        ]
+        if not copied_ports and TemplateSection.PORT_PATTERN.value in sections:
+            copied_ports = list(source.ports_of_call)
+
+        trip = Trip(
+            trip_id=str(uuid.uuid4()),
+            name=clean_name,
+            trip_type=trip_type,
+            travel_party=travel_party,
+            destination=str(request.destination or "").strip() or None,
+            start_date=str(request.start_date or "").strip() or None,
+            end_date=str(request.end_date or "").strip() or None,
+            transport_mode=str(transport_mode or "").strip() or None,
+            itinerary_source=None,
+            itinerary_raw=None,
+            ports_of_call=copied_ports,
+            excursions=[],
+            bookings=[],
+            reservations=[],
+            discovery_places=[],
+            packing_list_doc=None,
+            road_trip_id=None,
+            phase=VacationPhase.INITIAL_PLANNING.value,
+            status=target_status,
+            model_extra=model_extra,
         )
         self._store.save_trip(trip)
         self._store.set_selected_trip(trip.trip_id)
@@ -1194,6 +1460,30 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             "fit": fit.to_dict(),
         }
 
+    def get_template_port_decisions(self, trip: Trip | None = None) -> list[dict[str, Any]]:
+        """Return code-owned per-port choices for the active template trip."""
+        target = trip or self._load_active_trip()
+        if target is None:
+            return []
+        decisions = target.model_extra.get("template_port_decisions", [])
+        if not isinstance(decisions, list):
+            return []
+        return [dict(item) for item in decisions if isinstance(item, dict)]
+
+    def get_template_port_decision(
+        self,
+        location: str,
+        trip: Trip | None = None,
+    ) -> dict[str, Any] | None:
+        location_key = str(location or "").strip().casefold()
+        if not location_key:
+            return None
+        for decision in self.get_template_port_decisions(trip):
+            port = str(decision.get("port") or "").strip().casefold()
+            if port == location_key:
+                return decision
+        return None
+
     def discover_excursions(
         self,
         message: str,
@@ -1240,6 +1530,15 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             except Exception:
                 logger.debug("Discovery intent extraction failed; using code parser")
         location = request["location"] or trip.destination or "destination"
+        template_decision = self.get_template_port_decision(location, trip)
+        if template_decision and template_decision.get("action") == "stay_ship":
+            return OrchestratorResponse(
+                message=(
+                    f"Keeping **{location}** as a ship day. "
+                    "No excursion search or shortlist will be added."
+                ),
+                needs_input=True,
+            )
         category = request["category"]
         query_parts = [f"Top {request['limit']}"]
         if category:
@@ -1276,6 +1575,11 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         excluded = trip.model_extra.get("discovery_excluded_categories", [])
         if not isinstance(excluded, list):
             excluded = []
+        excluded_names: list[str] = []
+        if template_decision and template_decision.get("action") == "alternatives":
+            source_name = str(template_decision.get("source_place_name") or "").strip()
+            if source_name:
+                excluded_names.append(source_name)
         places = places_from_search_results(
             trip_id=trip.trip_id,
             location_key=location.casefold(),
@@ -1283,6 +1587,24 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             results=response.results,
             limit=request["limit"],
         )
+        if template_decision and template_decision.get("action") == "keep_liked":
+            liked_name = str(template_decision.get("source_place_name") or "").strip().casefold()
+            if liked_name:
+                places.sort(
+                    key=lambda place: (
+                        0 if place.name.casefold() == liked_name else 1,
+                        place.rank,
+                    )
+                )
+                for rank, place in enumerate(places, start=1):
+                    place.rank = rank
+                    if place.name.casefold() == liked_name:
+                        place.model_extra["template_source"] = {
+                            "source_trip_id": template_decision.get("source_trip_id"),
+                            "source_place_id": template_decision.get("source_place_id"),
+                            "source_place_name": template_decision.get("source_place_name"),
+                            "decision": "keep_liked",
+                        }
 
         try:
             geocoder = self._geocoding()
@@ -1317,6 +1639,7 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         trip.discovery_places = filter_discovery_places(
             trip.discovery_places,
             excluded_categories=excluded,
+            excluded_names=excluded_names,
         )
         self._store.save_trip(trip)
         return OrchestratorResponse(
@@ -1789,6 +2112,31 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             return "<p>No active excursion discovery.</p>"
         import html
 
+        template_decisions = self.get_template_port_decisions(trip)
+        template_html = ""
+        if template_decisions:
+            labels = {
+                "keep_liked": "Keep liked place",
+                "alternatives": "Find alternatives",
+                "stay_ship": "Stay on ship",
+                "decide_later": "Decide later",
+            }
+            rows = []
+            for decision in template_decisions:
+                port = html.escape(str(decision.get("port") or ""))
+                action = labels.get(
+                    str(decision.get("action") or ""),
+                    str(decision.get("action") or "Decide later"),
+                )
+                rows.append(
+                    f"<li><b>{port}</b>: {html.escape(action)}</li>"
+                )
+            template_html = (
+                "<p><b>Template port decisions</b></p><ul>"
+                + "".join(rows)
+                + "</ul>"
+            )
+
         places = [
             place
             for place in self._store.list_discovery_places(trip.trip_id)
@@ -1797,6 +2145,7 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         ]
         if not places:
             return (
+                template_html +
                 "<p>No excursion shortlist yet.</p>"
                 "<p>Ask for “Top 10 beaches in Aruba” or "
                 "“Top forts and historic landmarks in Saint Martin”.</p>"
@@ -1831,6 +2180,7 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         discarded = sum(place.status == ExcursionStatus.DISCARDED for place in places)
         return (
             "<div>"
+            f"{template_html}"
             f"<p><b>Kept:</b> {kept} &nbsp; <b>Discarded:</b> {discarded}</p>"
             "<table style='width:100%;border-collapse:collapse'>"
             "<thead><tr>"
@@ -2906,6 +3256,218 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
                     message="Archive cancelled. The trip was kept.",
                     needs_input=True,
                 )
+
+        if self._pending_template_request is not None:
+            port_keep = re.search(
+                r"\bkeep\s+(?P<place>.+?)\s+(?:at|in|for)\s+(?P<port>[A-Za-z][A-Za-z .'-]+)$",
+                text_lower,
+            )
+            port_stay = re.search(
+                r"\bstay\s+(?:on\s+)?(?:the\s+)?ship\s+(?:at|in|for)\s+"
+                r"(?P<port>[A-Za-z][A-Za-z .'-]+)$",
+                text_lower,
+            )
+            port_alternatives = re.search(
+                r"\b(?:find\s+alternatives|find\s+something\s+new)\s+(?:at|in|for)\s+"
+                r"(?P<port>[A-Za-z][A-Za-z .'-]+)$",
+                text_lower,
+            )
+            port_decision = None
+            if port_keep:
+                port_decision = {
+                    "port": " ".join(port_keep.group("port").strip().title().split()),
+                    "action": "keep_liked",
+                    "source_place_name": " ".join(port_keep.group("place").strip().title().split()),
+                }
+            elif port_stay:
+                port_decision = {
+                    "port": " ".join(port_stay.group("port").strip().title().split()),
+                    "action": "stay_ship",
+                }
+            elif port_alternatives:
+                port_decision = {
+                    "port": " ".join(port_alternatives.group("port").strip().title().split()),
+                    "action": "alternatives",
+                }
+            if port_decision:
+                decisions = [
+                    dict(item)
+                    for item in self._pending_template_request.port_decisions
+                    if str(item.get("port") or "").strip().casefold()
+                    != str(port_decision["port"]).strip().casefold()
+                ]
+                decisions.append(port_decision)
+                self._pending_template_request.port_decisions = decisions
+                action_text = {
+                    "keep_liked": "keep the previously liked place",
+                    "alternatives": "find alternatives",
+                    "stay_ship": "stay on the ship",
+                }[port_decision["action"]]
+                return OrchestratorResponse(
+                    message=(
+                        f"For **{port_decision['port']}**, the template will "
+                        f"{action_text}. Reply 'create template', edit another "
+                        "port, or cancel."
+                    ),
+                    needs_input=True,
+                )
+
+            edit_destination = re.search(
+                r"\b(?:change|edit|set)\s+(?:the\s+)?destination\s+(?:to\s+)?(.+)",
+                text_lower,
+            )
+            if edit_destination:
+                destination = " ".join(edit_destination.group(1).strip().split()).title()
+                destination = destination.rstrip(".")
+                self._pending_template_request.destination = destination
+                return OrchestratorResponse(
+                    message=(
+                        f"Updated the template destination to **{destination}**. "
+                        "Reply 'create template', edit it again, or cancel."
+                    ),
+                    needs_input=True,
+                )
+
+            edit_dates = re.search(
+                r"\b(?:change|edit|set)\s+(?:the\s+)?dates?\s+(?:to\s+)?"
+                r"(\d{4}-\d{2}-\d{2})\s+(?:to|through|-)\s+"
+                r"(\d{4}-\d{2}-\d{2})",
+                text_lower,
+            )
+            if edit_dates:
+                self._pending_template_request.start_date = edit_dates.group(1)
+                self._pending_template_request.end_date = edit_dates.group(2)
+                return OrchestratorResponse(
+                    message=(
+                        "Updated the template dates to "
+                        f"**{edit_dates.group(1)} to {edit_dates.group(2)}**. "
+                        "Reply 'create template', edit it again, or cancel."
+                    ),
+                    needs_input=True,
+                )
+
+            edit_ports = re.search(
+                r"\b(?:change|edit|set)\s+(?:the\s+)?ports?\s+(?:to\s+)?(.+)",
+                text_lower,
+            )
+            if edit_ports:
+                ports = [
+                    port.strip().title()
+                    for port in edit_ports.group(1).rstrip(".").split(",")
+                    if port.strip()
+                ]
+                self._pending_template_request.ports_of_call = ports
+                return OrchestratorResponse(
+                    message=(
+                        f"Updated the template ports to **{', '.join(ports)}**. "
+                        "Reply 'create template', edit it again, or cancel."
+                    ),
+                    needs_input=True,
+                )
+
+            if re.search(r"\b(?:yes|confirm|create\s+(?:it|template)|create\s+from\s+template)\b", text_lower):
+                pending = self._pending_template_request
+                trip = self.create_trip_from_template(pending)
+                self._pending_template_request = None
+                if trip is not None:
+                    return OrchestratorResponse(
+                        message=(
+                            f"Created **{trip.name}** from a previous trip template "
+                            "and made it the selected trip."
+                        ),
+                        needs_input=True,
+                    )
+                return OrchestratorResponse(
+                    message="The template could not be created. Review the source trip and template choices.",
+                    needs_input=True,
+                )
+            if re.search(r"\b(?:no|cancel|keep|do not|don't)\b", text_lower):
+                self._pending_template_request = None
+                return OrchestratorResponse(
+                    message="Template cancelled. The selected trip was not changed.",
+                    needs_input=True,
+                )
+            if re.search(r"\b(?:start\s+fresh|new\s+from\s+scratch)\b", text_lower):
+                self._pending_template_request = None
+                trip = self.create_trip(name="New trip")
+                if trip is not None:
+                    return OrchestratorResponse(
+                        message=(
+                            f"Created **{trip.name}** from scratch "
+                            "and made it the selected trip."
+                        ),
+                        needs_input=True,
+                    )
+
+        template_intent = re.search(
+            r"\b(?:start|plan|create)\b.*\b(?:previous|last|prior)\s+trip\b"
+            r"|"
+            r"\b(?:use|start)\b.*\b(?:as\s+a\s+)?template\b"
+            r"|"
+            r"\b(?:copy|duplicate)\b.*\btrip\b",
+            text_lower,
+        )
+        if re.search(r"\b(?:create\s+template|yes,\s*create\s+(?:it|template)|confirm\s+template)\b", text_lower):
+            return OrchestratorResponse(
+                message="There is no template waiting for confirmation. Choose a previous trip first.",
+                needs_input=True,
+            )
+        if template_intent:
+            trips = [
+                trip for trip in self._store.list_trips()
+                if trip.status != TripStatus.CANCELLED.value
+            ]
+            source = None
+            for trip in trips:
+                if trip.name.casefold() in text_lower:
+                    source = trip
+                    break
+            if source is None and len(trips) == 1:
+                source = trips[0]
+            if source is None and re.search(r"\b(?:last|previous|prior)\s+trip\b", text_lower):
+                source = trips[0] if trips else None
+
+            if source is None:
+                names = ", ".join(trip.name for trip in trips[:5])
+                suffix = f" Available trips: {names}." if names else ""
+                return OrchestratorResponse(
+                    message=f"Which previous trip should I use as the starting point?{suffix}",
+                    needs_input=True,
+                )
+
+            preview = self.build_trip_template_preview(source.trip_id)
+            if preview is None:
+                return OrchestratorResponse(
+                    message="That trip cannot be used as a template.",
+                    needs_input=True,
+                )
+            request = TripTemplateRequest(
+                source_trip_id=source.trip_id,
+                name=f"{source.name} - new plan",
+                destination=source.destination or "",
+                template_sections=list(preview.copied_sections),
+                trip_type=source.trip_type.value if source.trip_type else "",
+                travel_party=source.travel_party.value if source.travel_party else "",
+                transport_mode=source.transport_mode or "",
+                start_location=str(
+                    source.model_extra.get("origin")
+                    or source.model_extra.get("start_location")
+                    or ""
+                ).strip(),
+                ports_of_call=list(source.ports_of_call),
+            )
+            self._pending_template_request = request
+            return OrchestratorResponse(
+                message=(
+                    f"Use **{source.name}** as a template? I would reuse "
+                    f"{', '.join(preview.copied_sections)} and rediscover "
+                    "hotels, restaurants, flights, rental cars, cruise options, "
+                    "and excursions. Old reservations and confirmation numbers "
+                    "will not be copied. Reply 'create template', edit the "
+                    "template, or cancel."
+                ),
+                needs_input=True,
+            )
 
         switch_match = re.search(
             r"\b(?:switch|use|open|work on)\s+(?:the\s+)?(?:trip\s+)?(.+)",
@@ -5765,6 +6327,9 @@ Respond with JSON only: {{"intent": "..."}}
         # Cruise: book excursions for each port
         if trip.trip_type == TripType.CRUISE and trip.ports_of_call:
             for port in trip.ports_of_call:
+                decision = self.get_template_port_decision(port, trip)
+                if decision and decision.get("action") == "stay_ship":
+                    continue
                 todos.append({
                     "action": "create",
                     "title": f"Research excursions at {port}",

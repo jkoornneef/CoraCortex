@@ -124,6 +124,28 @@ def test_discovery_places_persist_and_are_isolated_by_trip(tmp_path: Path):
     assert updated.model_extra["status_history"][-1]["reason"] == "User does not want beaches"
 
 
+def test_template_alternative_filter_excludes_previous_place_name():
+    old_beach = DiscoveryPlace(
+        place_id="old-beach",
+        trip_id="trip-new",
+        location_key="st-maarten",
+        name="Old Beach",
+        category="beach",
+    )
+    new_beach = DiscoveryPlace(
+        place_id="new-beach",
+        trip_id="trip-new",
+        location_key="st-maarten",
+        name="New Beach",
+        category="beach",
+    )
+
+    assert filter_discovery_places(
+        [old_beach, new_beach],
+        excluded_names=["Old Beach"],
+    ) == [new_beach]
+
+
 def test_status_transition_matrix_for_keep_discard_defer_reinstate(tmp_path: Path):
     store = TripStore(tmp_path / "trips.db")
     trip = Trip(trip_id="trip-matrix", name="Matrix")
