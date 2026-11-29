@@ -160,6 +160,7 @@ Pause means planning is intentionally deferred. Resume changes the same trip bac
 - **VERIFIED-002**: 2026-11-28 - 8 lifecycle chat/workspace tests passed for trip listing, switching, chat lifecycle actions, and refresh behavior.
 - **VERIFIED-003**: 2026-11-28 - 11 lifecycle tests passed for status filtering, Create Trip, Activate/Restore, paused/cancelled restore, retention, and check-ins.
 - **VERIFIED-004**: 2026-11-28 - Chat cancellation and archiving now use explicit two-step confirmation and delete uses confirmed=True or chat confirmation.
+- **VERIFIED-005**: 2026-11-28 - Patched the 16-output _expert_workspace_refresh contract in src/main.py; Gradio returned HTTP 200 and the too-many-output mismatch was removed.
 
 ## 7. Risks & Assumptions
 

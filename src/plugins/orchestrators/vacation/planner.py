@@ -172,17 +172,14 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         trip = self._load_active_trip()
         rows = self.get_reservation_rows()
         discovery_choices, discovery_choice_map = self.get_discovery_options()
-        trip_choices, trip_choice_map = self.get_trip_options()
+        trip_rows = self.get_trip_rows()
         choices: list[str] = []
         choice_map: dict[str, str] = {}
         for label, reservation_id in self.get_reservation_options():
             choices.append(label)
             choice_map[label] = reservation_id
         return {
-            "trips": {
-                "choices": trip_choices,
-                "choice_map": trip_choice_map,
-            },
+            "trips": {"rows": trip_rows},
             "overview": self.get_overview_html(),
             "itinerary": self.get_itinerary_html(),
             "discovery": self.get_discovery_html(),
@@ -464,12 +461,44 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             dates = trip.start_date or "date not set"
             if trip.end_date:
                 dates += f" -> {trip.end_date}"
-            label = f"{trip.name} | {dates} | {status}"
+            destination = str(trip.destination or "").strip()
+            destination_suffix = f" | {destination}" if destination else ""
+            label = f"{trip.name}{destination_suffix} | {dates} | {status}"
             if selected is not None and trip.trip_id == selected.trip_id:
                 label += " | selected"
             choices.append(label)
             choice_map[label] = trip.trip_id
         return choices, choice_map
+
+    def get_trip_rows(self, status_filter: str = "all") -> list[list[Any]]:
+        filter_key = str(status_filter or "all").strip().casefold()
+        if filter_key == "archived":
+            filter_key = TripStatus.COMPLETED.value
+        trips = (
+            self._store.list_trips()
+            if filter_key == "all"
+            else self._store.list_trips(status=filter_key)
+        )
+        selected = self._store.get_selected_trip()
+        rows: list[list[Any]] = []
+        for trip in sorted(
+            trips,
+            key=lambda item: (
+                0 if item.status == TripStatus.ACTIVE.value else 1,
+                str(item.start_date or "9999-12-31"),
+                str(item.updated_at or ""),
+            ),
+        ):
+            rows.append([
+                trip.trip_id,
+                trip.name,
+                trip.destination or "",
+                trip.start_date or "",
+                trip.end_date or "",
+                str(trip.status or "active").replace("_", " ").title(),
+                "Yes" if selected is not None and trip.trip_id == selected.trip_id else "No",
+            ])
+        return rows
 
     def get_trip_history_html(self) -> str:
         trips = self._store.list_trips()

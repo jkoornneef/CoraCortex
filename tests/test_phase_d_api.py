@@ -95,6 +95,32 @@ def _delete(port: int, path: str) -> tuple[int, dict]:
     return resp.status, data
 
 
+def test_spa_root_serves_repository_web_file(tmp_path: Path):
+    svc = _FakeConversationService()
+    adapter = WebChatAdapter(svc, profile_id="owner")
+    web_root = Path(__file__).resolve().parents[1] / "web"
+    srv = create_web_server(
+        adapter,
+        host="127.0.0.1",
+        port=0,
+        web_root=str(web_root),
+    )
+    port = srv.server_address[1]
+    thread = Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        conn = HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/")
+        resp = conn.getresponse()
+        body = resp.read().decode("utf-8")
+        conn.close()
+        assert resp.status == 200
+        assert "<html" in body.casefold()
+    finally:
+        srv.shutdown()
+        thread.join(timeout=2)
+
+
 # ===========================================================================
 # Todo API tests
 # ===========================================================================

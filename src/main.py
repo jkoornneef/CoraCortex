@@ -3730,7 +3730,7 @@ class PersonalAssistant:
                 scheduler=getattr(self, "task_scheduler", None),
                 todo_store=getattr(self, "todo_store", None),
                 calendar_store=getattr(self, "calendar_store", None),
-                web_root=str(getattr(self.config, "data_root", Path("."))),
+                web_root=str(Path(__file__).resolve().parents[1] / "web"),
                 # The structured picker question, exposed to API/CLI clients
                 # exactly as the Gradio host renders it.  ``pending_choice``
                 # is a property — it must be read per request, not once here.
@@ -5002,44 +5002,42 @@ with gr.Blocks() as demo:
                             allow_custom_value=False,
                             label="Status filter",
                         )
-                        vacation_trip_selected = gr.Dropdown(
-                            choices=[],
-                            value=None,
-                            allow_custom_value=False,
-                            label="Trip",
+                        vacation_trip_table = gr.Dataframe(
+                            headers=["ID", "Name", "Destination", "Start", "End", "Status", "Selected"],
+                            value=[],
+                            interactive=False,
+                            static_columns=list(range(7)),
+                            elem_classes=["coracortex-data-grid"],
+                            label="Trips",
                         )
-                        vacation_trip_map = gr.State({})
-                        vacation_trip_status = gr.Markdown("")
-                        with gr.Row():
+                        vacation_trip_selected_id = gr.State("")
+                        with gr.Row(visible=False) as vacation_trip_action_row:
                             vacation_trip_switch = gr.Button("Switch", variant="primary")
                             vacation_trip_activate = gr.Button("Activate / Restore", variant="primary")
                             vacation_trip_pause = gr.Button("Pause", variant="secondary")
                             vacation_trip_resume = gr.Button("Resume", variant="secondary")
-                        with gr.Row():
-                            vacation_trip_cancel = gr.Button("Cancel trip", variant="stop")
+                            vacation_trip_cancel = gr.Button("Cancel", variant="stop")
                             vacation_trip_archive = gr.Button("Archive", variant="secondary")
-                            vacation_trip_lifecycle_confirm = gr.Checkbox(
-                                label="Confirm cancel/archive",
-                                value=False,
-                            )
-                            vacation_trip_delete_confirm = gr.Checkbox(
-                                label="Confirm permanent delete",
-                                value=False,
-                            )
                             vacation_trip_delete = gr.Button("Delete", variant="stop")
-                        gr.Markdown("### Create a trip")
                         with gr.Row():
-                            vacation_trip_create_name = gr.Textbox(label="Name")
-                            vacation_trip_create_destination = gr.Textbox(label="Destination")
-                        with gr.Row():
-                            vacation_trip_create_start = gr.Textbox(label="Start date")
-                            vacation_trip_create_end = gr.Textbox(label="End date")
-                            vacation_trip_create_status = gr.Dropdown(
-                                choices=["active", "paused"],
-                                value="active",
-                                label="Initial status",
-                            )
-                        vacation_trip_create = gr.Button("Create trip", variant="primary")
+                            vacation_trip_add = gr.Button("+ Add Trip", variant="primary")
+                            vacation_trip_refresh = gr.Button("Refresh")
+                        with gr.Column(visible=False) as vacation_trip_editor:
+                            gr.Markdown("### Trip details")
+                            with gr.Row():
+                                vacation_trip_create_name = gr.Textbox(label="Name")
+                                vacation_trip_create_destination = gr.Textbox(label="Destination")
+                            with gr.Row():
+                                vacation_trip_create_start = gr.Textbox(label="Start date")
+                                vacation_trip_create_end = gr.Textbox(label="End date")
+                                vacation_trip_create_status = gr.Dropdown(
+                                    choices=["active", "paused"],
+                                    value="active",
+                                    label="Initial status",
+                                )
+                            with gr.Row():
+                                vacation_trip_create = gr.Button("Create trip", variant="primary")
+                                vacation_trip_create_cancel = gr.Button("Cancel")
                     with gr.Tab("Overview"):
                         vacation_overview = gr.HTML(
                             "<p>No active vacation trip.</p>"
@@ -5403,12 +5401,9 @@ with gr.Blocks() as demo:
                         gr.update(choices=[], value=None),
                         gr.update(value={}),
                         gr.update(value=""),
-                        gr.update(choices=[], value=None),
-                        gr.update(value={}),
+                        gr.update(value=[]),
                         gr.update(value=""),
-                        gr.update(choices=[], value=None),
-                        gr.update(value={}),
-                        gr.update(value=""),
+                        gr.update(visible=False),
                     )
                 try:
                     data = expert.refresh_workspace()
@@ -5428,9 +5423,9 @@ with gr.Blocks() as demo:
                         gr.update(choices=[], value=None),
                         gr.update(value={}),
                         gr.update(value=""),
-                        gr.update(choices=[], value=None),
-                        gr.update(value={}),
+                        gr.update(value=[]),
                         gr.update(value=""),
+                        gr.update(visible=False),
                     )
                 reservations = data.get("reservations") or {}
                 rows = reservations.get("rows") if isinstance(reservations, dict) else []
@@ -5440,8 +5435,7 @@ with gr.Blocks() as demo:
                 discovery_choices = discovery.get("choices") if isinstance(discovery, dict) else []
                 discovery_choice_map = discovery.get("choice_map") if isinstance(discovery, dict) else {}
                 trips = data.get("trips") or {}
-                trip_choices = trips.get("choices") if isinstance(trips, dict) else []
-                trip_choice_map = trips.get("choice_map") if isinstance(trips, dict) else {}
+                trip_rows = trips.get("rows") if isinstance(trips, dict) else []
                 return (
                     gr.update(value=data.get("overview", "")),
                     gr.update(value=data.get("itinerary", "")),
@@ -5459,12 +5453,9 @@ with gr.Blocks() as demo:
                     ),
                     gr.update(value=discovery_choice_map or {}),
                     gr.update(value=""),
-                    gr.update(
-                        choices=trip_choices or [],
-                        value=((trip_choices or [None])[0]),
-                    ),
-                    gr.update(value=trip_choice_map or {}),
+                    gr.update(value=trip_rows or []),
                     gr.update(value=""),
+                    gr.update(visible=False),
                 )
 
             def _vacation_select(label, choices_map):
@@ -5889,9 +5880,9 @@ with gr.Blocks() as demo:
                 vacation_discovery_selected,
                 vacation_discovery_map,
                 vacation_discovery_status,
-                vacation_trip_selected,
-                vacation_trip_map,
-                vacation_trip_status,
+                vacation_trip_table,
+                vacation_trip_selected_id,
+                vacation_trip_action_row,
             ]
 
             def _expert_workspace_visible(name):
@@ -6028,43 +6019,66 @@ with gr.Blocks() as demo:
                 show_progress="hidden",
             )
 
-            def _vacation_trip_action(action_id, label, choices_map, confirmed=False):
-                trip_id = (choices_map or {}).get(str(label or ""), "")
-                expert = assistant.registry.orchestrator_registry.get_active()
-                if expert is None or not trip_id:
-                    return "Select a trip first."
-                result = expert.handle_workspace_action(
-                    action_id,
-                    {"trip_id": trip_id, "confirmed": bool(confirmed)},
-                )
-                return str(result.get("message") or "")
-
-            def _vacation_filter_trips(status_filter, active_name):
+            def _load_vacation_trip_table(status_filter, active_name):
                 expert = assistant.registry.orchestrator_registry.get(
                     str(active_name or "").strip()
                 )
                 if expert is None:
-                    return gr.update(choices=[], value=None), gr.update(value={}), ""
-                choices, choice_map = expert.get_trip_options(status_filter)
-                return (
-                    gr.update(
-                        choices=choices,
-                        value=((choices or [None])[0]),
-                    ),
-                    gr.update(value=choice_map),
-                    f"{len(choices)} trip(s) shown.",
+                    return [], "", gr.Row(visible=False)
+                try:
+                    rows = expert.get_trip_rows(status_filter)
+                except Exception:
+                    logger.exception("Failed to load vacation trip table")
+                    return [], "", gr.Row(visible=False)
+                return rows, "", gr.Row(visible=False)
+
+            def _select_vacation_trip(evt: gr.SelectData):
+                index = evt.index
+                if isinstance(index, (list, tuple)):
+                    index = index[0] if index else None
+                if index is None:
+                    return "", gr.Row(visible=False)
+                try:
+                    row = evt.row_value
+                    trip_id = str(row[0] or "")
+                except (TypeError, ValueError, IndexError):
+                    return "", gr.Row(visible=False)
+                return trip_id, gr.Row(visible=bool(trip_id))
+
+            def _vacation_trip_action(action_id, trip_id, confirmed=False):
+                if not trip_id:
+                    gr.Warning("Select a trip first.")
+                    return
+                expert = assistant.registry.orchestrator_registry.get_active()
+                if expert is None:
+                    gr.Error("Vacation Planner Expert is not active.")
+                    return
+                result = expert.handle_workspace_action(
+                    action_id,
+                    {"trip_id": trip_id, "confirmed": bool(confirmed)},
                 )
+                if result.get("success"):
+                    gr.Success(str(result.get("message") or "Trip updated."))
+                else:
+                    gr.Error(str(result.get("message") or "Trip action failed."))
 
             vacation_trip_filter.change(
-                _vacation_filter_trips,
+                _load_vacation_trip_table,
                 inputs=[vacation_trip_filter, expert_context],
-                outputs=[
-                    vacation_trip_selected,
-                    vacation_trip_map,
-                    vacation_trip_status,
-                ],
+                outputs=[vacation_trip_table, vacation_trip_selected_id, vacation_trip_action_row],
                 queue=False,
                 show_progress="hidden",
+            )
+            vacation_trip_refresh.click(
+                _load_vacation_trip_table,
+                inputs=[vacation_trip_filter, expert_context],
+                outputs=[vacation_trip_table, vacation_trip_selected_id, vacation_trip_action_row],
+                queue=False,
+                show_progress="hidden",
+            )
+            vacation_trip_table.select(
+                _select_vacation_trip,
+                outputs=[vacation_trip_selected_id, vacation_trip_action_row],
             )
 
             for _trip_action_id, _trip_button in (
@@ -6072,20 +6086,10 @@ with gr.Blocks() as demo:
                 ("activate_trip", vacation_trip_activate),
                 ("pause_trip", vacation_trip_pause),
                 ("resume_trip", vacation_trip_resume),
-                ("cancel_trip", vacation_trip_cancel),
-                ("archive_trip", vacation_trip_archive),
             ):
-                _trip_inputs = [
-                    gr.State(_trip_action_id),
-                    vacation_trip_selected,
-                    vacation_trip_map,
-                ]
-                if _trip_action_id in {"cancel_trip", "archive_trip"}:
-                    _trip_inputs.append(vacation_trip_lifecycle_confirm)
                 _trip_button.click(
                     _vacation_trip_action,
-                    inputs=_trip_inputs,
-                    outputs=[vacation_trip_status],
+                    inputs=[gr.State(_trip_action_id), vacation_trip_selected_id],
                     queue=False,
                     show_progress="hidden",
                 )
@@ -6097,15 +6101,38 @@ with gr.Blocks() as demo:
                     show_progress="hidden",
                 )
 
+            vacation_trip_cancel.click(
+                _vacation_trip_action,
+                inputs=[gr.State("cancel_trip"), vacation_trip_selected_id],
+                js="(actionId, tripId) => [actionId, tripId, window.confirm('Cancel this trip? It will remain in history and the trip data will be retained.')]",
+                queue=False,
+                show_progress="hidden",
+            )
+            vacation_trip_cancel.click(
+                _expert_workspace_refresh,
+                inputs=[expert_context],
+                outputs=vacation_refresh_outputs,
+                queue=False,
+                show_progress="hidden",
+            )
+            vacation_trip_archive.click(
+                _vacation_trip_action,
+                inputs=[gr.State("archive_trip"), vacation_trip_selected_id],
+                js="(actionId, tripId) => [actionId, tripId, window.confirm('Archive this trip? It will remain in history and will not be deleted.')]",
+                queue=False,
+                show_progress="hidden",
+            )
+            vacation_trip_archive.click(
+                _expert_workspace_refresh,
+                inputs=[expert_context],
+                outputs=vacation_refresh_outputs,
+                queue=False,
+                show_progress="hidden",
+            )
             vacation_trip_delete.click(
                 _vacation_trip_action,
-                inputs=[
-                    gr.State("delete_trip"),
-                    vacation_trip_selected,
-                    vacation_trip_map,
-                    vacation_trip_delete_confirm,
-                ],
-                outputs=[vacation_trip_status],
+                inputs=[gr.State("delete_trip"), vacation_trip_selected_id],
+                js="(actionId, tripId) => [actionId, tripId, window.confirm('Permanently delete this trip and all linked reservations and discovery places? This cannot be undone.')]",
                 queue=False,
                 show_progress="hidden",
             )
@@ -6117,12 +6144,26 @@ with gr.Blocks() as demo:
                 show_progress="hidden",
             )
 
+            vacation_trip_add.click(
+                lambda: gr.Column(visible=True),
+                outputs=[vacation_trip_editor],
+                queue=False,
+                show_progress="hidden",
+            )
+            vacation_trip_create_cancel.click(
+                lambda: gr.Column(visible=False),
+                outputs=[vacation_trip_editor],
+                queue=False,
+                show_progress="hidden",
+            )
+
             def _vacation_create_trip(name, destination, start_date, end_date, status, active_name):
                 expert = assistant.registry.orchestrator_registry.get(
                     str(active_name or "").strip()
                 )
                 if expert is None:
-                    return "Select an Expert first."
+                    gr.Error("Select an Expert first.")
+                    return gr.Column(visible=True)
                 result = expert.handle_workspace_action(
                     "create_trip",
                     {
@@ -6133,7 +6174,11 @@ with gr.Blocks() as demo:
                         "status": status,
                     },
                 )
-                return str(result.get("message") or "")
+                if result.get("success"):
+                    gr.Success(str(result.get("message") or "Trip created."))
+                    return gr.Column(visible=False)
+                gr.Error(str(result.get("message") or "Could not create trip."))
+                return gr.Column(visible=True)
 
             vacation_trip_create.click(
                 _vacation_create_trip,
@@ -6145,7 +6190,7 @@ with gr.Blocks() as demo:
                     vacation_trip_create_status,
                     expert_context,
                 ],
-                outputs=[vacation_trip_status],
+                outputs=[vacation_trip_editor],
                 queue=False,
                 show_progress="hidden",
             )

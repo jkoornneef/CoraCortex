@@ -13,6 +13,26 @@ from src.plugins.orchestrators.vacation.planner import VacationPlannerOrchestrat
 from src.plugins.orchestrators.vacation.store import TripStore
 
 
+def test_refresh_workspace_exposes_persisted_trip(tmp_path: Path):
+    store = TripStore(tmp_path / "trips.db")
+    trip = Trip(
+        trip_id="trip-aruba",
+        name="Planned Trip",
+        destination="Aruba",
+        status="active",
+    )
+    store.save_trip(trip)
+    planner = VacationPlannerOrchestrator(trip_store=store)
+
+    refreshed = planner.refresh_workspace()
+    rows = refreshed["trips"]["rows"]
+
+    assert rows
+    assert rows[0][1] == "Planned Trip"
+    assert rows[0][2] == "Aruba"
+    assert rows[0][0] == "trip-aruba"
+
+
 def test_pause_resume_cancel_archive_and_delete(tmp_path: Path):
     store = TripStore(tmp_path / "trips.db")
     trip = Trip(trip_id="trip-alaska", name="Alaska cruise")
@@ -317,7 +337,7 @@ def test_workspace_refresh_switches_all_trip_linked_data(tmp_path: Path):
     planner._trip = feb
 
     first = planner.refresh_workspace()
-    assert first["trips"]["choice_map"]
+    assert first["trips"]["rows"]
     assert planner.switch_trip("trip-oct") is not None
     refreshed = planner.refresh_workspace()
 
