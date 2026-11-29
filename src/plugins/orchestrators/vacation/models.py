@@ -59,6 +59,16 @@ class ReservationStatus(str, Enum):
     DECLINED = "declined"
 
 
+class TripStatus(str, Enum):
+    """Lifecycle state for a persisted trip."""
+
+    ACTIVE = "active"
+    PAUSED = "paused"
+    CANCELLED = "cancelled"
+    POST_TRIP = "post_trip"
+    COMPLETED = "completed"
+
+
 class ExcursionStatus(str, Enum):
     """Human-controlled state for one discovered place."""
 
@@ -377,7 +387,11 @@ class Trip:
             "packing_list_doc": self.packing_list_doc,
             "road_trip_id": self.road_trip_id,
             "phase": self.phase,
-            "status": self.status,
+            "status": (
+                self.status.value
+                if isinstance(self.status, TripStatus)
+                else str(self.status or "active")
+            ),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "model_extra": self.model_extra,
@@ -415,7 +429,13 @@ class Trip:
             packing_list_doc=data.get("packing_list_doc"),
             road_trip_id=data.get("road_trip_id"),
             phase=data.get("phase", VacationPhase.INITIAL_PLANNING.value),
-            status=data.get("status", "active"),
+            status=(
+                str(TripStatus(str(data.get("status") or "active")).value)
+                if str(data.get("status") or "active") in {
+                    status.value for status in TripStatus
+                }
+                else "active"
+            ),
             created_at=data.get("created_at", ""),
             updated_at=data.get("updated_at", ""),
             model_extra=data.get("model_extra", {}),

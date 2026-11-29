@@ -116,6 +116,12 @@ class TripStore:
                 FOREIGN KEY (trip_id) REFERENCES trips(trip_id)
             );
 
+            CREATE TABLE IF NOT EXISTS trip_selection (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                trip_id   TEXT NOT NULL,
+                FOREIGN KEY (trip_id) REFERENCES trips(trip_id)
+            );
+
             CREATE INDEX IF NOT EXISTS idx_trips_status
                 ON trips(status);
             CREATE INDEX IF NOT EXISTS idx_trips_phase
@@ -180,17 +186,49 @@ class TripStore:
         return None
 
     def get_active_trip(self) -> Trip | None:
-        """Return the most recently updated active trip, or ``None``."""
+        """Return the persisted selected trip, or the newest usable trip."""
+        selected = self.get_selected_trip()
+        if selected is not None:
+            return selected
         row = self.conn.execute(
-            "SELECT data FROM trips WHERE status = 'active' "
+            "SELECT data FROM trips "
+            "WHERE status IN ('active', 'paused', 'post_trip') "
             "ORDER BY updated_at DESC LIMIT 1"
         ).fetchone()
         if row:
             trip = Trip.from_dict(json.loads(row[0]))
             trip.reservations = self.list_reservations(trip.trip_id)
             trip.discovery_places = self.list_discovery_places(trip.trip_id)
+            self.set_selected_trip(trip.trip_id)
             return trip
         return None
+
+    def get_selected_trip(self) -> Trip | None:
+        row = self.conn.execute(
+            "SELECT trip_id FROM trip_selection WHERE singleton = 1"
+        ).fetchone()
+        if not row:
+            return None
+        trip = self.get_trip(str(row[0]))
+        if trip is None or trip.status in {"cancelled", "completed"}:
+            self.clear_selected_trip()
+            return None
+        return trip
+
+    def set_selected_trip(self, trip_id: str) -> bool:
+        trip = self.get_trip(trip_id)
+        if trip is None or trip.status in {"cancelled", "completed"}:
+            return False
+        with self.conn:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO trip_selection (singleton, trip_id) VALUES (1, ?)",
+                (trip_id,),
+            )
+        return True
+
+    def clear_selected_trip(self) -> None:
+        with self.conn:
+            self.conn.execute("DELETE FROM trip_selection WHERE singleton = 1")
 
     def list_trips(self, *, status: str | None = None) -> list[Trip]:
         """List trips, optionally filtered by status."""
@@ -214,6 +252,10 @@ class TripStore:
     def delete_trip(self, trip_id: str) -> bool:
         """Delete a trip and its check-ins.  Returns ``True`` if deleted."""
         with self.conn:
+            self.conn.execute(
+                "DELETE FROM trip_selection WHERE singleton = 1 AND trip_id = ?",
+                (trip_id,),
+            )
             cursor = self.conn.execute(
                 "DELETE FROM trips WHERE trip_id = ?", (trip_id,)
             )
@@ -452,20 +494,25 @@ class TripStore:
         if before_iso:
             rows = self.conn.execute(
                 """
-                SELECT checkin_id, trip_id, scheduled_at, purpose, completed, notes
-                FROM trip_checkins
-                WHERE completed = 0 AND scheduled_at <= ?
-                ORDER BY scheduled_at
+                SELECT c.checkin_id, c.trip_id, c.scheduled_at, c.purpose, c.completed, c.notes
+                FROM trip_checkins c
+                JOIN trips t ON t.trip_id = c.trip_id
+                WHERE c.completed = 0
+                  AND c.scheduled_at <= ?
+                  AND t.status IN ('active', 'post_trip')
+                ORDER BY c.scheduled_at
                 """,
                 (before_iso,),
             ).fetchall()
         else:
             rows = self.conn.execute(
                 """
-                SELECT checkin_id, trip_id, scheduled_at, purpose, completed, notes
-                FROM trip_checkins
-                WHERE completed = 0
-                ORDER BY scheduled_at
+                SELECT c.checkin_id, c.trip_id, c.scheduled_at, c.purpose, c.completed, c.notes
+                FROM trip_checkins c
+                JOIN trips t ON t.trip_id = c.trip_id
+                WHERE c.completed = 0
+                  AND t.status IN ('active', 'post_trip')
+                ORDER BY c.scheduled_at
                 """,
             ).fetchall()
         return [

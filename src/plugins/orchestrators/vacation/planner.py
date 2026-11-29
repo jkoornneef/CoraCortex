@@ -66,6 +66,7 @@ from src.plugins.orchestrators.vacation.models import (
     ExcursionStatus,
     ReservationStatus,
     ReservationType,
+    TripStatus,
     Trip,
     TripCheckIn,
     TripType,
@@ -135,6 +136,9 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         #: long-lived state — the same lifetime this needs.
         self._pending_choice: dict | None = None
         self._last_rejected_venue: str = ""
+        self._pending_delete_trip_id: str | None = None
+        self._pending_cancel_trip_id: str | None = None
+        self._pending_archive_trip_id: str | None = None
 
     @property
     def pending_choice(self) -> dict | None:
@@ -152,6 +156,7 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         return ExpertWorkspace(
             title="Vacation workspace",
             surfaces=(
+                ExpertSurface("trips", "Trips", "trips"),
                 ExpertSurface("overview", "Overview", "html"),
                 ExpertSurface("itinerary", "Itinerary", "html"),
                 ExpertSurface("discovery", "Discovery", "html"),
@@ -167,12 +172,17 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         trip = self._load_active_trip()
         rows = self.get_reservation_rows()
         discovery_choices, discovery_choice_map = self.get_discovery_options()
+        trip_choices, trip_choice_map = self.get_trip_options()
         choices: list[str] = []
         choice_map: dict[str, str] = {}
         for label, reservation_id in self.get_reservation_options():
             choices.append(label)
             choice_map[label] = reservation_id
         return {
+            "trips": {
+                "choices": trip_choices,
+                "choice_map": trip_choice_map,
+            },
             "overview": self.get_overview_html(),
             "itinerary": self.get_itinerary_html(),
             "discovery": self.get_discovery_html(),
@@ -289,6 +299,93 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
                 return {"success": False, "message": "Reservation not found."}
             return {"success": True, "message": "Reservation candidate discarded."}
 
+        if action_id == "switch_trip":
+            trip_id = str(payload.get("trip_id") or "")
+            if not trip_id:
+                return {"success": False, "message": "Select a trip first."}
+            trip = self.switch_trip(trip_id)
+            if trip is None:
+                return {"success": False, "message": "Trip not found or not active."}
+            return {"success": True, "message": f"Switched to {trip.name}."}
+
+        if action_id == "pause_trip":
+            trip_id = str(payload.get("trip_id") or "")
+            trip = self.pause_trip(trip_id or None)
+            return (
+                {"success": True, "message": f"Paused {trip.name}."}
+                if trip
+                else {"success": False, "message": "Trip not found."}
+            )
+
+        if action_id == "resume_trip":
+            trip_id = str(payload.get("trip_id") or "")
+            trip = self.resume_trip(trip_id)
+            return (
+                {"success": True, "message": f"Resumed {trip.name}."}
+                if trip
+                else {"success": False, "message": "Trip not found."}
+            )
+
+        if action_id in {"activate_trip", "restore_trip"}:
+            trip_id = str(payload.get("trip_id") or "")
+            restore_as = str(payload.get("restore_as") or "active")
+            trip = self.activate_trip(trip_id, restore_as=restore_as)
+            return (
+                {
+                    "success": True,
+                    "message": f"{'Activated' if restore_as == 'active' else 'Restored'} {trip.name}.",
+                }
+                if trip
+                else {"success": False, "message": "Trip not found or invalid restore state."}
+            )
+
+        if action_id == "create_trip":
+            trip = self.create_trip(
+                name=str(payload.get("name") or ""),
+                destination=str(payload.get("destination") or ""),
+                start_date=str(payload.get("start_date") or ""),
+                end_date=str(payload.get("end_date") or ""),
+                status=str(payload.get("status") or "active"),
+            )
+            return (
+                {"success": True, "message": f"Created trip {trip.name}.", "trip_id": trip.trip_id}
+                if trip
+                else {"success": False, "message": "Trip name is required."}
+            )
+
+        if action_id == "cancel_trip":
+            trip_id = str(payload.get("trip_id") or "")
+            if not bool(payload.get("confirmed", False)):
+                return {"success": False, "message": "Cancellation confirmation required."}
+            trip = self.cancel_trip(trip_id or None)
+            return (
+                {"success": True, "message": f"Cancelled {trip.name}."}
+                if trip
+                else {"success": False, "message": "Trip not found."}
+            )
+
+        if action_id == "archive_trip":
+            trip_id = str(payload.get("trip_id") or "")
+            if not bool(payload.get("confirmed", False)):
+                return {"success": False, "message": "Archive confirmation required."}
+            trip = self.archive_trip(trip_id or None)
+            return (
+                {"success": True, "message": f"Archived {trip.name}."}
+                if trip
+                else {"success": False, "message": "Trip not found."}
+            )
+
+        if action_id == "delete_trip":
+            trip_id = str(payload.get("trip_id") or "")
+            confirmed = bool(payload.get("confirmed", False))
+            if not trip_id:
+                return {"success": False, "message": "Select a trip first."}
+            if not confirmed:
+                return {"success": False, "message": "Delete confirmation required."}
+            if not self.delete_trip(trip_id, confirmed=True):
+                return {"success": False, "message": "Trip not found."}
+            return {"success": True, "message": "Trip deleted permanently."}
+
         if action_id in {"keep_discovery", "discard_discovery", "defer_discovery", "reinstate_discovery"}:
             place_id = str(payload.get("place_id") or "")
             if not place_id:
@@ -342,6 +439,196 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         if self._trip is None:
             self._trip = self._store.get_active_trip()
         return self._trip
+
+    def get_trip_options(self, status_filter: str = "all") -> tuple[list[str], dict[str, str]]:
+        """Return (labels, label->trip_id) for the multi-trip workspace."""
+        filter_key = str(status_filter or "all").strip().casefold()
+        if filter_key == "archived":
+            filter_key = TripStatus.COMPLETED.value
+        if filter_key == "all":
+            trips = self._store.list_trips()
+        else:
+            trips = self._store.list_trips(status=filter_key)
+        choices: list[str] = []
+        choice_map: dict[str, str] = {}
+        selected = self._store.get_selected_trip()
+        for trip in sorted(
+            trips,
+            key=lambda item: (
+                0 if item.status == TripStatus.ACTIVE.value else 1,
+                str(item.start_date or "9999-12-31"),
+                str(item.updated_at or ""),
+            ),
+        ):
+            status = str(trip.status or "active").replace("_", " ").title()
+            dates = trip.start_date or "date not set"
+            if trip.end_date:
+                dates += f" -> {trip.end_date}"
+            label = f"{trip.name} | {dates} | {status}"
+            if selected is not None and trip.trip_id == selected.trip_id:
+                label += " | selected"
+            choices.append(label)
+            choice_map[label] = trip.trip_id
+        return choices, choice_map
+
+    def get_trip_history_html(self) -> str:
+        trips = self._store.list_trips()
+        if not trips:
+            return "<p>No trips are stored yet.</p>"
+        import html
+
+        rows: list[str] = []
+        for trip in trips:
+            status = str(trip.status or "active").replace("_", " ").title()
+            name = html.escape(trip.name)
+            destination = html.escape(trip.destination or "Not set")
+            dates = html.escape(trip.start_date or "date not set")
+            if trip.end_date:
+                dates += " -> " + html.escape(trip.end_date)
+            rows.append(
+                "<tr>"
+                f"<td><b>{name}</b></td>"
+                f"<td>{destination}</td>"
+                f"<td>{dates}</td>"
+                f"<td>{status}</td>"
+                "</tr>"
+            )
+        return (
+            "<table style='width:100%;border-collapse:collapse'>"
+            "<thead><tr><th>Name</th><th>Destination</th><th>Dates</th><th>Status</th></tr></thead>"
+            "<tbody>" + "".join(rows) + "</tbody></table>"
+        )
+
+    def switch_trip(self, trip_id: str) -> Trip | None:
+        trip = self._store.get_trip(trip_id)
+        if trip is None or trip.status in {
+            TripStatus.CANCELLED.value,
+            TripStatus.COMPLETED.value,
+        }:
+            return None
+        if not self._store.set_selected_trip(trip_id):
+            return None
+        self._trip = trip
+        return trip
+
+    def pause_trip(self, trip_id: str | None = None) -> Trip | None:
+        trip = self._store.get_trip(trip_id) if trip_id else self._load_active_trip()
+        if trip is None:
+            return None
+        trip.status = TripStatus.PAUSED.value
+        trip.model_extra["paused_at"] = datetime.now(timezone.utc).isoformat()
+        trip.model_extra["archived"] = False
+        self._store.save_trip(trip)
+        if self._trip and self._trip.trip_id == trip.trip_id:
+            self._trip = trip
+        return trip
+
+    def resume_trip(self, trip_id: str) -> Trip | None:
+        trip = self._store.get_trip(trip_id)
+        if trip is None:
+            return None
+        trip.status = TripStatus.ACTIVE.value
+        trip.model_extra.pop("paused_at", None)
+        trip.model_extra["resumed_at"] = datetime.now(timezone.utc).isoformat()
+        trip.model_extra["archived"] = False
+        self._store.save_trip(trip)
+        self._store.set_selected_trip(trip_id)
+        self._trip = trip
+        return trip
+
+    def activate_trip(self, trip_id: str, *, restore_as: str = "active") -> Trip | None:
+        """Restore a paused, cancelled, or archived trip as active or paused."""
+        trip = self._store.get_trip(trip_id)
+        if trip is None:
+            return None
+        target = str(restore_as or "active").strip().casefold()
+        if target not in {TripStatus.ACTIVE.value, TripStatus.PAUSED.value}:
+            return None
+        trip.status = target
+        trip.model_extra["restored_at"] = datetime.now(timezone.utc).isoformat()
+        trip.model_extra["archived"] = False
+        trip.model_extra.pop("paused_at", None)
+        if target == TripStatus.PAUSED.value:
+            trip.model_extra["paused_at"] = datetime.now(timezone.utc).isoformat()
+        trip.phase = (
+            VacationPhase.PREPARATION.value
+            if trip.model_extra.get("bookings_complete")
+            else VacationPhase.INITIAL_PLANNING.value
+        )
+        self._store.save_trip(trip)
+        if self._store.set_selected_trip(trip_id):
+            self._trip = trip
+            return trip
+        return None
+
+    def create_trip(
+        self,
+        *,
+        name: str,
+        destination: str = "",
+        start_date: str = "",
+        end_date: str = "",
+        status: str = "active",
+    ) -> Trip | None:
+        clean_name = " ".join(str(name or "").strip().split())
+        if not clean_name:
+            return None
+        target = str(status or "active").strip().casefold()
+        if target not in {TripStatus.ACTIVE.value, TripStatus.PAUSED.value}:
+            target = TripStatus.ACTIVE.value
+        trip = Trip(
+            trip_id=str(uuid.uuid4()),
+            name=clean_name,
+            destination=str(destination or "").strip() or None,
+            start_date=str(start_date or "").strip() or None,
+            end_date=str(end_date or "").strip() or None,
+            status=target,
+            phase=VacationPhase.INITIAL_PLANNING.value,
+            model_extra={"created_from": "trip_lifecycle_ui"},
+        )
+        self._store.save_trip(trip)
+        self._store.set_selected_trip(trip.trip_id)
+        self._trip = trip
+        return trip
+
+    def cancel_trip(self, trip_id: str | None = None) -> Trip | None:
+        trip = self._store.get_trip(trip_id) if trip_id else self._load_active_trip()
+        if trip is None:
+            return None
+        trip.status = TripStatus.CANCELLED.value
+        trip.model_extra["cancelled_at"] = datetime.now(timezone.utc).isoformat()
+        trip.model_extra["archived"] = True
+        self._store.save_trip(trip)
+        if self._store.get_selected_trip() and self._store.get_selected_trip().trip_id == trip.trip_id:
+            self._store.clear_selected_trip()
+        if self._trip and self._trip.trip_id == trip.trip_id:
+            self._trip = self._store.get_active_trip()
+        return trip
+
+    def archive_trip(self, trip_id: str | None = None) -> Trip | None:
+        trip = self._store.get_trip(trip_id) if trip_id else self._load_active_trip()
+        if trip is None:
+            return None
+        trip.status = TripStatus.COMPLETED.value
+        trip.phase = VacationPhase.POST_TRIP.value
+        trip.model_extra["archived"] = True
+        trip.model_extra["archived_at"] = datetime.now(timezone.utc).isoformat()
+        trip.model_extra["post_trip_review_needed"] = False
+        self._store.save_trip(trip)
+        if self._store.get_selected_trip() and self._store.get_selected_trip().trip_id == trip.trip_id:
+            self._store.clear_selected_trip()
+        if self._trip and self._trip.trip_id == trip.trip_id:
+            self._trip = self._store.get_active_trip()
+        return trip
+
+    def delete_trip(self, trip_id: str, *, confirmed: bool = False) -> bool:
+        if not confirmed:
+            return False
+        if self._store.delete_trip(trip_id):
+            if self._trip and self._trip.trip_id == trip_id:
+                self._trip = self._store.get_active_trip()
+            return True
+        return False
 
     def get_reservation_rows(self) -> list[list[str]]:
         """Return UI-safe reservation rows for the Gradio panel."""
@@ -2532,6 +2819,205 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         # Load active trip if not in memory
         if self._trip is None:
             self._trip = self._store.get_active_trip()
+
+        if self._pending_delete_trip_id:
+            if re.search(r"\b(?:yes|confirm|delete\s+(?:it|trip)|permanent)\b", text_lower):
+                trip_id = self._pending_delete_trip_id
+                trip = self._store.get_trip(trip_id)
+                deleted = self.delete_trip(trip_id, confirmed=True)
+                self._pending_delete_trip_id = None
+                if deleted:
+                    return OrchestratorResponse(
+                        message=f"Deleted **{trip.name if trip else 'the trip'}** and its linked trip data.",
+                        needs_input=False,
+                    )
+            if re.search(r"\b(?:no|cancel|keep|do not|don't)\b", text_lower):
+                self._pending_delete_trip_id = None
+                return OrchestratorResponse(
+                    message="Delete cancelled. The trip was kept.",
+                    needs_input=True,
+                )
+
+        if self._pending_cancel_trip_id:
+            if re.search(r"\b(?:yes|confirm|cancel\s+(?:it|trip))\b", text_lower):
+                trip_id = self._pending_cancel_trip_id
+                trip = self.cancel_trip(trip_id)
+                self._pending_cancel_trip_id = None
+                if trip:
+                    return OrchestratorResponse(
+                        message=(
+                            f"Cancelled **{trip.name}**. "
+                            "The trip remains in history and its data is retained."
+                        ),
+                        needs_input=False,
+                    )
+            if re.search(r"\b(?:no|keep|do not|don't)\b", text_lower):
+                self._pending_cancel_trip_id = None
+                return OrchestratorResponse(
+                    message="Cancellation cancelled. The trip was kept active.",
+                    needs_input=True,
+                )
+
+        if self._pending_archive_trip_id:
+            if re.search(r"\b(?:yes|confirm|archive\s+(?:it|trip))\b", text_lower):
+                trip_id = self._pending_archive_trip_id
+                trip = self.archive_trip(trip_id)
+                self._pending_archive_trip_id = None
+                if trip:
+                    return OrchestratorResponse(
+                        message=(
+                            f"Archived **{trip.name}**. "
+                            "The trip remains in history and is not deleted."
+                        ),
+                        needs_input=False,
+                    )
+            if re.search(r"\b(?:no|keep|do not|don't)\b", text_lower):
+                self._pending_archive_trip_id = None
+                return OrchestratorResponse(
+                    message="Archive cancelled. The trip was kept.",
+                    needs_input=True,
+                )
+
+        switch_match = re.search(
+            r"\b(?:switch|use|open|work on)\s+(?:the\s+)?(?:trip\s+)?(.+)",
+            text_lower,
+        )
+        if switch_match:
+            fragment = switch_match.group(1).strip().rstrip(".")
+            trips = self._store.list_trips()
+            matched = next(
+                (
+                    trip for trip in trips
+                    if fragment in trip.name.casefold()
+                    or trip.name.casefold() in fragment
+                ),
+                None,
+            )
+            if matched is not None:
+                switched = self.switch_trip(matched.trip_id)
+                if switched is not None:
+                    return OrchestratorResponse(
+                        message=f"Switched to **{switched.name}**.",
+                        needs_input=True,
+                    )
+
+        create_match = re.search(
+            r"\b(?:create|start|plan)\s+(?:a\s+)?(?:new\s+)?trip(?:\s+(?:named|called)\s+(.+)|\s+for\s+(.+)|\s*[:\-]\s*(.+))?$",
+            text_lower,
+        )
+        if create_match:
+            captured = next(
+                (value for value in create_match.groups() if value),
+                "",
+            )
+            name = " ".join(str(captured or "New trip").strip().split())
+            if name.casefold() in {"", "trip"}:
+                name = "New trip"
+            trip = self.create_trip(name=name)
+            if trip:
+                return OrchestratorResponse(
+                    message=(
+                        f"Created **{trip.name}** and made it the selected trip. "
+                        "Tell me the destination and dates."
+                    ),
+                    needs_input=True,
+                )
+
+        activate_match = re.search(
+            r"\b(?:activate|restore|reopen)\s+(?:the\s+)?(?:trip\s+)?(.+)",
+            text_lower,
+        )
+        if activate_match:
+            fragment = activate_match.group(1).strip().rstrip(".")
+            matched = next(
+                (
+                    trip for trip in self._store.list_trips()
+                    if fragment in trip.name.casefold()
+                    or trip.name.casefold() in fragment
+                ),
+                None,
+            )
+            if matched:
+                restored = self.activate_trip(matched.trip_id)
+                if restored:
+                    return OrchestratorResponse(
+                        message=f"Activated **{restored.name}** and selected it.",
+                        needs_input=True,
+                    )
+
+        if re.search(r"\b(?:pause|suspend|hold)\s+(?:the\s+)?trip\b", text_lower):
+            trip = self.pause_trip()
+            if trip:
+                return OrchestratorResponse(
+                    message=f"Paused **{trip.name}**. You can resume it later.",
+                    needs_input=False,
+                )
+        if re.search(r"\b(?:resume|continue|reactivate)\s+(?:the\s+)?trip\b", text_lower):
+            trip = self.resume_trip(self._trip.trip_id) if self._trip else None
+            if trip:
+                return OrchestratorResponse(
+                    message=f"Resumed **{trip.name}**.",
+                    needs_input=False,
+                )
+        if re.search(r"\b(?:cancel|canceled|cancelled)\s+(?:the\s+)?trip\b", text_lower):
+            trip = self._load_active_trip()
+            if trip:
+                self._pending_cancel_trip_id = trip.trip_id
+                return OrchestratorResponse(
+                    message=(
+                        f"Cancel **{trip.name}**? It will remain in trip history "
+                        "with reservations and notes retained. "
+                        "Reply 'yes, cancel trip' to confirm."
+                    ),
+                    needs_input=True,
+                )
+        if re.search(r"\b(?:archive|close|retire)\s+(?:the\s+)?trip\b", text_lower):
+            trip = self._load_active_trip()
+            if trip:
+                self._pending_archive_trip_id = trip.trip_id
+                return OrchestratorResponse(
+                    message=(
+                        f"Archive **{trip.name}**? The complete trip and linked data "
+                        "will remain in history. Reply 'yes, archive trip' to confirm."
+                    ),
+                    needs_input=True,
+                )
+        if re.search(r"\b(?:delete|remove)\s+(?:the\s+)?trip\b", text_lower):
+            trip = self._load_active_trip()
+            if trip:
+                self._pending_delete_trip_id = trip.trip_id
+                return OrchestratorResponse(
+                    message=(
+                        f"Delete **{trip.name}** permanently? This removes the trip, "
+                        "check-ins, reservations, and discovery places. "
+                        "Reply 'yes, delete trip' to confirm."
+                    ),
+                    needs_input=True,
+                )
+        if re.search(r"\b(?:list|show)\s+(?:my\s+)?trips\b", text_lower):
+            choices, _ = self.get_trip_options()
+            lines = ["**Trip history:**", ""]
+            lines.extend(f"- {choice}" for choice in choices)
+            return OrchestratorResponse(
+                message="\n".join(lines) if choices else "No trips are stored yet.",
+                needs_input=False,
+            )
+        if self._trip is not None:
+            if self._trip.status == TripStatus.PAUSED.value:
+                return OrchestratorResponse(
+                    message=f"**{self._trip.name}** is paused. Say 'resume trip' to continue planning.",
+                    needs_input=True,
+                )
+            if self._trip.status == TripStatus.CANCELLED.value:
+                return OrchestratorResponse(
+                    message=f"**{self._trip.name}** is cancelled and remains in trip history.",
+                    needs_input=False,
+                )
+            if self._trip.status == TripStatus.COMPLETED.value:
+                return OrchestratorResponse(
+                    message=f"**{self._trip.name}** is archived and remains in trip history.",
+                    needs_input=False,
+                )
         if self._trip is not None:
             phase = self._determine_phase()
             self._trip.phase = phase.value
