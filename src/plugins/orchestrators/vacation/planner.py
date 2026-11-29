@@ -62,6 +62,8 @@ from src.plugins.orchestrators.vacation.comparison import (
     utc_now_iso,
 )
 from src.plugins.orchestrators.vacation.models import (
+    DiscoveryPlace,
+    ExcursionStatus,
     ReservationStatus,
     ReservationType,
     Trip,
@@ -88,6 +90,7 @@ from src.plugins.orchestrators.vacation.prompts import (
     road_trip_plan,
     final_preparation_checklist,
     resolve_route_references,
+    parse_discovery_request_prompt,
 )
 from src.plugins.orchestrators.vacation.store import TripStore
 from src.plugins.orchestrators.config import VacationConfig
@@ -151,6 +154,7 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             surfaces=(
                 ExpertSurface("overview", "Overview", "html"),
                 ExpertSurface("itinerary", "Itinerary", "html"),
+                ExpertSurface("discovery", "Discovery", "html"),
                 ExpertSurface("map", "Map", "map"),
                 ExpertSurface("reservations", "Reservations", "reservations"),
                 ExpertSurface("checklist", "Checklist", "html"),
@@ -162,6 +166,7 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         """Refresh values for the generic Expert workspace host."""
         trip = self._load_active_trip()
         rows = self.get_reservation_rows()
+        discovery_choices, discovery_choice_map = self.get_discovery_options()
         choices: list[str] = []
         choice_map: dict[str, str] = {}
         for label, reservation_id in self.get_reservation_options():
@@ -170,7 +175,12 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         return {
             "overview": self.get_overview_html(),
             "itinerary": self.get_itinerary_html(),
+            "discovery": self.get_discovery_html(),
             "map": self.get_map_html(),
+            "discovery_choices": {
+                "choices": discovery_choices,
+                "choice_map": discovery_choice_map,
+            },
             "reservations": {
                 "rows": rows,
                 "choices": choices,
@@ -278,6 +288,31 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             if not self.discard_reservation(reservation_id):
                 return {"success": False, "message": "Reservation not found."}
             return {"success": True, "message": "Reservation candidate discarded."}
+
+        if action_id in {"keep_discovery", "discard_discovery", "defer_discovery", "reinstate_discovery"}:
+            place_id = str(payload.get("place_id") or "")
+            if not place_id:
+                return {"success": False, "message": "Select a discovery place first."}
+            status = {
+                "keep_discovery": ExcursionStatus.KEPT,
+                "discard_discovery": ExcursionStatus.DISCARDED,
+                "defer_discovery": ExcursionStatus.DEFERRED,
+                "reinstate_discovery": ExcursionStatus.INTERESTED,
+            }[action_id]
+            updated = self.set_discovery_status(
+                place_id,
+                status,
+                reason=str(payload.get("reason") or "Updated from Vacation workspace"),
+            )
+            if updated is None:
+                return {"success": False, "message": "Discovery place not found."}
+            return {
+                "success": True,
+                "message": (
+                    f"{updated.name} marked "
+                    f"{updated.status.value.replace('_', ' ').title()}."
+                ),
+            }
 
         if action_id == "set_comparison_priorities":
             priorities = payload.get("priorities") or []
@@ -843,6 +878,362 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             "fit": fit.to_dict(),
         }
 
+    def discover_excursions(
+        self,
+        message: str,
+        *,
+        skill_registry: Any,
+        llm_call: Callable[..., str] | None = None,
+    ) -> OrchestratorResponse:
+        """Discover sourced places and persist a human-controlled shortlist."""
+        trip = self._load_active_trip()
+        if trip is None:
+            return OrchestratorResponse(
+                message="Start or activate a vacation trip before discovering excursions.",
+                needs_input=True,
+            )
+
+        from src.plugins.orchestrators.vacation.discovery_excursions import (
+            apply_port_window_feasibility,
+            filter_discovery_places,
+            get_port_window,
+            parse_discovery_request,
+            places_from_search_results,
+            resolve_place,
+        )
+
+        request = parse_discovery_request(
+            message,
+            destination=trip.destination or "",
+            ports=trip.ports_of_call,
+        )
+        if llm_call is not None:
+            try:
+                parsed_response = llm_call(
+                    parse_discovery_request_prompt(trip, message),
+                    system="Extract excursion discovery fields. JSON only.",
+                )
+                parsed = self._extractor._parse_json(parsed_response)
+                extracted = TripExtractor.parse_discovery_request(parsed)
+                if extracted.get("location"):
+                    request["location"] = str(extracted["location"])
+                if extracted.get("category"):
+                    request["category"] = str(extracted["category"])
+                if extracted.get("limit"):
+                    request["limit"] = int(extracted["limit"])
+            except Exception:
+                logger.debug("Discovery intent extraction failed; using code parser")
+        location = request["location"] or trip.destination or "destination"
+        category = request["category"]
+        query_parts = [f"Top {request['limit']}"]
+        if category:
+            query_parts.append(category)
+        query_parts.append("places in")
+        query_parts.append(location)
+        query_parts.append("attractions landmarks")
+        query = " ".join(query_parts)
+
+        web_skill = skill_registry.get("web_search") if skill_registry else None
+        if web_skill is None:
+            return OrchestratorResponse(
+                message=(
+                    "Web search is unavailable, so I cannot verify a destination shortlist. "
+                    "Paste a source URL or destination list and I can store it without inventing facts."
+                ),
+                needs_input=True,
+            )
+        try:
+            response = web_skill.execute(query=query)
+        except Exception as exc:
+            logger.warning("Excursion discovery search failed: %s", exc)
+            return OrchestratorResponse(
+                message="The live search failed. No places were invented or added.",
+                needs_input=True,
+            )
+
+        if getattr(response, "empty", True):
+            return OrchestratorResponse(
+                message=f"No verified web results were found for **{location}**.",
+                needs_input=True,
+            )
+
+        excluded = trip.model_extra.get("discovery_excluded_categories", [])
+        if not isinstance(excluded, list):
+            excluded = []
+        places = places_from_search_results(
+            trip_id=trip.trip_id,
+            location_key=location.casefold(),
+            category=category or "other",
+            results=response.results,
+            limit=request["limit"],
+        )
+
+        try:
+            geocoder = self._geocoding()
+        except Exception:
+            geocoder = None
+        origin_lat: float | None = None
+        origin_lon: float | None = None
+        if geocoder is not None:
+            try:
+                origin = geocoder.resolve(location)
+                origin_lat = float(origin.lat)
+                origin_lon = float(origin.lon)
+            except Exception:
+                origin_lat = None
+                origin_lon = None
+        try:
+            routing = self._routing()
+        except Exception:
+            routing = None
+        port_window = get_port_window(trip, location)
+        for place in places:
+            place = resolve_place(place, geocoder)
+            apply_port_window_feasibility(
+                place,
+                window=port_window,
+                origin_lat=origin_lat,
+                origin_lon=origin_lon,
+                routing_service=routing,
+            )
+            self._store.save_discovery_place(place)
+            trip.discovery_places.append(place)
+        trip.discovery_places = filter_discovery_places(
+            trip.discovery_places,
+            excluded_categories=excluded,
+        )
+        self._store.save_trip(trip)
+        return OrchestratorResponse(
+            message=self._render_discovery_list(trip, location),
+            needs_input=True,
+        )
+
+    def set_discovery_status(
+        self,
+        place_id: str,
+        status: ExcursionStatus,
+        *,
+        reason: str = "",
+    ) -> DiscoveryPlace | None:
+        place = self._store.set_discovery_place_status(
+            place_id,
+            status,
+            reason=reason,
+        )
+        trip = self._load_active_trip()
+        if place is not None and trip is not None:
+            trip.discovery_places = self._store.list_discovery_places(trip.trip_id)
+            self._store.save_trip(trip)
+        return place
+
+    def discard_discovery_category(
+        self,
+        category: str,
+        *,
+        reason: str = "",
+    ) -> int:
+        trip = self._load_active_trip()
+        if trip is None:
+            return 0
+        category_key = str(category or "").strip().casefold()
+        if not category_key:
+            return 0
+        excluded = trip.model_extra.setdefault("discovery_excluded_categories", [])
+        if not isinstance(excluded, list):
+            excluded = []
+            trip.model_extra["discovery_excluded_categories"] = excluded
+        if category_key not in excluded:
+            excluded.append(category_key)
+        count = 0
+        for place in self._store.list_discovery_places(trip.trip_id):
+            if place.category.casefold() == category_key:
+                self.set_discovery_status(
+                    place.place_id,
+                    ExcursionStatus.DISCARDED,
+                    reason=reason,
+                )
+                count += 1
+        trip.discovery_places = self._store.list_discovery_places(trip.trip_id)
+        self._store.save_trip(trip)
+        return count
+
+    def reinstate_discovery_place(self, place_id: str) -> DiscoveryPlace | None:
+        return self.set_discovery_status(
+            place_id,
+            ExcursionStatus.INTERESTED,
+            reason="Reinstated by user",
+        )
+
+    def _is_discovery_request(self, message: str) -> bool:
+        lowered = str(message or "").casefold()
+        return bool(
+            re.search(r"\btop\s+\d+\b", lowered)
+            or re.search(r"\b(top|best)\s+(?:beaches|forts|historic|landmarks|museums|nature|scenic)\b", lowered)
+            or re.search(r"\bwhat\s+(?:beaches|forts|historic|landmarks|places|things)\b", lowered)
+            or re.search(r"\b(show|find|list)\s+(?:me\s+)?(?:top\s+)?(?:beaches|forts|historic|landmarks|attractions)\b", lowered)
+            or re.search(r"\bi\s+(?:really\s+)?like\s+(?:beaches|forts|historic|landmarks)\b", lowered)
+            or re.search(r"\bwhat\s+(?:is|are)\s+(?:good|worth|recommended)\b.*\b(?:beaches?|forts?|historic|landmarks?|attractions?)\b", lowered)
+        )
+
+    def _maybe_handle_discovery_status(
+        self,
+        message: str,
+        skill_registry: Any,
+    ) -> OrchestratorResponse | None:
+        lowered = str(message or "").strip().casefold()
+        trip = self._load_active_trip()
+        if trip is None:
+            return None
+
+        category_match = re.match(
+            r"^(keep|discard|ignore|remove)\s+(beaches?|coasts?|forts?|historic(?:al)?\s+(?:landmarks?|buildings?|sites?)|museums?|nature|parks?|viewpoints?)(?:\s+from\s+(?:the\s+)?(?:list|shortlist))?$",
+            lowered,
+        )
+        if category_match:
+            action = category_match.group(1)
+            category_text = category_match.group(2)
+            category = {
+                "beach": "beach",
+                "beaches": "beach",
+                "coast": "beach",
+                "coasts": "beach",
+                "fort": "fort",
+                "forts": "fort",
+                "museum": "museum",
+                "museums": "museum",
+                "nature": "nature",
+                "parks": "nature",
+                "viewpoint": "viewpoint",
+                "viewpoints": "viewpoint",
+            }.get(category_text, "historic" if "historic" in category_text else category_text)
+            if action in {"discard", "ignore", "remove"}:
+                count = self.discard_discovery_category(
+                    category,
+                    reason=str(message).strip(),
+                )
+                return OrchestratorResponse(
+                    message=(
+                        f"Discarded {count} {category} candidate(s). "
+                        "They will stay out of this trip's shortlist."
+                    ),
+                    needs_input=True,
+                )
+            if action == "keep":
+                excluded = trip.model_extra.get("discovery_excluded_categories", [])
+                if isinstance(excluded, list) and category in excluded:
+                    excluded.remove(category)
+                    trip.model_extra["discovery_excluded_categories"] = excluded
+                    self._store.save_trip(trip)
+
+        direct = re.match(
+            r"^(keep|discard|reinstate)\s+(.+)$",
+            lowered,
+        )
+        if not direct:
+            return None
+        action, name_fragment = direct.groups()
+        name_fragment = name_fragment.strip().rstrip(".")
+        places = self._store.list_discovery_places(trip.trip_id)
+        match = next(
+            (
+                place for place in places
+                if name_fragment in place.name.casefold()
+                or place.name.casefold() in name_fragment
+            ),
+            None,
+        )
+        if match is None:
+            return OrchestratorResponse(
+                message=f"I could not match **{name_fragment}** in the saved shortlist.",
+                needs_input=True,
+            )
+        if action == "keep":
+            updated = self.set_discovery_status(
+                match.place_id,
+                ExcursionStatus.KEPT,
+                reason=str(message).strip(),
+            )
+        elif action == "reinstate":
+            updated = self.reinstate_discovery_place(match.place_id)
+        else:
+            updated = self.set_discovery_status(
+                match.place_id,
+                ExcursionStatus.DISCARDED,
+                reason=str(message).strip(),
+            )
+        if updated is None:
+            return None
+        return OrchestratorResponse(
+            message=(
+                f"Updated **{updated.name}** to "
+                f"{updated.status.value.replace('_', ' ')}."
+            ),
+            needs_input=True,
+        )
+
+    def _render_discovery_list(self, trip: Trip, location: str) -> str:
+        places = [
+            place
+            for place in self._store.list_discovery_places(trip.trip_id)
+            if str(place.name or "").strip()
+            and (place.source_urls or place.source_names)
+        ]
+        kept = [
+            place for place in places
+            if place.status == ExcursionStatus.KEPT
+        ]
+        active = [
+            place for place in places
+            if place.status != ExcursionStatus.DISCARDED
+        ]
+        if not active:
+            return f"No active excursion shortlist remains for **{location}**."
+        lines = [f"## Excursion discovery — {location}", ""]
+        lines.append(
+            "These are source-based discovery candidates, not confirmed offers."
+        )
+        for place in active[:25]:
+            status = place.status.value.replace("_", " ")
+            coordinate = (
+                f" | map: {place.lat:.4f}, {place.lon:.4f}"
+                if place.lat is not None and place.lon is not None
+                else " | map: unresolved"
+            )
+            sources = ", ".join(place.source_names) or "web search"
+            feasibility = place.model_extra.get("port_feasibility")
+            feasibility_text = ""
+            if isinstance(feasibility, dict):
+                travel_minutes = feasibility.get("travel_minutes")
+                distance_miles = feasibility.get("distance_miles")
+                feasible = feasibility.get("feasible")
+                if isinstance(travel_minutes, (int, float)):
+                    feasibility_text = f" | travel: {travel_minutes:g} min"
+                if isinstance(distance_miles, (int, float)):
+                    feasibility_text += f" | distance: {distance_miles:g} mi"
+                if feasible is True:
+                    feasibility_text += " | port window: feasible"
+                elif feasible is False:
+                    feasibility_text += " | port window: outside return time"
+                elif feasibility.get("status") == "unavailable":
+                    feasibility_text += " | port window: unavailable"
+                if not feasibility.get("reason") and not travel_minutes:
+                    feasibility_text += " | uncertainty: live travel unavailable"
+            lines.append(
+                f"{place.rank}. **{place.name}** — {place.category or 'other'} — {status}{coordinate}\n"
+                f"   Source: {sources}{feasibility_text}"
+            )
+            if place.source_urls:
+                lines.append(f"   Link: {place.source_urls[0]}")
+        if kept:
+            lines.append("")
+            lines.append(f"Kept: {len(kept)}")
+        lines.append("")
+        lines.append(
+            "Reply with `keep <name>`, `discard <name>`, "
+            "`discard beaches`, or `reinstate <name>`."
+        )
+        return "\n".join(lines)
+
     def get_overview_html(self) -> str:
         trip = self._load_active_trip()
         if trip is None:
@@ -925,6 +1316,45 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
                     "lon": float(lon),
                 })
 
+        starting_location = ""
+        if trip.ports_of_call:
+            starting_location = str(trip.ports_of_call[0])
+        elif trip.destination:
+            starting_location = str(trip.destination)
+        if starting_location:
+            try:
+                start_place = self._geocoding().resolve(starting_location)
+                start_coords = [float(start_place.lat), float(start_place.lon)]
+            except Exception:
+                start_coords = None
+            nodes.append({
+                "label": starting_location,
+                "kind": "start",
+                "lat": start_coords[0] if start_coords else None,
+                "lon": start_coords[1] if start_coords else None,
+            })
+
+        discovery_nodes: list[dict[str, Any]] = []
+        for place in trip.discovery_places:
+            if place.status == ExcursionStatus.DISCARDED:
+                continue
+            if not str(place.name or "").strip():
+                continue
+            if not (place.source_urls or place.source_names):
+                continue
+            discovery_nodes.append({
+                "place_id": place.place_id,
+                "label": place.name,
+                "kind": f"excursion_{place.status.value}",
+                "category": place.category,
+                "rank": place.rank,
+                "lat": place.lat,
+                "lon": place.lon,
+                "location": place.location_text,
+                "source_urls": list(place.source_urls),
+            })
+        nodes.extend(discovery_nodes)
+
         for segment in trip.model_extra.get("road_trip_segments", []) or []:
             if not isinstance(segment, dict):
                 continue
@@ -974,11 +1404,34 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
                     "reservation_id": reservation.reservation_id,
                 })
 
+        coordinate_nodes = [
+            node for node in nodes
+            if isinstance(node.get("lat"), (int, float))
+            and isinstance(node.get("lon"), (int, float))
+        ]
+        if coordinate_nodes:
+            center_lat = sum(float(node["lat"]) for node in coordinate_nodes) / len(coordinate_nodes)
+            center_lon = sum(float(node["lon"]) for node in coordinate_nodes) / len(coordinate_nodes)
+            center = [center_lat, center_lon]
+            has_discovery = any(
+                str(node.get("kind") or "").startswith("excursion_")
+                for node in coordinate_nodes
+            )
+            zoom = 12 if has_discovery and len(coordinate_nodes) == 1 else 10
+            if not has_discovery:
+                zoom = 5
+        else:
+            center = [43.6532, -79.3832]
+            zoom = 5
         return {
-            "center": [43.6532, -79.3832],
-            "zoom": 5,
+            "center": center,
+            "zoom": zoom,
             "nodes": nodes,
             "legs": legs,
+            "discarded_count": sum(
+                place.status == ExcursionStatus.DISCARDED
+                for place in trip.discovery_places
+            ),
         }
 
     def get_map_html(self) -> str:
@@ -996,6 +1449,80 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
             f" data-legs='{legs_json}'"
             " style='height:420px;border-radius:12px;overflow:hidden'>"
             "<p style='padding:1rem'>Loading map…</p></div>"
+        )
+
+    def get_discovery_options(self) -> tuple[list[str], dict[str, str]]:
+        trip = self._load_active_trip()
+        if trip is None:
+            return [], {}
+        choices: list[str] = []
+        choice_map: dict[str, str] = {}
+        places = self._store.list_discovery_places(trip.trip_id)
+        for place in places:
+            label = (
+                f"{place.rank}. {place.name} "
+                f"({place.status.value.replace('_', ' ')})"
+            )
+            choices.append(label)
+            choice_map[label] = place.place_id
+        return choices, choice_map
+
+    def get_discovery_html(self) -> str:
+        trip = self._load_active_trip()
+        if trip is None:
+            return "<p>No active excursion discovery.</p>"
+        import html
+
+        places = [
+            place
+            for place in self._store.list_discovery_places(trip.trip_id)
+            if str(place.name or "").strip()
+            and (place.source_urls or place.source_names)
+        ]
+        if not places:
+            return (
+                "<p>No excursion shortlist yet.</p>"
+                "<p>Ask for “Top 10 beaches in Aruba” or "
+                "“Top forts and historic landmarks in Saint Martin”.</p>"
+            )
+        rows: list[str] = []
+        for place in places:
+            status = place.status.value.replace("_", " ")
+            category = html.escape(place.category or "other")
+            name = html.escape(place.name)
+            reason = html.escape(place.user_reason)
+            source = ", ".join(html.escape(item) for item in place.source_names)
+            source_links = "".join(
+                f"<a href='{html.escape(url, quote=True)}' target='_blank'>Source</a>"
+                for url in place.source_urls[:2]
+            )
+            coordinate = (
+                f"{place.lat:.4f}, {place.lon:.4f}"
+                if place.lat is not None and place.lon is not None
+                else "unresolved"
+            )
+            rows.append(
+                "<tr>"
+                f"<td>{place.rank}</td>"
+                f"<td><b>{name}</b><br><small>{category}</small></td>"
+                f"<td>{html.escape(status.title())}</td>"
+                f"<td>{html.escape(coordinate)}</td>"
+                f"<td>{html.escape(source or 'web search')} {source_links}</td>"
+                f"<td>{reason}</td>"
+                "</tr>"
+            )
+        kept = sum(place.status == ExcursionStatus.KEPT for place in places)
+        discarded = sum(place.status == ExcursionStatus.DISCARDED for place in places)
+        return (
+            "<div>"
+            f"<p><b>Kept:</b> {kept} &nbsp; <b>Discarded:</b> {discarded}</p>"
+            "<table style='width:100%;border-collapse:collapse'>"
+            "<thead><tr>"
+            "<th>Rank</th><th>Place</th><th>Status</th>"
+            "<th>Coordinates</th><th>Sources</th><th>User reason</th>"
+            "</tr></thead><tbody>"
+            + "".join(rows)
+            + "</tbody></table></div>"
         )
 
     def get_itinerary_html(self) -> str:
@@ -2013,6 +2540,20 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
                 VacationPhase.POST_TRIP,
             ):
                 self._store.save_trip(self._trip)
+
+        discovery_status_reply = self._maybe_handle_discovery_status(
+            message,
+            skill_registry,
+        )
+        if discovery_status_reply is not None:
+            return discovery_status_reply
+
+        if self._is_discovery_request(message):
+            return self.discover_excursions(
+                message,
+                skill_registry=skill_registry,
+                llm_call=llm_call,
+            )
 
         dependency_reply = self._maybe_mark_dependency_not_needed(message)
         if dependency_reply is not None:
@@ -4281,6 +4822,8 @@ Respond with JSON only: {{"intent": "..."}}
             trip.ports_of_call = ports_updates["ports_of_call"]
         if ports_updates.get("dates_at_port"):
             trip.model_extra["dates_at_port"] = ports_updates["dates_at_port"]
+        if ports_updates.get("port_windows"):
+            trip.model_extra["port_windows"] = ports_updates["port_windows"]
 
         # 3. Now analyze preferences from RAG to suggest excursions
         preferences = self._gather_preferences(rag_search, llm_call)
@@ -4511,6 +5054,13 @@ Respond with JSON only: {{"intent": "..."}}
         now_iso: str,
     ) -> OrchestratorResponse:
         """User wants to research destinations, excursions, etc."""
+        if self._is_discovery_request(message):
+            return self.discover_excursions(
+                message,
+                skill_registry=skill_registry,
+                llm_call=llm_call,
+            )
+
         context_pieces: list[tuple[str, str]] = []
 
         # 1. Search RAG for past trip notes

@@ -5003,6 +5003,35 @@ with gr.Blocks() as demo:
                         vacation_itinerary = gr.HTML(
                             "<p>No active vacation itinerary.</p>"
                         )
+                    with gr.Tab("Discovery"):
+                        vacation_discovery = gr.HTML(
+                            "<p>No active excursion discovery.</p>"
+                        )
+                        vacation_discovery_map = gr.State({})
+                        vacation_discovery_selected = gr.Dropdown(
+                            choices=[],
+                            value=None,
+                            allow_custom_value=False,
+                            label="Select discovery place",
+                        )
+                        with gr.Row():
+                            vacation_discovery_keep = gr.Button(
+                                "Keep",
+                                variant="primary",
+                            )
+                            vacation_discovery_discard = gr.Button(
+                                "Discard",
+                                variant="stop",
+                            )
+                            vacation_discovery_defer = gr.Button(
+                                "Defer",
+                                variant="secondary",
+                            )
+                            vacation_discovery_reinstate = gr.Button(
+                                "Reinstate",
+                                variant="secondary",
+                            )
+                        vacation_discovery_status = gr.Markdown("")
                     with gr.Tab("Map"):
                         vacation_map = gr.HTML(
                             "<p>No active vacation map.</p>",
@@ -5037,7 +5066,16 @@ with gr.Blocks() as demo:
                                 "const bounds=[];"
                                 "nodes.forEach(n=>{"
                                 "if(typeof n.lat==='number'&&typeof n.lon==='number'){"
-                                "const marker=L.marker([n.lat,n.lon]).addTo(map);"
+                                "let icon=null;"
+                                "if(String(n.kind||'').startsWith('excursion_kept')){"
+                                "icon=L.divIcon({className:'',html:'<div style=\"width:18px;height:18px;border-radius:50%;background:#16a34a;border:2px solid white\"></div>'});}"
+                                "else if(String(n.kind||'').startsWith('excursion_deferred')){"
+                                "icon=L.divIcon({className:'',html:'<div style=\"width:18px;height:18px;border-radius:50%;background:#f59e0b;border:2px solid white\"></div>'});}"
+                                "else if(String(n.kind||'').startsWith('excursion_')){"
+                                "icon=L.divIcon({className:'',html:'<div style=\"width:18px;height:18px;border-radius:50%;background:#3b82f6;border:2px solid white\"></div>'});}"
+                                "else if(n.kind==='start'){"
+                                "icon=L.divIcon({className:'',html:'<div style=\"width:18px;height:18px;border-radius:50%;background:#dc2626;border:2px solid white\"></div>'});}"
+                                "const marker=icon?L.marker([n.lat,n.lon],{icon}).addTo(map):L.marker([n.lat,n.lon]).addTo(map);"
                                 "marker.bindPopup(String(n.label||n.location||n.kind||'Stop'));"
                                 "bounds.push([n.lat,n.lon]);"
                                 "}"
@@ -5309,6 +5347,7 @@ with gr.Blocks() as demo:
                     return (
                         gr.update(value="<p>Expert workspace inactive.</p>"),
                         gr.update(value="<p>Expert workspace inactive.</p>"),
+                        gr.update(value="<p>No excursion discovery.</p>"),
                         gr.update(value=[]),
                         gr.update(choices=[], value=None),
                         gr.update(value={}),
@@ -5316,6 +5355,9 @@ with gr.Blocks() as demo:
                         gr.update(value="<p>Expert workspace inactive.</p>"),
                         gr.update(value="<p>No comparison candidates.</p>"),
                         gr.update(value="<p>No active workspace map.</p>"),
+                        gr.update(choices=[], value=None),
+                        gr.update(value={}),
+                        gr.update(value=""),
                     )
                 try:
                     data = expert.refresh_workspace()
@@ -5324,6 +5366,7 @@ with gr.Blocks() as demo:
                     return (
                         gr.update(value="<p>Expert workspace unavailable.</p>"),
                         gr.update(value="<p>Expert workspace unavailable.</p>"),
+                        gr.update(value="<p>Excursion discovery unavailable.</p>"),
                         gr.update(value=[]),
                         gr.update(choices=[], value=None),
                         gr.update(value={}),
@@ -5331,14 +5374,21 @@ with gr.Blocks() as demo:
                         gr.update(value="<p>Expert workspace unavailable.</p>"),
                         gr.update(value="<p>No comparison candidates.</p>"),
                         gr.update(value="<p>No active workspace map.</p>"),
+                        gr.update(choices=[], value=None),
+                        gr.update(value={}),
+                        gr.update(value=""),
                     )
                 reservations = data.get("reservations") or {}
                 rows = reservations.get("rows") if isinstance(reservations, dict) else []
                 choices = reservations.get("choices") if isinstance(reservations, dict) else []
                 choices_map = reservations.get("choice_map") if isinstance(reservations, dict) else {}
+                discovery = data.get("discovery_choices") or {}
+                discovery_choices = discovery.get("choices") if isinstance(discovery, dict) else []
+                discovery_choice_map = discovery.get("choice_map") if isinstance(discovery, dict) else {}
                 return (
                     gr.update(value=data.get("overview", "")),
                     gr.update(value=data.get("itinerary", "")),
+                    gr.update(value=data.get("discovery", "")),
                     gr.update(value=rows or []),
                     gr.update(choices=choices or [], value=((choices or [None])[0])),
                     gr.update(value=choices_map or {}),
@@ -5346,6 +5396,12 @@ with gr.Blocks() as demo:
                     gr.update(value=data.get("checklist", "")),
                     gr.update(value=data.get("comparison", "")),
                     gr.update(value=data.get("map", "")),
+                    gr.update(
+                        choices=discovery_choices or [],
+                        value=((discovery_choices or [None])[0]),
+                    ),
+                    gr.update(value=discovery_choice_map or {}),
+                    gr.update(value=""),
                 )
 
             def _vacation_select(label, choices_map):
@@ -5497,6 +5553,24 @@ with gr.Blocks() as demo:
                 result = expert.handle_workspace_action(
                     "discard_reservation",
                     {"reservation_id": reservation_id},
+                )
+                return str(result.get("message") or "")
+
+            def _vacation_discovery_status(
+                action_id,
+                label,
+                choices_map,
+            ):
+                place_id = (choices_map or {}).get(str(label or ""), "")
+                expert = assistant.registry.orchestrator_registry.get_active()
+                if expert is None or not place_id:
+                    return "Select a discovery place first."
+                result = expert.handle_workspace_action(
+                    action_id,
+                    {
+                        "place_id": place_id,
+                        "reason": "Updated from the Vacation workspace",
+                    },
                 )
                 return str(result.get("message") or "")
 
@@ -5741,6 +5815,7 @@ with gr.Blocks() as demo:
             vacation_refresh_outputs = [
                 vacation_overview,
                 vacation_itinerary,
+                vacation_discovery,
                 vacation_table,
                 vacation_selected,
                 vacation_selected_map,
@@ -5748,6 +5823,9 @@ with gr.Blocks() as demo:
                 vacation_checklist,
                 vacation_comparison_html,
                 vacation_map,
+                vacation_discovery_selected,
+                vacation_discovery_map,
+                vacation_discovery_status,
             ]
 
             def _expert_workspace_visible(name):
@@ -5883,6 +5961,31 @@ with gr.Blocks() as demo:
                 queue=False,
                 show_progress="hidden",
             )
+
+            for _discovery_action_id, _discovery_button in (
+                ("keep_discovery", vacation_discovery_keep),
+                ("discard_discovery", vacation_discovery_discard),
+                ("defer_discovery", vacation_discovery_defer),
+                ("reinstate_discovery", vacation_discovery_reinstate),
+            ):
+                _discovery_button.click(
+                    _vacation_discovery_status,
+                    inputs=[
+                        gr.State(_discovery_action_id),
+                        vacation_discovery_selected,
+                        vacation_discovery_map,
+                    ],
+                    outputs=[vacation_discovery_status],
+                    queue=False,
+                    show_progress="hidden",
+                )
+                _discovery_button.click(
+                    _expert_workspace_refresh,
+                    inputs=[expert_context],
+                    outputs=vacation_refresh_outputs,
+                    queue=False,
+                    show_progress="hidden",
+                )
 
             def _expert_set_comparison_priorities(priorities, active_name):
                 expert = assistant.registry.orchestrator_registry.get(

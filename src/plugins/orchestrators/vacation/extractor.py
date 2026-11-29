@@ -312,6 +312,35 @@ class TripExtractor:
         return []
 
     @staticmethod
+    def parse_discovery_request(response: dict[str, Any]) -> dict[str, Any]:
+        """Parse discovery-intent JSON without inventing missing facts."""
+        if not isinstance(response, dict):
+            return {}
+        result: dict[str, Any] = {}
+        for key in ("location", "category", "starting_point", "status_action"):
+            value = response.get(key)
+            if isinstance(value, str) and value.strip() and value.strip().casefold() != "null":
+                result[key] = value.strip()
+        limit = response.get("limit")
+        if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
+            result["limit"] = min(limit, 25)
+        elif isinstance(limit, str):
+            try:
+                parsed = int(limit)
+                if parsed > 0:
+                    result["limit"] = min(parsed, 25)
+            except ValueError:
+                pass
+        place_names = response.get("place_names")
+        if isinstance(place_names, list):
+            result["place_names"] = [
+                str(name).strip()
+                for name in place_names
+                if isinstance(name, str) and str(name).strip()
+            ]
+        return result
+
+    @staticmethod
     def parse_ports_response(response: dict[str, Any]) -> dict[str, Any]:
         """Parse port extraction response into model_extra updates."""
         result: dict[str, Any] = {}
@@ -319,6 +348,22 @@ class TripExtractor:
             result["ports_of_call"] = response["ports_of_call"]
         if response.get("dates_at_port"):
             result["dates_at_port"] = response["dates_at_port"]
+        port_windows = response.get("port_windows")
+        if isinstance(port_windows, dict):
+            cleaned: dict[str, dict[str, str]] = {}
+            for port, window in port_windows.items():
+                if not isinstance(port, str) or not isinstance(window, dict):
+                    continue
+                cleaned_window = {
+                    key: str(value).strip()
+                    for key, value in window.items()
+                    if key in {"date", "arrival_at", "departure_at", "latest_return_at"}
+                    and value not in (None, "", "null")
+                }
+                if cleaned_window:
+                    cleaned[port] = cleaned_window
+            if cleaned:
+                result["port_windows"] = cleaned
         if response.get("is_confirmed"):
             result["itinerary_confirmed"] = True
         return result

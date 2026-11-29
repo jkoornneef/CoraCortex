@@ -59,6 +59,130 @@ class ReservationStatus(str, Enum):
     DECLINED = "declined"
 
 
+class ExcursionStatus(str, Enum):
+    """Human-controlled state for one discovered place."""
+
+    INTERESTED = "interested"
+    KEPT = "kept"
+    DISCARDED = "discarded"
+    DEFERRED = "deferred"
+    NOT_DECIDED = "not_decided"
+
+
+@dataclass
+class DiscoveryPlace:
+    """One sourced place on a trip's excursion shortlist."""
+
+    place_id: str
+    trip_id: str
+    location_key: str
+    name: str
+    category: str = ""
+    rank: int = 0
+    status: ExcursionStatus = ExcursionStatus.NOT_DECIDED
+    user_reason: str = ""
+    description: str = ""
+    lat: float | None = None
+    lon: float | None = None
+    location_text: str = ""
+    source_urls: list[str] = field(default_factory=list)
+    source_names: list[str] = field(default_factory=list)
+    observed_at: str = ""
+    estimated_duration_min: int | None = None
+    admission_text: str = ""
+    opening_hours_text: str = ""
+    model_extra: dict[str, Any] = field(default_factory=dict)
+    created_at: str = ""
+    updated_at: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "place_id": self.place_id,
+            "trip_id": self.trip_id,
+            "location_key": self.location_key,
+            "name": self.name,
+            "category": self.category,
+            "rank": self.rank,
+            "status": self.status.value,
+            "user_reason": self.user_reason,
+            "description": self.description,
+            "lat": self.lat,
+            "lon": self.lon,
+            "location_text": self.location_text,
+            "source_urls": list(self.source_urls),
+            "source_names": list(self.source_names),
+            "observed_at": self.observed_at,
+            "estimated_duration_min": self.estimated_duration_min,
+            "admission_text": self.admission_text,
+            "opening_hours_text": self.opening_hours_text,
+            "model_extra": dict(self.model_extra),
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "DiscoveryPlace":
+        try:
+            status = ExcursionStatus(str(data.get("status") or "not_decided"))
+        except ValueError:
+            status = ExcursionStatus.NOT_DECIDED
+        duration = data.get("estimated_duration_min")
+        if duration is not None:
+            try:
+                duration = int(duration)
+            except (TypeError, ValueError):
+                duration = None
+        lat = data.get("lat")
+        lon = data.get("lon")
+        for name in ("lat", "lon"):
+            value = lat if name == "lat" else lon
+            if value is not None:
+                try:
+                    if name == "lat":
+                        lat = float(value)
+                    else:
+                        lon = float(value)
+                except (TypeError, ValueError):
+                    if name == "lat":
+                        lat = None
+                    else:
+                        lon = None
+        rank = data.get("rank")
+        try:
+            rank = int(rank or 0)
+        except (TypeError, ValueError):
+            rank = 0
+        return cls(
+            place_id=str(data["place_id"]),
+            trip_id=str(data["trip_id"]),
+            location_key=str(data.get("location_key") or ""),
+            name=str(data.get("name") or ""),
+            category=str(data.get("category") or ""),
+            rank=rank,
+            status=status,
+            user_reason=str(data.get("user_reason") or ""),
+            description=str(data.get("description") or ""),
+            lat=lat,
+            lon=lon,
+            location_text=str(data.get("location_text") or ""),
+            source_urls=[
+                str(url) for url in data.get("source_urls", []) if isinstance(url, str)
+            ],
+            source_names=[
+                str(name) for name in data.get("source_names", []) if isinstance(name, str)
+            ],
+            observed_at=str(data.get("observed_at") or ""),
+            estimated_duration_min=duration,
+            admission_text=str(data.get("admission_text") or ""),
+            opening_hours_text=str(data.get("opening_hours_text") or ""),
+            model_extra=dict(data.get("model_extra") or {})
+            if isinstance(data.get("model_extra"), dict)
+            else {},
+            created_at=str(data.get("created_at") or ""),
+            updated_at=str(data.get("updated_at") or ""),
+        )
+
+
 @dataclass
 class Reservation:
     """One travel reservation or booking candidate."""
@@ -202,6 +326,7 @@ class Trip:
     itinerary_raw: str | None = None
     ports_of_call: list[str] = field(default_factory=list)
     excursions: list[dict[str, Any]] = field(default_factory=list)
+    discovery_places: list[DiscoveryPlace] = field(default_factory=list)
 
     # -- logistics (BOOKING / PREPARATION) --------------------------------
 
@@ -241,6 +366,9 @@ class Trip:
             "itinerary_raw": self.itinerary_raw,
             "ports_of_call": self.ports_of_call,
             "excursions": self.excursions,
+            "discovery_places": [
+                place.to_dict() for place in self.discovery_places
+            ],
             "bookings": self.bookings,
             "reservations": [
                 reservation.to_dict()
@@ -273,6 +401,11 @@ class Trip:
             itinerary_raw=data.get("itinerary_raw"),
             ports_of_call=data.get("ports_of_call", []),
             excursions=data.get("excursions", []),
+            discovery_places=[
+                DiscoveryPlace.from_dict(place)
+                for place in data.get("discovery_places", [])
+                if isinstance(place, dict) and place.get("place_id")
+            ],
             bookings=data.get("bookings", []),
             reservations=[
                 Reservation.from_dict(item)

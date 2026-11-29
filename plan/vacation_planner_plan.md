@@ -27,7 +27,10 @@ Not done for the coordinator role:
 - [ ] The final checklist is generic. It does not reliably check schedule
       dependencies (hotel before an early flight, long-term parking, home
       shutdown tasks).
-- [ ] No discovery phase ("what did you have in mind?") for open-ended trips.
+- [x] Excursion discovery shortlist is implemented for named destinations and
+  cruise ports. It persists ranked places, status decisions, source URLs,
+  resolved coordinates, and return-time feasibility. Vendor booking is not part
+  of this discovery workflow.
 - [ ] No distance-budgeted route proposal for "road trip is the destination".
 
 These stay open until implemented and tested. Do not check them off early.
@@ -393,6 +396,12 @@ the standalone Road Trip planner, but not the Vacation/Expert discovery and
 multi-route coordinator workflow.
 
 ## 13. Vacation/Expert discovery workflow incomplete
+- The port/destination excursion discovery workflow is implemented: typed
+  shortlist persistence, source-backed web discovery, keep/discard/defer/
+  reinstate controls, geocoded map pins, port-window feasibility, and a
+  Gradio Discovery tab.
+- Cruise-line, resort, Viator, taxi, rental, and independent transport options
+  remain human choices rather than vendor comparisons.
 - Open-ended "what did you have in mind?" intake is partially implemented.
 - Structured interpretation of “out west.” is partially implemented.
 - Distance-budgeted 2–3 candidate route concepts and numeric budget fit are implemented.

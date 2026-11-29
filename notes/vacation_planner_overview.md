@@ -1021,6 +1021,9 @@ delegates road-trip planning to a skill that is still LLM-authored prose.
 - Check-in scheduling and firing (`main.py:2201-2248`)
 - Tool-safety invariant: orchestrator LLM calls run with `tools=[]`, pinned by
   tests
+- Source-backed excursion discovery for named ports/destinations, persisted
+  keep/discard/defer/reinstate decisions, port-window feasibility, and
+  Leaflet map pins
 
 ### Not done ❌
 
@@ -1031,8 +1034,9 @@ delegates road-trip planning to a skill that is still LLM-authored prose.
 - **PREPARATION routing is substring matching** (`planner.py:1082-1116`), not
   semantic: *"let's pack the car"* hits packing; *"what's left in the route"*
   hits road-trip.
-- **`_handle_research` reads only your own KB notes** — no web. With an empty
-  RAG it prints a menu of what it *could* research.
+- **Vendor booking remains missing** — excursion discovery can search and rank
+  sourced candidates, but cruise-line, resort, Viator, taxi, rental, and
+  independent transport offers are not integrated or compared automatically.
 - **Flights do not exist.** `flight_planner` is a separate skill the
   orchestrator never calls; it too invents flights via LLM or a template with
   fake "Major Carrier" fares.

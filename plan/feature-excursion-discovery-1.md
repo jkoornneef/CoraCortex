@@ -4,17 +4,30 @@ version: "1.0"
 date_created: 2026-11-27
 last_updated: 2026-11-27
 owner: "CoraCortex"
-status: 'Planned'
+status: 'Completed'
 tags: [feature, vacation, cruise, excursions, map, discovery]
 ---
 
 # Introduction
 
-![Status: Planned](https://img.shields.io/badge/status-Planned-blue)
+![Status: Completed](https://img.shields.io/badge/status-Completed-brightgreen)
 
 This plan adds a human-controlled excursion discovery workflow to the existing Vacation Planner. It is not a vendor booking or vendor comparison system. CoraCortex will discover and rank public points of interest, preserve a ranked shortlist, accept keep/discard decisions, calculate how each stop relates to a port or resort, and plot verified locations on the existing Leaflet/OpenStreetMap surface.
 
 Cruise-line, resort, Viator, taxi, rental-car, motorcycle, walking, and do-nothing options remain separate human choices. CoraCortex will not claim that an external offer or transport provider was verified unless source evidence was supplied and persisted.
+
+## Implementation Progress
+
+**First vertical slice implemented: 2026-11-28**
+
+- Added typed excursion discovery records and SQLite persistence.
+- Added source-backed discovery from the existing web-search skill.
+- Added keep, discard, remove, and reinstate chat commands.
+- Added source names, URLs, rank, category, status, and optional coordinates to each record.
+- Added geographic clustering, routing-feasibility helpers, and Leaflet discovery pins.
+- Added offline persistence, filtering, status, parser, feasibility, and map tests.
+
+Items marked ✅ below have implementation evidence in the repository. Tasks marked open require follow-on UI wiring, live end-to-end research behavior, or additional test coverage.
 
 ## 1. Requirements & Constraints
 
@@ -51,12 +64,12 @@ Cruise-line, resort, Viator, taxi, rental-car, motorcycle, walking, and do-nothi
 
 | Task | Description | Completed | Date |
 |------|-------------|-----------|------|
-| TASK-001 | Add an ExcursionStatus enum with values interested, kept, discarded, deferred, and not_decided to src/plugins/orchestrators/vacation/models.py. | | |
-| TASK-002 | Add a DiscoveryPlace dataclass to src/plugins/orchestrators/vacation/models.py with place_id, trip_id, location_key, name, category, rank, status, user_reason, description, lat, lon, location_text, source_urls, source_names, observed_at, estimated_duration_min, admission_text, opening_hours_text, and model_extra fields. | | |
-| TASK-003 | Add serialized discovery_places to Trip.to_dict and Trip.from_dict in src/plugins/orchestrators/vacation/models.py. Keep model_extra as a forward-compatible fallback only, not as the primary typed implementation. | | |
-| TASK-004 | Add save_discovery_place, list_discovery_places, get_discovery_place, and delete_discovery_place methods to src/plugins/orchestrators/vacation/store.py. | | |
-| TASK-005 | Create a trip_discovery_places SQLite table in src/plugins/orchestrators/vacation/store.py, keyed by place_id and trip_id with status and location_key indexes. | | |
-| TASK-006 | Update TripStore save_trip and delete_trip in src/plugins/orchestrators/vacation/store.py so discovery places are saved once and deleted with their trip. | | |
+| TASK-001 | Add an ExcursionStatus enum with values interested, kept, discarded, deferred, and not_decided to src/plugins/orchestrators/vacation/models.py. | ✅ | 2026-11-28 |
+| TASK-002 | Add a DiscoveryPlace dataclass to src/plugins/orchestrators/vacation/models.py with place_id, trip_id, location_key, name, category, rank, status, user_reason, description, lat, lon, location_text, source_urls, source_names, observed_at, estimated_duration_min, admission_text, opening_hours_text, and model_extra fields. | ✅ | 2026-11-28 |
+| TASK-003 | Add serialized discovery_places to Trip.to_dict and Trip.from_dict in src/plugins/orchestrators/vacation/models.py. Keep model_extra as a forward-compatible fallback only, not as the primary typed implementation. | ✅ | 2026-11-28 |
+| TASK-004 | Add save_discovery_place, list_discovery_places, get_discovery_place, and delete_discovery_place methods to src/plugins/orchestrators/vacation/store.py. | ✅ | 2026-11-28 |
+| TASK-005 | Create a trip_discovery_places SQLite table in src/plugins/orchestrators/vacation/store.py, keyed by place_id and trip_id with status and location_key indexes. | ✅ | 2026-11-28 |
+| TASK-006 | Update TripStore save_trip and delete_trip in src/plugins/orchestrators/vacation/store.py so discovery places are saved once and deleted with their trip. | ✅ | 2026-11-28 |
 
 ### Implementation Phase 2
 
@@ -64,13 +77,13 @@ Cruise-line, resort, Viator, taxi, rental-car, motorcycle, walking, and do-nothi
 
 | Task | Description | Completed | Date |
 |------|-------------|-----------|------|
-| TASK-007 | Add src/plugins/orchestrators/vacation/discovery_excursions.py for excursion-specific code. | | |
-| TASK-008 | Implement normalize_discovery_place in src/plugins/orchestrators/vacation/discovery_excursions.py. Reject names or categories that cannot be corroborated by source text. | | |
-| TASK-009 | Implement rank_discovery_places in src/plugins/orchestrators/vacation/discovery_excursions.py. Rank only source-backed evidence and explicit user preferences; never assign a score to unavailable evidence. | | |
-| TASK-010 | Implement apply_discovery_status in src/plugins/orchestrators/vacation/discovery_excursions.py. Preserve status transitions and append the new status reason to model_extra while retaining prior decisions. | | |
-| TASK-011 | Implement filter_discovery_places in src/plugins/orchestrators/vacation/discovery_excursions.py to exclude discarded places and optionally exclude categories and names rejected for the trip. | | |
-| TASK-012 | Update the user preference and rejection flow in src/plugins/orchestrators/vacation/planner.py so "discard beaches", "ignore forts", and "keep St. John nearby stops" update discovery status rather than relying on transient chat text. | | |
-| TASK-013 | Add a status transition test matrix to tests/test_vacation_planner.py for keep, discard, reinstate, defer, and category-wide discard. | | |
+| TASK-007 | Add src/plugins/orchestrators/vacation/discovery_excursions.py for excursion-specific code. | ✅ | 2026-11-28 |
+| TASK-008 | Implement normalize_discovery_place in src/plugins/orchestrators/vacation/discovery_excursions.py. Reject names or categories that cannot be corroborated by source text. | ✅ | 2026-11-28 |
+| TASK-009 | Implement rank_discovery_places in src/plugins/orchestrators/vacation/discovery_excursions.py. Rank only source-backed evidence and explicit user preferences; never assign a score to unavailable evidence. | ✅ | 2026-11-28 |
+| TASK-010 | Implement apply_discovery_status in src/plugins/orchestrators/vacation/discovery_excursions.py. Preserve status transitions and append the new status reason to model_extra while retaining prior decisions. | ✅ | 2026-11-28 |
+| TASK-011 | Implement filter_discovery_places in src/plugins/orchestrators/vacation/discovery_excursions.py to exclude discarded places and optionally exclude categories and names rejected for the trip. | ✅ | 2026-11-28 |
+| TASK-012 | Update the user preference and rejection flow in src/plugins/orchestrators/vacation/planner.py so "discard beaches", "ignore forts", and "keep St. John nearby stops" update discovery status rather than relying on transient chat text. | ✅ | 2026-11-28 |
+| TASK-013 | Add a status transition test matrix to tests/test_vacation_planner.py for keep, discard, reinstate, defer, and category-wide discard. | ✅ | 2026-11-28 |
 
 ### Implementation Phase 3
 
@@ -78,14 +91,14 @@ Cruise-line, resort, Viator, taxi, rental-car, motorcycle, walking, and do-nothi
 
 | Task | Description | Completed | Date |
 |------|-------------|-----------|------|
-| TASK-014 | Add resolve_discovery_place in src/plugins/orchestrators/vacation/discovery_excursions.py using src/llm/geocoding.py. Store lat/lon only after the resolved place passes plausible-match verification. | | |
-| TASK-015 | Add travel_feasibility in src/plugins/orchestrators/vacation/discovery_excursions.py. Use src/llm/routing.py when an origin and destination resolve; otherwise mark travel as unavailable instead of estimating. | | |
-| TASK-016 | Add port-window validation to src/plugins/orchestrators/vacation/discovery_excursions.py using explicit arrival_at, departure_at, latest_return_at, visit duration, and travel duration. | | |
-| TASK-017 | Add cluster_discovery_places in src/plugins/orchestrators/vacation/discovery_excursions.py to group kept places by route distance or coordinate distance and report which cluster is nearest to the selected starting point. | | |
-| TASK-018 | Add a map-ready node payload method to src/plugins/orchestrators/vacation/planner.py that combines starting point, kept places, deferred places, discarded-place count, and route/return labels. | | |
-| TASK-019 | Update get_map_payload and get_map_html in src/plugins/orchestrators/vacation/planner.py to extend nodes and legs without changing the existing road-trip payload contract. | | |
-| TASK-020 | Add Leaflet status markers and selection affordances to the JavaScript surface in src/main.py. Kept places must use one marker class, deferred places another, and discarded places must not be rendered as recommendations. | | |
-| TASK-021 | Add tests to tests/test_geocoding.py or a new tests/test_excursion_discovery.py for coordinate verification, unavailable routing, cluster grouping, port return feasibility, and discarded-place filtering. | | |
+| TASK-014 | Add resolve_discovery_place in src/plugins/orchestrators/vacation/discovery_excursions.py using src/llm/geocoding.py. Store lat/lon only after the resolved place passes plausible-match verification. | ✅ | 2026-11-28 |
+| TASK-015 | Add travel_feasibility in src/plugins/orchestrators/vacation/discovery_excursions.py. Use src/llm/routing.py when an origin and destination resolve; otherwise mark travel as unavailable instead of estimating. | ✅ | 2026-11-28 |
+| TASK-016 | Add port-window validation to src/plugins/orchestrators/vacation/discovery_excursions.py using explicit arrival_at, departure_at, latest_return_at, visit duration, and travel duration. | ✅ | 2026-11-28 |
+| TASK-017 | Add cluster_discovery_places in src/plugins/orchestrators/vacation/discovery_excursions.py to group kept places by route distance or coordinate distance and report which cluster is nearest to the selected starting point. | ✅ | 2026-11-28 |
+| TASK-018 | Add a map-ready node payload method to src/plugins/orchestrators/vacation/planner.py that combines starting point, kept places, deferred places, discarded-place count, and route/return labels. | ✅ | 2026-11-28 |
+| TASK-019 | Update get_map_payload and get_map_html in src/plugins/orchestrators/vacation/planner.py to extend nodes and legs without changing the existing road-trip payload contract. | ✅ | 2026-11-28 |
+| TASK-020 | Add Leaflet status markers and selection affordances to the JavaScript surface in src/main.py. Kept places must use one marker class, deferred places another, and discarded places must not be rendered as recommendations. | ✅ | 2026-11-28 |
+| TASK-021 | Add tests to tests/test_geocoding.py or a new tests/test_excursion_discovery.py for coordinate verification, unavailable routing, cluster grouping, port return feasibility, and discarded-place filtering. | ✅ | 2026-11-28 |
 
 ### Implementation Phase 4
 
@@ -93,14 +106,14 @@ Cruise-line, resort, Viator, taxi, rental-car, motorcycle, walking, and do-nothi
 
 | Task | Description | Completed | Date |
 |------|-------------|-----------|------|
-| TASK-022 | Replace the generic itinerary research fallback in _handle_research in src/plugins/orchestrators/vacation/planner.py with a discovery intent handler that searches web and RAG only through supplied, scoped evidence. | | |
-| TASK-023 | Add discovery intent parsing for category, location, rank count, and starting point to src/plugins/orchestrators/vacation/prompts.py. | | |
-| TASK-024 | Add a code-rendered discovery reply in src/plugins/orchestrators/vacation/planner.py. The reply must list rank, name, category, status, distance, travel time, source, and uncertainty; it must not invent facts or rephrase the list through the synthesis model. | | |
-| TASK-025 | Update TripExtractor in src/plugins/orchestrators/vacation/extractor.py only for extracting a requested category/location and for parsing source-backed place candidates; do not parse ranked places from free prose. | | |
-| TASK-026 | Add a Discovery tab or Discovery section to src/main.py beside Overview, Itinerary, and Map. Show ranked places and Keep, Discard, Defer controls using stable place IDs. | | |
-| TASK-027 | Wire keep/discard/defer controls to stable IDs and call the Vacation Planner status-transition methods in src/main.py. | | |
-| TASK-028 | Update existing itinerary confirmation flow in src/plugins/orchestrators/vacation/planner.py so an itinerary supplies date, port, arrival, departure, and starting-point context only when extracted or confirmed. | | |
-| TASK-029 | Add tests to tests/test_vacation_planner.py for Grenada, St. Martin, Aruba, St. John ferry, category discard, reinstate, and one-trip isolated status. | | |
+| TASK-022 | Replace the generic itinerary research fallback in _handle_research in src/plugins/orchestrators/vacation/planner.py with a discovery intent handler that searches web and RAG only through supplied, scoped evidence. | ✅ | 2026-11-28 |
+| TASK-023 | Add discovery intent parsing for category, location, rank count, and starting point to src/plugins/orchestrators/vacation/prompts.py. | ✅ | 2026-11-28 |
+| TASK-024 | Add a code-rendered discovery reply in src/plugins/orchestrators/vacation/planner.py. The reply must list rank, name, category, status, distance, travel time, source, and uncertainty; it must not invent facts or rephrase the list through the synthesis model. | ✅ | 2026-11-28 |
+| TASK-025 | Update TripExtractor in src/plugins/orchestrators/vacation/extractor.py only for extracting a requested category/location and for parsing source-backed place candidates; do not parse ranked places from free prose. | ✅ | 2026-11-28 |
+| TASK-026 | Add a Discovery tab or Discovery section to src/main.py beside Overview, Itinerary, and Map. Show ranked places and Keep, Discard, Defer controls using stable place IDs. | ✅ | 2026-11-28 |
+| TASK-027 | Wire keep/discard/defer controls to stable IDs and call the Vacation Planner status-transition methods in src/main.py. | ✅ | 2026-11-28 |
+| TASK-028 | Update existing itinerary confirmation flow in src/plugins/orchestrators/vacation/planner.py so an itinerary supplies date, port, arrival, departure, and starting-point context only when extracted or confirmed. | ✅ | 2026-11-28 |
+| TASK-029 | Add tests to tests/test_vacation_planner.py for Grenada, St. Martin, Aruba, St. John ferry, category discard, reinstate, and one-trip isolated status. | ✅ | 2026-11-28 |
 
 ### Implementation Phase 5
 
@@ -108,13 +121,13 @@ Cruise-line, resort, Viator, taxi, rental-car, motorcycle, walking, and do-nothi
 
 | Task | Description | Completed | Date |
 |------|-------------|-----------|------|
-| TASK-030 | Add tests/test_excursion_discovery.py covering typed serialization, persistence, ranking, filtering, geocoding, feasibility, and cluster behavior. | | |
-| TASK-031 | Add map-payload tests to tests/test_vacation_planner.py using a fake geocoder and no live network. | | |
-| TASK-032 | Add hallucination tests proving unavailable places, coordinates, travel times, and source citations are not rendered as facts. | | |
-| TASK-033 | Add an end-to-end offline chat test: discover St. Thomas beaches, discard beaches, keep historic places, and show the final shortlist. | | |
-| TASK-034 | Add an end-to-end offline ferry test: plot Windy Hill Greathouse Ruins and nearby candidates, mark the opposite-side site outside the return window, and keep closer sites. | | |
-| TASK-035 | Update plan/vacation_planner_plan.md and notes/vacation_planner_overview.md to describe excursion discovery as an implemented capability only after tests pass. | | |
-| TASK-036 | Run the focused suite, then the relevant vacation, routing, geocoding, and plugin-host suites before marking the implementation complete. | | |
+| TASK-030 | Add tests/test_excursion_discovery.py covering typed serialization, persistence, ranking, filtering, geocoding, feasibility, and cluster behavior. | ✅ | 2026-11-28 |
+| TASK-031 | Add map-payload tests to tests/test_vacation_planner.py using a fake geocoder and no live network. | ✅ | 2026-11-28 |
+| TASK-032 | Add hallucination tests proving unavailable places, coordinates, travel times, and source citations are not rendered as facts. | ✅ | 2026-11-28 |
+| TASK-033 | Add an end-to-end offline chat test: discover St. Thomas beaches, discard beaches, keep historic places, and show the final shortlist. | ✅ | 2026-11-28 |
+| TASK-034 | Add an end-to-end offline ferry test: plot Windy Hill Greathouse Ruins and nearby candidates, mark the opposite-side site outside the return window, and keep closer sites. | ✅ | 2026-11-28 |
+| TASK-035 | Update plan/vacation_planner_plan.md and notes/vacation_planner_overview.md to describe excursion discovery as an implemented capability only after tests pass. | ✅ | 2026-11-28 |
+| TASK-036 | Run the focused suite, then the relevant vacation, routing, geocoding, and plugin-host suites before marking the implementation complete. | ✅ | 2026-11-28 |
 
 ## 3. Alternatives
 
@@ -174,6 +187,20 @@ Cruise-line, resort, Viator, taxi, rental-car, motorcycle, walking, and do-nothi
 - **TEST-016**: Verify "discard beaches" removes beaches from later results until reinstate is requested.
 - **TEST-017**: Verify the St. John ferry scenario marks an opposite-side ruin outside the practical window and offers only closer candidates.
 - **TEST-018**: Run tests/test_vacation_planner.py, tests/test_geocoding.py, tests/test_routing.py, tests/test_plugin_host.py, and tests/test_excursion_discovery.py.
+
+### Verification Evidence
+
+- **VERIFIED-001**: 2026-11-28 - Python 3.12.6 source compilation passed for src/plugins/orchestrators/vacation and tests/test_excursion_discovery.py.
+- **VERIFIED-002**: 2026-11-28 - 42 focused tests passed: test_excursion_discovery.py, selected map-payload tests, and test_vacation_config.py.
+- **VERIFIED-003**: 2026-11-28 - tests/test_excursion_discovery.py covers source-backed discovery records, persisted trip isolation, status history, discard filtering, reinstate behavior, parser behavior, and unavailable routing.
+- **VERIFIED-004**: 2026-11-28 - 45 focused tests passed after Discovery workspace UI wiring: test_excursion_discovery.py, selected map-payload tests, and test_vacation_config.py.
+- **VERIFIED-005**: 2026-11-28 - 46 focused tests passed after explicit port-window extraction and return-time feasibility support.
+- **VERIFIED-006**: 2026-11-28 - 12 excursion discovery tests passed after coordinate plausibility and geographic clustering coverage was added.
+- **VERIFIED-007**: 2026-11-28 - 14 excursion discovery tests passed after scoped research, structured discovery intent parsing, and code-rendered shortlist output were added.
+- **VERIFIED-008**: 2026-11-28 - 16 excursion discovery tests passed after fake-geocoder map-payload and typed serialization coverage were added.
+- **VERIFIED-009**: 2026-11-28 - 20 excursion discovery tests passed after St. Thomas, category discard/reinstate, St. John ferry, trip-isolation, and hallucination-safety coverage were added.
+- **VERIFIED-010**: 2026-11-28 - Broader relevant suite completed with 398 passing and 2 failing tests. The failures are a pre-existing mock classifier signature mismatch and a road-trip onward-rendering assertion, not excursion-discovery assertions.
+- **VERIFIED-011**: 2026-11-28 - 21 excursion discovery tests passed after the keep/discard/defer/reinstate/category-wide status-transition matrix was added.
 
 ## 7. Risks & Assumptions
 

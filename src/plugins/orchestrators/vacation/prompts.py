@@ -319,6 +319,39 @@ Return JSON only.
 """
 
 
+def parse_discovery_request_prompt(
+    trip: Trip,
+    message: str,
+) -> str:
+    """Prompt for structured discovery intent extraction."""
+    return f"""
+Extract one excursion discovery request.
+
+Trip:
+{trip.to_context_block()}
+
+User message:
+{message}
+
+Return JSON only:
+{{
+  "location": "exact destination or port name, or null",
+  "category": "beach|fort|historic|museum|nature|viewpoint|other|null",
+  "limit": "positive integer or null",
+  "starting_point": "port, ferry terminal, resort, airport, or null",
+  "status_action": "keep|discard|reinstate|defer|null",
+  "place_names": ["exact named place or null"]
+}}
+
+Rules:
+- Copy location and place names from the user's message.
+- Do not invent attractions, coordinates, prices, or opening hours.
+- Infer category only when the user explicitly requests it.
+- Default limit to 10 only for a top-N request.
+- Preserve "discard beaches" as category=beach and status_action=discard.
+"""
+
+
 def extract_ports_from_itinerary(trip: Trip, itinerary_text: str) -> str:
     """Prompt for extracting ports of call from itinerary text."""
     return f"""
@@ -333,6 +366,15 @@ Respond with a JSON object:
 {{
     "ports_of_call": ["port1", "port2", "port3"],
     "dates_at_port": {{"port1": "date or null", "port2": "date or null"}},
+    "port_windows": {{
+        "port1": {{
+            "date": "YYYY-MM-DD or null",
+            "arrival_at": "ISO date-time or null",
+            "departure_at": "ISO date-time or null",
+            "latest_return_at": "ISO date-time or null"
+        }}
+    }},
+    "extraction_notes": "Only include times explicitly written in the itinerary",
     "is_confirmed": true/false
 }}
 

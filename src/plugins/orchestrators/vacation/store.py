@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any
 
 from src.plugins.orchestrators.vacation.models import (
+    DiscoveryPlace,
+    ExcursionStatus,
     Reservation,
     ReservationStatus,
     Trip,
@@ -103,6 +105,17 @@ class TripStore:
                 FOREIGN KEY (trip_id) REFERENCES trips(trip_id)
             );
 
+            CREATE TABLE IF NOT EXISTS trip_discovery_places (
+                place_id       TEXT PRIMARY KEY,
+                trip_id        TEXT NOT NULL,
+                location_key   TEXT NOT NULL DEFAULT '',
+                status         TEXT NOT NULL DEFAULT 'not_decided',
+                data           JSON NOT NULL,
+                created_at     TEXT NOT NULL,
+                updated_at     TEXT NOT NULL,
+                FOREIGN KEY (trip_id) REFERENCES trips(trip_id)
+            );
+
             CREATE INDEX IF NOT EXISTS idx_trips_status
                 ON trips(status);
             CREATE INDEX IF NOT EXISTS idx_trips_phase
@@ -115,6 +128,12 @@ class TripStore:
                 ON trip_reservations(trip_id);
             CREATE INDEX IF NOT EXISTS idx_reservations_status
                 ON trip_reservations(trip_id, status, confirmed);
+            CREATE INDEX IF NOT EXISTS idx_discovery_trip
+                ON trip_discovery_places(trip_id);
+            CREATE INDEX IF NOT EXISTS idx_discovery_status
+                ON trip_discovery_places(trip_id, status);
+            CREATE INDEX IF NOT EXISTS idx_discovery_location
+                ON trip_discovery_places(trip_id, location_key);
             """
         )
         self.conn.commit()
@@ -144,6 +163,9 @@ class TripStore:
         for reservation in trip.reservations:
             reservation.trip_id = trip.trip_id
             self.save_reservation(reservation)
+        for place in trip.discovery_places:
+            place.trip_id = trip.trip_id
+            self.save_discovery_place(place)
 
     def get_trip(self, trip_id: str) -> Trip | None:
         """Return a trip by ID, or ``None``."""
@@ -153,6 +175,7 @@ class TripStore:
         if row:
             trip = Trip.from_dict(json.loads(row[0]))
             trip.reservations = self.list_reservations(trip_id)
+            trip.discovery_places = self.list_discovery_places(trip_id)
             return trip
         return None
 
@@ -165,6 +188,7 @@ class TripStore:
         if row:
             trip = Trip.from_dict(json.loads(row[0]))
             trip.reservations = self.list_reservations(trip.trip_id)
+            trip.discovery_places = self.list_discovery_places(trip.trip_id)
             return trip
         return None
 
@@ -183,6 +207,7 @@ class TripStore:
         for row in rows:
             trip = Trip.from_dict(json.loads(row[0]))
             trip.reservations = self.list_reservations(trip.trip_id)
+            trip.discovery_places = self.list_discovery_places(trip.trip_id)
             trips.append(trip)
         return trips
 
@@ -197,6 +222,9 @@ class TripStore:
             )
             self.conn.execute(
                 "DELETE FROM trip_reservations WHERE trip_id = ?", (trip_id,)
+            )
+            self.conn.execute(
+                "DELETE FROM trip_discovery_places WHERE trip_id = ?", (trip_id,)
             )
             return cursor.rowcount > 0
 
@@ -307,6 +335,94 @@ class TripStore:
             cursor = self.conn.execute(
                 "DELETE FROM trip_reservations WHERE reservation_id = ?",
                 (reservation_id,),
+            )
+            return cursor.rowcount > 0
+
+    # -- discovery-place CRUD ----------------------------------------------
+
+    def save_discovery_place(self, place: DiscoveryPlace) -> DiscoveryPlace:
+        now = _now_iso()
+        place.created_at = place.created_at or now
+        place.updated_at = now
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT OR REPLACE INTO trip_discovery_places
+                    (place_id, trip_id, location_key, status, data, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    place.place_id,
+                    place.trip_id,
+                    place.location_key,
+                    place.status.value,
+                    json.dumps(place.to_dict()),
+                    place.created_at,
+                    place.updated_at,
+                ),
+            )
+        return place
+
+    def get_discovery_place(self, place_id: str) -> DiscoveryPlace | None:
+        row = self.conn.execute(
+            "SELECT data FROM trip_discovery_places WHERE place_id = ?",
+            (place_id,),
+        ).fetchone()
+        return DiscoveryPlace.from_dict(json.loads(row[0])) if row else None
+
+    def list_discovery_places(
+        self,
+        trip_id: str,
+        *,
+        status: ExcursionStatus | None = None,
+        location_key: str = "",
+    ) -> list[DiscoveryPlace]:
+        clauses = ["trip_id = ?"]
+        params: list[Any] = [trip_id]
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status.value)
+        if location_key:
+            clauses.append("location_key = ?")
+            params.append(location_key)
+        rows = self.conn.execute(
+            "SELECT data FROM trip_discovery_places "
+            f"WHERE {' AND '.join(clauses)} "
+            "ORDER BY CAST(json_extract(data, '$.rank') AS INTEGER)",
+            params,
+        ).fetchall()
+        places = [DiscoveryPlace.from_dict(json.loads(row[0])) for row in rows]
+        places.sort(key=lambda place: (place.rank or 10_000, place.name.casefold()))
+        return places
+
+    def set_discovery_place_status(
+        self,
+        place_id: str,
+        status: ExcursionStatus,
+        *,
+        reason: str = "",
+    ) -> DiscoveryPlace | None:
+        place = self.get_discovery_place(place_id)
+        if place is None:
+            return None
+        place.status = status
+        place.user_reason = reason
+        history = place.model_extra.setdefault("status_history", [])
+        if not isinstance(history, list):
+            history = []
+            place.model_extra["status_history"] = history
+        history.append({
+            "status": status.value,
+            "reason": reason,
+            "at": _now_iso(),
+        })
+        return self.save_discovery_place(place)
+
+    def delete_discovery_place(self, place_id: str) -> bool:
+        with self.conn:
+            cursor = self.conn.execute(
+                "DELETE FROM trip_discovery_places WHERE place_id = ?",
+                (place_id,),
             )
             return cursor.rowcount > 0
 
