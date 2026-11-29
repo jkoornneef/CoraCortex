@@ -5341,6 +5341,55 @@ with gr.Blocks() as demo:
                                 variant="secondary",
                             )
 
+            with gr.Column(
+                elem_id="shopping_workspace_panel",
+                visible=False,
+            ) as shopping_panel:
+                gr.Markdown("## Shopping workspace")
+                shopping_session = gr.Dropdown(
+                    choices=[],
+                    value=None,
+                    allow_custom_value=False,
+                    label="Shopping session",
+                )
+                shopping_session_map = gr.State({})
+                with gr.Row():
+                    shopping_purchased = gr.Button("Mark purchased", variant="primary")
+                    shopping_archive = gr.Button("Archive", variant="secondary")
+                    shopping_delete = gr.Button("Delete", variant="stop")
+                shopping_lifecycle_status = gr.Markdown("")
+                shopping_delete_confirm = gr.State(False)
+                shopping_overview = gr.HTML("<p>No active shopping session.</p>")
+                shopping_requirements = gr.HTML("<p>No requirements recorded.</p>")
+                shopping_shortlist_table = gr.Dataframe(
+                    headers=["#", "Product", "Brand / Model", "Price", "Rating", "Reviews", "Availability"],
+                    value=[],
+                    interactive=False,
+                    static_columns=list(range(7)),
+                    elem_classes=["coracortex-data-grid"],
+                    label="Shortlist",
+                )
+                with gr.Row():
+                    shopping_selected = gr.Dropdown(
+                        choices=[],
+                        value=None,
+                        allow_custom_value=False,
+                        label="Compare / buy",
+                        scale=3,
+                    )
+                    shopping_refresh = gr.Button("Refresh", scale=1)
+                shopping_selected_map = gr.State({})
+                shopping_shortlist_status = gr.Markdown("")
+                shopping_comparison = gr.HTML("<p>No products to compare.</p>")
+                shopping_offers_table = gr.Dataframe(
+                    headers=["Retailer", "Price", "Shipping", "Stock", "Store", "URL"],
+                    value=[],
+                    interactive=False,
+                    elem_classes=["coracortex-data-grid"],
+                    label="Where to buy",
+                )
+                shopping_offers_status = gr.Markdown("")
+
             with gr.Column(elem_id="cora_expert_col"):
                 expert_chatbot = gr.Chatbot(
                     elem_id="cora_expert_chatbot",
@@ -5910,16 +5959,20 @@ with gr.Blocks() as demo:
                 vacation_trip_action_row,
             ]
 
-            def _expert_workspace_visible(name):
+            def _vacation_workspace_visible(name):
                 expert = assistant.registry.orchestrator_registry.get(
                     str(name or "").strip()
                 )
                 return gr.update(
-                    visible=expert is not None and expert.get_workspace() is not None
+                    visible=(
+                        expert is not None
+                        and expert.name == "vacation_planner"
+                        and expert.get_workspace() is not None
+                    )
                 )
 
             expert_context.change(
-                _expert_workspace_visible,
+                _vacation_workspace_visible,
                 inputs=[expert_context],
                 outputs=[vacation_panel],
                 queue=False,
@@ -5929,6 +5982,267 @@ with gr.Blocks() as demo:
                 _expert_workspace_refresh,
                 inputs=[expert_context],
                 outputs=vacation_refresh_outputs,
+                queue=False,
+                show_progress="hidden",
+            )
+
+            shopping_refresh_outputs = [
+                shopping_session,
+                shopping_session_map,
+                shopping_overview,
+                shopping_requirements,
+                shopping_shortlist_table,
+                shopping_selected,
+                shopping_selected_map,
+                shopping_shortlist_status,
+                shopping_comparison,
+                shopping_offers_table,
+                shopping_offers_status,
+            ]
+
+            def _shopping_workspace_visible(name):
+                expert = assistant.registry.orchestrator_registry.get(
+                    str(name or "").strip()
+                )
+                return gr.update(
+                    visible=(
+                        expert is not None
+                        and expert.name == "shopping_coordinator"
+                        and expert.get_workspace() is not None
+                    )
+                )
+
+            def _shopping_workspace_refresh(name, selected_label=None, selected_map=None):
+                expert = assistant.registry.orchestrator_registry.get(
+                    str(name or "").strip()
+                )
+                if expert is None or expert.name != "shopping_coordinator":
+                    return (
+                        gr.update(choices=[], value=None),
+                        gr.update(value={}),
+                        gr.update(value="<p>Shopping workspace inactive.</p>"),
+                        gr.update(value="<p>No requirements recorded.</p>"),
+                        gr.update(value=[]),
+                        gr.update(choices=[], value=None),
+                        gr.update(value={}),
+                        gr.update(value=""),
+                        gr.update(value="<p>No products to compare.</p>"),
+                        gr.update(value=[]),
+                        gr.update(value=""),
+                    )
+                sessions = expert._store.list_sessions()
+                session_choices: list[str] = []
+                session_map: dict[str, str] = {}
+                for session in sessions:
+                    status = "Archived" if session.model_extra.get("archived") else session.status.title()
+                    label = f"{session.item_name or 'Untitled shopping'} ({status})"
+                    suffix = 2
+                    base_label = label
+                    while label in session_map:
+                        label = f"{base_label} #{suffix}"
+                        suffix += 1
+                    session_choices.append(label)
+                    session_map[label] = session.session_id
+
+                selected_id = (selected_map or {}).get(str(selected_label or ""), "")
+                if not selected_id:
+                    active = expert._store.get_active_session()
+                    selected_id = active.session_id if active is not None else (
+                        sessions[0].session_id if sessions else ""
+                    )
+                selected_label = next(
+                    (label for label, session_id in session_map.items() if session_id == selected_id),
+                    (session_choices[0] if session_choices else None),
+                )
+                if selected_id:
+                    selected_session = expert._store.get_session(selected_id)
+                    if selected_session is not None:
+                        expert._session = selected_session
+                try:
+                    data = expert.refresh_workspace()
+                except Exception:
+                    logger.exception("Shopping workspace refresh failed")
+                    data = {}
+                shortlist = data.get("shortlist") or {}
+                offers = data.get("offers") or {}
+                choices = (
+                    shortlist.get("choices") or []
+                    if isinstance(shortlist, dict)
+                    else []
+                )
+                return (
+                    gr.update(choices=session_choices, value=selected_label),
+                    gr.update(value=session_map),
+                    gr.update(value=data.get("overview", "")),
+                    gr.update(value=data.get("requirements", "")),
+                    gr.update(value=shortlist.get("rows", []) if isinstance(shortlist, dict) else []),
+                    gr.update(choices=choices, value=(choices[0] if choices else None)),
+                    gr.update(value=shortlist.get("choice_map", {}) if isinstance(shortlist, dict) else {}),
+                    gr.update(value=shortlist.get("status", "") if isinstance(shortlist, dict) else ""),
+                    gr.update(value=data.get("comparison", "")),
+                    gr.update(value=offers.get("rows", []) if isinstance(offers, dict) else []),
+                    gr.update(value=offers.get("status", "") if isinstance(offers, dict) else ""),
+                )
+
+            expert_context.change(
+                _shopping_workspace_visible,
+                inputs=[expert_context],
+                outputs=[shopping_panel],
+                queue=False,
+                show_progress="hidden",
+            )
+            expert_context.change(
+                _shopping_workspace_refresh,
+                inputs=[expert_context, shopping_session, shopping_session_map],
+                outputs=shopping_refresh_outputs,
+                queue=False,
+                show_progress="hidden",
+            )
+            shopping_refresh.click(
+                _shopping_workspace_refresh,
+                inputs=[expert_context, shopping_session, shopping_session_map],
+                outputs=shopping_refresh_outputs,
+                queue=False,
+                show_progress="hidden",
+            )
+            shopping_session.change(
+                _shopping_workspace_refresh,
+                inputs=[expert_context, shopping_session, shopping_session_map],
+                outputs=shopping_refresh_outputs,
+                queue=False,
+                show_progress="hidden",
+            )
+
+            def _shopping_select_candidate(label, choice_map, active_name, session_label, session_map):
+                expert = assistant.registry.orchestrator_registry.get(
+                    str(active_name or "").strip()
+                )
+                if expert is None:
+                    return "Select a shopping product first."
+                candidate_id = (choice_map or {}).get(str(label or ""), "")
+                session_id = (session_map or {}).get(str(session_label or ""), "")
+                result = expert.handle_workspace_action(
+                    "select_candidate",
+                    {"candidate_id": candidate_id, "session_id": session_id},
+                )
+                return str(result.get("message") or "")
+
+            shopping_selected.change(
+                _shopping_select_candidate,
+                inputs=[
+                    shopping_selected,
+                    shopping_selected_map,
+                    expert_context,
+                    shopping_session,
+                    shopping_session_map,
+                ],
+                outputs=[shopping_offers_status],
+                queue=False,
+                show_progress="hidden",
+            ).then(
+                _shopping_workspace_refresh,
+                inputs=[expert_context, shopping_session, shopping_session_map],
+                outputs=shopping_refresh_outputs,
+                queue=False,
+                show_progress="hidden",
+            )
+
+            def _shopping_lifecycle_action(
+                action,
+                active_name,
+                session_label,
+                session_map,
+            ):
+                expert = assistant.registry.orchestrator_registry.get(
+                    str(active_name or "").strip()
+                )
+                if expert is None:
+                    return "Select the Shopping Expert first.", False
+                session_id = (session_map or {}).get(str(session_label or ""), "")
+                payload = {"session_id": session_id}
+                if action == "mark_purchased":
+                    from datetime import datetime, timezone
+                    payload["now_iso"] = datetime.now(timezone.utc).isoformat()
+                result = expert.handle_workspace_action(action, payload)
+                message = str(result.get("message") or "")
+                return message, False
+
+            shopping_purchased.click(
+                lambda active_name, session_label, session_map: _shopping_lifecycle_action(
+                    "mark_purchased",
+                    active_name,
+                    session_label,
+                    session_map,
+                ),
+                inputs=[expert_context, shopping_session, shopping_session_map],
+                outputs=[shopping_lifecycle_status, shopping_delete_confirm],
+                queue=False,
+                show_progress="hidden",
+            ).then(
+                _shopping_workspace_refresh,
+                inputs=[expert_context, shopping_session, shopping_session_map],
+                outputs=shopping_refresh_outputs,
+                queue=False,
+                show_progress="hidden",
+            )
+
+            shopping_archive.click(
+                lambda active_name, session_label, session_map: _shopping_lifecycle_action(
+                    "archive_session",
+                    active_name,
+                    session_label,
+                    session_map,
+                ),
+                inputs=[expert_context, shopping_session, shopping_session_map],
+                outputs=[shopping_lifecycle_status, shopping_delete_confirm],
+                queue=False,
+                show_progress="hidden",
+            ).then(
+                _shopping_workspace_refresh,
+                inputs=[expert_context, shopping_session, shopping_session_map],
+                outputs=shopping_refresh_outputs,
+                queue=False,
+                show_progress="hidden",
+            )
+
+            def _shopping_delete(
+                active_name,
+                session_label,
+                session_map,
+                confirmed,
+            ):
+                if not confirmed:
+                    return (
+                        "Click Delete again to confirm permanent deletion.",
+                        True,
+                    )
+                expert = assistant.registry.orchestrator_registry.get(
+                    str(active_name or "").strip()
+                )
+                if expert is None:
+                    return "Select the Shopping Expert first.", False
+                session_id = (session_map or {}).get(str(session_label or ""), "")
+                result = expert.handle_workspace_action(
+                    "delete_session",
+                    {"session_id": session_id, "confirmed": True},
+                )
+                return str(result.get("message") or ""), False
+
+            shopping_delete.click(
+                _shopping_delete,
+                inputs=[
+                    expert_context,
+                    shopping_session,
+                    shopping_session_map,
+                    shopping_delete_confirm,
+                ],
+                outputs=[shopping_lifecycle_status, shopping_delete_confirm],
+                queue=False,
+                show_progress="hidden",
+            ).then(
+                _shopping_workspace_refresh,
+                inputs=[expert_context, shopping_session, shopping_session_map],
+                outputs=shopping_refresh_outputs,
                 queue=False,
                 show_progress="hidden",
             )

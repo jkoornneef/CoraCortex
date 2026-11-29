@@ -685,6 +685,21 @@ class TestShoppingStore:
     def test_delete_missing_session_returns_false(self, store):
         assert store.delete_session("nope") is False
 
+    def test_archive_session_preserves_data_and_hides_it_from_active(self, store):
+        s = make_session()
+        store.save_session(s)
+        store.replace_candidates(
+            "s1", [ProductCandidate(candidate_id="c1", title="A", url="u")],
+            session=s,
+        )
+        archived = store.archive_session("s1")
+        assert archived is not None
+        assert archived.status == "completed"
+        assert archived.model_extra["archived"] is True
+        assert store.get_active_session() is None
+        assert len(store.list_candidates("s1")) == 1
+        assert store.get_session("s1") is not None
+
     def test_research_log_roundtrip(self, store):
         store.save_session(make_session())
         store.log_research("s1", "search", query="gpu", result="3")

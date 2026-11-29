@@ -219,6 +219,17 @@ class ShoppingStore:
                 (_now_iso(), session.session_id),
             )
 
+    def archive_session(self, session_id: str) -> ShoppingSession | None:
+        """Archive a session without deleting its comparison or purchase history."""
+        session = self.get_session(session_id)
+        if session is None:
+            return None
+        session.status = "completed"
+        session.model_extra["archived"] = True
+        session.model_extra["archived_at"] = _now_iso()
+        self.save_session(session)
+        return session
+
     def delete_session(self, session_id: str) -> bool:
         """Delete a session and everything hanging off it.
 

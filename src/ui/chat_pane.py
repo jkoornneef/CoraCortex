@@ -389,6 +389,79 @@ CHAT_PANE_CSS = f"""
   font-variant-numeric: tabular-nums;
   font-size: 11px;
 }}
+
+/* Shopping Expert workspace */
+#shopping_workspace_panel {{
+  margin: 8px 0 12px;
+}}
+.cora-shopping-overview {{
+  display: grid;
+  grid-template-columns: repeat(4, minmax(120px, 1fr));
+  gap: 8px;
+  margin-bottom: 10px;
+}}
+.cora-shopping-overview > div {{
+  border: 1px solid var(--border-color-primary, #d1d5db);
+  border-radius: 8px;
+  padding: 8px 10px;
+}}
+.cora-shopping-overview span {{
+  display: block;
+  opacity: .72;
+  font-size: 12px;
+}}
+.cora-shopping-overview strong {{
+  display: block;
+  margin-top: 2px;
+}}
+.cora-shopping-table {{
+  width: 100%;
+  border-collapse: collapse;
+}}
+.cora-shopping-table th,
+.cora-shopping-table td {{
+  text-align: left;
+  border-bottom: 1px solid var(--border-color-primary, #d1d5db);
+  padding: 6px 8px;
+}}
+.cora-shopping-comparison {{
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(220px, 1fr);
+  gap: 10px;
+  overflow-x: auto;
+  padding: 4px 2px 8px;
+}}
+.cora-shopping-card {{
+  border: 1px solid var(--border-color-primary, #d1d5db);
+  border-radius: 10px;
+  padding: 12px;
+  background: var(--block-background-fill, rgba(127,127,127,.04));
+}}
+.cora-shopping-card h3 {{
+  margin: 0 0 6px;
+}}
+.cora-shopping-card h4 {{
+  margin: 10px 0 4px;
+}}
+.cora-shopping-card ul {{
+  margin: 0;
+  padding-left: 18px;
+}}
+.cora-shopping-price {{
+  font-size: 18px;
+  font-weight: 700;
+}}
+.cora-shopping-rating,
+.cora-shopping-availability {{
+  opacity: .78;
+  margin-top: 2px;
+}}
+@media (max-width: 900px) {{
+  .cora-shopping-overview {{
+    grid-template-columns: repeat(2, minmax(120px, 1fr));
+  }}
+}}
 """
 
 #: Page-load JS: wire the splitter drag and activity-pane autoscroll.

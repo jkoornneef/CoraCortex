@@ -19,9 +19,12 @@ from __future__ import annotations
 import logging
 import re
 import uuid
+import html
 from typing import Any, Callable
 
 from src.plugins.orchestrators.base import (
+    ExpertSurface,
+    ExpertWorkspace,
     OrchestratorPlugin,
     OrchestratorResponse,
     OrchestratorStatus,
@@ -216,6 +219,263 @@ class ShoppingCoordinator(OrchestratorPlugin):
                 "content": self._session.to_context_block(),
             }
         ]
+
+    def get_workspace(self) -> ExpertWorkspace:
+        return ExpertWorkspace(
+            title="Shopping workspace",
+            surfaces=(
+                ExpertSurface("shopping_overview", "Overview", "html"),
+                ExpertSurface("shopping_requirements", "Requirements", "html"),
+                ExpertSurface("shopping_shortlist", "Shortlist", "shopping_shortlist"),
+                ExpertSurface("shopping_comparison", "Side-by-side comparison", "html"),
+                ExpertSurface("shopping_offers", "Where to buy", "shopping_offers"),
+            ),
+        )
+
+    def refresh_workspace(self) -> dict[str, Any]:
+        session = self._session or self._store.get_active_session()
+        if session is None:
+            return {
+                "overview": "<p>No active shopping session.</p>",
+                "requirements": "<p>No requirements recorded.</p>",
+                "shortlist": {"rows": [], "choices": [], "choice_map": {}, "status": "No shortlist."},
+                "comparison": "<p>No products to compare.</p>",
+                "offers": {"rows": [], "status": "No offers."},
+                "active": False,
+            }
+
+        candidates = [
+            c for c in (
+                session.find_candidate(candidate_id)
+                for candidate_id in session.shortlist
+            ) if c is not None
+        ]
+        if not candidates:
+            candidates = list(session.candidates[:DEFAULT_SHORTLIST_SIZE])
+
+        budget = (
+            f"{session.budget_max:g} {session.currency}"
+            if session.budget_max is not None
+            else "not set"
+        )
+        overview = (
+            "<div class=\"cora-shopping-overview\">"
+            f"<div><span>Item</span><strong>{html.escape(session.item_name or 'Not identified')}</strong></div>"
+            f"<div><span>Phase</span><strong>{html.escape(session.phase.replace('_', ' ').title())}</strong></div>"
+            f"<div><span>Budget</span><strong>{html.escape(budget)}</strong></div>"
+            f"<div><span>Products</span><strong>{len(session.candidates)}</strong></div>"
+            "</div>"
+        )
+
+        requirement_rows: list[str] = []
+        for requirement in session.requirements:
+            value = html.escape(str(requirement.value if requirement.value not in (None, "") else "Not specified"))
+            requirement_rows.append(
+                "<tr>"
+                f"<td>{html.escape(requirement.label)}</td>"
+                f"<td>{value}</td>"
+                f"<td>{html.escape(requirement.status.value)}</td>"
+                f"<td>{html.escape(requirement.criticality.value)}</td>"
+                "</tr>"
+            )
+        requirements = (
+            "<table class=\"cora-shopping-table\"><thead><tr>"
+            "<th>Requirement</th><th>Value</th><th>Status</th><th>Priority</th>"
+            "</tr></thead><tbody>"
+            + ("".join(requirement_rows) if requirement_rows else "<tr><td colspan=\"4\">No requirements recorded.</td></tr>")
+            + "</tbody></table>"
+        )
+
+        shortlist_rows: list[list[Any]] = []
+        choices: list[str] = []
+        choice_map: dict[str, str] = {}
+        for index, candidate in enumerate(candidates, 1):
+            price = (
+                f"{candidate.price:g} {candidate.currency}"
+                if candidate.price_verified and candidate.price is not None
+                else "Not verified"
+            )
+            rating = (
+                f"{candidate.rating:g}"
+                if candidate.rating is not None
+                else "Not listed"
+            )
+            review_count = str(candidate.review_count) if candidate.review_count is not None else ""
+            shortlist_rows.append([
+                index,
+                candidate.title,
+                candidate.model or candidate.brand,
+                price,
+                rating,
+                review_count,
+                candidate.availability or "Unknown",
+            ])
+            label = f"{index}. {candidate.title}"
+            choices.append(label)
+            choice_map[label] = candidate.candidate_id
+
+        comparison_cards: list[str] = []
+        for candidate in candidates[:4]:
+            price = (
+                f"{candidate.price:g} {candidate.currency}"
+                if candidate.price_verified and candidate.price is not None
+                else "Price not verified"
+            )
+            rating = (
+                f"{candidate.rating:g} ({candidate.review_count} reviews)"
+                if candidate.rating is not None and candidate.review_count is not None
+                else (f"{candidate.rating:g}" if candidate.rating is not None else "No rating")
+            )
+            attribute_rows = "".join(
+                f"<li><strong>{html.escape(str(key))}:</strong> {html.escape(str(value))}</li>"
+                for key, value in list(candidate.attributes.items())[:8]
+            )
+            pros = "".join(
+                f"<li>{html.escape(item)}</li>" for item in candidate.pros[:4]
+            ) or "<li>Not listed</li>"
+            cons = "".join(
+                f"<li>{html.escape(item)}</li>" for item in candidate.cons[:4]
+            ) or "<li>Not listed</li>"
+            comparison_cards.append(
+                "<article class=\"cora-shopping-card\">"
+                f"<h3>{html.escape(candidate.title)}</h3>"
+                f"<div class=\"cora-shopping-price\">{html.escape(price)}</div>"
+                f"<div class=\"cora-shopping-rating\">{html.escape(rating)}</div>"
+                f"<div class=\"cora-shopping-availability\">{html.escape(candidate.availability or 'Availability unknown')}</div>"
+                "<h4>Key attributes</h4>"
+                f"<ul>{attribute_rows or '<li>Not listed</li>'}</ul>"
+                "<h4>Pros</h4>"
+                f"<ul>{pros}</ul>"
+                "<h4>Cons</h4>"
+                f"<ul>{cons}</ul>"
+                f"<a href=\"{html.escape(candidate.url, quote=True)}\" target=\"_blank\" rel=\"noopener noreferrer\">View product</a>"
+                "</article>"
+            )
+        comparison = (
+            "<div class=\"cora-shopping-comparison\">"
+            + ("".join(comparison_cards) if comparison_cards else "<p>No products to compare.</p>")
+            + "</div>"
+        )
+
+        selected = session.find_candidate(session.selected_id or "")
+        if selected is None:
+            selected = candidates[0] if candidates else None
+        offers = (
+            self._store.list_offers_for_candidate(selected.candidate_id)
+            if selected is not None
+            else []
+        )
+        offer_rows: list[list[Any]] = []
+        for offer in offers:
+            offer_rows.append([
+                offer.retailer,
+                (
+                    f"{offer.price:g} {offer.currency}"
+                    if offer.price is not None
+                    else "Not verified"
+                ),
+                (
+                    f"{offer.shipping:g} {offer.currency}"
+                    if offer.shipping is not None
+                    else ""
+                ),
+                (
+                    "In stock" if offer.in_stock is True
+                    else ("Out of stock" if offer.in_stock is False else "Unknown")
+                ),
+                offer.store_name or "",
+                offer.url,
+            ])
+
+        return {
+            "overview": overview,
+            "requirements": requirements,
+            "shortlist": {
+                "rows": shortlist_rows,
+                "choices": choices,
+                "choice_map": choice_map,
+                "status": (
+                    f"{len(candidates)} product(s) shown."
+                    if candidates else "No shortlist yet."
+                ),
+            },
+            "comparison": comparison,
+            "offers": {
+                "rows": offer_rows,
+                "status": (
+                    f"{len(offers)} offer(s) for {selected.title}"
+                    if selected is not None
+                    else "No selected product."
+                ),
+            },
+            "active": True,
+        }
+
+    def handle_workspace_action(
+        self,
+        action_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        session_id = str(payload.get("session_id") or "").strip()
+        session = (
+            self._store.get_session(session_id)
+            if session_id
+            else (self._session or self._store.get_active_session())
+        )
+        if session is None:
+            return {"success": False, "message": "No shopping session found."}
+
+        if action_id == "select_candidate":
+            candidate_id = str(payload.get("candidate_id") or "").strip()
+            candidate = session.find_candidate(candidate_id)
+            if candidate is None:
+                return {"success": False, "message": "Candidate not found."}
+            session.selected_id = candidate_id
+            if candidate_id not in session.shortlist:
+                session.shortlist = [candidate_id]
+            self._store.save_session(session)
+            self._session = session
+            return {"success": True, "message": f"Selected {candidate.title}.", "candidate_id": candidate_id}
+
+        if action_id == "mark_purchased":
+            candidate = session.find_candidate(session.selected_id or "")
+            if candidate is None:
+                candidates = [
+                    c for c in session.candidates
+                    if c.candidate_id in session.shortlist
+                ]
+                candidate = candidates[0] if candidates else None
+            session.status = "completed"
+            session.phase = ShoppingPhase.COMPLETED.value
+            session.model_extra["purchased"] = True
+            session.model_extra["purchased_at"] = now_iso if (now_iso := payload.get("now_iso")) else ""
+            session.model_extra["archived"] = True
+            session.model_extra["archived_at"] = now_iso if now_iso else ""
+            self._store.save_session(session)
+            if self._session and self._session.session_id == session.session_id:
+                self._session = None
+            label = candidate.title if candidate is not None else session.item_name
+            return {"success": True, "message": f"Marked purchased: {label}. The comparison was archived."}
+
+        if action_id == "archive_session":
+            archived = self._store.archive_session(session.session_id)
+            if archived is None:
+                return {"success": False, "message": "Shopping session not found."}
+            if self._session and self._session.session_id == session.session_id:
+                self._session = None
+            return {"success": True, "message": f"Archived {session.item_name or 'shopping session'}."}
+
+        if action_id == "delete_session":
+            if not payload.get("confirmed"):
+                return {"success": False, "message": "Confirmation required."}
+            deleted = self._store.delete_session(session.session_id)
+            if not deleted:
+                return {"success": False, "message": "Shopping session not found."}
+            if self._session and self._session.session_id == session.session_id:
+                self._session = None
+            return {"success": True, "message": f"Deleted {session.item_name or 'shopping session'} permanently."}
+
+        return {"success": False, "message": "Unknown shopping workspace action."}
 
     def can_handle(self, message: str, history: list[dict[str, str]]) -> bool:
         """Own the conversation only while a session is genuinely open.
