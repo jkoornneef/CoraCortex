@@ -57,9 +57,11 @@ Repository changes:
 - [x] Add CodeQL security analysis.
 - [x] Enable repository Dependabot configuration for Python and GitHub Actions dependencies.
 - [x] Add bug, feature, setup, and pull-request templates.
-- [ ] Configure repository secret scanning and push protection.
-- [ ] Add documentation-link checks.
-- [ ] Add a security-reporting contact.
+- [x] Configure repository secret scanning and push protection.
+- [x] Enable Dependabot security updates.
+- [x] Enable private vulnerability reporting.
+- [x] Add documentation-link checks.
+- [x] Add a security-reporting contact.
 
 ## Blocker 5: Documentation contains stale or placeholder information
 

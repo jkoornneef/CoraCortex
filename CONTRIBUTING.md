@@ -172,7 +172,7 @@ The real fix is a reset fixture for the shared store; it is not written yet.
 * Plugin help? → Check Plugin Development Guide or open a Discussion
 * Architecture unclear? → Read Design Doc or ask in an Issue
 * Feature idea? → Start a Discussion before opening a PR
-* Security issue? → Email [security@...] (don't open a public issue)
+* Security issue? → Use [private vulnerability reporting](https://github.com/jkoornneef/CoraCortex/security/advisories/new) (don't open a public issue)
 
 ## Recognition
 * Plugins: Add your name/GitHub to the plugin README

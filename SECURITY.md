@@ -74,4 +74,5 @@ Skills can perform real-world actions via LLM tool-calling:
 
 If you discover a security vulnerability, please report it responsibly.
 Do not open a public GitHub issue. Instead, contact the maintainers
-directly.
+directly through GitHub's private vulnerability reporting:
+<https://github.com/jkoornneef/CoraCortex/security/advisories/new>.
