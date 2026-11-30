@@ -55,10 +55,8 @@ cp config/app.yaml.sample config/app.yaml
 .venv/bin/python -m src.main
 ```
 
-After setup, the agent can offer to add convenience shell scripts for macOS
-and Linux, such as `run_cora.sh` for the Gradio application and `cora.sh` for
-terminal chat. These scripts should activate or directly invoke `.venv` and
-start the same modules used by the Windows launchers.
+Convenience shell launchers are included for macOS and Linux:
+`run_cora.sh` starts the Gradio application and `cora.sh` starts terminal chat.
 
 ## Model configuration
 
@@ -85,8 +83,7 @@ cora.bat
 ```
 
 ```bash
-# Linux / macOS
-.venv/bin/python -m src.cli chat
+./cora.sh
 ```
 
 Useful slash commands include `/health`, `/todos`, `/today`, `/week`, `/new`,

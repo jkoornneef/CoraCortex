@@ -5,6 +5,9 @@ CoraCortex is a plugin-first AI framework, so contributions come in several flav
 
 We welcome contributions from the community! To contribute, please follow these guidelines:
 
+Contributors and maintainers are expected to follow the
+[Code of Conduct](CODE_OF_CONDUCT.md).
+
 ## Reporting Issues
 
 - Use the issue tracker to report bugs or request features.

@@ -91,6 +91,12 @@ project root. Open the local URL printed by Gradio, normally
 
 Open the local URL printed by Gradio.
 
+Convenience launchers are included for macOS and Linux:
+
+```bash
+./run_cora.sh
+```
+
 ## 5. Try the terminal CLI
 
 With the server running, start interactive chat:
@@ -101,8 +107,7 @@ cora.bat
 ```
 
 ```bash
-# Linux / macOS
-.venv/bin/python -m src.cli chat
+./cora.sh
 ```
 
 Useful slash commands include `/health`, `/todos`, `/today`, `/week`, `/new`,

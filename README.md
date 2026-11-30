@@ -37,6 +37,8 @@ The measured plan can be inspected and verified before it is used. See
 ## Quick start
 
 **Requirements:** Python 3.11+ and Ollama, or an API key for OpenAI/Google.
+Python 3.12 is recommended. CI validates Python 3.11 and 3.12 on Linux,
+with Windows launchers and macOS/Linux shell launchers available.
 
 - [Set up CoraCortex manually](docs/SETUP-HUMAN.md)
 - [Set up CoraCortex with an AI coding agent](docs/SETUP-AGENT.md)
@@ -58,6 +60,8 @@ The measured plan can be inspected and verified before it is used. See
 - **[Sync & Push](docs/SYNC-PUSH.md)** - Incremental sync and Gmail Pub/Sub
 - **[Security](SECURITY.md)** - Credential handling and plugin risks
 - **[Contributing](CONTRIBUTING.md)** - Development workflow and pull requests
+- **[Changelog](CHANGELOG.md)** - Release history
+- **[Code of Conduct](CODE_OF_CONDUCT.md)** - Community standards
 - **[MVP roadmap](plan/mvpplan.md)** - Current implementation status
 
 ## License

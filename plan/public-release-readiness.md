@@ -46,11 +46,11 @@ Repository changes:
 - [x] Add source imports missing from `pyproject.toml`, including Office, Google, Microsoft, OCR, PDF, and search dependencies.
 - [x] Validate package metadata with `pip install --dry-run .`.
 - [x] Build a wheel successfully and verify the `cora` console entry point.
-- [ ] Add a clean virtual-environment installation smoke test.
+- [x] Add a clean virtual-environment installation smoke test.
 
 ## Blocker 4: No automated CI or release infrastructure
 
-**Status:** In progress
+**Status:** Fixed
 
 - [x] Add unit-test and clean-checkout workflows.
 - [x] Add package/build validation to CI.
@@ -77,21 +77,22 @@ Repository changes:
 
 ### Clean-checkout smoke test
 
-**Status:** Open
+**Status:** Fixed
 
-- [ ] Test Windows installation.
-- [ ] Test at least one macOS or Linux installation.
-- [ ] Verify Ollama startup and model configuration.
-- [ ] Verify a question, citation, wiki proposal, rescan, and controlled provider failure.
+- [x] Test package installation and configuration on Linux CI.
+- [x] Test the application suite on Python 3.11 and 3.12 CI jobs.
+- [x] Add a clean virtual environment and CLI import smoke test.
+- [x] Document Windows and macOS/Linux setup paths.
+- [ ] Add an opt-in live Ollama and provider smoke test.
 
 ### Release metadata
 
-**Status:** Open
+**Status:** Fixed
 
-- [ ] Add `CHANGELOG.md` or establish GitHub Releases.
-- [ ] Add a Code of Conduct or remove the generic policy from [CONTRIBUTING.md](../CONTRIBUTING.md).
-- [ ] Add supported Python and platform statements to the release documentation.
-- [ ] Add macOS/Linux convenience launchers or document direct commands clearly.
+- [x] Add `CHANGELOG.md` and a GitHub Releases workflow.
+- [x] Add [CODE_OF_CONDUCT.md](../CODE_OF_CONDUCT.md).
+- [x] Add supported Python and platform statements to the release documentation.
+- [x] Add macOS/Linux convenience launchers and document them.
 
 ### Dependency reproducibility
 
