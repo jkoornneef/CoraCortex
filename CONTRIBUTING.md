@@ -131,37 +131,22 @@ Backward compatibility (doesn't break existing plugins)
 
 # Testing
 ```
-# Run all tests
-pytest
+# Run the default unit test suite
+pytest tests/ -v
 
 # Run specific test file
-pytest plugins/my_plugin/tests/test_plugin.py
+pytest tests/test_plugin_host.py -v
 
 # Coverage report
-pytest --cov=cora --cov-report=html
+pytest tests/ --cov=src --cov-report=html
 
 # Integration test (with real LLM backend)
 pytest -m integration
 ```
 
-### Known-skipped tests
-
-`test_microsoft_tasks_sync.py` and `test_scope_and_routing.py` are **skipped
-during a broad run**. They leak module-level state into each other, so which
-assertions fail depends only on collection order — the same two files give
-`62 passed` in one order and `1 failed, 61 passed` in the other. A full run is
-therefore `1660 passed, 62 skipped, 0 failures`.
-
-Run them on their own (note the order — this one first):
-```
-pytest tests/test_microsoft_tasks_sync.py tests/test_scope_and_routing.py
-```
-Or force them into a full run:
-```
-CORA_RUN_POLLUTED=1 pytest tests          # PowerShell: $env:CORA_RUN_POLLUTED="1"
-```
-
-The real fix is a reset fixture for the shared store; it is not written yet.
+Integration tests are deselected by default. Run them only with an available
+Ollama or external provider; live-provider failures should be reported
+separately from hermetic unit test failures.
 
 > If `OLLAMA_MODEL` is set in your environment,
 > `test_provider_config.py::test_builtin_provider_still_works` will fail.

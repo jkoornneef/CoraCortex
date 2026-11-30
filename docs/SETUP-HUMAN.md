@@ -57,6 +57,14 @@ examples to copy and customize:
 
 ```bat
 copy config\app.yaml.sample config\app.yaml
+copy config\ingestion_plugins.json.sample config\ingestion_plugins.json
+```
+
+On Linux / macOS:
+
+```bash
+cp config/app.yaml.sample config/app.yaml
+cp config/ingestion_plugins.json.sample config/ingestion_plugins.json
 ```
 
 Copy only the additional plugin or integration configuration files you intend

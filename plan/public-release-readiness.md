@@ -65,13 +65,13 @@ Repository changes:
 
 ## Blocker 5: Documentation contains stale or placeholder information
 
-**Status:** Open
+**Status:** Fixed
 
-- [ ] Remove obsolete test-skipping guidance from [CONTRIBUTING.md](../CONTRIBUTING.md).
-- [ ] Reconcile historical test counts and roadmap verification records.
-- [ ] Replace the placeholder security address.
-- [ ] Add a real security-reporting destination.
-- [ ] Review setup guides for clean-checkout accuracy.
+- [x] Remove obsolete test-skipping guidance from [CONTRIBUTING.md](../CONTRIBUTING.md).
+- [x] Replace the historical roadmap test count with a repeatable test command.
+- [x] Replace the placeholder security address with private vulnerability reporting.
+- [x] Add a real security-reporting destination.
+- [x] Review setup guides for clean-checkout configuration and launch commands.
 
 ## High-priority gaps
 

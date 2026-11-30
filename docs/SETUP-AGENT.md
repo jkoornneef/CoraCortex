@@ -18,6 +18,7 @@ backend or a configured cloud provider.
 3. Confirm Ollama is available if the local backend is requested.
 4. Pull the sample models `mistral` and `qwen3.5`.
 5. Create runtime configuration from `config/app.yaml.sample`.
+   Also copy `config/ingestion_plugins.json.sample` when plugin setup is needed.
 6. Stop if credentials or required cloud-provider configuration are missing;
    do not commit secrets.
 7. Launch the application and verify the Gradio URL and `/health` endpoint.

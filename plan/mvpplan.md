@@ -363,7 +363,8 @@ build calendar and todo management as the first full-featured skill plugins.
 
 ## Verification Record
 
-- Current test suite: `993 passed` at Google Workspace + Microsoft Graph integration milestone.
+- Run `pytest tests/ -v` for the current hermetic unit test result. The suite
+  changes frequently; do not rely on a historical count in this roadmap.
 - Focused coverage includes HTML→Markdown conversion, OneNote HTML cleanup, binary conversion, conversion registry dispatch, ingestion synchronization, RAG provenance, wiki/RAG separation, response citations, wiki proposal validation, conversation idempotency, HTTP chat, scheduler lifecycle, skill plugin contracts, action classification, calendar/todo CRUD, and REST API endpoints.
 - **Phase 9 added:** Email communication adapter tests, email datasource ingestion tests, email content conversion tests, email metadata extraction tests, and email LLM tool/skill tests.
 - **Phase 10 added:** LLM provider configuration tests (26), wiki auto-promotion tests (18), music plugin tests (48), resource lock tests (15), photo plugin tests (37).
