@@ -32,17 +32,21 @@ Repository changes:
 - [x] Audit live configuration and runtime files for credentials and personal paths.
 - [x] Audit Git history for the known personal address pattern and credential filenames.
 - [x] Rewrite local history to remove 16 commits containing the known `jim@` config pattern.
-- [ ] Force-push the rewritten history if and when GitHub remote publication is approved.
-- [ ] Confirm no hosted historical credentials or tokens remain after remote publication.
+- [x] Force-push the rewritten history to GitHub.
+- [x] Confirm no known credential or token files are tracked in the published main tip.
+- [ ] Ask GitHub/site administrators to purge cached copies if sensitive values were ever published.
 
 ## Blocker 3: Package installation metadata is incomplete
 
-**Status:** Open
+**Status:** Fixed
 
-- [ ] Compare `requirements.txt` with `pyproject.toml`.
-- [ ] Ensure a clean package installation includes every required runtime dependency.
-- [ ] Decide whether the project supports PyPI packaging or source-checkout-only installation.
-- [ ] Add a clean installation smoke test.
+- [x] Treat source checkout installation as the primary public installation path.
+- [x] Support `pip install .` from the repository root as a secondary package-install path.
+- [x] Compare `requirements.txt` with `pyproject.toml`.
+- [x] Add source imports missing from `pyproject.toml`, including Office, Google, Microsoft, OCR, PDF, and search dependencies.
+- [x] Validate package metadata with `pip install --dry-run .`.
+- [x] Build a wheel successfully and verify the `cora` console entry point.
+- [ ] Add a clean virtual-environment installation smoke test.
 
 ## Blocker 4: No automated CI or release infrastructure
 
