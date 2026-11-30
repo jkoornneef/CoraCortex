@@ -242,9 +242,10 @@ def test_stale_advisory_shown_once(enabled, tmp_path):
 
 # -- importing -------------------------------------------------------------
 
-def test_importing_blocker_then_ready(enabled, tmp_path):
+def test_importing_blocker_then_ready(enabled, tmp_path, monkeypatch):
     root = tmp_path / "home"
     paths = build_release(root)                      # release present, no db
+    monkeypatch.setattr(boot, "_geo_path", lambda: paths["geo"])
     _seed_config(enabled, root, root / "interstates.db")
 
     blocker, advisory = boot.execute_gate("plan")
@@ -259,9 +260,10 @@ def test_importing_blocker_then_ready(enabled, tmp_path):
     assert status.state == boot.READY
 
 
-def test_newer_release_triggers_reimport(enabled, tmp_path):
+def test_newer_release_triggers_reimport(enabled, tmp_path, monkeypatch):
     root = tmp_path / "home"
     paths = build_release(root)
+    monkeypatch.setattr(boot, "_geo_path", lambda: paths["geo"])
     import_release(
         core_dir=paths["core"], db_path=root / "interstates.db",
         geo_path=paths["geo"], reachability_dir=paths["reach"],

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -257,12 +258,13 @@ class TestMaxAgeEnv:
         assert max_age_days() == 30
 
     def test_env_overrides_at_call_time(self, monkeypatch):
+        now = datetime.now(timezone.utc)
         monkeypatch.setenv("CORA_PROFILE_MAX_AGE_DAYS", "7")
         assert max_age_days() == 7
         # …and the staleness rule reads it the same way.
         old = ModelProfile(
             provider="ollama", model="m",
-            probed_at="2026-09-20T00:00:00+00:00",  # 19 days before 2026-10-09
+            probed_at=(now - timedelta(days=19)).isoformat(timespec="seconds"),
         )
         assert probe_is_stale(old, "") is True
         monkeypatch.setenv("CORA_PROFILE_MAX_AGE_DAYS", "60")

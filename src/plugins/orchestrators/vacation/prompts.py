@@ -13,12 +13,13 @@ from src.plugins.orchestrators.vacation.models import Trip, VacationPhase
 
 def extract_trip_details(message: str, current_state: str) -> str:
     """Prompt for extracting structured trip data from natural language."""
+    known_context = "" if not current_state else f"Known trip data so far:\n{current_state}"
     return f"""
 Analyze this message and extract vacation/trip details.
 
 Message: "{message}"
 
-{"" if not current_state else f"Known trip data so far:\\n{current_state}"}
+{known_context}
 
 Extract into this JSON structure (use null for unknown fields):
 {{

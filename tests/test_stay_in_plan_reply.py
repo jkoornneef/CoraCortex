@@ -219,7 +219,7 @@ class TestRenderedReplyCarriesTheStayLine:
             skill._current_plan, "Baltimore MD", "Raleigh NC")
         assert "Home2 Suites" in out, out
         assert "Where to stay" in out, out
-        assert "plan meal and rest stops" in out, out
+        assert "Meal and rest stops are planned automatically" in out, out
         assert "adjust the overnight stopping points" in out, out
 
     def test_offer_is_gated_by_driving_time_and_trip_length(self):
@@ -227,13 +227,13 @@ class TestRenderedReplyCarriesTheStayLine:
         skill._current_plan["total_driving_hours"] = 4.9
         short = skill._render_reply(
             skill._current_plan, "Baltimore MD", "Raleigh NC")
-        assert "plan meal and rest stops" not in short
+        assert "Meal and rest stops are planned automatically" not in short
 
         skill._current_plan["total_driving_hours"] = 6.0
         skill._current_plan["days"] = [{"day": 1}]
         single_day = skill._render_reply(
             skill._current_plan, "Baltimore MD", "Raleigh NC")
-        assert "plan meal and rest stops" in single_day
+        assert "Meal and rest stops are planned automatically" in single_day
         assert "adjust the overnight stopping points" not in single_day
 
 

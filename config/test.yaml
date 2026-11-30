@@ -214,6 +214,17 @@ models:
                 "query_rag", "run_python"]
       disallowed: []
 
+  # ── Sensitive ───────────────────────────────────────────────────────────
+  sensitive:
+    provider: "ollama"
+    model: "gemma4:e4b"
+    tier: "standard"
+    tools:
+      enabled: true
+      allowed: ["calculate", "convert_units",
+                "convert_currency", "get_weather", "get_current_time"]
+      disallowed: []
+
   # ── Vision (CHAT) ───────────────────────────────────────────────────────
   # This route is for the CHAT path only: it is selected when a *question* is
   # about an image — the query contains "image", "photo", "picture", or

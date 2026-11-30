@@ -1,0 +1,32 @@
+# config/road_trip_planner.yaml
+#
+# SkillPlugin settings for the road trip planner.
+
+enabled: true
+max_drive_hours_per_day: 8
+drive_hours_hard_max: 11
+extra_driver_hours: 1.0
+min_slack_hours: 1.5
+earliest_on_road: "08:00"
+latest_end_drive: "21:00"
+end_time_tolerance_min: 30
+drive_time_inflation_pct: 100
+break_duration_min: 15
+meals:
+  breakfast_sitdown_min: 30
+  breakfast_fast_min: 15
+  lunch_sitdown_min: 45
+  lunch_fast_min: 20
+  dinner_sitdown_min: 60
+  dinner_fast_min: 25
+excluded_meal_chains:
+  - "Dunkin'"
+  - "Starbucks"
+  - "Clean Juice"
+preferred_meal_chains: []
+preferred_meal_bonus_s: 600
+excluded_cuisines: []
+preferred_cuisines: []
+default_hotel_type: "mid-range"
+require_llm: false
+default_local_currency: ""
