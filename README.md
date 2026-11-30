@@ -57,6 +57,7 @@ with Windows launchers and macOS/Linux shell launchers available.
 - **[Web API](docs/WEB-API.md)** - JSON chat, health, todo, and calendar endpoints
 - **[Email Architecture](docs/EMAIL-ARCHITECTURE.md)** - Multi-account email channel and ingestion
 - **[Microsoft Graph Auth](docs/MICROSOFT-AUTH.md)** - Entra registration and sign-in
+- **[Todoist Task Sync](docs/SETUP-TODOIST.md)** - Personal token setup and sync
 - **[Sync & Push](docs/SYNC-PUSH.md)** - Incremental sync and Gmail Pub/Sub
 - **[Security](SECURITY.md)** - Credential handling and plugin risks
 - **[Contributing](CONTRIBUTING.md)** - Development workflow and pull requests

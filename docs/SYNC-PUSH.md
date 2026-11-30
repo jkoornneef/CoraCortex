@@ -1,7 +1,7 @@
-# Sync & Push (Gmail / Microsoft Graph)
+# Sync & Push (Google / Microsoft Graph / Todoist)
 
 How CoraCortex keeps mail, calendar, and tasks in sync with Google
-Workspace and Microsoft Graph — the API-level equivalent of the IMAP
+Workspace, Microsoft Graph, and Todoist — the API-level equivalent of the IMAP
 ``IDLE`` + ``last_uid`` catch-up design:
 
 > **On restart → catch up from the persisted cursor.  While running →
@@ -13,7 +13,7 @@ deleted file just forces one full resync):
 
 | File | Cursor | Used by |
 |------|--------|---------|
-| `data/sync_state.json` | Graph deltaLinks, Google sync tokens, watermarks | Outlook mail/calendar/To-Do, Google Calendar/Tasks |
+| `data/sync_state.json` | Graph deltaLinks, Google sync tokens, Todoist cursor, watermarks | Outlook mail/calendar/To-Do, Google Calendar/Tasks, Todoist |
 | `data/google_gmail_history.json` | Gmail `historyId` (+ watch expiry) | Gmail ingestion plugin **and** the push watch (shared) |
 
 ---
@@ -108,6 +108,15 @@ Both run a catch-up cycle **at startup**, then on their
 - **Tasks:** persisted `updatedMin` watermark (advanced only after a
   clean pull) + `showDeleted=true` so deletions sync.
 
+### Todoist tasks
+
+Todoist uses the Sync API: the first pull requests task/project resources with
+`sync_token="*"`, and later pulls send the persisted cursor to fetch incremental
+changes, including task deletions. The cursor advances only after the returned
+changes are applied successfully. Local creates, edits, completions, and
+deletions are sent as idempotent Sync API commands. See
+[Todoist setup](SETUP-TODOIST.md) for token configuration.
+
 ### Scheduler: catch-up on restart
 
 All provider sync jobs are scheduled with `next_run_time=now`, so the
@@ -201,6 +210,7 @@ keeps running so a config fix takes effect without restart.
 | `gmail.push.poll_interval` | 10 | seconds between Pub/Sub pulls |
 | `mail.sync_interval_minutes` | 5 | Outlook delta catch-up job **and chat-latency knob** (no push exists for Graph mail) |
 | `calendar.*` / `tasks.sync_interval_minutes` | 15 | unchanged; first cycle now runs at startup |
+| `todoist.tasks.sync_interval_minutes` | 15 | Todoist incremental task sync |
 
 ---
 

@@ -168,6 +168,7 @@ account changes, and report exactly what you need to complete:
 - [Set up Google Workspace](SETUP-GOOGLE-WORKSPACE.md)
 - [Set up email](SETUP-EMAIL.md)
 - [Set up Microsoft Graph](SETUP-MICROSOFT.md)
+- [Set up Todoist](SETUP-TODOIST.md)
 - [Export and import OneNote](SETUP-ONENOTE.md)
 - [Import a photo library](SETUP-PHOTO-LIBRARY.md)
 - [Import a music library](SETUP-MUSIC-LIBRARY.md)

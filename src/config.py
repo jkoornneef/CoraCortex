@@ -1263,6 +1263,17 @@ class GoogleWorkspaceConfig:
 
 
 @dataclass
+class TodoistConfig:
+    """Todoist task sync settings."""
+    enabled: bool = False
+    api_token_env: str = "TODOIST_API_TOKEN"
+    tasks_enabled: bool = False
+    tasks_sync_enabled: bool = True
+    tasks_sync_interval_minutes: int = 15
+    tasks_project_id: str = ""
+
+
+@dataclass
 class ImageIngestConfig:
     """Global defaults for image enrichment (app.yaml: ``ingestion.images``).
 
@@ -1412,6 +1423,7 @@ class AppConfig:
     email_attachments: AttachmentIngestConfig = None
     google_workspace: GoogleWorkspaceConfig = None
     microsoft_graph: MicrosoftGraphConfig = None
+    todoist: TodoistConfig = None
     
     def __post_init__(self):
         if self.email_attachments is None:
@@ -1481,6 +1493,8 @@ class AppConfig:
             self.google_workspace = GoogleWorkspaceConfig()
         if self.microsoft_graph is None:
             self.microsoft_graph = MicrosoftGraphConfig()
+        if self.todoist is None:
+            self.todoist = TodoistConfig()
 
     @property
     def ingest_email(self) -> EmailConfig:
@@ -1607,6 +1621,7 @@ class AppConfig:
         sync_data = data.get("background_sync", {}) or {}
         gws_data = data.get("google_workspace", {})
         ms_data = data.get("microsoft_graph", {})
+        todoist_data = data.get("todoist", {}) or {}
         ingestion_data = data.get("ingestion", {}) or {}
         image_ingest_data = ingestion_data.get("images", {}) or {}
         attach_data = ingestion_data.get("email_attachments", {}) or {}
@@ -2122,6 +2137,20 @@ class AppConfig:
                 onedrive_describe_images=ms_data.get("onedrive", {}).get("describe_images"),
                 onedrive_ocr_images=ms_data.get("onedrive", {}).get("ocr_images"),
                 onedrive_vision_model=ms_data.get("onedrive", {}).get("vision_model"),
+            ),
+            todoist=TodoistConfig(
+                enabled=bool(todoist_data.get("enabled", False)),
+                api_token_env=todoist_data.get("api_token_env", "TODOIST_API_TOKEN"),
+                tasks_enabled=bool(todoist_data.get("tasks", {}).get("enabled", False)),
+                tasks_sync_enabled=bool(
+                    todoist_data.get("tasks", {}).get("sync_enabled", True)
+                ),
+                tasks_sync_interval_minutes=int(
+                    todoist_data.get("tasks", {}).get("sync_interval_minutes", 15)
+                ),
+                tasks_project_id=str(
+                    todoist_data.get("tasks", {}).get("project_id", "") or ""
+                ),
             ),
         )
 

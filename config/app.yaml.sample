@@ -417,6 +417,17 @@ microsoft_graph:
     describe_images: false          # LLM describe (omit to inherit ingestion.images)
     ocr_images: false               # OCR via vision model (omit to inherit)
 
+# ── Todoist task sync ───────────────────────────────────────────────────────
+# Supply TODOIST_API_TOKEN in the environment; never put the token in app.yaml.
+todoist:
+  enabled: false
+  api_token_env: "TODOIST_API_TOKEN"
+  tasks:
+    enabled: false
+    sync_enabled: true
+    sync_interval_minutes: 15
+    project_id: ""                    # empty = Todoist Inbox
+
 # ── Web Server ──────────────────────────────────────────────────────────────
 # JSON API: GET /health, POST /chat, /api/todos, /api/calendar, /api/dashboard
 # See docs/WEB-API.md for endpoints and front-end integration.

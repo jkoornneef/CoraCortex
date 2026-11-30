@@ -6,11 +6,11 @@ and :meth:`CalendarStore.list_pending_push` already filter them out):
 
 **Todos → by list name, across providers.**
 A todo that names ``target_list='Shopping'`` lands wherever a list called
-"Shopping" already lives — Google *or* Microsoft — and a provider is only
-used when it actually has that list.  The agreed resolution rules:
+"Shopping" already lives — Google, Microsoft, or Todoist — and a provider is
+only used when it actually has that list. The agreed resolution rules:
 
-1. Providers are searched in registration order (stable: Google, then
-   Microsoft), so the same name always resolves the same way.
+1. Providers are searched in registration order (Google, Microsoft, then
+   Todoist), so the same name always resolves the same way.
 2. The **first** list whose name matches (case-insensitive) wins, even if
    another provider (or the same one) has a duplicate.
 3. If **no** provider has a list by that name, it is created on the
@@ -52,7 +52,7 @@ class PushRouter:
     # -- registration -------------------------------------------------------
 
     def add_task_provider(self, sync: Any) -> None:
-        """Register a todo provider (GoogleTasksSync / OutlookTasksSync)."""
+        """Register a task provider (Google Tasks, Microsoft To-Do, or Todoist)."""
         if sync is not None and sync not in self._task_providers:
             self._task_providers.append(sync)
             logger.info(

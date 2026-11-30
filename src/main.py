@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 import json
 import logging
+import os
 import threading
 import gradio as gr
 from src.api.web import create_web_server
@@ -919,8 +920,8 @@ class PersonalAssistant:
         self.start_web_api_server()
 
         # Shared sync-state store (Graph deltaLinks, Google sync tokens,
-        # watermarks) — the API-level equivalent of data/email_state.json,
-        # so provider syncs catch up across restarts.
+        # Todoist cursor, watermarks) — the API-level equivalent of
+        # data/email_state.json, so provider syncs catch up across restarts.
         from src.stores.sync_state import SyncStateStore
         self.sync_state = SyncStateStore(Path(self.config.data_root) / "sync_state.json")
 
@@ -980,6 +981,9 @@ class PersonalAssistant:
         self.microsoft_calendar_sync = None
         self.microsoft_tasks_sync = None
         self._init_microsoft_graph()
+
+        self.todoist_tasks_sync = None
+        self._init_todoist()
 
         # Local → provider push router + system-event runner.  Must come
         # after both provider blocks so every enabled sync object is
@@ -1693,6 +1697,7 @@ class PersonalAssistant:
         self.push_router = PushRouter(self.calendar_store, self.todo_store)
         self.push_router.add_task_provider(self.google_tasks_sync)
         self.push_router.add_task_provider(self.microsoft_tasks_sync)
+        self.push_router.add_task_provider(self.todoist_tasks_sync)
         self.push_router.add_calendar_provider(self.google_calendar_sync)
         self.push_router.add_calendar_provider(self.microsoft_calendar_sync)
         self._schedule_google_sync(
@@ -2254,6 +2259,47 @@ class PersonalAssistant:
             )
         except Exception as exc:
             logger.error("Failed to initialize Microsoft Graph: %s", exc)
+
+    def _init_todoist(self) -> None:
+        """Initialize Todoist task sync when its token is configured."""
+        todoist = self.config.todoist
+        if not todoist or not todoist.enabled or not todoist.tasks_enabled:
+            return
+
+        token_env = str(todoist.api_token_env or "").strip()
+        if not token_env:
+            logger.error("Todoist task sync requires a non-empty api_token_env setting")
+            return
+
+        token = os.getenv(token_env, "").strip()
+        if not token:
+            logger.warning(
+                "Todoist task sync is enabled but %s is not set",
+                token_env,
+            )
+            return
+
+        try:
+            from src.todoist.client import TodoistClient
+            from src.todoist.tasks_sync import TodoistTasksSync
+
+            client = TodoistClient(token)
+            self.todoist_tasks_sync = TodoistTasksSync(
+                client=client,
+                store=self.todo_store,
+                project_id=todoist.tasks_project_id,
+                state=self.sync_state,
+            )
+            if todoist.tasks_sync_enabled:
+                self._schedule_google_sync(
+                    "todoist_tasks_sync",
+                    self.todoist_tasks_sync.pull,
+                    todoist.tasks_sync_interval_minutes,
+                    run_immediately=True,
+                )
+            print("✓ Todoist task sync initialized")
+        except Exception as exc:
+            logger.error("Failed to initialize Todoist task sync: %s", exc)
 
     def _answer(self, query: str, history: list[dict[str, str]] | None = None,
                conversation=None) -> str:

@@ -7,6 +7,7 @@ left off across restarts — the API-level equivalent of the IMAP
 - Microsoft Graph ``@odata.deltaLink`` / in-progress ``$skiptoken`` links
 - Google Calendar ``nextSyncToken``
 - Google Tasks ``updatedMin`` watermarks
+- Todoist incremental sync cursor
 - Gmail ``historyId`` (when the Gmail plugin/watch point their state here)
 
 Design notes
