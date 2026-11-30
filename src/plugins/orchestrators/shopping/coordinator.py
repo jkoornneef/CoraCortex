@@ -140,6 +140,8 @@ class ShoppingCoordinator(OrchestratorPlugin):
         country: str = "",
     ) -> None:
         self._store = store
+        from src.workflows.engine import WorkflowEngine
+        self.attach_workflow_engine(WorkflowEngine(store.conn, "shopping_coordinator"))
         self._extractor = ShoppingExtractor()
         self._session: ShoppingSession | None = None
         # ISO market, normally config.locale.country.  Drives which retailers
@@ -164,6 +166,26 @@ class ShoppingCoordinator(OrchestratorPlugin):
     def browser_enabled(self) -> bool:
         """Will thin pages be escalated to a real browser?"""
         return self._browser_enabled
+
+    def _sync_workflow_session(self, session: Any | None) -> None:
+        if session is None:
+            return
+        status = OrchestratorStatus.ACTIVE
+        try:
+            status = OrchestratorStatus(str(session.status))
+        except ValueError:
+            status = OrchestratorStatus.ACTIVE
+        self.sync_workflow(
+            f"shopping:{session.session_id}",
+            phase=str(session.phase),
+            status=status,
+            context={
+                "item_name": session.item_name,
+                "category": session.category,
+                "budget_min": session.budget_min,
+                "budget_max": session.budget_max,
+            },
+        )
 
     # -- OrchestratorPlugin interface ---------------------------------------
 
@@ -487,8 +509,10 @@ class ShoppingCoordinator(OrchestratorPlugin):
         # and main.py routes on can_handle() before handle_message() runs.
         if self._session is None:
             self._session = self._store.get_active_session()
+        self._sync_workflow_session(self._session)
         if self._session is None:
             return False
+        self._sync_workflow_session(self._session)
         if self._session.status != "active":
             return False
         return not self._session.model_extra.get("abandoned")

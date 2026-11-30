@@ -54,6 +54,7 @@ with Windows launchers and macOS/Linux shell launchers available.
 - **[Architecture](docs/ARCHITECTURE.md)** - System overview and data flow
 - **[Plugin Guide](docs/PLUGIN-GUIDE.md)** - Four plugin families and registration
 - **[Model Routing](docs/ROUTING.md)** - Ollama optimization and host-specific plans
+- **[Workflow Engine](docs/WORKFLOW-ENGINE.md)** - Shared lifecycle and step coordination
 - **[Web API](docs/WEB-API.md)** - JSON chat, health, todo, and calendar endpoints
 - **[Email Architecture](docs/EMAIL-ARCHITECTURE.md)** - Multi-account email channel and ingestion
 - **[Microsoft Graph Auth](docs/MICROSOFT-AUTH.md)** - Entra registration and sign-in

@@ -125,6 +125,8 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
         geocoding_service: Any = None,
     ) -> None:
         self._store = trip_store
+        from src.workflows.engine import WorkflowEngine
+        self.attach_workflow_engine(WorkflowEngine(trip_store.conn, "vacation_planner"))
         self._extractor = TripExtractor()
         self._trip: Trip | None = None
         self._config = config or VacationConfig()
@@ -471,7 +473,29 @@ class VacationPlannerOrchestrator(OrchestratorPlugin):
     def _load_active_trip(self) -> Trip | None:
         if self._trip is None:
             self._trip = self._store.get_active_trip()
+        self._sync_workflow_trip(self._trip)
         return self._trip
+
+    def _sync_workflow_trip(self, trip: Any | None) -> None:
+        if trip is None:
+            return
+        status = OrchestratorStatus.ACTIVE
+        try:
+            status = OrchestratorStatus(str(trip.status))
+        except ValueError:
+            status = OrchestratorStatus.ACTIVE
+        self.sync_workflow(
+            f"vacation:{trip.trip_id}",
+            phase=str(trip.phase),
+            status=status,
+            context={
+                "name": trip.name,
+                "destination": trip.destination,
+                "start_date": trip.start_date,
+                "end_date": trip.end_date,
+                "trip_type": trip.trip_type,
+            },
+        )
 
     def get_trip_options(self, status_filter: str = "all") -> tuple[list[str], dict[str, str]]:
         """Return (labels, label->trip_id) for the multi-trip workspace."""

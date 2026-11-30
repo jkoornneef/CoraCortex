@@ -15,6 +15,8 @@ subclassing an ABC. Family 1 registers plain callables at startup.
 Family 3 phase-machine design is in
 [`ORCHESTRATOR-DESIGN.md`](ORCHESTRATOR-DESIGN.md); research notes for the
 generic host are in `plan/generic_plugin_interface.md`.
+The shared lifecycle and SkillPlugin step ledger is documented in
+[`WORKFLOW-ENGINE.md`](WORKFLOW-ENGINE.md).
 
 > **"Skill" is overloaded here.** A `SkillPlugin` (family 4) is Python code
 > with a tool schema. A **SKILL.md** document is a Markdown prompt with no

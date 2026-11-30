@@ -6,6 +6,10 @@ manage long-running, multi-phase workflows that persist across conversation
 sessions — things like vacation planning, project management, or medication
 tracking.
 
+Both registered orchestrators share the persistent workflow ledger from
+``src/workflows/engine.py``. The ledger owns lifecycle and step mechanics;
+each orchestrator continues to own domain state and phase decisions.
+
 Unlike :class:`SkillPlugin` (single-turn, stateless), orchestrators:
 
 * Own a state machine with named phases.
@@ -121,6 +125,61 @@ class OrchestratorPlugin(ABC):
     scheduled time-based progression and :meth:`can_handle` for custom
     routing logic.
     """
+
+    def attach_workflow_engine(self, engine: Any) -> None:
+        """Attach the shared workflow engine without changing domain state."""
+        self._workflow_engine = engine
+
+    @property
+    def workflow_engine(self) -> Any | None:
+        return getattr(self, "_workflow_engine", None)
+
+    def sync_workflow(
+        self,
+        workflow_id: str,
+        *,
+        phase: str,
+        status: OrchestratorStatus,
+        context: dict[str, Any] | None = None,
+    ) -> Any | None:
+        """Mirror a domain workflow into the shared workflow ledger."""
+        engine = getattr(self, "_workflow_engine", None)
+        if engine is None:
+            return None
+        from src.workflows.engine import WorkflowStatus
+        try:
+            shared_status = WorkflowStatus(status.value)
+        except ValueError:
+            shared_status = WorkflowStatus.ACTIVE
+        return engine.sync(
+            workflow_id,
+            status=shared_status,
+            phase=phase,
+            context=context,
+        )
+
+    def execute_workflow_skill(
+        self,
+        workflow_id: str,
+        step_name: str,
+        skill_registry: Any,
+        skill_name: str,
+        params: dict[str, Any] | None = None,
+    ) -> Any:
+        """Execute a SkillPlugin through the shared workflow step ledger."""
+        engine = getattr(self, "_workflow_engine", None)
+        if engine is None:
+            skill = skill_registry.get(skill_name) if skill_registry is not None else None
+            if skill is None:
+                raise KeyError(f"Unknown workflow skill: {skill_name}")
+            return skill.execute(**(params or {}))
+        return engine.execute_skill(
+            workflow_id,
+            step_name,
+            skill_registry,
+            skill_name,
+            params,
+        )
 
     # -- required -----------------------------------------------------------
 

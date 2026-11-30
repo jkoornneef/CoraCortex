@@ -53,8 +53,9 @@ current position whenever the architecture or implementation changes.
 
 `microsoft graph: MSAL OAuth2, Outlook Mail adapter/ingestion, Outlook Calendar sync, To-Do sync, OneDrive ingestion`
 
-**Next phases:** Public release hardening, additional provider integrations,
-and a workflow engine for multi-step personal automation.
+**Next phases:** Public release hardening and additional provider integrations.
+The shared workflow engine now provides persistent lifecycle and step
+tracking for both registered orchestrators.
 
 **MVP target:** A local-first personal assistant that can ingest OneNote and
 local files, answer through web chat with citations, maintain sourced wiki
@@ -193,14 +194,22 @@ The objective was to make the current implementation reliable and safe to run ou
 
 ## Remaining Roadmap
 
+### Shared Workflow Engine
+
+- [x] Add persistent workflow lifecycle and step records.
+- [x] Add pause, resume, completion, cancellation, and failure transitions.
+- [x] Add tracked SkillPlugin dispatch.
+- [x] Migrate the Shopping Coordinator to the shared engine.
+- [x] Migrate the Vacation Planner to the shared engine.
+- [ ] Add workflow-level retries and rollback policies.
+- [ ] Expose workflow progress and resumable operations through the web API.
+
 ### Future Integrations
 
 - **Todoist provider sync:** Add Todoist as an external task and calendar-related
   provider after the shared provider-sync contracts are stable.
 - **MailCraft by UCS Labs:** Create a CoraCortex plugin using MailCraft's CLI
   and MCP support for email, calendar, and todo integration.
-- **Workflow engine:** Add resumable multi-step workflows for vacations,
-  medication reminders, and other durable personal automation.
 
 ### Phase 7: Architecture Contract Cleanup
 
