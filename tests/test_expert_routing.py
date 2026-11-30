@@ -3,7 +3,20 @@
 from types import SimpleNamespace
 
 from src.conversation import ConversationService, ConversationStore
-from src.main import PersonalAssistant
+from src.main import PersonalAssistant, expert_selection_ui_state
+
+
+def test_expert_selection_ui_state():
+    empty = expert_selection_ui_state(None)
+    assert empty["chat_visible"] is False
+    assert empty["textbox_visible"] is False
+    assert empty["upload_visible"] is False
+
+    selected = expert_selection_ui_state("vacation_planner")
+    assert selected["title"] == "Vacation Planner"
+    assert selected["chat_visible"] is True
+    assert selected["textbox_visible"] is True
+    assert selected["upload_visible"] is True
 
 
 class FakeOrchestratorRegistry:

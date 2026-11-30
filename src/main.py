@@ -74,6 +74,19 @@ import chromadb
 logger = logging.getLogger(__name__)
 
 
+def expert_selection_ui_state(selected_name: str | None) -> dict[str, Any]:
+    """Pure Expert-tab visibility rules for selection and loading."""
+    selected = str(selected_name or "").strip()
+    title = selected.replace("_", " ").title() if selected else ""
+    return {
+        "selected": selected,
+        "title": title,
+        "chat_visible": bool(selected),
+        "textbox_visible": bool(selected),
+        "upload_visible": bool(selected),
+    }
+
+
 # Skills whose reply **is** the answer.
 #
 # A road-trip plan is rendered by code — a measured table plus prose computed
@@ -5034,6 +5047,11 @@ with gr.Blocks() as demo:
             expert_active = gr.State(None)
             expert_histories = gr.State({})
             expert_mode_badge = gr.HTML("", elem_id="cora_expert_mode_badge")
+            expert_loading = gr.HTML(
+                "",
+                visible=False,
+                elem_id="cora_expert_loading",
+            )
 
             with gr.Column(
                 elem_id="vacation_reservations_panel",
@@ -5442,6 +5460,7 @@ with gr.Blocks() as demo:
                     placeholder="Choose an Expert context above.",
                     buttons=["copy", "copy_all"],
                     height=420,
+                    visible=False,
                 )
                 expert_activity = gr.HTML("", elem_id="cora_expert_activity")
                 expert_choice_question = gr.Markdown("", visible=False)
@@ -5469,6 +5488,7 @@ with gr.Blocks() as demo:
                         scale=0,
                         min_width=44,
                         elem_id="cora_expert_attachment_add",
+                        visible=False,
                     )
                     expert_textbox = gr.Textbox(
                         show_label=False,
@@ -5476,6 +5496,7 @@ with gr.Blocks() as demo:
                         interactive=False,
                         container=False,
                         elem_id="cora_expert_composer",
+                        visible=False,
                     )
                 expert_model_warm_button = gr.Button(
                     "Warm Expert models",
@@ -5820,6 +5841,7 @@ with gr.Blocks() as demo:
                             value="",
                             placeholder="Select an Expert first",
                             interactive=False,
+                            visible=False,
                         ),
                     )
 
@@ -5833,8 +5855,9 @@ with gr.Blocks() as demo:
                     gr.update(value=f"### {title} Expert"),
                     gr.update(
                         value="",
-                        placeholder=f"Message {title} Expert",
-                        interactive=True,
+                        placeholder=f"Rendering {title} Expert…",
+                        interactive=False,
+                        visible=False,
                     ),
                 )
 
@@ -5911,6 +5934,69 @@ with gr.Blocks() as demo:
                 concurrency_limit=1,
             )
 
+            def _begin_expert_selection(name):
+                state = expert_selection_ui_state(name)
+                if not state["selected"]:
+                    return (
+                        gr.update(value="", visible=False),
+                        gr.update(value="Select an Expert to begin."),
+                        gr.update(visible=False),
+                        gr.update(
+                            value="",
+                            placeholder="Select an Expert first",
+                            interactive=False,
+                            visible=False,
+                        ),
+                        gr.update(visible=False),
+                    )
+                title = state["title"]
+                return (
+                    gr.update(
+                        value=(
+                            '<div class="cora-expert-loading">'
+                            f"Rendering {title} Expert…"
+                            "</div>"
+                        ),
+                        visible=True,
+                    ),
+                    gr.update(value=f"### Loading {title} Expert"),
+                    gr.update(visible=False),
+                    gr.update(
+                        value="",
+                        placeholder=f"Rendering {title} Expert…",
+                        interactive=False,
+                        visible=False,
+                    ),
+                    gr.update(visible=False),
+                )
+
+            def _finish_expert_selection(name):
+                state = expert_selection_ui_state(name)
+                if not state["selected"]:
+                    return (
+                        gr.update(value="", visible=False),
+                        gr.update(visible=False),
+                        gr.update(
+                            value="",
+                            placeholder="Select an Expert first",
+                            interactive=False,
+                            visible=False,
+                        ),
+                        gr.update(visible=False),
+                    )
+                title = state["title"]
+                return (
+                    gr.update(value="", visible=False),
+                    gr.update(visible=True),
+                    gr.update(
+                        value="",
+                        placeholder=f"Message {title} Expert",
+                        interactive=True,
+                        visible=True,
+                    ),
+                    gr.update(visible=True),
+                )
+
             def _expert_attachment_turn(files, history, active_name):
                 if not active_name:
                     result = list(history or [])
@@ -5972,7 +6058,20 @@ with gr.Blocks() as demo:
                 concurrency_limit=1,
             )
 
-            expert_context.change(
+            expert_selection_begin = expert_context.change(
+                _begin_expert_selection,
+                inputs=[expert_context],
+                outputs=[
+                    expert_loading,
+                    expert_header,
+                    expert_chatbot,
+                    expert_textbox,
+                    expert_upload,
+                ],
+                queue=False,
+                show_progress="hidden",
+            )
+            expert_selection_switch = expert_selection_begin.then(
                 _switch_expert,
                 inputs=[expert_context, expert_active, expert_histories, expert_chatbot],
                 outputs=[
@@ -5982,7 +6081,7 @@ with gr.Blocks() as demo:
                     expert_header,
                     expert_textbox,
                 ],
-                queue=False,
+                queue=True,
                 show_progress="hidden",
             )
 
@@ -6024,11 +6123,23 @@ with gr.Blocks() as demo:
                 queue=False,
                 show_progress="hidden",
             )
-            expert_context.change(
+            expert_selection_render = expert_selection_switch.then(
                 _expert_workspace_refresh,
                 inputs=[expert_context],
                 outputs=vacation_refresh_outputs,
-                queue=False,
+                queue=True,
+                show_progress="hidden",
+            )
+            expert_selection_render.then(
+                _finish_expert_selection,
+                inputs=[expert_context],
+                outputs=[
+                    expert_loading,
+                    expert_chatbot,
+                    expert_textbox,
+                    expert_upload,
+                ],
+                queue=True,
                 show_progress="hidden",
             )
 
@@ -6872,7 +6983,22 @@ with gr.Blocks() as demo:
             def _open_suggested_expert(name, histories, history):
                 selected = str(name or "").strip() or None
                 if selected is None:
-                    return gr.update(), gr.update(), None, [], gr.update(), gr.update()
+                    return (
+                        gr.update(),
+                        gr.update(),
+                        None,
+                        [],
+                        gr.update(visible=False),
+                        gr.update(value="Select an Expert to begin."),
+                        gr.update(
+                            value="",
+                            placeholder="Select an Expert first",
+                            interactive=False,
+                            visible=False,
+                        ),
+                        gr.update(value="", visible=False),
+                        gr.update(visible=False),
+                    )
 
                 saved = dict(histories or {})
                 switched = _switch_expert(
@@ -6882,14 +7008,22 @@ with gr.Blocks() as demo:
                     history,
                 )
                 selected_name, saved_histories, restored, header_update, textbox_update = switched
+                title = selected.replace("_", " ").title()
                 return (
                     gr.update(value=selected_name),
                     gr.update(selected="Experts"),
                     selected_name,
                     saved_histories,
-                    restored,
+                    gr.update(value=restored, visible=True),
                     header_update,
-                    textbox_update,
+                    gr.update(
+                        value="",
+                        placeholder=f"Message {title} Expert",
+                        interactive=True,
+                        visible=True,
+                    ),
+                    gr.update(value="", visible=False),
+                    gr.update(visible=True),
                 )
 
             cora_expert_suggestion.click(
@@ -6903,6 +7037,8 @@ with gr.Blocks() as demo:
                     expert_chatbot,
                     expert_header,
                     expert_textbox,
+                    expert_loading,
+                    expert_upload,
                 ],
                 queue=False,
                 show_progress="hidden",
@@ -6929,7 +7065,10 @@ with gr.Blocks() as demo:
                         value="",
                         placeholder="Select an Expert first",
                         interactive=False,
+                        visible=False,
                     ),
+                    gr.update(value="", visible=False),
+                    gr.update(visible=False),
                 )
 
             def _expert_choose(label, history, active_name):
@@ -7018,6 +7157,8 @@ with gr.Blocks() as demo:
                     expert_chatbot,
                     expert_header,
                     expert_textbox,
+                    expert_loading,
+                    expert_upload,
                 ],
                 queue=False,
                 show_progress="hidden",

@@ -122,6 +122,44 @@ CHAT_PANE_CSS = f"""
   --cora-activity-h: {DEFAULT_ACTIVITY_H}px;
 }}
 
+/* ── Expert selection: no chat controls until a context is chosen ──── */
+#cora_expert_loading {{
+  flex: 0 0 auto !important;
+  min-height: 0 !important;
+  margin: 0 0 8px 0 !important;
+}}
+#cora_expert_loading .html-container,
+#cora_expert_loading .prose {{
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+  margin: 0 !important;
+}}
+.cora-expert-loading {{
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 42px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-color-primary, #d1d5db);
+  border-radius: 8px;
+  background: var(--background-fill-secondary, #f7f7f8);
+  color: var(--body-text-color, #374151);
+}}
+.cora-expert-loading::before {{
+  content: "";
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid var(--border-color-primary, #d1d5db);
+  border-top-color: var(--primary-500, #4f46e5);
+  animation: cora-expert-spin 0.8s linear infinite;
+}}
+@keyframes cora-expert-spin {{
+  to {{ transform: rotate(360deg); }}
+}}
+
 /* ── Chat tab column: conversation flexes, composer pinned ───────────── */
 #cora_chat_col {{
   display: flex;
