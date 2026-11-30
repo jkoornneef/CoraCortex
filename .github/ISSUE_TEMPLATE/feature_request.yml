@@ -1,0 +1,33 @@
+name: Feature request
+description: Suggest a feature or integration
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What user or workflow problem would this solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the desired behavior without implementation details.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Include workarounds or alternative designs.
+
+  - type: checkboxes
+    id: architecture
+    attributes:
+      label: Plugin fit
+      options:
+        - label: I considered whether this belongs in an existing plugin or capability family.
+          required: true

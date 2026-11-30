@@ -50,14 +50,16 @@ Repository changes:
 
 ## Blocker 4: No automated CI or release infrastructure
 
-**Status:** Open
+**Status:** In progress
 
-- [ ] Add unit-test workflow.
-- [ ] Add clean-checkout workflow.
-- [ ] Add package/build validation.
-- [ ] Add documentation-link and secret-scanning checks.
-- [ ] Add issue and pull-request templates.
-- [ ] Decide whether Dependabot or another dependency update service will be enabled.
+- [x] Add unit-test and clean-checkout workflows.
+- [x] Add package/build validation to CI.
+- [x] Add CodeQL security analysis.
+- [x] Enable repository Dependabot configuration for Python and GitHub Actions dependencies.
+- [x] Add bug, feature, setup, and pull-request templates.
+- [ ] Configure repository secret scanning and push protection.
+- [ ] Add documentation-link checks.
+- [ ] Add a security-reporting contact.
 
 ## Blocker 5: Documentation contains stale or placeholder information
 

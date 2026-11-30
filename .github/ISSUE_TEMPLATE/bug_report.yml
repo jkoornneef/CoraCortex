@@ -1,0 +1,54 @@
+name: Bug report
+description: Report reproducible behavior that is incorrect or broken
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please redact credentials, personal files, email addresses, and private model output.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      description: Provide the smallest reliable sequence of steps.
+      placeholder: |
+        1. Configure...
+        2. Run...
+        3. Observe...
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include operating system, Python version, Ollama/cloud provider, and CoraCortex commit.
+      placeholder: Windows 11, Python 3.12, Ollama 0.x, commit abc1234
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: Paste sanitized logs or terminal output.
+      render: text
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues.
+          required: true
+        - label: I removed credentials and personal data.
+          required: true

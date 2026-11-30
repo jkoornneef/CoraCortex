@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Setup documentation
+    url: https://github.com/jkoornneef/CoraCortex/blob/main/docs/SETUP-HUMAN.md
+    about: Start with the manual or agent-assisted setup guides.
+  - name: Contributing guide
+    url: https://github.com/jkoornneef/CoraCortex/blob/main/CONTRIBUTING.md
+    about: Learn how to report issues and submit changes.

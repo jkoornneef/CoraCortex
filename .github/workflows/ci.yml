@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            pyproject.toml
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install pytest pytest-cov
+
+      - name: Run unit tests
+        run: python -m pytest tests/ -v
+
+      - name: Validate package metadata
+        run: python -m pip install --dry-run .
+
+      - name: Build wheel
+        run: |
+          python -m pip install build
+          python -m build --wheel
+
+  clean-checkout:
+    name: Clean checkout smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            pyproject.toml
+
+      - name: Install in clean virtual environment
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install -r requirements.txt
+
+      - name: Verify configuration and CLI imports
+        run: |
+          cp config/app.yaml.sample config/app.yaml
+          cp config/ingestion_plugins.json.sample config/ingestion_plugins.json
+          cp config/capabilities_plugins.yaml.sample config/capabilities_plugins.yaml
+          cp config/orchestrator_plugins.json.sample config/orchestrator_plugins.json
+          cp config/routing_overrides.json.sample config/routing_overrides.json
+          .venv/bin/python -c "import src.cli; import src.main; print('CoraCortex imports successfully')"
