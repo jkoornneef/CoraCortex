@@ -48,6 +48,8 @@ Skills can perform real-world actions via LLM tool-calling:
 ### Web Interface
 
 - The web server binds to `127.0.0.1` by default (localhost only).
+- HTTPS is not configured or tested for the MVP.
+- Public internet exposure, per-user sessions, and multi-user deployment are out of scope.
 - API key authentication is available but disabled by default.
 - Rate limiting is configurable (default: 30 requests per 60 seconds).
 - Request body size is limited (default: 4 MB).

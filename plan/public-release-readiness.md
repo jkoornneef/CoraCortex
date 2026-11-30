@@ -103,16 +103,18 @@ Repository changes:
 
 ### Web API security scope
 
-**Status:** Open
+**Status:** Fixed
 
-- [ ] Define whether the MVP web API is local-only or deployable.
-- [ ] If deployable, add TLS, real sessions, scoped keys, and multi-user isolation.
-- [ ] Until then, keep and document localhost-only exposure.
+- [x] Declare the MVP Web API local-only.
+- [x] Require plain-HTTP binding to `127.0.0.1`.
+- [x] Record that HTTPS has not been configured or tested.
+- [ ] Add TLS/HTTPS before public or remote deployment.
+- [ ] Add real sessions, scoped keys, and multi-user isolation before public deployment.
 
 ### Public roadmap
 
-**Status:** Open
+**Status:** Fixed
 
-- [ ] Reduce implementation history to a concise public roadmap.
-- [ ] Move completed historical phases to changelog or release history.
-- [ ] Keep first-impression status accurate.
+- [x] Keep the public roadmap concise and focused on upcoming work.
+- [x] Move completed implementation history to release history and changelog.
+- [x] Keep first-impression status accurate and avoid unsupported historical counts.

@@ -6,11 +6,12 @@ server the built-in web SPA uses, so you can build your own front-end
 **without going through Gradio**. Gradio is just one client of the
 conversation service — the API talks to the same pipeline directly.
 
-> **POC status / security:** authentication is an optional static
-> bearer key, there are no user accounts or sessions yet, and the
-> server speaks plain HTTP. Bind to `127.0.0.1` (the default) and do
-> not expose this port publicly. Login, per-user sessions, API-key
-> management, and TLS are tracked as future work.
+> **MVP security scope: local-only.** Authentication is an optional static
+> bearer key, there are no user accounts or sessions yet, and HTTPS has not
+> been configured or tested. The server speaks plain HTTP and must bind to
+> `127.0.0.1` (the default). Do not expose this port publicly.
+> Login, per-user sessions, API-key management, TLS/HTTPS, and public or
+> multi-user deployment are future work.
 
 ## Configuration
 
