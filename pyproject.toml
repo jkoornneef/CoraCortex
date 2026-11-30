@@ -3,7 +3,7 @@ name = "coracortex"
 version = "0.1.0"
 description = "A local-first personal knowledge assistant with RAG, wiki synthesis, and skill plugins"
 readme = "README.md"
-license = {text = "MIT"}
+license = {text = "PolyForm-Noncommercial-1.0.0"}
 requires-python = ">=3.11"
 dependencies = [
     "APScheduler>=3.10,<4",

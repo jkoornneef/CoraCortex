@@ -1,0 +1,109 @@
+# Public Release Readiness
+
+This document tracks decisions, fixes, and releases for preparing CoraCortex
+for a public GitHub repository.
+
+Status values:
+
+- **Decision made**: The owner has chosen a direction.
+- **Fixed**: The repository change is complete.
+- **Rejected**: The item was considered and explicitly excluded.
+- **Open**: No decision or implementation has been made.
+
+## Blocker 1: Licensing is conflicting and unfinished
+
+**Status:** Fixed
+
+**Decision:** Use the PolyForm Noncommercial License 1.0.0.
+
+Repository changes:
+
+- [LICENSE](../LICENSE) is the PolyForm Noncommercial License 1.0.0.
+- [pyproject.toml](../pyproject.toml) now identifies PolyForm-Noncommercial-1.0.0.
+- The placeholder required notice was replaced with a project copyright notice.
+- [README.md](../README.md) links to the license.
+
+## Blocker 2: Personal configuration must be scrubbed
+
+**Status:** Fixed
+
+- [x] Replace personal example addresses in tracked config files.
+- [x] Ensure common OAuth credential and token-cache paths cannot be committed.
+- [x] Audit live configuration and runtime files for credentials and personal paths.
+- [x] Audit Git history for the known personal address pattern and credential filenames.
+- [x] Rewrite local history to remove 16 commits containing the known `jim@` config pattern.
+- [ ] Force-push the rewritten history if and when GitHub remote publication is approved.
+- [ ] Confirm no hosted historical credentials or tokens remain after remote publication.
+
+## Blocker 3: Package installation metadata is incomplete
+
+**Status:** Open
+
+- [ ] Compare `requirements.txt` with `pyproject.toml`.
+- [ ] Ensure a clean package installation includes every required runtime dependency.
+- [ ] Decide whether the project supports PyPI packaging or source-checkout-only installation.
+- [ ] Add a clean installation smoke test.
+
+## Blocker 4: No automated CI or release infrastructure
+
+**Status:** Open
+
+- [ ] Add unit-test workflow.
+- [ ] Add clean-checkout workflow.
+- [ ] Add package/build validation.
+- [ ] Add documentation-link and secret-scanning checks.
+- [ ] Add issue and pull-request templates.
+- [ ] Decide whether Dependabot or another dependency update service will be enabled.
+
+## Blocker 5: Documentation contains stale or placeholder information
+
+**Status:** Open
+
+- [ ] Remove obsolete test-skipping guidance from [CONTRIBUTING.md](../CONTRIBUTING.md).
+- [ ] Reconcile historical test counts and roadmap verification records.
+- [ ] Replace the placeholder security address.
+- [ ] Add a real security-reporting destination.
+- [ ] Review setup guides for clean-checkout accuracy.
+
+## High-priority gaps
+
+### Clean-checkout smoke test
+
+**Status:** Open
+
+- [ ] Test Windows installation.
+- [ ] Test at least one macOS or Linux installation.
+- [ ] Verify Ollama startup and model configuration.
+- [ ] Verify a question, citation, wiki proposal, rescan, and controlled provider failure.
+
+### Release metadata
+
+**Status:** Open
+
+- [ ] Add `CHANGELOG.md` or establish GitHub Releases.
+- [ ] Add a Code of Conduct or remove the generic policy from [CONTRIBUTING.md](../CONTRIBUTING.md).
+- [ ] Add supported Python and platform statements to the release documentation.
+- [ ] Add macOS/Linux convenience launchers or document direct commands clearly.
+
+### Dependency reproducibility
+
+**Status:** Open
+
+- [ ] Decide whether to provide a lock or constrained requirements file.
+- [ ] Test dependency upgrades and known-platform conflicts.
+
+### Web API security scope
+
+**Status:** Open
+
+- [ ] Define whether the MVP web API is local-only or deployable.
+- [ ] If deployable, add TLS, real sessions, scoped keys, and multi-user isolation.
+- [ ] Until then, keep and document localhost-only exposure.
+
+### Public roadmap
+
+**Status:** Open
+
+- [ ] Reduce implementation history to a concise public roadmap.
+- [ ] Move completed historical phases to changelog or release history.
+- [ ] Keep first-impression status accurate.

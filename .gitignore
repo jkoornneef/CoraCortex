@@ -228,6 +228,15 @@ __marimo__/
 # Test data ingestion
 /test-data/
 
+# OAuth credentials and token caches
+config/google_credentials.json
+config/google_credentials.*.json
+config/*_credentials.json
+config/google_tokens.json
+config/microsoft_tokens.json
+data/google_tokens.json
+data/microsoft_tokens.json
+
 # Personal Ideas and dev notes that may contain sensitive information
 /personal_notes/
 

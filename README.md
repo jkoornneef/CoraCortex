@@ -60,4 +60,9 @@ The measured plan can be inspected and verified before it is used. See
 - **[Contributing](CONTRIBUTING.md)** - Development workflow and pull requests
 - **[MVP roadmap](plan/mvpplan.md)** - Current implementation status
 
+## License
+
+CoraCortex is licensed under the
+[PolyForm Noncommercial License 1.0.0](LICENSE).
+
 
