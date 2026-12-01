@@ -105,6 +105,29 @@
             "tools": false
         }
     },
+    "mailcraft_email": {
+        "comment": "Enable after configuring the MailCraft account and CLI path.",
+        "plugin_type": "mailcraft_email",
+        "enabled": false,
+        "config": {
+            "account": "",
+            "cli_path": "mailcraft-cli",
+            "endpoint": "127.0.0.1:7991",
+            "cache_path": "./data/email_cache",
+            "max_messages_per_folder": 10000,
+            "sync_interval_minutes": 15,
+            "channel_enabled": false,
+            "whitelist": [],
+            "trigger_pattern": "",
+            "assistant_name": "",
+            "calendar_enabled": true,
+            "calendar_sync_enabled": true,
+            "calendar_sync_interval_minutes": 15,
+            "tasks_enabled": true,
+            "tasks_sync_enabled": true,
+            "tasks_sync_interval_minutes": 15
+        }
+    },
     "outlook_mail": {
         "comment":"Enable to ingest email from Outlook.",
         "plugin_type": "outlook_mail",

@@ -12,6 +12,7 @@ from src.google.gmail_plugin import GmailIngestionPlugin
 from src.google.drive_plugin import GoogleDrivePlugin
 from src.microsoft.outlook_plugin import OutlookIngestionPlugin
 from src.microsoft.onedrive_plugin import OneDrivePlugin
+from src.mailcraft.email_plugin import MailCraftEmailPlugin
 import json
 import logging
 
@@ -56,6 +57,7 @@ class PluginRegistry:
         "gmail": GmailIngestionPlugin,
         "google_drive": GoogleDrivePlugin,
         "outlook_mail": OutlookIngestionPlugin,
+        "mailcraft_email": MailCraftEmailPlugin,
         "onedrive": OneDrivePlugin,
         # "obsidian": ObsidianPlugin,  # Later
     }

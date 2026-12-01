@@ -51,6 +51,35 @@ For Gmail or Outlook provider-specific email setup, follow
 [Google Workspace](SETUP-GOOGLE-WORKSPACE.md) or
 [Microsoft Graph](SETUP-MICROSOFT.md).
 
+## MailCraft email ingestion
+
+MailCraft can be used as the mail source instead of connecting Cora directly
+to the same mailbox. Start MailCraft with a loopback control port, for example
+`mailcraft.exe --control 7991`. In `config/ingestion_plugins.json`, enable
+`mailcraft_email`, set `account` to the MailCraft account address, and set
+`cli_path` to the installed fully-qualified path of the `mailcraft-cli` executable. 
+Set `endpoint` to the matching loopback address and port.
+
+Cora reads all folders in that account except junk and deleted folders,
+including their subfolders. Messages are exported into the shared email cache
+and ingested as email; existing cache entries are not removed when messages
+disappear from MailCraft. A folder with more messages than
+`max_messages_per_folder` fails visibly rather than silently skipping mail.
+The usual email age limit still applies. MailCraft must remain running.
+
+Set `channel_enabled` to enable subject-triggered email chat and outbound replies.
+Set `whitelist` to allowed sender addresses and `trigger_pattern` to the subject
+text that routes mail to Cora. If `trigger_pattern` is empty,
+`assistant_name` is used. MailCraft replies require the running app to allow
+send operations; unattended sending requires starting MailCraft with
+`--allow send`.
+
+Set `calendar_enabled` and `tasks_enabled` to synchronize those stores with
+MailCraft bidirectionally. Existing provider rows stay tied to MailCraft;
+new rows use MailCraft's current default destination. Calendar or task
+deletion requires MailCraft's deletion approval when running with the app
+window. Contact synchronization is not enabled.
+
 ## Agent setup
 
 Ask the agent to:

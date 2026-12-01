@@ -944,6 +944,8 @@ class PersonalAssistant:
         self.google_tasks_sync = None
         self.gmail_watch = None
         self._gmail_service = None
+        self.mailcraft_calendar_sync = None
+        self.mailcraft_tasks_sync = None
 
         # ── Unified mail migration ────────────────────────────────────────
         # Purge legacy virtual mail rows (gmail:\... , outlook:\...) from
@@ -986,6 +988,51 @@ class PersonalAssistant:
                 max(1, interval_s // 60),
                 run_immediately=True,
             )
+
+        mailcraft_plugin = self.plugin_registry.get_plugin("mailcraft_email")
+        if mailcraft_plugin is not None:
+            self._schedule_google_sync(
+                "mailcraft_email_sync",
+                self._run_mailcraft_ingestion,
+                int(mailcraft_plugin.config.get("sync_interval_minutes", 15)),
+                run_immediately=True,
+            )
+            if mailcraft_plugin.config.get("channel_enabled", False):
+                from src.channels.mailcraft import MailCraftAdapter
+                adapter = MailCraftAdapter(
+                    self.conversation_service,
+                    profile_id="owner",
+                    client=mailcraft_plugin.client,
+                )
+                self.registry.register_channel("mailcraft", adapter)
+
+            if mailcraft_plugin.config.get("calendar_enabled", True):
+                from src.mailcraft.calendar_sync import MailCraftCalendarSync
+                self.mailcraft_calendar_sync = MailCraftCalendarSync(
+                    client=mailcraft_plugin.client,
+                    store=self.calendar_store,
+                )
+                if mailcraft_plugin.config.get("calendar_sync_enabled", True):
+                    self._schedule_google_sync(
+                        "mailcraft_calendar_sync",
+                        self.mailcraft_calendar_sync.pull,
+                        int(mailcraft_plugin.config.get("calendar_sync_interval_minutes", 15)),
+                        run_immediately=True,
+                    )
+
+            if mailcraft_plugin.config.get("tasks_enabled", True):
+                from src.mailcraft.tasks_sync import MailCraftTasksSync
+                self.mailcraft_tasks_sync = MailCraftTasksSync(
+                    client=mailcraft_plugin.client,
+                    store=self.todo_store,
+                )
+                if mailcraft_plugin.config.get("tasks_sync_enabled", True):
+                    self._schedule_google_sync(
+                        "mailcraft_tasks_sync",
+                        self.mailcraft_tasks_sync.pull,
+                        int(mailcraft_plugin.config.get("tasks_sync_interval_minutes", 15)),
+                        run_immediately=True,
+                    )
 
         self._init_google_workspace()
         
@@ -1711,8 +1758,10 @@ class PersonalAssistant:
         self.push_router.add_task_provider(self.google_tasks_sync)
         self.push_router.add_task_provider(self.microsoft_tasks_sync)
         self.push_router.add_task_provider(self.todoist_tasks_sync)
+        self.push_router.add_task_provider(self.mailcraft_tasks_sync)
         self.push_router.add_calendar_provider(self.google_calendar_sync)
         self.push_router.add_calendar_provider(self.microsoft_calendar_sync)
+        self.push_router.add_calendar_provider(self.mailcraft_calendar_sync)
         self._schedule_google_sync(
             "local_push_sync",
             self.push_router.push_all,
@@ -1749,6 +1798,48 @@ class PersonalAssistant:
         )
 
     # ── Provider sync helpers (Phase 1 catch-up + Phase 2 push) ──────────
+
+    def _run_mailcraft_ingestion(self) -> None:
+        """Ingest messages exposed by MailCraft's MCP bridge."""
+        if is_shutdown_requested():
+            return
+        try:
+            plugin = self.plugin_registry.get_plugin("mailcraft_email")
+            counts = self.doc_processor.process_plugin("mailcraft_email")
+            if plugin is not None and plugin.config.get("channel_enabled", False):
+                adapter = self.registry.channels.get("mailcraft")
+                if adapter is not None:
+                    whitelist = [
+                        str(value).strip()
+                        for value in plugin.config.get("whitelist", []) or []
+                        if str(value).strip()
+                    ]
+                    trigger = str(
+                        plugin.config.get("trigger_pattern")
+                        or plugin.config.get("assistant_name")
+                        or ""
+                    ).strip()
+                    for message_id in sorted(plugin.inbox_message_ids):
+                        try:
+                            message = adapter._client.call("read_message", {"id": message_id})
+                            sender = str(message.get("from", "") or "")
+                            subject = str(message.get("subject", "") or "")
+                            if whitelist and not any(
+                                allowed.lower() in sender.lower() for allowed in whitelist
+                            ):
+                                continue
+                            if trigger and trigger.lower() not in subject.lower():
+                                continue
+                            adapter.handle_inbound({"id": message_id})
+                        except Exception as exc:
+                            logger.warning(
+                                "MailCraft chat routing failed for %s: %s",
+                                message_id,
+                                exc,
+                            )
+            logger.info("MailCraft email ingestion complete: %s", counts)
+        except Exception as exc:
+            logger.warning("MailCraft email ingestion failed: %s", exc)
 
     def _run_gmail_ingestion(self) -> None:
         """Scheduled Gmail catch-up: historyId walk → RAG ingestion."""
