@@ -24,5 +24,5 @@ pint>=0.24
 Pillow>=12.3.0
 pypdfium2>=4.30
 PyPDF2>=3.0
-rapidocr-onnxruntime>=1.4; python_version < "3.13"
+rapidocr-onnxruntime>=1.4.4; python_version < "3.13"
 tabulate>=0.9
