@@ -1,0 +1,6 @@
+enabled: false
+executable: "thundercraft.exe"
+db: ""
+timeout_seconds: 30
+default_limit: 50
+max_limit: 200

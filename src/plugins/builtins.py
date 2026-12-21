@@ -135,6 +135,24 @@ def create_flight_planner(deps: PluginDeps, cfg: PluginConfig) -> Any:
     return FlightPlannerSkill(llm_call=deps.llm_call, config=typed)
 
 
+def create_thundercraft_search(deps: PluginDeps, cfg: PluginConfig) -> Any:
+    from src.plugins.skills.thundercraft import ThunderCraftSearchSkill
+    from src.thundercraft.client import ThunderCraftClient
+
+    settings = cfg.as_dict()
+    timeout = max(1.0, float(settings.get("timeout_seconds", 30)))
+    default_limit = max(1, int(settings.get("default_limit", 50)))
+    max_limit = max(default_limit, int(settings.get("max_limit", 200)))
+    client = ThunderCraftClient(
+        executable=str(settings.get("executable", "thundercraft")),
+        db=str(settings.get("db", "")),
+        timeout_seconds=timeout,
+        default_limit=default_limit,
+        max_limit=max_limit,
+    )
+    return ThunderCraftSearchSkill(client=client, max_limit=max_limit)
+
+
 # ---------------------------------------------------------------------------
 # Orchestrator plugins (phase machines — plugin directs after recognition)
 # ---------------------------------------------------------------------------
@@ -195,6 +213,7 @@ CAPABILITY_FACTORIES: list[tuple[str, CapabilityFactory]] = [
     ("todo_ops", create_todo_ops),
     ("road_trip_planner", create_road_trip_planner),
     ("flight_planner", create_flight_planner),
+    ("thundercraft_search", create_thundercraft_search),
 ]
 
 ORCHESTRATOR_FACTORIES: list[tuple[str, OrchestratorFactory]] = [

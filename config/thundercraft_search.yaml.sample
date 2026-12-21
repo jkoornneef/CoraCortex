@@ -1,0 +1,14 @@
+enabled: false
+
+# Path to the ThunderCraft executable or a command name available on PATH.
+# Windows example:
+# executable: "D:\\code\\ThunderCraft\\app\\target\\release\\thundercraft.exe"
+executable: "thundercraft"
+
+# Optional default database override. Blank uses ThunderCraft's configured
+# photo_cache.db location or THUNDERCRAFT_CACHE_DB.
+db: ""
+
+timeout_seconds: 30
+default_limit: 50
+max_limit: 200

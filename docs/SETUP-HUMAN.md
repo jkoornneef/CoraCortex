@@ -71,6 +71,29 @@ Copy only the additional plugin or integration configuration files you intend
 to use. Keep credentials and secrets in environment variables or your
 environment-specific configuration, not in source-controlled files.
 
+### Optional: ThunderCraft photo search
+
+Copy `config/thundercraft_search.yaml.sample` to
+`config/thundercraft_search.yaml`, set `enabled: true`, and point `executable`
+to the ThunderCraft executable:
+
+```yaml
+enabled: true
+executable: "D:\\code\\ThunderCraft\\app\\target\\release\\thundercraft.exe"
+db: ""
+timeout_seconds: 30
+default_limit: 50
+max_limit: 200
+```
+
+`executable` may also be a command name found on `PATH`, such as
+`thundercraft`. Use `db` only when ThunderCraft should be forced to one
+specific `photo_cache.db`; otherwise leave it blank and ThunderCraft uses its
+configured database or `THUNDERCRAFT_CACHE_DB`.
+
+This capability is live and read-only. It does not ingest ThunderCraft metadata
+into Cora and does not require ThunderCraft's MCP server to run.
+
 ## 4. Launch CoraCortex
 
 ### Windows
